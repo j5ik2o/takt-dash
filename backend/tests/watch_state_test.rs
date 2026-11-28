@@ -1262,3 +1262,111 @@ async fn closing_the_stream_or_stopping_the_server_releases_the_demand() {
   assert_eq!(service.demand.effective(CONFIG_30S, tokio::time::Instant::now()), CONFIG_30S);
   assert_eq!(harness.change_receiver_count(), 0);
 }
+
+// #472：定期の組み立て（spawn_blocking）を待つ間も、切断と停止を見る。組み立てを止めている間は
+// 止めた時計が勝手に進まないので、`release` の前は `advance` と待たない観察（`effective`・
+// `has_attempt_above`・`change_receiver_count`・一度だけの poll）だけを使う。`next_state` や
+// `assert_ends` は 120 秒の timeout で待つので、組み立てを止めたまま呼ぶと詰まる。
+
+/// ストリームがもう終わっているかを、待たずに一度だけ poll して見る。まだ続いていれば `false`。
+async fn ended_without_waiting(stream: &mut StateStream) -> bool {
+  match timeout(Duration::ZERO, stream.next()).await {
+    | Ok(None) => true,
+    | Ok(Some(item)) => panic!("組み立てを止めている間は送りません: {item:?}"),
+    | Err(_) => false,
+  }
+}
+
+/// 1 秒の要求（試行 2）で接続し、初期状態を受けて、1 秒目の定期の組み立て（2 回目）が止まるまで
+/// 進める。止まった時点で、登録が残り、poller の間隔が 1 秒で、購読者が 1 人いることを確かめる。
+async fn open_and_hold_the_first_periodic_assembly(
+  harness: &GrpcHarness,
+  service: &DemandService,
+  gate: &mut AssemblyGate,
+) -> StateStream {
+  let start = tokio::time::Instant::now();
+  let mut stream = open(service, request(ONE_SECOND, SCREEN_A, 2)).await;
+  let initial = next_state(&mut stream).await;
+  assert_eq!(initial.applied_refresh_interval_ms, 1000);
+  gate.wait_entered().await;
+  assert_eq!(start.elapsed(), Duration::from_secs(1), "1 秒の期限で 2 回目の組み立てが始まり、止まります");
+  assert!(has_attempt_above(&service.demand, SCREEN_A, 1), "組み立ての間も、切断の前は登録が残ります");
+  assert_eq!(service.demand.effective(CONFIG_30S, tokio::time::Instant::now()), Duration::from_secs(1));
+  assert_eq!(harness.change_receiver_count(), 1, "送信タスクは組み立てを待っています");
+  stream
+}
+
+#[tokio::test(start_paused = true)]
+async fn disconnecting_during_a_periodic_assembly_releases_the_demand_without_waiting_for_the_assembly() {
+  // #472：要求ありの接続が定期の組み立てを待つ間に切断されたら、組み立ての終わりを待たずに
+  // 送信タスクが終わり、guard が外れ、poller の間隔は設定（30 秒）に戻る。組み立ての await の間
+  // sender.closed() を見ない実装では、組み立てが終わる（または寿命の 15 秒が切れる）まで 1 秒の
+  // 要求が残る。
+  let harness = seeded_harness();
+  let mut gate = AssemblyGate::holding(2);
+  let service = demand::service(&harness, Some(gate.assembler.clone()));
+  let stream = open_and_hold_the_first_periodic_assembly(&harness, &service, &mut gate).await;
+
+  drop(stream);
+  // 組み立ては止めたまま、時計を少しだけ進めて送信タスクに順番を回す（寿命の 15 秒より十分短い）。
+  tokio::time::advance(Duration::from_millis(10)).await;
+  assert!(!has_attempt_above(&service.demand, SCREEN_A, 1), "組み立てを待たずに、切断した接続の要求は外れます");
+  assert_eq!(
+    service.demand.effective(CONFIG_30S, tokio::time::Instant::now()),
+    CONFIG_30S,
+    "組み立てを待たずに、poller の間隔は設定の 30 秒に戻ります"
+  );
+  assert_eq!(harness.change_receiver_count(), 0, "組み立てを待たずに、送信タスクは終わって購読を外します");
+
+  // 止めた組み立てを最後に流す（spawn_blocking は止めなくてよい）。流した後も組み立て直さない。
+  gate.release();
+  tokio::time::sleep(Duration::from_secs(5)).await;
+  assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 2, "終わった送信タスクは組み立て直しません");
+  assert_eq!(service.demand.effective(CONFIG_30S, tokio::time::Instant::now()), CONFIG_30S);
+}
+
+#[tokio::test(start_paused = true)]
+async fn stopping_the_server_during_a_periodic_assembly_ends_the_stream_without_waiting_for_the_assembly() {
+  // #472：要求ありの接続が定期の組み立てを待つ間に停止の合図が来たら、組み立ての終わりを待たずに
+  // 送信タスクが終わり、ストリームが閉じ、guard が外れる。組み立ての await の間 shutdown を見ない
+  // 実装では、組み立てが終わるまで送信タスクも要求も残る。
+  let harness = seeded_harness();
+  let mut gate = AssemblyGate::holding(2);
+  let service = demand::service(&harness, Some(gate.assembler.clone()));
+  let mut stream = open_and_hold_the_first_periodic_assembly(&harness, &service, &mut gate).await;
+
+  let _ = service.stop.send(true);
+  tokio::time::advance(Duration::from_millis(10)).await;
+  assert_eq!(harness.change_receiver_count(), 0, "組み立てを待たずに、停止の合図で送信タスクは終わります");
+  assert!(ended_without_waiting(&mut stream).await, "組み立てを待たずに、停止の合図でストリームは終わります");
+  assert!(!has_attempt_above(&service.demand, SCREEN_A, 1), "組み立てを待たずに、停止した接続の要求は外れます");
+  assert_eq!(service.demand.effective(CONFIG_30S, tokio::time::Instant::now()), CONFIG_30S);
+
+  gate.release();
+  tokio::time::sleep(Duration::from_secs(5)).await;
+  assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 2, "終わった送信タスクは組み立て直しません");
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_periodic_assembly_held_within_the_ttl_still_sends_and_keeps_the_demand() {
+  // #472 の回帰：切断も停止もなく、寿命の中で組み立てが長引いただけなら、組み立ての後に送り、
+  // 登録も間隔も続く（組み立ての await を切断・停止と select しても、従来の送信は変わらない）。
+  let harness = seeded_harness();
+  let mut gate = AssemblyGate::holding(2);
+  let service = demand::service(&harness, Some(gate.assembler.clone()));
+  let start = tokio::time::Instant::now();
+  let mut stream = open_and_hold_the_first_periodic_assembly(&harness, &service, &mut gate).await;
+
+  tokio::time::advance(Duration::from_secs(3)).await;
+  assert!(!ended_without_waiting(&mut stream).await, "組み立ての間もストリームは続きます");
+  assert!(has_attempt_above(&service.demand, SCREEN_A, 1), "寿命の中なら組み立ての間も登録は残ります");
+  gate.release();
+
+  let state = next_state(&mut stream).await;
+  assert_eq!(start.elapsed(), Duration::from_secs(4), "組み立てが終わったらすぐ送ります");
+  assert_eq!(state.applied_refresh_interval_ms, 1000);
+  let next = next_state(&mut stream).await;
+  assert_eq!(start.elapsed(), Duration::from_secs(5), "送った後は 1 秒の間隔で続きます");
+  assert_eq!(next.applied_refresh_interval_ms, 1000);
+  assert_eq!(service.demand.effective(CONFIG_30S, tokio::time::Instant::now()), Duration::from_secs(1));
+}
