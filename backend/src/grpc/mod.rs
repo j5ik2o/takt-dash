@@ -811,12 +811,8 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
         if guard.is_superseded() || tokio::time::Instant::now() >= guard.deadline() {
           return;
         }
-        let applied_now = demand.applied_for(&guard);
-        let message = match assembled {
-          | Ok(mut state) => {
-            state.applied_refresh_interval_ms = u32::try_from(applied_now.as_millis()).unwrap_or(u32::MAX);
-            Ok(state)
-          },
+        let mut message = match assembled {
+          | Ok(state) => Ok(state),
           | Err(status) => Err(status),
         };
         // 枠を取る形にする。列が満杯の間に寿命が切れたり置き換えられたりしても、
@@ -833,6 +829,12 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
         };
         if guard.is_superseded() || tokio::time::Instant::now() >= guard.deadline() {
           return;
+        }
+        // 枠を取った後に applied を計算し直す。空きを待つ間に poller が下限を上げても、
+        // 送る値・次の送信の間隔・touch が同じ新しい下限から決まる。
+        let applied_now = demand.applied_for(&guard);
+        if let Ok(state) = &mut message {
+          state.applied_refresh_interval_ms = u32::try_from(applied_now.as_millis()).unwrap_or(u32::MAX);
         }
         permit.send(message);
         let completed = tokio::time::Instant::now();
