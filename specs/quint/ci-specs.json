@@ -39,6 +39,38 @@
           "invariant": "safety",
           "max_steps": 30,
           "max_samples": 20000
+        },
+        {
+          "main": "current",
+          "invariant": "noSendWhileDisconnected",
+          "max_steps": 30,
+          "max_samples": 20000,
+          "seed": "0x451",
+          "expect": "violation"
+        },
+        {
+          "main": "current",
+          "invariant": "noOpenWhileDisconnected",
+          "max_steps": 30,
+          "max_samples": 20000,
+          "seed": "0x451",
+          "expect": "violation"
+        },
+        {
+          "main": "fixedWithoutFocusGuard",
+          "invariant": "noFocusOverwrite",
+          "max_steps": 30,
+          "max_samples": 20000,
+          "seed": "0x451",
+          "expect": "violation"
+        },
+        {
+          "main": "withoutReportConfirm",
+          "invariant": "sendOnlyOnConfirm",
+          "max_steps": 30,
+          "max_samples": 20000,
+          "seed": "0x451",
+          "expect": "violation"
         }
       ]
     },

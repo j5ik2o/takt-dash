@@ -7,11 +7,15 @@ module offlineActions_test {
   import offlineActions(GUARD = true, FOCUS_GUARD = true, CONFIRM_REPORT = false) as noConfirm from "./offlineActions"
 
   // 修正前。切断中でも、最後に読めた判断待ちから確認を開いて確定でき、書き込みが送られる。
+  // 切断中に開いたことも、書き込みより先に noOpenWhileDisconnected を破る（issue #451）。
   run sendWhileDisconnectedBeforeFixTest =
-    before::initWith("merge")
+    before::initWith(before::Merge)
       .then(before::disconnect)
       .then(before::open)
-      .then(before::confirm)
+      .then(all {
+        assert(not(before::noOpenWhileDisconnected)),
+        before::confirm,
+      })
       .then(all {
         assert(not(before::noSendWhileDisconnected)),
         before::settle,
@@ -40,17 +44,17 @@ module offlineActions_test {
       .then(all {
         assert(not(after::confirmEnabled)),
         assert(after::cancelEnabled),
-        assert(after::focus != "confirm"),
+        assert(after::focus != after::Confirm),
         after::cancel,
       })
       .then(all {
         assert(after::pendingRestore),
-        assert(after::focus == "body"),
+        assert(after::focus == after::Body),
         after::reconnect,
       })
       .then(all {
         assert(after::triggerEnabled),
-        assert(after::focus == "trigger"),
+        assert(after::focus == after::Trigger),
         assert(not(after::pendingRestore)),
         assert(after::sent == List()),
         after::open,
@@ -82,30 +86,30 @@ module offlineActions_test {
         after::reconnect,
       })
       .then(all {
-        assert(after::focus == "trigger"),
+        assert(after::focus == after::Trigger),
         after::disconnect,
       })
 
   // 修正後。マージの確認のリンクにあるフォーカスは、切断しても動かさない。リンクはマージの確認に
   // だけある。
   run linkFocusKeptOnDisconnectTest =
-    after::initWith("merge")
+    after::initWith(after::Merge)
       .then(after::open)
-      .then(after::focusInDialogTo("link"))
+      .then(after::focusInDialogTo(after::Link))
       .then(after::disconnect)
       .then(all {
-        assert(after::focus == "link"),
+        assert(after::focus == after::Link),
         assert(after::safety),
         after::cancel,
       })
 
   // 作業の依頼の確認にはリンクが無い（対象の行はプロジェクト名だけ）。リンクへは移れない。
   run reportDialogHasNoLinkTest =
-    after::initWith("report")
+    after::initWith(after::Report)
       .then(after::open)
       .then(all {
         assert(not(after::hasLink)),
-        after::focusInDialogTo("link"),
+        after::focusInDialogTo(after::Link),
       })
       .fail()
 
@@ -115,7 +119,7 @@ module offlineActions_test {
       .then(after::focusTrigger)
       .then(after::disconnect)
       .then(all {
-        assert(after::focus == "body"),
+        assert(after::focus == after::Body),
         assert(not(after::pendingRestore)),
         after::reconnect,
       })
@@ -129,7 +133,7 @@ module offlineActions_test {
       .then(after::focusElsewhere)
       .then(after::reconnect)
       .then(all {
-        assert(after::focus == "elsewhere"),
+        assert(after::focus == after::Elsewhere),
         assert(not(after::pendingRestore)),
         assert(after::noFocusOverwrite),
         after::disconnect,
@@ -144,7 +148,7 @@ module offlineActions_test {
       .then(unguarded::focusElsewhere)
       .then(unguarded::reconnect)
       .then(all {
-        assert(unguarded::focus == "trigger"),
+        assert(unguarded::focus == unguarded::Trigger),
         assert(not(unguarded::noFocusOverwrite)),
         unguarded::disconnect,
       })
@@ -163,7 +167,7 @@ module offlineActions_test {
   // issue #308 の前（main 54b10a6）。作業の依頼の2択は、押すと確認を開かずにすぐ送る。
   // 確定を1回も押していないのに書き込みが出る。
   run reportSendsWithoutConfirmBeforeFixTest =
-    noConfirm::initWith("report")
+    noConfirm::initWith(noConfirm::Report)
       .then(noConfirm::pressReport)
       .then(all {
         assert(noConfirm::sent == List({ connected: true, open: 0 })),
@@ -175,13 +179,13 @@ module offlineActions_test {
 
   // issue #308 の前でも、マージは確認を開く。破れるのは作業の依頼だけ。
   run mergeStillConfirmsBeforeFixTest =
-    noConfirm::initWith("merge")
+    noConfirm::initWith(noConfirm::Merge)
       .then(noConfirm::pressReport)
       .fail()
 
   // 修正後。作業の依頼の2択は、すぐには送らず確認を開く。
   run reportOpensDialogAfterFixTest =
-    after::initWith("report")
+    after::initWith(after::Report)
       .then(all {
         assert(after::opensDialog),
         after::pressReport,
@@ -190,19 +194,19 @@ module offlineActions_test {
 
   // 修正後。作業の依頼の確認をやめれば送らず、押したボタンへフォーカスが戻る。
   run reportCancelSendsNothingTest =
-    after::initWith("report")
+    after::initWith(after::Report)
       .then(after::open)
       .then(after::cancel)
       .then(all {
         assert(after::sent == List()),
-        assert(after::focus == "trigger"),
+        assert(after::focus == after::Trigger),
         assert(after::safety),
         after::open,
       })
 
   // 修正後。作業の依頼の確定は1回だけ送り、送信中は確定をもう一度押せない。
   run reportConfirmSendsOnceTest =
-    after::initWith("report")
+    after::initWith(after::Report)
       .then(after::open)
       .then(after::confirm)
       .then(all {
@@ -216,7 +220,7 @@ module offlineActions_test {
   // 修正後。結果が返って閉じた後に開き直せば、もう一度送れる。送った2回は別の開きから出ていて、
   // 1回の開きにつき高々1回（oneSendPerOpen）を破らない。条件が強すぎないことを見る（issue #450）。
   run reopenAfterSettleSendsAgainTest =
-    after::initWith("report")
+    after::initWith(after::Report)
       .then(after::open)
       .then(after::confirm)
       .then(after::settle)
@@ -234,7 +238,7 @@ module offlineActions_test {
   // 確定をもう一度押せない。sent.length() <= opens の形の条件なら、2回目の開きで2回送っても
   // 通ってしまう筋書き（issue #450）。
   run cancelThenReopenSendsOnceTest =
-    after::initWith("merge")
+    after::initWith(after::Merge)
       .then(after::open)
       .then(after::cancel)
       .then(after::open)
@@ -248,7 +252,7 @@ module offlineActions_test {
 
   // 修正後。作業の依頼の確認を開いたまま切れたら確定できず、再接続すれば確定できる。
   run reportConfirmLockedWhileDisconnectedTest =
-    after::initWith("report")
+    after::initWith(after::Report)
       .then(after::open)
       .then(after::disconnect)
       .then(all {
@@ -262,4 +266,48 @@ module offlineActions_test {
         assert(after::safety),
         after::settle,
       })
+
+  // 修正後。送信中でないときに結果は返らない（settle は送った書き込みにだけ起きる）。
+  // ダイアログが閉じた場面。送信中のガードを外した settle は、閉じていれば何も変えない等価な変異で、
+  // どの不変条件でも捕まらない。この筋書きが捕まえる（issue #451 の M22）。
+  run settleNeedsBusyWhenClosedTest =
+    after::init
+      .then(all {
+        assert(not(after::busy)),
+        assert(not(after::dialog)),
+        after::settle,
+      })
+      .fail()
+
+  // 修正後。上と同じく、ダイアログが開いていて送信中でない場面。送信中のガードを外した settle は、
+  // ここでは同じ状態の cancel と同じ遷移になる（issue #451 の M22）。
+  run settleNeedsBusyWhenOpenTest =
+    after::init
+      .then(after::open)
+      .then(all {
+        assert(not(after::busy)),
+        assert(after::dialog),
+        after::settle,
+      })
+      .fail()
+
+  // ゴール登録の確認にはリンクが無い（buildConfirmDialogs の details はプロジェクトと登録案の行で、href が無い）。
+  // リンクの点では作業の依頼と同じ形（issue #451）。
+  run registrationDialogHasNoLinkTest =
+    after::initWith(after::Registration)
+      .then(after::open)
+      .then(all {
+        assert(not(after::hasLink)),
+        after::focusInDialogTo(after::Link),
+      })
+      .fail()
+
+  // issue #308 の前（main 54b10a6）でも、ゴール登録は確認を開く。確認を開く点ではマージと同じ形。
+  run registrationStillConfirmsBeforeFixTest =
+    noConfirm::initWith(noConfirm::Registration)
+      .then(all {
+        assert(noConfirm::opensDialog),
+        noConfirm::pressReport,
+      })
+      .fail()
 }

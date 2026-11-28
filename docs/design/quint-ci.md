@@ -51,9 +51,48 @@
 - 既存の `.qnt` 仕様ファイルおよび各仕様の `README.md` の中身は変更しない。
 - `quint verify`（Apalache による有界モデル検査）は入れない（JVM / Apalache 導入と実行時間の重さが別物であるため）。
 - `specs/quint/mcp-child-process/check_mutations.py`（19 変異の個別確認スクリプト）や、各仕様 README に載っている修正前・変異モジュールの「反例が出ること」の確認は、本件の受け入れ条件（typecheck / `_test.qnt` の test / 各仕様の不変条件の run）の範囲外とする。
+  - 注記（[j5ik2o/takt-dash#451](https://github.com/j5ik2o/takt-dash/issues/451)）：修正前のモジュールの「反例が出ること」は、下の「違反を期待する run」の形で `ci-specs.json` に入れられるようにした。最初に入れたのは `decision-offline-actions` の4つ。
 - `Makefile` の `make done` には組み込まない（ローカルに Linux 向け評価器 sha256 や `quint` 導入を強制せず、CI では `quint` ジョブを並列実行し、手元では `bash scripts/quint-check-specs.sh` で再現できるようにする）。
 - GitHub のリポジトリルールセットは変更しない。
 - 画面の待ち受け（`0.0.0.0:3000`、LAN・SoftEther VPN・tailscale からの利用）に関わるコード・設定は一切変更しない。
+
+## 違反を期待する run（`expect` と `seed`）
+
+[j5ik2o/takt-dash#451](https://github.com/j5ik2o/takt-dash/issues/451) で足した。修正前のモジュールが不変条件を破ること（README の赤の run）を CI でも確かめるための欄。設計の経緯は `docs/design/issue-451.md`。
+
+`ci-specs.json` の `runs` の1件に、次の2つの欄を書ける。
+
+| 欄 | 値 | 意味 |
+| --- | --- | --- |
+| `expect` | `"violation"` だけ | この run は不変条件の違反を出すはず。書かない run は今のまま（違反なしで成功） |
+| `seed` | `"0x…"`（16進の文字列） | `quint run` に `--seed` で渡す。書かない run は今のまま（毎回乱数） |
+
+```json
+{
+  "main": "current",
+  "invariant": "noSendWhileDisconnected",
+  "max_steps": 30,
+  "max_samples": 20000,
+  "seed": "0x451",
+  "expect": "violation"
+}
+```
+
+道具（`scripts/quint-check-specs.sh` と `scripts/quint-check-manifest.py`）が満たすべき振る舞い：
+
+1. `expect` が無い run：今のまま。`quint run` が違反なしで終わり、`Trace length statistics: max=N` の `N` が2以上なら成功。
+2. `expect: "violation"` の run：
+   - `quint run` が0でない終了で終わり、出力に `[violation]` の行があり、反例が1手以上ある（`--verbosity=2` の出力に `[State 1]` がある）なら成功。
+   - 違反なしで終わったら失敗（修正前のモジュールが、もう破れなくなった。仕様か `ci-specs.json` を見直す）。
+   - `[violation]` の無い失敗（型の誤り、quint の失敗など）は失敗。違反と取り違えない。
+   - 違反のときの quint 0.32.0 の出力には `Trace length statistics` の行が無い（手元で確かめた）。この run では、その行を求めない。
+3. `seed` のある run は、`--seed=<seed>` を `quint run` に渡す。違反を期待する run で seed を固定するのは、CI のログの反例を手元で同じにたどれるようにするため。違反が seed に頼る（ある seed でしか出ない）run は入れない。入れる前に、いくつかの seed と seed なしで流して、どれも違反になることを確かめる。
+4. 前段の検証（`quint-check-manifest.py`）：
+   - `expect` は `"violation"` だけを許し、`seed` は `0x` で始まる16進の文字列だけを許す。
+   - README との一致は、`seed` のある run では、README の `quint run` の行に同じ `--seed` があることも求める（`seed` の無い run は、今のまま `--seed` を見ない）。
+   - `(main, invariant)` の重なりの検査は今のまま。
+
+違反を期待する run は、違反が出た所で止まるので速い（`decision-offline-actions` の4つは、手元で起動を含めて1つ0.4〜0.5秒）。
 
 ## どの仕様を何で検査するかの表
 
