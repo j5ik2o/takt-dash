@@ -654,6 +654,7 @@ mod demand {
   pub struct AssemblyGate {
     pub assembler: RunsAssembler,
     pub calls:     Arc<AtomicUsize>,
+    call:          usize,
     entered:       tokio::sync::mpsc::UnboundedReceiver<usize>,
     release:       mpsc::Sender<()>,
   }
@@ -673,12 +674,21 @@ mod demand {
         }
         Vec::new()
       });
-      AssemblyGate { assembler, calls, entered, release }
+      AssemblyGate { assembler, calls, call, entered, release }
     }
 
-    /// 止める回の組み立てが始まるまで待つ。
+    /// 止める回の組み立てが始まるまで待つ。止めた時計で 120 秒のうちに始まらなければ、
+    /// 待っていた回の番号を示して落ちる（組み立てが呼ばれなくなる回帰で、テストを終わらせる）。
     pub async fn wait_entered(&mut self) {
-      self.entered.recv().await.expect("止める回の組み立てが始まります");
+      match tokio::time::timeout(Duration::from_secs(120), self.entered.recv()).await {
+        | Ok(Some(_)) => {},
+        | Ok(None) => panic!("{} 回目の組み立ての通知の送り手が閉じました", self.call),
+        | Err(_) => panic!(
+          "{} 回目の組み立てが 120 秒のうちに始まりません（呼ばれた回数は {}）",
+          self.call,
+          self.calls.load(Ordering::SeqCst)
+        ),
+      }
     }
 
     pub fn release(&self) {
@@ -1066,6 +1076,41 @@ async fn a_send_waiting_for_room_does_not_deliver_when_room_appears_only_after_a
     assert_eq!(service.demand.effective(CONFIG_30S, tokio::time::Instant::now()), Duration::from_secs(2));
     drop(newer);
   }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_waiting_for_room_reports_and_schedules_the_min_read_raised_while_it_waited() {
+  // D6・決め 8（#465 のレビュー）：列が満杯で送信が空きを待つ間に poller が下限を上げたら、
+  // 空きができて送る状態の applied は新しい下限で、次の送信もその間隔の後に来る。
+  // applied は枠を取った後に計算する（送る値・次の間隔・寿命の延長が同じ下限から決まる）。
+  //
+  // 1 秒目の送信が空きを待つ間（1.5 秒）に、poller と同じ口（`set_min_read`）で下限を 3 秒へ上げ、
+  // 列を空ける。送信タスクの select! で選べるのは空きの分岐だけなので、選び方の乱数に頼らない。
+  let harness = seeded_harness();
+  let (assembler, calls) = counting_assembler();
+  let service = demand::service(&harness, Some(assembler));
+  let start = tokio::time::Instant::now();
+  let mut stream = open_and_block_the_first_periodic_send(&service, &calls, 1).await;
+
+  service.demand.set_min_read(Duration::from_secs(3));
+  let initial = stream.as_mut().try_recv().expect("列にあるのは初期状態です").expect("状態です");
+  assert_eq!(initial.applied_refresh_interval_ms, 1000, "初期状態は下限を上げる前の値です");
+
+  let waited = next_state(&mut stream).await;
+  let sent_at = start.elapsed();
+  assert_eq!(sent_at, Duration::from_millis(1_500), "空きを待っていた送信は、空いたときに届きます");
+  assert_eq!(
+    waited.applied_refresh_interval_ms, 3000,
+    "空きを待つ間に上げた下限は、その後の最初の送信の applied に出ます（D6）"
+  );
+  let next = next_state(&mut stream).await;
+  assert_eq!(
+    start.elapsed() - sent_at,
+    Duration::from_secs(3),
+    "次の送信は新しい下限（3 秒）の後です。前の下限（1 秒）で予定しません"
+  );
+  assert_eq!(next.applied_refresh_interval_ms, 3000);
+  assert_eq!(calls.load(Ordering::SeqCst), 3, "3 秒の間に組み立て直しません");
 }
 
 #[tokio::test(start_paused = true)]
