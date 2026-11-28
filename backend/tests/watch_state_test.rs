@@ -5,7 +5,10 @@
 mod common;
 mod grpc_harness;
 
-use std::path::Path;
+use std::{
+  path::Path,
+  sync::atomic::{AtomicUsize, Ordering},
+};
 
 use chrono::Utc;
 use common::*;
@@ -635,6 +638,17 @@ mod demand {
     }
   }
 
+  /// 呼ばれた回数を数えるだけの組み立ての関数。runs は空で返す。
+  pub fn counting_assembler() -> (RunsAssembler, Arc<AtomicUsize>) {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let assembler: RunsAssembler = Arc::new(move |_views, _store, _now| {
+      counter.fetch_add(1, Ordering::SeqCst);
+      Vec::new()
+    });
+    (assembler, calls)
+  }
+
   /// 指定した回（1 始まり）の組み立てだけを、`release` まで止める組み立ての関数（設計の
   /// `with_state_assembler`）。runs は空で返す（この試験は runs を見ない）。
   pub struct AssemblyGate {
@@ -675,7 +689,7 @@ mod demand {
 
 use demand::*;
 use takt_dash_backend::{
-  refresh::RefreshDemand,
+  refresh::{Attempt, RefreshDemand, ScreenId},
   takt_dash::v1::{takt_dash_service_server::TaktDashService, RefreshRate},
 };
 
@@ -966,6 +980,94 @@ async fn a_newer_attempt_during_a_periodic_assembly_closes_the_old_stream_withou
   }
 }
 
+/// 時計だけを `by` 進め、ほかのタスクへまだ順番を回さない。`tokio::time::advance` の await は
+/// 時計を進めた直後に譲るので、その前の 1 回だけ poll する。残りの譲りは呼び手が await する。
+async fn advance_clock_only(by: Duration) -> impl std::future::Future<Output = ()> {
+  use std::future::Future;
+  let mut advance = Box::pin(tokio::time::advance(by));
+  std::future::poll_fn(|cx| {
+    let _ = advance.as_mut().poll(cx);
+    std::task::Poll::Ready(())
+  })
+  .await;
+  advance
+}
+
+/// 読まずに開いた要求ありの接続を、初期状態で列（容量 1）を埋めたまま、1 秒目の定期送信が
+/// 空きを待つ所まで進める。
+async fn open_and_block_the_first_periodic_send(
+  service: &DemandService,
+  calls: &AtomicUsize,
+  attempt: u64,
+) -> StateStream {
+  let start = tokio::time::Instant::now();
+  let stream = open(service, request(ONE_SECOND, SCREEN_A, attempt)).await;
+  tokio::time::sleep_until(start + Duration::from_millis(1_500)).await;
+  assert_eq!(calls.load(Ordering::SeqCst), 2, "1 秒目の組み立てが済み、送信が空きを待っています");
+  stream
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_waiting_for_room_does_not_deliver_when_room_appears_only_after_the_demand_expired() {
+  // D7 の 2（#465 のレビュー）：列が満杯で送信が空きを待つ間に寿命が切れ、そのあとで受け手が
+  // 列を空けても、期限切れの接続へ新しい状態を送らない。空きを取った後に寿命を確かめ直す。
+  //
+  // 時計を寿命の後へ進め、送信タスクに順番を回す前に列を空ける。送信タスクの次の 1 回の
+  // poll には、空きと期限切れが同時に見える。select! の選び方に結果を任せないよう 64 回繰り返す。
+  let harness = seeded_harness();
+  for round in 0..64u64 {
+    let (assembler, calls) = counting_assembler();
+    let service = demand::service(&harness, Some(assembler));
+    let start = tokio::time::Instant::now();
+    let mut stream = open_and_block_the_first_periodic_send(&service, &calls, 2).await;
+    tokio::time::sleep_until(start + Duration::from_millis(14_500)).await;
+    assert!(has_attempt_above(&service.demand, SCREEN_A, 1), "{round} 回目：寿命の中は登録が残ります");
+
+    let rest = advance_clock_only(Duration::from_secs(1)).await;
+    assert!(tokio::time::Instant::now() > start + Duration::from_secs(15), "時計は寿命（15 秒）の後です");
+    let initial = stream.as_mut().try_recv().expect("列にあるのは初期状態です").expect("状態です");
+    assert_eq!(initial.applied_refresh_interval_ms, 1000);
+    rest.await;
+
+    assert_ends(&mut stream, &format!("{round} 回目：寿命の後にできた空きへ、期限切れの接続の状態を送りません")).await;
+    assert!(!has_attempt_above(&service.demand, SCREEN_A, 1), "登録が外れます");
+    assert_eq!(service.demand.effective(CONFIG_30S, tokio::time::Instant::now()), CONFIG_30S);
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_send_waiting_for_room_does_not_deliver_when_room_appears_only_after_a_newer_attempt() {
+  // D7 の 2（#465 のレビュー）：列が満杯で送信が空きを待つ間に同じ画面の新しい試行が登録され、
+  // そのあとで受け手が列を空けても、置き換えられた接続へ新しい状態を送らない。
+  //
+  // 新しい試行は登録簿へ直に登録し（`open` の await を挟まない）、送信タスクに順番を回す前に
+  // 列を空ける。置き換えの分岐はすぐ選べる状態なので、select! の選び方に結果を任せないよう
+  // 64 回繰り返す。
+  let harness = seeded_harness();
+  for round in 0..64u64 {
+    let (assembler, calls) = counting_assembler();
+    let service = demand::service(&harness, Some(assembler));
+    let mut old = open_and_block_the_first_periodic_send(&service, &calls, 1).await;
+
+    let newer = service
+      .demand
+      .acquire(
+        ScreenId::try_from(SCREEN_A).expect("画面の識別子です"),
+        Attempt::try_from(2).expect("試行番号です"),
+        Duration::from_secs(2),
+        tokio::time::Instant::now(),
+      )
+      .expect("新しい試行は登録できます");
+    let initial = old.as_mut().try_recv().expect("列にあるのは初期状態です").expect("状態です");
+    assert_eq!(initial.applied_refresh_interval_ms, 1000);
+
+    assert_ends(&mut old, &format!("{round} 回目：置き換えの後にできた空きへ、古い接続の状態を送りません")).await;
+    assert!(has_attempt_above(&service.demand, SCREEN_A, 1), "新しい試行の登録は残ります");
+    assert_eq!(service.demand.effective(CONFIG_30S, tokio::time::Instant::now()), Duration::from_secs(2));
+    drop(newer);
+  }
+}
+
 #[tokio::test(start_paused = true)]
 async fn each_of_the_four_rates_is_accepted_and_reported_as_applied() {
   // 受ける値（D5）：RefreshRate の 4 つは要求になり、applied はその値（下限 1000 ms
@@ -1097,7 +1199,9 @@ async fn closing_the_stream_or_stopping_the_server_releases_the_demand() {
   // 不変条件 7：要求は接続の終わり（guard の Drop）で外れる。停止の合図でも外れる。
   let harness = seeded_harness();
   let service = demand::service(&harness, None);
-  let mut closed = open(&service, request(ONE_SECOND, SCREEN_A, 1)).await;
+  // 閉じる接続は試行 2 で開き、解除の確かめには 1 を渡す。登録が残っていれば 1 の probe は
+  // 断られる（同じ番号だと probe が登録を置き換えてから落ちるので、解除が壊れていても通る）。
+  let mut closed = open(&service, request(ONE_SECOND, SCREEN_A, 2)).await;
   let _ = next_state(&mut closed).await;
   let mut stopped = open(&service, request(TWO_SECONDS, SCREEN_B, 1)).await;
   let _ = next_state(&mut stopped).await;
