@@ -23,7 +23,6 @@ type Run = {
   closed: Promise<Ended>;
   isClosed: () => boolean;
   waitFor: (stream: "stdout" | "stderr", text: string, timeoutMs: number) => Promise<void>;
-  writeStdin: (line: string) => void;
   kill: (signal: NodeJS.Signals) => void;
 };
 
@@ -33,13 +32,11 @@ type RunOptions = {
   // 起こした直後に、テストの側で読み口を閉じる流れ。ラッパーから見ると閉じたパイプになる。
   closeStdout?: boolean;
   closeStderr?: boolean;
-  // 子の標準入力へ合図を書けるようにする（ラッパーは子の標準入力をそのまま引き継ぐ）。
-  stdin?: boolean;
 };
 
 const runWrapper = (args: string[], options: RunOptions = {}): Run => {
   const child = spawn(process.execPath, [...(options.nodeArgs ?? []), WRAPPER, ...args], {
-    stdio: [options.stdin ? "pipe" : "ignore", "pipe", "pipe"],
+    stdio: ["ignore", "pipe", "pipe"],
   });
   const out: Buffer[] = [];
   const err: Buffer[] = [];
@@ -98,17 +95,12 @@ const runWrapper = (args: string[], options: RunOptions = {}): Run => {
       });
     }
   };
-  const writeStdin = (line: string) => {
-    assert.ok(options.stdin && child.stdin, "標準入力へ書くには options.stdin が要ります");
-    child.stdin.write(line);
-  };
   return {
     stdout,
     stderr,
     closed,
     isClosed: () => done,
     waitFor,
-    writeStdin,
     kill: (signal) => child.kill(signal),
   };
 };
@@ -255,11 +247,14 @@ test("実行の権限の無いファイルなら、時刻付きの行を標準�
   });
 });
 
-// 子は pid を「知らせを受ける側」の流れへ書き、そのあと「失敗する側」の流れへ書き続ける。
-// 合図の前の書き込みは数えず、テストが標準入力へ 1 行書く合図のあとに失敗する側へ 30 回書いて、
-// そのあとで印の行 "after 30" を書く（知らせのあとの書き込みで知らせが増えないことを、
-// 印の位置で確かめられるようにする）。
+// 子は pid を「知らせを受ける側」の流れへ書き、そのあと「失敗する側」の流れへ 20ms ごとに書き続ける。
+// 知らせを受ける側へは、自分の数で 50 回書いたときに印の行 "mark 50" を、そこから失敗する側へ
+// さらに 30 回書いたときに印の行 "after 30" を書き、そのあとは何も書かない。
+// 印は子が自分の数だけで書く（テストからの合図を待たない）。知らせが印 "mark 50" より前にあれば、
+// 知らせは最初の失敗から子の 50 回の書き込みのうちに出ていて、そのあとの失敗する側への 30 回の
+// 書き込みでも知らせが増えないことを、印 "after 30" までの出力で確かめられる。
 // nodeChild と同じく、固まらないよう 10 秒で自分から終わる。
+const MARK_AT = 50;
 const keepsWriting = (failing: "stdout" | "stderr"): string[] => {
   const other = failing === "stdout" ? "stderr" : "stdout";
   return [
@@ -269,21 +264,10 @@ const keepsWriting = (failing: "stdout" | "stderr"): string[] => {
       setTimeout(() => process.exit(99), 10000);
       process.${other}.write("pid=" + process.pid + "\\n");
       let i = 0;
-      let signaledAt = -1;
-      let wroteMarker = false;
-      const writeMarker = () => {
-        if (signaledAt < 0 || i - signaledAt < 30 || wroteMarker) return;
-        wroteMarker = true;
-        process.${other}.write("after 30\\n");
-      };
-      process.stdin.setEncoding("utf8");
-      process.stdin.on("data", () => {
-        if (signaledAt >= 0) return;
-        signaledAt = i;
-      });
       setInterval(() => {
         process.${failing}.write("line " + (i += 1) + "\\n");
-        writeMarker();
+        if (i === ${MARK_AT}) process.${other}.write("mark ${MARK_AT}\\n");
+        if (i === ${MARK_AT} + 30) process.${other}.write("after 30\\n");
       }, 20);
     `,
   ];
@@ -292,14 +276,9 @@ const keepsWriting = (failing: "stdout" | "stderr"): string[] => {
 for (const failing of ["stdout", "stderr"] as const) {
   const other = failing === "stdout" ? "stderr" : "stdout";
   test(`常駐中に ${failing} の書き込みが失敗すると、子が動いている間に、${other} へ時刻付きの知らせを 1 行だけ書く`, async () => {
-    const run = runWrapper(keepsWriting(failing), {
-      ...(failing === "stdout" ? { closeStdout: true } : { closeStderr: true }),
-      stdin: true,
-    });
+    const run = runWrapper(keepsWriting(failing), failing === "stdout" ? { closeStdout: true } : { closeStderr: true });
     await run.waitFor(other, "with-timestamps:", 5000);
-    // 知らせを見てから合図する。子は合図の前の書き込みを数えず、合図のあとに失敗する側へ
-    // 30 回書いてから印を書く。30 回の書き込みでも知らせが増えないことを、印の行まで待って見る。
-    run.writeStdin("go\n");
+    // 子は印 "after 30" のあと知らせを受ける側へ何も書かないので、ここで取る出力は行の途中で切れない。
     await run.waitFor(other, "after 30\n", 5000);
     const read = other === "stdout" ? run.stdout : run.stderr;
     const pid = readPid(read());
@@ -314,15 +293,21 @@ for (const failing of ["stdout", "stderr"] as const) {
     const notices = noticeLines(unstamp(snapshot, other).body);
     assert.equal(notices.length, 1, `知らせは 1 行だけ。${other}: ${snapshot.toString("utf8")}`);
     assert.ok(notices[0]!.includes(failing), `知らせは失敗した流れ（${failing}）を名指す: ${notices[0]}`);
-    // 子は知らせを見たあとの合図で印を書く。バイトの位置でも、印が知らせの行の終端より後ろにあることを確かめる。
+    // バイトの位置で、子の印が知らせの行の終端より後ろにあることを確かめる。印は子が自分の数で書くので、
+    // テストが知らせを見た時刻には依らない。
     const noticeStart = snapshot.indexOf("with-timestamps:");
     assert.ok(noticeStart >= 0, `知らせがある。${other}: ${snapshot.toString("utf8")}`);
     const noticeLineEnd = snapshot.indexOf(0x0a, noticeStart);
     assert.ok(noticeLineEnd >= 0, `知らせの行は改行で終わる。${other}: ${snapshot.toString("utf8")}`);
+    const markStart = snapshot.indexOf(`mark ${MARK_AT}\n`);
+    assert.ok(
+      markStart > noticeLineEnd,
+      `知らせは、子が失敗する側へ ${MARK_AT} 回書いたときの印より前に出る。${other}: ${snapshot.toString("utf8")}`,
+    );
     const markerStart = snapshot.indexOf("after 30\n");
     assert.ok(
-      markerStart > noticeLineEnd,
-      `印は知らせの行の終端より後ろにある。${other}: ${snapshot.toString("utf8")}`,
+      markerStart > markStart,
+      `印 "after 30" は印 "mark ${MARK_AT}" より後ろにある。${other}: ${snapshot.toString("utf8")}`,
     );
   });
 }
