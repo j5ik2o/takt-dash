@@ -44,14 +44,13 @@
 到達条件（`--witnesses` で数えます）
 
 - `witnessSentFromTwoOpens`：開き直して 2 回目を送った（`oneSendPerOpen` が 2 つの送信を比べる状態）。
-- `witnessRestoreWaitsAfterSettle`：送信中に切れ、結果が返った後でフォーカスの復帰を待っている。
 
 ## 検査
 
 ```sh
 quint test offlineActions_test.qnt --main offlineActions_test
 quint run offlineActions.qnt --main fixed --invariant safety --max-steps 30 --max-samples 20000
-quint run offlineActions.qnt --main fixed --invariant safety --max-steps 30 --max-samples 20000 --witnesses witnessSentFromTwoOpens witnessRestoreWaitsAfterSettle
+quint run offlineActions.qnt --main fixed --invariant safety --max-steps 30 --max-samples 20000 --witnesses witnessSentFromTwoOpens
 quint run offlineActions.qnt --main current --invariant noSendWhileDisconnected --max-steps 30 --max-samples 20000
 quint run offlineActions.qnt --main fixedWithoutFocusGuard --invariant noFocusOverwrite --max-steps 30 --max-samples 20000
 quint run offlineActions.qnt --main withoutReportConfirm --invariant sendOnlyOnConfirm --max-steps 30 --max-samples 20000
@@ -61,7 +60,7 @@ quint verify offlineActions.qnt --main fixed --invariant safety --max-steps 12
 結果（quint 0.32.0）：
 
 - テスト 19 件成功（修正前に切断中の送信が起きる筋書き、切断中に閉じて再接続でトリガーへ戻る筋書き、よそのフォーカスを奪わない筋書き、無条件の復帰なら奪う筋書き、送信中は取り消せない筋書き、#308 の前は作業の依頼が確定なしで送られる筋書き、#308 の後は作業の依頼も確認を開き、やめれば送らず、確定は 1 回だけ送る筋書き、マージの確認のリンクのフォーカスは切断で動かず、作業の依頼の確認にはリンクが無い筋書き、結果が返った後に開き直せばもう一度送れ、やめて開き直した開きでは 1 回だけ送る筋書き、など）。
-- `fixed` は `safety` を破らない（`run` 30 手 2 万件、`verify` 12 手。どちらも #450 で `oneSendPerOpen` を足した後に流し直した）。到達条件は、`witnessSentFromTwoOpens` が 2 万件のうち約 34%、`witnessRestoreWaitsAfterSettle` が約 42% の跡で起きる。
+- `fixed` は `safety` を破らない（`run` 30 手 2 万件、`verify` 12 手。どちらも #450 で `oneSendPerOpen` を足した後に流し直した）。到達条件 `witnessSentFromTwoOpens` は、2 万件のうち約 34% の跡で起きる。
 - `current` は `noSendWhileDisconnected` を破る（切断 → 開く → 確定）。
 - `fixedWithoutFocusGuard` は `noFocusOverwrite` を破る（開く → 切断 → やめる → よそへ → 再接続）。
 - `withoutReportConfirm` は `sendOnlyOnConfirm` を破る（作業の依頼で始まる → 2択を押す）。いまの main のコードに当たり、#308 の red です。

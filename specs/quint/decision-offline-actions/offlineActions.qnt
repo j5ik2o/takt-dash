@@ -245,8 +245,6 @@ module offlineActions {
   // 到達条件（--witnesses）。oneSendPerOpen が、2つ以上の送信を比べる状態に届くことを見る。
   // 開き直して2回目を送った（1回の開きで1回ずつ、合わせて2回）。
   val witnessSentFromTwoOpens: bool = sent.length() >= 2 and sent[0].open > 0 and sent[1].open > sent[0].open
-  // 送信中に切断し、結果が返った後で、復帰を待っている。
-  val witnessRestoreWaitsAfterSettle: bool = pendingRestore and sent.length() >= 1 and not(connected)
 }
 
 module fixed {

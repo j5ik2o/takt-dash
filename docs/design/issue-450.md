@@ -18,7 +18,7 @@
    - 開かずに送った書き込み（番号 0）は数えない。それは `sendOnlyOnConfirm` が捕まえる。2つの条件が別々の壊れ方を受け持つ。
 4. `sendOnlyOnConfirm` は残し、説明を直す。捕まえるのは「確定を押さずに送る」ことだけで、「1回の確定で1回」は `confirm` の形から成り立つ。
 5. 筋書きテストを2件足す。`reopenAfterSettleSendsAgainTest`（結果が返った後に開き直せば2回目を送れる。条件が強すぎないことを見る）と `cancelThenReopenSendsOnceTest`（やめて開き直した開きで、確定を2回は押せない）。既存の4件は `Sent` の形に合わせて `open` を書き足しただけ。
-6. 到達条件を2つ足す。`witnessSentFromTwoOpens`（`oneSendPerOpen` が2つの送信を比べる状態）、`witnessRestoreWaitsAfterSettle`。
+6. 到達条件 `witnessSentFromTwoOpens`（`oneSendPerOpen` が2つの送信を比べる状態）を足す。
 7. `mutants.sh` を足す（下の (a) と (b)）。`specs/quint/review-thread-ack/mutants.sh` と同じく、1行を置き換えた変異を流す形。
 
 `ci-specs.json` は変えない。CI の `fixed` の `safety` の run に、`oneSendPerOpen` が入る。
@@ -69,7 +69,7 @@ M02 と M03 の最短の道は、開く → 確定 → 確定。そのとき送�
 | `cancel` | 1,769 | 881 |
 | `settle` | 1,064 | 2,004 |
 
-`fixed` は `CONFIRM_REPORT = true` なので、`pressReport` は起きない（`opensDialog` がいつも真）。それを `withoutReportConfirm` で見る。`mutants.sh` は、`fixed` で9つが1回以上かつ `pressReport` が0回、`withoutReportConfirm` で `pressReport` が1回以上であることを確かめる。到達条件は、`fixed` の2万件で `witnessSentFromTwoOpens` が約34%、`witnessRestoreWaitsAfterSettle` が約42%の跡で起きる。
+`fixed` は `CONFIRM_REPORT = true` なので、`pressReport` は起きない（`opensDialog` がいつも真）。それを `withoutReportConfirm` で見る。`mutants.sh` は、`fixed` で9つが1回以上かつ `pressReport` が0回、`withoutReportConfirm` で `pressReport` が1回以上であることを確かめる。到達条件 `witnessSentFromTwoOpens` は、`fixed` の2万件のうち約34%の跡で起きる。
 
 ### (c) 本番のコードとの対応
 
@@ -101,7 +101,7 @@ M02 と M03 の最短の道は、開く → 確定 → 確定。そのとき送�
 ### (d) 範囲と、見られないもの
 
 - 検査の大きさは `run` 30手・2万件（`--seed` は CI では固定しない）と、`verify` 12手（#450 の後に流し直した。約7秒）。「反例が見つからなかった」のはこの大きさの中だけで、「成り立つ」とは言えない。
-- 送信の途中で例外が出た道（#422）は、モデルに無い。通信のエラーと失敗の応答は `submitDecisionAction` が失敗の結果に変えるので、成功と同じくダイアログを閉じる（モデルの `settle`）。閉じないのは、例外が `submitDecisionAction` の外へ抜けたとき（応答に `json` が無いなど）だけで、そのときコードは `setDialogState` を通らずに `finally` だけを通り、ダイアログを開いたまま送信中の守りを解く。同じ開きから、もう一度確定して送れる（`issue-308-operation-confirm.test.ts` の「送信の途中に例外が出ても、送信中の守りは解け、ダイアログを閉じずにもう一度確定できる」が、同じ冪等の鍵で2回目を送ることを確かめている）。モデルの `settle` はいつも閉じるので、`oneSendPerOpen` が言えるのは「結果が返って閉じる道」だけだ。例外の道での「書き込みは1回」は、この条件ではなく冪等の鍵（`unsettledAttempt`、`decisionAttempt`）が受け持つ。M21 の変異は、この例外の道をモデルに入れたものと同じ形で `oneSendPerOpen` を破る。例外の道を入れるなら、条件を「開きごと、冪等の鍵ごとに高々1回」に直す（#451 の 3 で扱う）。
+- 送信の途中で例外が出た道（#422）は、モデルに無い。通信のエラーと失敗の応答は `submitDecisionAction` が失敗の結果に変えるので、成功と同じくダイアログを閉じる（モデルの `settle`）。閉じないのは、例外が `submitDecisionAction` の外へ抜けたとき（応答に `json` が無いなど）だけで、そのときコードは `setDialogState` を通らずに `finally` だけを通り、ダイアログを開いたまま送信中の守りを解く。同じ開きから、もう一度確定して送れる（`issue-308-operation-confirm.test.ts` の「送信の途中に例外が出ても、送信中の守りは解け、ダイアログを閉じずにもう一度確定できる」が、同じ冪等の鍵で2回目を送ることを確かめている）。モデルの `settle` はいつも閉じるので、`oneSendPerOpen` が言えるのは「結果が返って閉じる道」だけだ。例外の道での「書き込みは1回」は、この条件ではなく冪等の鍵（`unsettledAttempt`、`decisionAttempt`）が受け持つ。M21 の変異は、この例外の道をモデルに入れたものと同じ形で `oneSendPerOpen` を破る。例外の道を入れるなら、同じ開きから同じ鍵で送り直した書き込みは、送る試みとしては2件になる。そこで条件を2つに分ける。(1) 送る試み：1回の開きから出た書き込みは、どれも同じ冪等の鍵を持つ（送り直しは許すが、別の鍵で2回目は送らない）。(2) 効き目：backend で効く書き込みは、鍵ごとに高々1回（冪等の鍵の扱いで、`decision-write-retry` の仕様の範囲）。`oneSendPerOpen` は、結果が返って閉じる道だけの条件として残す（#451 の 3 で扱う）。
 - 開いたままトリガーを押すことは、モデルに無い。モデルの `triggerEnabled` は `not(dialog)` を求めるが、コードのトリガーの `disabled={busy || disconnected}` はダイアログの有無を見ない。実際の画面では、全面を覆う `.dialog-backdrop`（`frontend/web/app/globals.css:1237`、`position: fixed; inset: 0; z-index: 10`）がポインタを、封じ込めがキーボードを止めるので、トリガーは押せない。jsdom の性質のテストは要素の `click()` で「開いたまま2択を押し直す」を流し、その後の確定は送っても送らなくてもよい（送ったら1回）としている。押し直すと `resolveDecisionIntent` は `open` を返し、開いたダイアログを置き換える。
 - stale の確定（開いた後に一覧が変わった確認）と、`action` が `undefined` の確定は、モデルに無い。どちらも送らない道（#451 の 3）。
 - 開いてから500msの間の確定を受け付けないこと、時間、再接続の遅延は含めない（README の「モデルの範囲」）。
