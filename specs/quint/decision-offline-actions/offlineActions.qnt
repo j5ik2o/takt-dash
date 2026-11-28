@@ -192,6 +192,7 @@ module offlineActions {
 
   // 送った書き込みの結果が返る。送信中に切れても、送った分は最後まで待つ（範囲の外）。
   // ダイアログを開かずに送った書き込み（pressReport）は、閉じるものが無く、フォーカスも動かさない。
+  // 成功と失敗を分けない。送信の途中の例外も、run が失敗の結果に変えてここを通す（issue #447 の直しの後）。
   action settle = all {
     kind' = kind, confirms' = confirms, opens' = opens,
     busy,
