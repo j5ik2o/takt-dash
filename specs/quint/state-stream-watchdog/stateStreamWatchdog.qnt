@@ -1,7 +1,7 @@
 // -*- mode: Bluespec; -*-
 // 画面の SSE 状態ストリーム（openStateStream）の半開き検知と再接続の状態機械（issue #383）。
 //
-// 画面は /api/state の EventSource を 1 本だけ開き、backend が 15 秒ごとに送り直す
+// 画面は /api/state の EventSource を 1 本だけ開き、backend が最大 15 秒ごとに送り直す
 // DashboardState を受け取る。VPN・Wi-Fi の切り替えやスリープからの復帰で接続が半開きに
 // なると onerror が出ず、画面は切断に気づけない。
 //

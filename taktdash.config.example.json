@@ -62,6 +62,7 @@
     }
   ],
   "intervalSeconds": 30,
+  "minReadIntervalMs": 1000,
   "screenReadLanes": 1,
   "thresholds": {
     "pendingDecisionStaleMinutes": 240,

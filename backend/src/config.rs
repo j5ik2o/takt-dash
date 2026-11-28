@@ -17,10 +17,15 @@ use std::{
 
 use serde::Deserialize;
 
-use crate::domain::{ProjectName, ScreenReadLanes, ServerId, SilentMinutes, StaleMinutes};
+use crate::{
+  domain::{ProjectName, ScreenReadLanes, ServerId, SilentMinutes, StaleMinutes},
+  refresh::{MAX_REFRESH_MS, MIN_REFRESH_MS},
+};
 
 /// 読み取り間隔の既定値（秒）。
 pub const DEFAULT_INTERVAL_SECONDS: u64 = 30;
+/// 画面の要求へ掛ける読み取り間隔の下限の既定値（ミリ秒）。画面が選べる最小のレートと同じ。
+pub const DEFAULT_MIN_READ_INTERVAL_MS: u32 = MIN_REFRESH_MS;
 /// 判断待ちの滞留の既定値（分）。
 pub const DEFAULT_PENDING_DECISION_STALE_MINUTES: u32 = 240;
 /// ログの無音の既定値（分）。
@@ -69,6 +74,8 @@ pub struct Config {
   pub server_meta: BTreeMap<String, ServerMeta>,
   pub projects: Vec<Project>,
   pub interval_seconds: u64,
+  /// 画面の要求へ掛ける読み取り間隔の下限（`minReadIntervalMs`）。
+  pub min_read_interval: std::time::Duration,
   /// 画面からの読み取りに使う takt-mcp 接続レーンの本数（プロジェクトごと、1〜3）。
   pub screen_read_lanes: ScreenReadLanes,
   pub thresholds: Thresholds,
@@ -224,6 +231,8 @@ struct RawConfig {
   projects: Vec<RawProject>,
   #[serde(rename = "intervalSeconds")]
   interval_seconds: Option<u64>,
+  #[serde(rename = "minReadIntervalMs")]
+  min_read_interval_ms: Option<serde_json::Value>,
   #[serde(rename = "screenReadLanes")]
   screen_read_lanes: Option<u32>,
   #[serde(default)]
@@ -596,6 +605,23 @@ pub fn parse_config(text: &str, base_dir: &Path) -> Result<Config, ConfigError> 
   if interval_seconds == 0 {
     return Err(ConfigError::Invalid("intervalSeconds は1秒以上である必要があります。".to_owned()));
   }
+  // 画面の要求へ掛ける下限は、画面が選べるレートの範囲の中の整数ミリ秒だけを受ける。
+  let min_read_interval_ms = match raw.min_read_interval_ms {
+    | None => DEFAULT_MIN_READ_INTERVAL_MS,
+    | Some(value) => {
+      let millis = value
+        .as_u64()
+        .and_then(|millis| u32::try_from(millis).ok())
+        .ok_or_else(|| ConfigError::Invalid(format!("minReadIntervalMs {value} は整数ミリ秒である必要があります。")))?;
+      if !(MIN_REFRESH_MS..=MAX_REFRESH_MS).contains(&millis) {
+        return Err(ConfigError::Invalid(format!(
+          "minReadIntervalMs {millis} は {MIN_REFRESH_MS} から {MAX_REFRESH_MS} の間である必要があります。"
+        )));
+      }
+      millis
+    },
+  };
+  let min_read_interval = std::time::Duration::from_millis(u64::from(min_read_interval_ms));
   // 画面読み取りレーンの本数は任意項目です。範囲外の値はエラーにせず、1〜上限へ丸めます。
   let screen_read_lanes = ScreenReadLanes::clamped(raw.screen_read_lanes.unwrap_or(DEFAULT_SCREEN_READ_LANES));
   let pending_decision_stale_minutes =
@@ -630,6 +656,7 @@ pub fn parse_config(text: &str, base_dir: &Path) -> Result<Config, ConfigError> 
     server_meta,
     projects,
     interval_seconds,
+    min_read_interval,
     screen_read_lanes,
     thresholds,
     sqlite_path,

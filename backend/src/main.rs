@@ -14,6 +14,7 @@ use takt_dash_backend::{
   grpc::{serve_with_listener, ServiceDeps, TaktDashServiceImpl},
   mcp::McpClientRegistry,
   poller::{run_until_stop_deadline, run_until_stopped, Poller, RUNTIME_SHUTDOWN_TIMEOUT, STOP_DEADLINE},
+  refresh::RefreshDemand,
   store::StateStore,
 };
 
@@ -79,6 +80,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
   let registry = McpClientRegistry::new();
   let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
   let conversation = Arc::new(ConversationReader::new(ConversationPaths::from_home(home)));
+  let refresh_demand = RefreshDemand::new();
   let service = TaktDashServiceImpl::new(ServiceDeps {
     store: store.clone(),
     activity: activity.clone(),
@@ -87,8 +89,10 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     changes: changes.clone(),
     shutdown: stop_rx.clone(),
     registry: registry.clone(),
+    refresh_demand: refresh_demand.clone(),
   });
   let mut poller = Poller::new(arguments.config_path.clone(), activity, store, changes, registry)
+    .with_refresh_demand(refresh_demand)
     .with_start_recorded(chrono::Utc::now());
   let signal_sender = stop_tx.clone();
   tokio::spawn(async move {
