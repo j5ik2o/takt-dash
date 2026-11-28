@@ -819,16 +819,22 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
           },
           | Err(status) => Err(status),
         };
-        let sent = tokio::select! {
-          result = sender.send(message) => result.is_ok(),
+        // 枠を取る形にする。列が満杯の間に寿命が切れたり置き換えられたりしても、
+        // 空きができた後に古い状態を送らないよう、枠を取った後に確かめ直す。
+        let permit = tokio::select! {
+          result = sender.reserve() => match result {
+            | Ok(permit) => permit,
+            | Err(_) => return,
+          },
           _ = sender.closed() => return,
           _ = shutdown.changed() => return,
           _ = guard.superseded() => return,
           _ = tokio::time::sleep_until(guard.deadline()) => return,
         };
-        if !sent {
+        if guard.is_superseded() || tokio::time::Instant::now() >= guard.deadline() {
           return;
         }
+        permit.send(message);
         let completed = tokio::time::Instant::now();
         last_sent = completed;
         interval = applied_now;
