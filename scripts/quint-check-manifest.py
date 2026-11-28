@@ -11,6 +11,7 @@ from __future__ import annotations
 import argparse
 import json
 import pathlib
+import re
 import shlex
 import sys
 from typing import Any
@@ -83,10 +84,10 @@ def extract_fenced_commands(readme_text: str) -> list[str]:
 
 def parse_readme_commands(
     readme_text: str,
-) -> tuple[set[tuple[str, str]], set[tuple[str, str, str, int, int]]]:
-    """README.md から (test_file, main) と (spec_file, main, invariant, max_steps, max_samples) を抽出する。"""
+) -> tuple[set[tuple[str, str]], set[tuple[str, str, str, int, int, str | None]]]:
+    """README.md から (test_file, main) と (spec_file, main, invariant, max_steps, max_samples, seed) を抽出する。"""
     test_cmds: set[tuple[str, str]] = set()
-    run_cmds: set[tuple[str, str, str, int, int]] = set()
+    run_cmds: set[tuple[str, str, str, int, int, str | None]] = set()
 
     for line in extract_fenced_commands(readme_text):
         try:
@@ -149,7 +150,7 @@ def _parse_quint_test(tokens: list[str]) -> tuple[str, str] | None:
     return (target, main) if target and main else None
 
 
-def _parse_quint_run(tokens: list[str]) -> tuple[str, str, str, int, int] | None:
+def _parse_quint_run(tokens: list[str]) -> tuple[str, str, str, int, int, str | None] | None:
     target: str | None = None
     opts: dict[str, str] = {}
     i = 0
@@ -161,7 +162,7 @@ def _parse_quint_run(tokens: list[str]) -> tuple[str, str, str, int, int] | None
                 i += 1
             continue
         matched = False
-        for flag in ("--main", "--invariant", "--max-steps", "--max-samples"):
+        for flag in ("--main", "--invariant", "--max-steps", "--max-samples", "--seed"):
             val, next_i = _read_flag_value(tokens, i, flag)
             if val is not None:
                 opts[flag] = val
@@ -184,19 +185,19 @@ def _parse_quint_run(tokens: list[str]) -> tuple[str, str, str, int, int] | None
         samples = int(opts["--max-samples"])
     except ValueError:
         return None
-    return (target, opts["--main"], opts["--invariant"], steps, samples)
+    return (target, opts["--main"], opts["--invariant"], steps, samples, opts.get("--seed"))
 
 
 def _validate_runs(
     spec_dir: str, runs: Any, manifest_rel: str
-) -> tuple[list[tuple[str, str, int, int]], int]:
+) -> tuple[list[tuple[str, str, int, int, str | None]], int]:
     if not isinstance(runs, list) or not runs:
         emit_error(f"{spec_dir}: runs must be a non-empty list", manifest_rel)
         return [], 1
 
     errors = 0
     seen_keys: set[tuple[str, str]] = set()
-    valid: list[tuple[str, str, int, int]] = []
+    valid: list[tuple[str, str, int, int, str | None]] = []
     for r_idx, run_cfg in enumerate(runs):
         if not isinstance(run_cfg, dict):
             emit_error(f"{spec_dir}: runs[{r_idx}] must be an object", manifest_rel)
@@ -221,13 +222,31 @@ def _validate_runs(
             )
             errors += 1
             continue
+        expect = run_cfg.get("expect")
+        if expect is not None and expect != "violation":
+            emit_error(
+                f"{spec_dir}: runs[{r_idx}].expect must be \"violation\" if present, got {expect!r}",
+                manifest_rel,
+            )
+            errors += 1
+            continue
+        seed = run_cfg.get("seed")
+        if seed is not None and not (
+            isinstance(seed, str) and re.fullmatch(r"0x[0-9a-fA-F]+", seed)
+        ):
+            emit_error(
+                f"{spec_dir}: runs[{r_idx}].seed must be a hex string starting with 0x, got {seed!r}",
+                manifest_rel,
+            )
+            errors += 1
+            continue
         key = (main, invariant)
         if key in seen_keys:
             emit_error(f"{spec_dir}: duplicate run entry for main={main}, invariant={invariant}", manifest_rel)
             errors += 1
             continue
         seen_keys.add(key)
-        valid.append((main, invariant, max_steps, max_samples))
+        valid.append((main, invariant, max_steps, max_samples, seed))
     return valid, errors
 
 
@@ -237,7 +256,7 @@ def _validate_readme(
     spec_file: str,
     test_file: str,
     test_modules: list[str],
-    valid_runs: list[tuple[str, str, int, int]],
+    valid_runs: list[tuple[str, str, int, int, str | None]],
 ) -> int:
     readme_rel = f"specs/quint/{spec_dir}/README.md"
     readme_path = root / readme_rel
@@ -256,12 +275,19 @@ def _validate_readme(
             )
             errors += 1
 
-    for main, invariant, max_steps, max_samples in valid_runs:
-        expected = (spec_file, main, invariant, max_steps, max_samples)
-        if expected not in readme_runs:
+    for main, invariant, max_steps, max_samples, seed in valid_runs:
+        if seed is not None:
+            expected = (spec_file, main, invariant, max_steps, max_samples, seed)
+            matched = expected in readme_runs
+        else:
+            matched = any(
+                r[:5] == (spec_file, main, invariant, max_steps, max_samples)
+                for r in readme_runs
+            )
+        if not matched:
             emit_error(
                 f"{spec_dir}: ci-specs.json run (main={main}, invariant={invariant!r}, "
-                f"max_steps={max_steps}, max_samples={max_samples}) "
+                f"max_steps={max_steps}, max_samples={max_samples}, seed={seed!r}) "
                 f"does not match any `quint run` command in {readme_rel}",
                 readme_rel,
             )
