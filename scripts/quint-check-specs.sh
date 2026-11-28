@@ -36,7 +36,7 @@ fail() {
 check_spec() {
   local entry=$1 dir spec_file test_file spec_path test_path spec_work
   local spec_ir test_ir out mod name passing max
-  local run_main run_inv run_steps run_samples
+  local run_main run_inv run_steps run_samples run_expect run_seed
   local spec_runs expected_mods actual_mods test_mods_raw mod_runs_raw runs_raw ok=0
   local runs=() bad=()
 
@@ -152,9 +152,42 @@ check_spec() {
     if ! run_main=$(jq -r '.main' <<<"$run_cfg") \
       || ! run_inv=$(jq -r '.invariant' <<<"$run_cfg") \
       || ! run_steps=$(jq -r '.max_steps' <<<"$run_cfg") \
-      || ! run_samples=$(jq -r '.max_samples' <<<"$run_cfg"); then
+      || ! run_samples=$(jq -r '.max_samples' <<<"$run_cfg") \
+      || ! run_expect=$(jq -r '.expect // empty' <<<"$run_cfg") \
+      || ! run_seed=$(jq -r '.seed // empty' <<<"$run_cfg"); then
       fail "$spec_path" "failed to parse run configuration from manifest"
       ok=1
+      continue
+    fi
+
+    local seed_args=()
+    if [ -n "$run_seed" ]; then
+      seed_args=(--seed="$run_seed")
+    fi
+
+    if [ "$run_expect" = "violation" ]; then
+      if "$quint" run \
+        --main="$run_main" \
+        --invariant="$run_inv" \
+        --max-steps="$run_steps" \
+        --max-samples="$run_samples" \
+        ${seed_args[@]+"${seed_args[@]}"} \
+        --verbosity=2 \
+        "$spec_path" | tee "$out"; then
+        fail "$spec_path" "quint run was expected to violate the invariant but did not (main=$run_main, invariant=$run_inv, expect=violation): the pre-fix module no longer breaks; review the spec or ci-specs.json"
+        ok=1
+        continue
+      fi
+      if ! grep -q '\[violation\]' "$out"; then
+        fail "$spec_path" "quint run failed without a [violation] (main=$run_main, invariant=$run_inv, expect=violation): this is a quint failure (e.g. type error), not the expected invariant violation"
+        ok=1
+        continue
+      fi
+      if ! grep -q '\[State 1\]' "$out"; then
+        fail "$spec_path" "quint run reported a [violation] but no counterexample with at least one step ([State 1] missing) (main=$run_main, invariant=$run_inv, expect=violation)"
+        ok=1
+        continue
+      fi
       continue
     fi
 
@@ -163,6 +196,7 @@ check_spec() {
       --invariant="$run_inv" \
       --max-steps="$run_steps" \
       --max-samples="$run_samples" \
+      ${seed_args[@]+"${seed_args[@]}"} \
       --verbosity=2 \
       "$spec_path" | tee "$out"; then
       fail "$spec_path" "quint run failed (main=$run_main, invariant=$run_inv). If an unrelated PR hit a real counterexample under a random seed: reproduce with the --seed printed above, open a 種別:バグ issue with the counterexample to fix the spec or implementation, and update this PR after the fix lands on main."
