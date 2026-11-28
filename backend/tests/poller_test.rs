@@ -22,6 +22,7 @@ use takt_dash_backend::{
   mcp::{client_config, Lane, McpClientRegistry},
   model::{ActivityEvent, EventKind, ProjectSnapshot},
   poller::{run_until_stopped, Poller},
+  refresh::{Attempt, DemandGuard, RefreshDemand, ScreenId},
   store::StateStore,
 };
 
@@ -3340,4 +3341,184 @@ fn write_fake_gh_with_marker(directory: &Path, state_file: &Path, marker: &Path)
   std::fs::write(&script, body).expect("偽の gh を書けます");
   std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755)).expect("偽の gh を実行可能にできます");
   script
+}
+
+// ===== issue #40 の PR 1b：poller の間隔は画面の要求に従う（設計 D16・D17・D6、E24・E27） =====
+//
+// 止めた時計（`start_paused`）で周期の時刻を数えるため、設定のプロジェクトを空にして、周期が
+// 子プロセスや HTTP の読み（期限つき）を待たないようにする。周期の数は、周期ごとに 1 本出る
+// 集計ログ（`cycle_ms=` の行。#130 の測りの L1 が読む行）で数える。
+
+const DEMAND_SCREEN: &str = "0123456789abcdef0123456789abcdef";
+const OTHER_SCREEN: &str = "fedcba9876543210fedcba9876543210";
+
+fn demand_for(demand: &RefreshDemand, screen: &str, attempt: u64, rate: Duration) -> DemandGuard {
+  demand
+    .acquire(
+      ScreenId::try_from(screen).expect("画面の識別子です"),
+      Attempt::try_from(attempt).expect("試行番号です"),
+      rate,
+      tokio::time::Instant::now(),
+    )
+    .expect("要求を登録できます")
+}
+
+/// 読むプロジェクトを持たない設定の Harness。`mutate` で設定を足す。
+fn harness_without_projects(mutate: impl FnOnce(&mut Value)) -> Harness {
+  let harness = Harness::new(state_with_goal("g1"));
+  harness.rewrite_config(|value| {
+    value["projects"] = json!([]);
+    mutate(value);
+  });
+  harness
+}
+
+fn cycle_count(logs: &CapturedLogs) -> usize {
+  logs.contents().lines().filter(|line| line.contains("cycle_ms=")).count()
+}
+
+#[tokio::test]
+async fn cycle_interval_is_the_effective_interval_of_live_demands() {
+  // CycleReport.interval = refresh_demand.effective(intervalSeconds, now)（D16）。
+  let harness = harness_without_projects(|_| {});
+  let demand = RefreshDemand::new();
+  let mut poller = harness.poller().with_refresh_demand(demand.clone());
+  let report = poller.read_cycle_once().await.expect("周期を実行できます");
+  assert_eq!(report.interval, Duration::from_secs(30), "要求が無ければ intervalSeconds のまま");
+
+  let slow = demand_for(&demand, DEMAND_SCREEN, 1, Duration::from_secs(5));
+  let report = poller.read_cycle_once().await.expect("周期を実行できます");
+  assert_eq!(report.interval, Duration::from_secs(5));
+
+  let fast = demand_for(&demand, OTHER_SCREEN, 1, Duration::from_secs(1));
+  let report = poller.read_cycle_once().await.expect("周期を実行できます");
+  assert_eq!(report.interval, Duration::from_secs(1), "要求の最小値で読みます");
+
+  drop(fast);
+  drop(slow);
+  let report = poller.read_cycle_once().await.expect("周期を実行できます");
+  assert_eq!(report.interval, Duration::from_secs(30), "要求が消えれば intervalSeconds に戻ります");
+  poller.shutdown().await;
+}
+
+#[tokio::test]
+async fn poller_without_a_shared_demand_reads_at_the_configured_interval() {
+  // with_refresh_demand を呼ばない Poller（既存の作り方）は、要求なしで今と同じ間隔。
+  let harness = harness_without_projects(|value| value["intervalSeconds"] = json!(7));
+  let mut poller = harness.poller();
+  let report = poller.read_cycle_once().await.expect("周期を実行できます");
+  assert_eq!(report.interval, Duration::from_secs(7));
+  poller.shutdown().await;
+}
+
+#[tokio::test]
+async fn min_read_interval_from_the_config_floors_demands_and_follows_config_changes() {
+  // read_cycle_once_at で refresh_demand.set_min_read(config.min_read_interval) を呼ぶ（D6）。
+  let harness = harness_without_projects(|value| value["minReadIntervalMs"] = json!(3000));
+  let demand = RefreshDemand::new();
+  let guard = demand_for(&demand, DEMAND_SCREEN, 1, Duration::from_secs(1));
+  assert_eq!(demand.applied_for(&guard), Duration::from_secs(1), "周期の前は既定の下限 1000 ms");
+  let mut poller = harness.poller().with_refresh_demand(demand.clone());
+
+  let report = poller.read_cycle_once().await.expect("周期を実行できます");
+  assert_eq!(report.interval, Duration::from_secs(3), "intervalSeconds 30・下限 3 秒・要求 1 秒 → 3 秒");
+  assert_eq!(demand.applied_for(&guard), Duration::from_secs(3), "接続の applied も下限に従います");
+
+  harness.rewrite_config(|value| value["minReadIntervalMs"] = json!(5000));
+  let report = poller.read_cycle_once().await.expect("周期を実行できます");
+  assert_eq!(report.interval, Duration::from_secs(5), "稼働中の下限の変更は次の周期から効きます");
+  assert_eq!(demand.applied_for(&guard), Duration::from_secs(5));
+
+  // intervalSeconds が下限より短ければ、設定のほうが速い（D16）。applied は下限のまま。
+  harness.rewrite_config(|value| value["intervalSeconds"] = json!(2));
+  let report = poller.read_cycle_once().await.expect("周期を実行できます");
+  assert_eq!(report.interval, Duration::from_secs(2));
+  assert_eq!(demand.applied_for(&guard), Duration::from_secs(5));
+
+  // 鍵を消せば既定の 1000 ms に戻る。
+  harness.rewrite_config(|value| {
+    value.as_object_mut().expect("設定はオブジェクトです").remove("minReadIntervalMs");
+    value["intervalSeconds"] = json!(30);
+  });
+  let report = poller.read_cycle_once().await.expect("周期を実行できます");
+  assert_eq!(report.interval, Duration::from_secs(1));
+  assert_eq!(demand.applied_for(&guard), Duration::from_secs(1));
+  poller.shutdown().await;
+}
+
+#[tokio::test(start_paused = true)]
+async fn the_wait_is_cut_short_by_a_new_demand_and_restarts_at_the_configured_interval_when_it_goes() {
+  // E24：30 秒の待ちの途中で 1 秒の要求が来たら切り上げて読み、要求が消えたら 30 秒で待ち直す
+  // （Quint の pollerNotLate）。待ちは tokio::time::Instant の時計で進む（D17）。止めた時計では
+  // 壁時計が進まないので、壁時計で残りを計算する待ちは、ここで要求の時刻を取り違える。
+  let harness = harness_without_projects(|_| {});
+  let (logs, _guard) = capture_logs();
+  let demand = RefreshDemand::new();
+  let mut poller = harness.poller().with_refresh_demand(demand.clone());
+  let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+  let start = tokio::time::Instant::now();
+  let at = |millis: u64| start + Duration::from_millis(millis);
+
+  let control = async {
+    tokio::time::sleep_until(at(10_250)).await;
+    assert_eq!(cycle_count(&logs), 1, "要求が無い間は intervalSeconds（30 秒）を待ちます");
+
+    // 10.25 秒：1 秒の要求が来る。前の周期（0 秒）から 1 秒を過ぎているので、待ちを切り上げてすぐ読む。
+    let guard = demand_for(&demand, DEMAND_SCREEN, 1, Duration::from_secs(1));
+    tokio::time::sleep_until(at(10_500)).await;
+    assert_eq!(cycle_count(&logs), 2, "要求の到着で待ちを切り上げて読みます");
+
+    // その後は 1 秒ごと（11.25・12.25・13.25 秒）。
+    tokio::time::sleep_until(at(13_500)).await;
+    assert_eq!(cycle_count(&logs), 5, "要求のある間は 1 秒ごとに読みます");
+
+    // 13.5 秒：要求が消える。前の周期（13.25 秒）から 30 秒、43.25 秒まで待ち直す。
+    drop(guard);
+    tokio::time::sleep_until(at(43_000)).await;
+    assert_eq!(cycle_count(&logs), 5, "要求が消えたら intervalSeconds で待ち直します");
+    tokio::time::sleep_until(at(43_300)).await;
+    assert_eq!(cycle_count(&logs), 6, "前の周期の開始から 30 秒で読みます");
+
+    stop_tx.send(true).expect("停止を送れます");
+  };
+  tokio::join!(run_until_stopped(&mut poller, stop_rx), control);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_cycle_that_cannot_read_the_config_keeps_the_previous_floor_and_waits_for_the_effective_interval() {
+  // E27：設定の読み込みに失敗した周期は、前に読めた下限のまま（下げも上げもしない）で、待ちは
+  // refresh_demand.effective(DEFAULT_INTERVAL_SECONDS, now) を通る（D6）。
+  let harness = harness_without_projects(|value| value["minReadIntervalMs"] = json!(3000));
+  let good_config = std::fs::read_to_string(&harness.config_path).expect("設定を読めます");
+  let (logs, _guard) = capture_logs();
+  let demand = RefreshDemand::new();
+  let guard = demand_for(&demand, DEMAND_SCREEN, 1, Duration::from_secs(1));
+  let mut poller = harness.poller().with_refresh_demand(demand.clone());
+  let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+  let start = tokio::time::Instant::now();
+  let at = |millis: u64| start + Duration::from_millis(millis);
+
+  let control = async {
+    // 0 秒の周期で下限 3 秒を読む。次は 3 秒。
+    tokio::time::sleep_until(at(1_500)).await;
+    assert_eq!(cycle_count(&logs), 1);
+    assert_eq!(demand.applied_for(&guard), Duration::from_secs(3));
+
+    // 3 秒の周期は設定を読めない（集計ログは出ない）。
+    std::fs::write(&harness.config_path, "{ not json").expect("壊れた設定を書けます");
+    tokio::time::sleep_until(at(3_250)).await;
+    assert_eq!(demand.applied_for(&guard), Duration::from_secs(3), "読めなかった周期は前の下限のままです");
+
+    // 4.5 秒に設定を戻す。失敗の周期の待ちが effective（3 秒）なら次は 6 秒。下限を既定の 1 秒へ
+    // 戻していれば 4・5 秒に読み、DEFAULT_INTERVAL_SECONDS（30 秒）で待てば 33 秒になる。
+    tokio::time::sleep_until(at(4_500)).await;
+    std::fs::write(&harness.config_path, &good_config).expect("設定を戻せます");
+    tokio::time::sleep_until(at(5_750)).await;
+    assert_eq!(cycle_count(&logs), 1, "失敗の周期の後も、下限 3 秒の要求に従って待ちます");
+    tokio::time::sleep_until(at(6_250)).await;
+    assert_eq!(cycle_count(&logs), 2, "失敗の周期（3 秒）から effective の 3 秒で次を読みます");
+
+    stop_tx.send(true).expect("停止を送れます");
+  };
+  tokio::join!(run_until_stopped(&mut poller, stop_rx), control);
 }

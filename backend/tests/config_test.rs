@@ -7,8 +7,9 @@ use std::path::Path;
 use takt_dash_backend::config::{
   load_config, parse_config, ConfigError, DEFAULT_CONNECTION_DELAY_SECONDS, DEFAULT_CONNECTION_FAILURE_COUNT,
   DEFAULT_INTERVAL_SECONDS, DEFAULT_LISTEN, DEFAULT_PENDING_DECISION_STALE_MINUTES, DEFAULT_RUN_LOG_SILENT_MINUTES,
-  DEFAULT_SCREEN_READ_LANES, MAX_SCREEN_READ_LANES,
+  DEFAULT_MIN_READ_INTERVAL_MS, DEFAULT_SCREEN_READ_LANES, MAX_SCREEN_READ_LANES,
 };
+use takt_dash_backend::refresh::{MAX_REFRESH_MS, MIN_REFRESH_MS};
 
 fn repo_config_path() -> &'static Path {
   Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../taktdash.config.example.json"))
@@ -752,4 +753,67 @@ fn manager_entry_with_http_type_is_rejected() {
     }"#;
   let error = parse_config(text, Path::new("/base")).expect_err("manager: true と type: http は同時に指定できません");
   assert!(matches!(error, ConfigError::Invalid(_)));
+}
+
+// ===== issue #40 の PR 1b：minReadIntervalMs（設計 D6・数値の置き場所、E28） =====
+
+fn config_with_min_read(value: &str) -> String {
+  format!(
+    r#"{{
+    "mcpServers": {{ "mini": {{ "command": "node", "args": [] }} }},
+    "projects": [],
+    "minReadIntervalMs": {value}
+  }}"#
+  )
+}
+
+#[test]
+fn min_read_interval_defaults_to_one_second_from_the_refresh_rate_range() {
+  assert_eq!(DEFAULT_MIN_READ_INTERVAL_MS, MIN_REFRESH_MS);
+  assert_eq!(DEFAULT_MIN_READ_INTERVAL_MS, 1000);
+  let text = r#"{
+    "mcpServers": { "mini": { "command": "node", "args": [] } },
+    "projects": []
+  }"#;
+  let config = parse_config(text, Path::new("/base")).expect("minReadIntervalMs は省略できます");
+  assert_eq!(config.min_read_interval, std::time::Duration::from_millis(1000));
+  assert_eq!(config.interval_seconds, DEFAULT_INTERVAL_SECONDS, "intervalSeconds の既定 30 秒は変えません");
+}
+
+#[test]
+fn min_read_interval_accepts_any_integer_milliseconds_within_the_refresh_rate_range() {
+  for millis in [MIN_REFRESH_MS, 1500, 3000, 9999, MAX_REFRESH_MS] {
+    let config =
+      parse_config(&config_with_min_read(&millis.to_string()), Path::new("/base")).expect("範囲の中は受けます");
+    assert_eq!(config.min_read_interval, std::time::Duration::from_millis(u64::from(millis)));
+  }
+}
+
+#[test]
+fn min_read_interval_outside_the_range_is_rejected_as_invalid() {
+  for millis in ["0", "999", "10001", "15000", "4294967295"] {
+    let error = parse_config(&config_with_min_read(millis), Path::new("/base")).expect_err("範囲の外は拒否します");
+    assert!(matches!(error, ConfigError::Invalid(_)), "{millis} は検証エラーになります: {error}");
+  }
+}
+
+#[test]
+fn min_read_interval_that_is_not_a_non_negative_integer_is_rejected() {
+  for value in ["-1000", "1000.5", "\"1000\"", "null", "true"] {
+    assert!(
+      parse_config(&config_with_min_read(value), Path::new("/base")).is_err(),
+      "{value} は minReadIntervalMs として受けません"
+    );
+  }
+}
+
+#[test]
+fn example_config_sets_min_read_interval_to_one_second() {
+  // 例の設定は鍵を書いて見せる（設計の PR 1b：taktdash.config.example.json に "minReadIntervalMs": 1000）。
+  // 既定も 1000 なので、読んだ値だけでなく本文に鍵があることも確かめる。
+  let text = std::fs::read_to_string(repo_config_path()).expect("例の設定を読めます");
+  let raw: serde_json::Value = serde_json::from_str(&text).expect("例の設定は JSON です");
+  assert_eq!(raw["minReadIntervalMs"], serde_json::json!(1000));
+  let config = load_config(repo_config_path()).expect("例の設定を読み込めます");
+  assert_eq!(config.min_read_interval, std::time::Duration::from_millis(1000));
 }
