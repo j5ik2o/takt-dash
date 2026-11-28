@@ -5,7 +5,7 @@
 
 ## 何をどう変えるか
 
-- 作業の依頼（operation_request）の「実施した」「対応できない」は、押してもすぐには送らず、マージやゴール登録と同じ `ConfirmDialog`（`frontend/web/src/components/decision-actions-view.tsx`）を開く。確定したときだけ、押した方の report で回答を送る。
+- 作業の依頼（operation_request）の「実施した」「対応できない」は、押してもすぐには送らず、マージやゴール登録と同じ `ConfirmDialog`（`frontend/web/src/components/confirm-dialog.tsx`）を開く。確定したときだけ、押した方の report で回答を送る。
 - 確認の種別を足して、`DialogActionSection` と `ConfirmDialog` を使い回す。種別の名前と数（2択で1つか2つか）は実装が決める。テストは名前を書かず、2択の意図から開いた状態をそのまま使う。
 - 2択のボタンが出す意図 `{ type: "answer-report", report }` は、作業の依頼では送信（`submit`）ではなく、ダイアログを開く（`resolveDecisionIntent` は `open`、`decideDecisionTransition` は開いた状態）に解決する。ボタンが `{ type: "open", dialog }` を出す形に変えてもよいが、`answer-report` も送らずに開くこと。
   - 注記（[j5ik2o/takt-dash#415](https://github.com/j5ik2o/takt-dash/issues/415)）：`answer-report` の意図は #415 で消し、2択から確認を開く道は `{ type: "open", dialog }` の1つにした（`docs/design/issue-415.md`）。
@@ -19,6 +19,8 @@
 5. 開いた直後の確定は送らない。ダイアログが出てから 500ms の間に確定を押しても、書き込みは出ず、ダイアログは開いたまま残る（下の「開いた直後の確定」）。
 
 ## 開いた直後の確定（Devin Review、PR #404）
+
+決めた人：元帥（2026-11-29）。PR #404 で承認なく入っていたものを、後から認めた。#308 の決め（2026-11-27）は作業の依頼の2択に確認を足すことだけで、この節の範囲（500ms、全種別の確認ダイアログに効かせること）はそこに含まれていなかった。オーナーが使ってみて邪魔なら、作業の依頼の2択だけに残す案に戻す。
 
 一覧の「対応できない」などを2回すばやく押すと、1回目で確認ダイアログが開く。確定のボタンが、押したボタンと同じ座標に出る配置では、2回目のクリックが確定に当たり、利用者が確認を読む前に送ってしまう。マージとゴール登録の確認も同じ `ConfirmDialog` を使うので、同じ穴がある。
 
@@ -53,7 +55,7 @@
 ## 変えないこと
 
 - 「回答する」（自由記述）と、選択肢の回答。押すとすぐに送る。
-- マージとゴール登録の確認の文言と動き。
+- マージとゴール登録の確認の文言は変えない。動きは、上の「開いた直後の確定」だけ変える。
 - 送信の中身（`/api/decisions/answer` へ送る report の値、冪等の鍵）、backend、proto。
 
 ## 実装への注意
@@ -63,7 +65,7 @@
 
 ## 仕様（Quint）
 
-`specs/quint/decision-offline-actions/` に足した。項目の種類（マージか作業の依頼か）と、確定の回数（`confirms`）を持たせ、不変条件 `sendOnlyOnConfirm`（送った数 = 確定の回数）を `safety` に入れた。いまの main に当たる `withoutReportConfirm` は「作業の依頼で始まる → 2択を押す」の2手で破り、修正後の `fixed` は破らない。くわしくは同じディレクトリの README。
+`specs/quint/decision-offline-actions/` に足した。項目の種類（マージか作業の依頼か）と、確定の回数（`confirms`）を持たせ、不変条件 `sendOnlyOnConfirm`（送った数 = 確定の回数）を `safety` に入れた。#308 の前の main（54b10a6）に当たる `withoutReportConfirm` は「作業の依頼で始まる → 2択を押す」の2手で破り、修正後の `fixed` は破らない。くわしくは同じディレクトリの README。
 
 ダイアログの中のリンク（プルリクエストを開く）はマージの確認にだけあり、作業の依頼の確認には無い。ダイアログの中のフォーカスの移動は、リンクへはマージのときだけ移れる形にし、`focusNotOnDisabled` に「リンクにフォーカスがあるのはマージのときだけ」を足した（Devin Review、PR #404）。開いた直後の確定（時間）は仕様に含めず、単体と e2e で確かめる。
 

@@ -81,7 +81,7 @@ quint verify offlineActions.qnt --main fixed --invariant safety --max-steps 12
 - `fixed` は `safety` を破らない（`run` 30 手 2 万件、`verify` 12 手 約 7 秒）。到達条件はどれも起きる（2 万件のうち、少ないのは `witnessLinkFocusedWhileDisconnected` 約 13%、`witnessRegistrationSent` 約 26%）。
 - `current` は `noSendWhileDisconnected` を破る（切断 → 開く → 確定）。`noOpenWhileDisconnected` も破る（切断 → 開く）。
 - `fixedWithoutFocusGuard` は `noFocusOverwrite` を破る（開く → 切断 → やめる → よそへ → 再接続）。
-- `withoutReportConfirm` は `sendOnlyOnConfirm` を破る（作業の依頼で始まる → 2択を押す）。main 54b10a6 のコードに当たり、#308 の red です。
+- `withoutReportConfirm` は `sendOnlyOnConfirm` を破る（作業の依頼で始まる → 2択を押す）。#308 の前の main（54b10a6）のコードに当たり、#308 の red です。
 - 上の赤の run 4 つは、`--seed` を 0x451・0x1・0x2・0xdead・0xbeef と、付けない場合の 6 通りで、どれも違反になる（反例は 2〜28 状態）。`quint verify`（12 手）でも、4 つとも反例が出る（どれも約 5 秒）。
 - `current`・`withoutReportConfirm`・`fixedWithoutFocusGuard` は、`oneSendPerOpen` を破らない（30 手 2 万件）。どれも確定に送信中のガードがあるので、1 回の開きで 2 回は送れない。
 
