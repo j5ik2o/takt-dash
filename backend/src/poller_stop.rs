@@ -4,7 +4,6 @@
 
 use std::time::Duration;
 
-use chrono::{DateTime, Utc};
 use tokio::sync::watch;
 
 use super::{CycleReport, Poller};
@@ -72,8 +71,8 @@ impl<T> Drop for ReadTask<T> {
 /// それでも終わらなければサイクルを打ち切ります。打ち切りは `await` の境目で起き、出来事の記録
 /// （1 回ずつ同期で書く）の途中では起きません。
 pub async fn run_until_stopped(poller: &mut Poller, mut stop: watch::Receiver<bool>) {
-  while !*stop.borrow() {
-    let started = Utc::now();
+  'run: while !*stop.borrow() {
+    let started = tokio::time::Instant::now();
     let Some(cycle) = cycle_until_grace(poller, &mut stop).await else {
       tracing::warn!(
         grace_secs = CYCLE_GRACE.as_secs_f64(),
@@ -81,7 +80,7 @@ pub async fn run_until_stopped(poller: &mut Poller, mut stop: watch::Receiver<bo
       );
       break;
     };
-    let interval = match cycle {
+    let base = match cycle {
       | Ok(report) => {
         tracing::debug!(
           projects_read = report.projects_read,
@@ -89,16 +88,28 @@ pub async fn run_until_stopped(poller: &mut Poller, mut stop: watch::Receiver<bo
           events_recorded = report.events_recorded,
           "定期読み取りの1サイクルを終えました。"
         );
-        report.interval
+        poller.config_interval
       },
       | Err(error) => {
         tracing::warn!(error = %error, "定期読み取りの1サイクルで設定を読み込めませんでした。");
         Duration::from_secs(DEFAULT_INTERVAL_SECONDS)
       },
     };
-    tokio::select! {
-      _ = sleep_until_next(started, interval) => {}
-      _ = wait_for_stop(&mut stop) => break,
+    // 待ちは単調時計（tokio::time::Instant）で数える（設計 D17）。要求の登録・解放・下限の
+    // 変更の通知を受けたら、今の effective で期限を計算し直す（短くなれば切り上げ、
+    // 長くなれば前の周期の開始から待ち直す。Quint の pollerNotLate）。
+    'wait: loop {
+      let mut demand_changes = poller.refresh_demand.subscribe();
+      let effective = poller.refresh_demand.effective(base, tokio::time::Instant::now());
+      tokio::select! {
+        _ = tokio::time::sleep_until(started + effective) => break 'wait,
+        changed = demand_changes.changed() => {
+          if changed.is_err() {
+            break 'wait;
+          }
+        }
+        _ = wait_for_stop(&mut stop) => break 'run,
+      }
     }
   }
   poller.shutdown().await;
@@ -151,14 +162,6 @@ async fn wait_for_stop(stop: &mut watch::Receiver<bool>) {
     if stop.changed().await.is_err() {
       return;
     }
-  }
-}
-
-async fn sleep_until_next(started: DateTime<Utc>, interval: Duration) {
-  let elapsed = Utc::now().signed_duration_since(started);
-  let remaining = interval.as_millis().saturating_sub(elapsed.num_milliseconds().max(0) as u128);
-  if remaining > 0 {
-    tokio::time::sleep(Duration::from_millis(remaining as u64)).await;
   }
 }
 

@@ -27,7 +27,7 @@
 - 時計は 2 本に分けています（1 目盛り = 5 秒）：
   - `monoNow`：`setTimeout` が使う単調時計。通常の `tick` では進むが、OS スリープ（`wakeFromSleep`）では進まない。
   - `wallNow`：`Date.now()` の壁時計。`tick` と `wakeFromSleep` の両方で進み、NTP 等の逆行（`rewindWallClock`）も起こりうる。
-- backend の再送間隔（`WATCH_RESEND_INTERVAL` = 15 秒）を `RESEND_INTERVAL = 3`、画面の見張り時間（40 秒）を `STALE_TIMEOUT = 8` として表します。実物では backend の配信間隔の上限は「15 秒＋状態の組み立て・送信時間」であり、40 秒は最大 25 秒の遅延を許容する設定です。
+- backend の再送間隔（最大 15 秒。`WATCH_RESEND_INTERVAL` = 15 秒）を `RESEND_INTERVAL = 3`、画面の見張り時間（40 秒）を `STALE_TIMEOUT = 8` として表します。実物では backend の配信間隔の上限は「15 秒＋状態の組み立て・送信時間」であり、40 秒は最大 25 秒の遅延を許容する設定です。
 - 状態空間を閉じるため、作成する接続は最大 4 本（`MAX_CONNS = 4`）、時刻は最大 40 目盛り（200 秒、`MAX_TIME = 40`）としています。
 - `deliverMessage(id)` と `deliverError(id)` は各 1 本の action にまとめ、実装と同じ判定（`closed` または `id != activeConn` なら無視）で処理します。
 - 健全な `Open` 接続であっても期限を越えて黙り続ける経路（`tick` の無制限進行）と、スリープ後も TCP が生きている経路（`Open` のまま `wakeFromSleep` して遅延 `deliverMessage` が届く）をそのまま許しています。猶予の見張りは入れず、期限を越えたら一度切断して閉じ、遅れて届いた受信を捨て、次の接続で復帰する設計を検証します。

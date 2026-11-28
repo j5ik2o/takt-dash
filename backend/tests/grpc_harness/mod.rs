@@ -461,6 +461,7 @@ async fn start_server_configured(
       changes: harness.changes.clone(),
       shutdown: stop_rx.clone(),
       registry: harness.registry.clone(),
+      refresh_demand: takt_dash_backend::refresh::RefreshDemand::new(),
     },
     clock,
   );
