@@ -2,10 +2,11 @@
 //!
 //! `send_schedule(now, last_sent, interval, dirty) -> SendDecision` は純粋関数で、`watch_state` の
 //! 送信タスクはその結果で `sleep_until` する。`last_sent` は前の送信の完了、`interval` はその送信で
-//! 予定した `applied`。期限（`last_sent + interval`）に、変化の有無によらず 1 回送る。変化（`dirty`）は
-//! 期限まで合流させ、期限を早めない。
+//! 予定した `applied`。期限（`last_sent + interval`）に、変化の有無によらず 1 回送る。
+//! 変化（`dirty`）は期限まで合流させ、期限を早めない。
 //!
-//! `grpc/mod.rs` に `#[cfg(test)] #[path = "send_schedule_tests.rs"] mod send_schedule_tests;` を置いて読む。
+//! `grpc/mod.rs` に次の 1 行を置いて読む：
+//! `#[cfg(test)] #[path = "send_schedule_tests.rs"] mod send_schedule_tests;`
 
 use std::time::Duration;
 

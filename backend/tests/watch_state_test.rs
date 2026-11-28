@@ -942,6 +942,57 @@ async fn a_periodic_assembly_longer_than_the_ttl_does_not_send_with_the_expired_
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_newer_attempt_during_a_periodic_assembly_closes_the_old_stream_without_sending() {
+  // D7 の 1：組み立ての後に、寿命だけでなく置き換えも確かめる。古い接続の定期の組み立てを止めて
+  // いる間に同じ画面の新しい試行が登録されたら、古い接続は組み立ての後に送らずに終わる。
+  // 送信の select! の置き換えの分岐（D7 の 2）が乱数で先に選ばれると確かめを抜いた誤りを
+  // 見逃しうるので、16 回繰り返す。
+  let harness = seeded_harness();
+  for round in 0..16u64 {
+    let mut gate = AssemblyGate::holding(2);
+    let service = demand::service(&harness, Some(gate.assembler.clone()));
+    let mut old = open(&service, request(ONE_SECOND, SCREEN_A, 1)).await;
+    let _ = next_state(&mut old).await;
+    gate.wait_entered().await;
+
+    let mut new = open(&service, request(TWO_SECONDS, SCREEN_A, 2)).await;
+    let first = next_state(&mut new).await;
+    assert_eq!(first.applied_refresh_interval_ms, 2000);
+    gate.release();
+
+    assert_ends(&mut old, &format!("{round} 回目：置き換えられた古い接続は、組み立ての後に送らずに終わります")).await;
+    assert!(has_attempt_above(&service.demand, SCREEN_A, 1), "新しい試行の登録は残ります");
+    assert_eq!(service.demand.effective(CONFIG_30S, tokio::time::Instant::now()), Duration::from_secs(2));
+  }
+}
+
+#[tokio::test(start_paused = true)]
+async fn each_of_the_four_rates_is_accepted_and_reported_as_applied() {
+  // 受ける値（D5）：RefreshRate の 4 つは要求になり、applied はその値（下限 1000 ms
+  // の既定のとき）。 送信の間隔もその値。
+  let harness = seeded_harness();
+  let service = demand::service(&harness, None);
+  let screens = [
+    "00000000000000000000000000000001",
+    "00000000000000000000000000000002",
+    "00000000000000000000000000000003",
+    "00000000000000000000000000000004",
+  ];
+  let rates = [RefreshRate::OneSecond, RefreshRate::TwoSeconds, RefreshRate::FiveSeconds, RefreshRate::TenSeconds];
+  for (rate, screen) in rates.into_iter().zip(screens) {
+    let millis = rate as i32;
+    let start = tokio::time::Instant::now();
+    let mut stream = open(&service, request(millis, screen, 1)).await;
+    let initial = next_state(&mut stream).await;
+    assert_eq!(initial.applied_refresh_interval_ms, millis as u32, "{rate:?}");
+    let next = next_state(&mut stream).await;
+    assert_eq!(start.elapsed(), Duration::from_millis(millis as u64), "{rate:?} の間隔で送ります");
+    assert_eq!(next.applied_refresh_interval_ms, millis as u32);
+    drop(stream);
+  }
+}
+
+#[tokio::test(start_paused = true)]
 async fn a_slow_initial_assembly_never_expires_the_demand_before_the_first_send() {
   // E26・Quint の noExpiryBeforeFirstSend：初期の組み立てが寿命より長くても、最初の送信の前に寿命は
   // 切れず、送った後に登録される（acquire は初期送信の後）。
