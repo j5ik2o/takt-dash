@@ -5,10 +5,11 @@
 //!
 //! 境界は Quint（`specs/quint/refresh-demand/refreshDemand.qnt`）に合わせる。
 //! - 断るのは、同じ画面に「もっと大きい」試行が登録済みのときだけ（`isStale` の `>`）。
-//! - 期限ちょうどの登録は切れている（`expired = now >= deadline`）。`effective` は数えず、`touch` は
-//!   延ばさない。
+//! - 期限ちょうどの登録は切れている（`expired = now >= deadline`）。
+//! - 切れた登録は `effective` が数えず、`touch` も延ばさない。
 //!
-//! 登録の有無は、公開の口（`effective`、`subscribe`、古い試行の `acquire` が断られるか）だけで見る。
+//! 登録の有無は、公開の口だけで見る（`effective`、`subscribe`、
+//! 古い試行の `acquire` が断られるか）。
 
 use std::{
   collections::{BTreeMap, BTreeSet},
@@ -17,9 +18,7 @@ use std::{
 
 use proptest::prelude::*;
 use takt_dash_backend::{
-  refresh::{
-    ttl, Attempt, DemandGuard, RefreshDemand, ScreenId, MAX_REFRESH_MS, MIN_REFRESH_MS, TTL_FACTOR, TTL_MIN,
-  },
+  refresh::{ttl, Attempt, DemandGuard, RefreshDemand, ScreenId, MAX_REFRESH_MS, MIN_REFRESH_MS, TTL_FACTOR, TTL_MIN},
   takt_dash::v1::RefreshRate,
 };
 use tokio::time::Instant;
@@ -69,7 +68,8 @@ fn ttl_constants_match_the_design_and_the_refresh_rate_enum() {
 
 #[test]
 fn ttl_is_three_times_applied_but_never_below_fifteen_seconds() {
-  // 寿命 = max(3 × applied, 15 秒)（D7）。1・2・5 秒と、下限で 3 秒になった接続は 15 秒、10 秒は 30 秒。
+  // 寿命 = max(3 × applied, 15 秒)（D7）。1・2・5 秒と、下限で 3 秒になった接続は 15 秒、
+  // 10 秒は 30 秒。
   assert_eq!(ttl(secs(1)), secs(15));
   assert_eq!(ttl(secs(2)), secs(15));
   assert_eq!(ttl(secs(3)), secs(15));

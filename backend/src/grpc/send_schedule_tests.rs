@@ -128,7 +128,8 @@ proptest! {
     }
     // 列の後も、期限まで時計を進めて 1 回起きる。
     now = last_sent + interval;
-    wake(now, &mut last_sent, &mut interval, &mut dirty, &mut sends, interval)?;
+    let same_interval = interval;
+    wake(now, &mut last_sent, &mut interval, &mut dirty, &mut sends, same_interval)?;
 
     for pair in sends.windows(2) {
       let ((previous, _), (next, planned)) = (pair[0], pair[1]);

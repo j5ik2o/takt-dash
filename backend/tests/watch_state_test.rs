@@ -531,11 +531,12 @@ async fn watch_state_sends_the_write_only_change_when_only_the_write_server_chan
   server.stop().await;
 }
 
-// ===== issue #40 の PR 1b：画面が更新間隔を求める接続（設計 D4・D6・D7、E11・E12・E21・E22・E25・E26・E29） =====
+// ===== issue #40 の PR 1b：画面が更新間隔を求める接続 =====
+// 設計の D4・D6・D7、E11・E12・E21・E22・E25・E26・E29。
 //
 // どれも `service.watch_state` を同じプロセスで呼び（実ソケットと h2 の窓を通らない）、止めた時計
-// （`start_paused`）で間隔と寿命を確かめる。止めた時計では、組み立て（`spawn_blocking`）にかかる時間は
-// 0 で、組み立てを止めている間は時計が勝手に進まないので、`tokio::time::advance` で進める。
+// （`start_paused`）で間隔と寿命を確かめる。止めた時計では、組み立て（`spawn_blocking`）に
+// かかる時間は 0 で、組み立てを止めている間は時計が勝手に進まないので、`advance` で進める。
 // 登録の有無は、登録簿の公開の口（`effective` と、古い試行の `acquire` が断られるか）だけで見る。
 
 mod demand {
@@ -616,8 +617,8 @@ mod demand {
     assert!(next.is_none(), "{why}: {next:?}");
   }
 
-  /// その画面に `attempt` より大きい試行が登録されているか。古い番号の `acquire` が断られるかで見る。
-  /// 断られなければ登録してしまうので、すぐ落とす。
+  /// その画面に `attempt` より大きい試行が登録されているか。古い番号の `acquire` が
+  /// 断られるかで見る。断られなければ登録してしまうので、すぐ落とす。
   pub fn has_attempt_above(demand: &RefreshDemand, screen: &str, attempt: u64) -> bool {
     let result = demand.acquire(
       ScreenId::try_from(screen).expect("画面の識別子です"),
@@ -718,7 +719,8 @@ async fn a_one_second_demand_sends_every_second_without_changes_and_reports_appl
 
 #[tokio::test(start_paused = true)]
 async fn changes_within_an_interval_are_merged_into_one_send_of_the_latest_state_at_the_deadline() {
-  // 不変条件 4：要求のある接続は、その間隔に 1 回までしか送らない。変化は合流させ、最後の状態を送る。
+  // 不変条件 4：要求のある接続は、その間隔に 1 回までしか送らない。
+  // 変化は合流させ、最後の状態を送る。
   let harness = seeded_harness();
   let service = demand::service(&harness, None);
   let start = tokio::time::Instant::now();
@@ -775,7 +777,8 @@ async fn a_connection_without_demand_keeps_todays_behaviour_and_does_not_touch_t
 
 #[tokio::test(start_paused = true)]
 async fn a_demand_with_rate_zero_ignores_the_screen_and_attempt_fields() {
-  // refresh_rate が 0 なら今の処理のまま（D4）。screen・attempt は見ないので、形が違っても断らない。
+  // refresh_rate が 0 なら今の処理のまま（D4）。
+  // screen・attempt は見ないので、形が違っても断らない。
   let harness = seeded_harness();
   let service = demand::service(&harness, None);
   let mut stream = open(&service, request(0, "not-a-screen", 0)).await;
@@ -865,8 +868,8 @@ async fn applied_follows_min_read_interval_from_the_config_and_its_changes() {
   }
   assert_eq!(service.demand.effective(CONFIG_30S, tokio::time::Instant::now()), Duration::from_secs(3));
 
-  // 6 秒の送信の直後に下限を 5 秒へ変え、周期を回す。次の送信（9 秒、前の applied で決めた期限）から
-  // applied は 5000 になり、その次は 5 秒後（14 秒）。
+  // 6 秒の送信の直後に下限を 5 秒へ変え、周期を回す。次の送信（9 秒。期限は前の applied で
+  // 決めたもの）から applied は 5000 になり、その次は 5 秒後（14 秒）。
   rewrite_config_json(&harness, |value| value["minReadIntervalMs"] = serde_json::json!(5000));
   poller.read_cycle_once().await.expect("下限を変える周期を実行できます");
   let changed = next_state(&mut stream).await;
@@ -907,29 +910,35 @@ async fn an_unread_stream_expires_after_fifteen_seconds_and_releases_the_demand(
 async fn a_periodic_assembly_longer_than_the_ttl_does_not_send_with_the_expired_demand() {
   // E22 (2)・Quint の noSendAfterExpiry：定期の組み立てを止めて寿命を越えるまで時刻を進めると、
   // 組み立ての後に送らずにストリームが終わり、登録が外れ、effective は intervalSeconds に戻る。
+  //
+  // 組み立ての後の確かめ（D7 の 1）を抜いても、送信の select! の寿命の分岐（D7 の 2）が乱数で先に
+  // 選ばれれば送らずに済んでしまう。1 回では確かめを抜いた誤りを見逃しうるので、16 回繰り返す。
   let harness = seeded_harness();
-  let mut gate = AssemblyGate::holding(2);
-  let service = demand::service(&harness, Some(gate.assembler.clone()));
-  let start = tokio::time::Instant::now();
-  let mut stream = open(&service, request(ONE_SECOND, SCREEN_A, 2)).await;
-  let initial = next_state(&mut stream).await;
-  assert_eq!(initial.applied_refresh_interval_ms, 1000);
+  for round in 0..16u64 {
+    let mut gate = AssemblyGate::holding(2);
+    let service = demand::service(&harness, Some(gate.assembler.clone()));
+    let start = tokio::time::Instant::now();
+    let mut stream = open(&service, request(ONE_SECOND, SCREEN_A, 2)).await;
+    let initial = next_state(&mut stream).await;
+    assert_eq!(initial.applied_refresh_interval_ms, 1000);
 
-  // 1 秒の期限で 2 回目の組み立てが始まり、止まる。その間に寿命（15 秒）を越える。
-  gate.wait_entered().await;
-  assert_eq!(start.elapsed(), Duration::from_secs(1));
-  tokio::time::advance(Duration::from_secs(16)).await;
-  assert_eq!(
-    service.demand.effective(CONFIG_30S, tokio::time::Instant::now()),
-    CONFIG_30S,
-    "期限を過ぎた要求は poller が数えません"
-  );
-  gate.release();
+    // 1 秒の期限で 2 回目の組み立てが始まり、止まる。その間に寿命（15 秒）を越える。
+    gate.wait_entered().await;
+    assert_eq!(start.elapsed(), Duration::from_secs(1));
+    tokio::time::advance(Duration::from_secs(16)).await;
+    assert_eq!(
+      service.demand.effective(CONFIG_30S, tokio::time::Instant::now()),
+      CONFIG_30S,
+      "期限を過ぎた要求は poller が数えません"
+    );
+    gate.release();
 
-  assert_ends(&mut stream, "期限を過ぎた要求で applied を付けて送らず、ストリームを閉じます").await;
-  assert!(!has_attempt_above(&service.demand, SCREEN_A, 1), "登録が外れます");
-  assert_eq!(service.demand.effective(CONFIG_30S, tokio::time::Instant::now()), CONFIG_30S);
-  assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 2, "閉じた後に組み立て直しません");
+    assert_ends(&mut stream, &format!("{round} 回目：期限を過ぎた要求で applied を付けて送らず、ストリームを閉じます"))
+      .await;
+    assert!(!has_attempt_above(&service.demand, SCREEN_A, 1), "登録が外れます");
+    assert_eq!(service.demand.effective(CONFIG_30S, tokio::time::Instant::now()), CONFIG_30S);
+    assert_eq!(gate.calls.load(std::sync::atomic::Ordering::SeqCst), 2, "閉じた後に組み立て直しません");
+  }
 }
 
 #[tokio::test(start_paused = true)]
@@ -989,10 +998,11 @@ async fn a_newer_attempt_ends_the_old_stream_and_an_older_attempt_is_aborted_by_
     "古い guard の解放は新しい要求を消しません"
   );
 
-  let stale = timeout(Duration::from_secs(5), service.service.watch_state(Request::new(request(ONE_SECOND, SCREEN_A, 1))))
-    .await
-    .expect("古い試行を断る handler は止まりません");
-  let status = stale.err().expect("古い試行は断ります");
+  let stale =
+    timeout(Duration::from_secs(5), service.service.watch_state(Request::new(request(ONE_SECOND, SCREEN_A, 1))))
+      .await
+      .expect("古い試行を断る handler は止まりません");
+  let Err(status) = stale else { panic!("古い試行は断ります") };
   assert_eq!(status.code(), tonic::Code::Aborted, "{status:?}");
   assert_eq!(
     service.demand.effective(CONFIG_30S, tokio::time::Instant::now()),

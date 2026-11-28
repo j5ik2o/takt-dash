@@ -3463,7 +3463,8 @@ async fn the_wait_is_cut_short_by_a_new_demand_and_restarts_at_the_configured_in
     tokio::time::sleep_until(at(10_250)).await;
     assert_eq!(cycle_count(&logs), 1, "要求が無い間は intervalSeconds（30 秒）を待ちます");
 
-    // 10.25 秒：1 秒の要求が来る。前の周期（0 秒）から 1 秒を過ぎているので、待ちを切り上げてすぐ読む。
+    // 10.25 秒：1 秒の要求が来る。前の周期（0 秒）から 1 秒を過ぎているので、
+    // 待ちを切り上げてすぐ読む。
     let guard = demand_for(&demand, DEMAND_SCREEN, 1, Duration::from_secs(1));
     tokio::time::sleep_until(at(10_500)).await;
     assert_eq!(cycle_count(&logs), 2, "要求の到着で待ちを切り上げて読みます");

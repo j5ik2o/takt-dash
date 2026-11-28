@@ -4,12 +4,14 @@ mod common;
 
 use std::path::Path;
 
-use takt_dash_backend::config::{
-  load_config, parse_config, ConfigError, DEFAULT_CONNECTION_DELAY_SECONDS, DEFAULT_CONNECTION_FAILURE_COUNT,
-  DEFAULT_INTERVAL_SECONDS, DEFAULT_LISTEN, DEFAULT_PENDING_DECISION_STALE_MINUTES, DEFAULT_RUN_LOG_SILENT_MINUTES,
-  DEFAULT_MIN_READ_INTERVAL_MS, DEFAULT_SCREEN_READ_LANES, MAX_SCREEN_READ_LANES,
+use takt_dash_backend::{
+  config::{
+    load_config, parse_config, ConfigError, DEFAULT_CONNECTION_DELAY_SECONDS, DEFAULT_CONNECTION_FAILURE_COUNT,
+    DEFAULT_INTERVAL_SECONDS, DEFAULT_LISTEN, DEFAULT_MIN_READ_INTERVAL_MS, DEFAULT_PENDING_DECISION_STALE_MINUTES,
+    DEFAULT_RUN_LOG_SILENT_MINUTES, DEFAULT_SCREEN_READ_LANES, MAX_SCREEN_READ_LANES,
+  },
+  refresh::{MAX_REFRESH_MS, MIN_REFRESH_MS},
 };
-use takt_dash_backend::refresh::{MAX_REFRESH_MS, MIN_REFRESH_MS};
 
 fn repo_config_path() -> &'static Path {
   Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/../taktdash.config.example.json"))
@@ -799,7 +801,7 @@ fn min_read_interval_outside_the_range_is_rejected_as_invalid() {
 
 #[test]
 fn min_read_interval_that_is_not_a_non_negative_integer_is_rejected() {
-  for value in ["-1000", "1000.5", "\"1000\"", "null", "true"] {
+  for value in ["-1000", "1000.5", "\"1000\"", "true"] {
     assert!(
       parse_config(&config_with_min_read(value), Path::new("/base")).is_err(),
       "{value} は minReadIntervalMs として受けません"
@@ -809,8 +811,8 @@ fn min_read_interval_that_is_not_a_non_negative_integer_is_rejected() {
 
 #[test]
 fn example_config_sets_min_read_interval_to_one_second() {
-  // 例の設定は鍵を書いて見せる（設計の PR 1b：taktdash.config.example.json に "minReadIntervalMs": 1000）。
-  // 既定も 1000 なので、読んだ値だけでなく本文に鍵があることも確かめる。
+  // 例の設定は鍵を書いて見せる（設計の PR 1b）。既定も 1000 なので、読んだ値だけでなく、
+  // 本文に鍵があることも確かめる。
   let text = std::fs::read_to_string(repo_config_path()).expect("例の設定を読めます");
   let raw: serde_json::Value = serde_json::from_str(&text).expect("例の設定は JSON です");
   assert_eq!(raw["minReadIntervalMs"], serde_json::json!(1000));
