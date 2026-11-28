@@ -49,6 +49,8 @@ M02 と M03 の最短の道は、開く → 確定 → 確定。そのとき送�
 
 #451 の 2 との関係：
 
+> 注記（[j5ik2o/takt-dash#451](https://github.com/j5ik2o/takt-dash/issues/451)）：M22 は、#451 で `.fail()` の筋書き2件（`settleNeedsBusyWhenClosedTest`、`settleNeedsBusyWhenOpenTest`）で捕まえ、`mutants.sh` が変異の上でその2件だけが落ちることを確かめるようにした。不変条件 `noOpenWhileDisconnected` と型 `Focus`・`Kind` も足した。今の (a)〜(d) は `docs/design/issue-451.md`。
+
 - M21（settle がダイアログを閉じない）は、#450 の直しで不変条件でも捕まるようになった。閉じないと、送信中が解けた同じ開きから、もう一度確定して送れるからだ。
 - M22（settle の送信中のガードを外す）は捕まらない。送信中でない `settle` は、ダイアログが閉じていれば何も変えず、開いていれば同じ状態での `cancel`（`cancelEnabled` は開いていて送信中でないこと）と同じ遷移になる。届く状態が変わらない等価な変異なので、どの状態の不変条件でも捕まえられない。捕まえるなら、送信中でない `settle` が起きないことを `.fail()` の筋書きで書く（#451 の担当）。`mutants.sh` は「違反なし」を決めた結果として流し、もし違反が出るようになったら失敗する。
 
@@ -105,6 +107,7 @@ M02 と M03 の最短の道は、開く → 確定 → 確定。そのとき送�
   - 注記（[j5ik2o/takt-dash#447](https://github.com/j5ik2o/takt-dash/issues/447)）：#447 で、例外も `run` が失敗の結果に変え、ダイアログを閉じると決めた（`docs/design/issue-447.md`）。直した後は、例外の道も `settle` に当たり、上の「送る試み」と「効き目」の2つに条件を分ける話は要らない。#451 の 3 に残るのは、stale の確定と、`action` が `undefined` の確定。上の (c) の表の `settle` の行も、直した後は `run` の `catch` を通る道を含む。
 - 開いたままトリガーを押すことは、モデルに無い。モデルの `triggerEnabled` は `not(dialog)` を求めるが、コードのトリガーの `disabled={busy || disconnected}` はダイアログの有無を見ない。実際の画面では、全面を覆う `.dialog-backdrop`（`frontend/web/app/globals.css:1237`、`position: fixed; inset: 0; z-index: 10`）がポインタを、封じ込めがキーボードを止めるので、トリガーは押せない。jsdom の性質のテストは要素の `click()` で「開いたまま2択を押し直す」を流し、その後の確定は送っても送らなくてもよい（送ったら1回）としている。押し直すと `resolveDecisionIntent` は `open` を返し、開いたダイアログを置き換える。
 - stale の確定（開いた後に一覧が変わった確認）と、`action` が `undefined` の確定は、モデルに無い。どちらも送らない道（#451 の 3）。
+  - 注記（#451）：stale の確定は `cancel` と同じ遷移、`action` が `undefined` の確定は足踏みとして、README の「モデルの範囲」と `docs/design/issue-451.md` の (d) に書いた。
 - 開いてから500msの間の確定を受け付けないこと、時間、再接続の遅延は含めない（README の「モデルの範囲」）。
 - 判断待ちは1件だけ。項目どうしの干渉は見ない。
 
