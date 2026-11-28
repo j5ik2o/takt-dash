@@ -288,8 +288,8 @@ const installDomEnvironment = (): void => {
 type SentWrite = { url: string; body: Record<string, unknown>; disconnected: boolean };
 
 // 書き込みへの応答。ok は成功、throw は fetch の例外（通信の失敗）、not-ok は backend の失敗の応答、
-// no-json は応答を読む口（json）を持たない応答。no-json は submitDecisionAction が失敗の結果へ
-// 変換できず、例外を投げる（docs/design/issue-415.md）。
+// no-json は応答を読む口（json）を持たない応答。no-json では submitDecisionAction は例外を投げ、
+// run がそれを結果を確かめられない失敗に変える（docs/design/issue-447.md）。
 type WriteResponse =
   | { kind: "ok" }
   | { kind: "throw" }
@@ -729,7 +729,11 @@ test("判断待ちのページで1つの act の中でやめるの後に確定�
   }
 });
 
-// 送信の失敗の2つの形と、結果に出る文言。
+// 例外を受けたときに結果に出る文言（docs/design/issue-447.md）。応答を受けた後の例外では、
+// backend で書き込みが済んでいることがあるので、失敗とは言わない。
+const UNCONFIRMED_FAILURE_MESSAGE = "操作の結果を確かめられませんでした。状態を確かめてから、必要ならやり直してください。";
+
+// 送信の失敗の3つの形と、結果に出る文言。
 const FAILURES: { name: string; response: WriteResponse; message: string }[] = [
   {
     name: "fetch の例外",
@@ -741,49 +745,111 @@ const FAILURES: { name: string; response: WriteResponse; message: string }[] = [
     response: { kind: "not-ok", error: "fake の書き込みは受け付けませんでした。" },
     message: "fake の書き込みは受け付けませんでした。",
   },
+  {
+    name: "応答を読めない例外",
+    response: { kind: "no-json" },
+    message: UNCONFIRMED_FAILURE_MESSAGE,
+  },
 ];
 
-// 送信が失敗しても、成功のときと同じく閉じて結果を出し、フォーカスは押した2択へ戻る。
+// 送信の途中で例外が出ても、run は Promise を拒否せず、例外を失敗の結果に変える
+// （docs/design/issue-447.md）。node:test は、テストの実行中に起きた未処理の拒否をそのテストの
+// 失敗にするので、このテストの間だけ受け口を外して拒否を受け取り、拒否が出ないことを確かめる
+// （本番のコードは変えない）。
+const withCapturedRejections = async (body: (rejections: unknown[]) => Promise<void>): Promise<void> => {
+  const saved = process.listeners("unhandledRejection");
+  process.removeAllListeners("unhandledRejection");
+  const rejections: unknown[] = [];
+  const capture = (reason: unknown): void => {
+    rejections.push(reason);
+  };
+  process.on("unhandledRejection", capture);
+  try {
+    await body(rejections);
+  } finally {
+    process.off("unhandledRejection", capture);
+    for (const listener of saved) {
+      process.on("unhandledRejection", listener);
+    }
+  }
+};
+
+// 応答を読めない例外（no-json）は、run が console.error に出す。テストの間だけ console.error を
+// 差し替えて、出たものを受け取る（node:test の出力も汚さない）。
+const withCapturedConsoleErrors = async (body: (errors: unknown[][]) => Promise<void>): Promise<void> => {
+  const errors: unknown[][] = [];
+  const restore = mock.method(console, "error", (...args: unknown[]) => {
+    errors.push(args);
+  });
+  try {
+    await body(errors);
+  } finally {
+    restore.mock.restore();
+  }
+};
+
+// jsdom の要素を比べる assert.equal は、落ちたときに要素を丸ごと文字にしようとして止まったように
+// 遅くなる。同じ要素かだけを見て、違えば短い説明を添える。
+const assertSameElement = (actual: Element | null, expected: Element | null, message: string): void => {
+  const describe = (element: Element | null): string =>
+    element === null ? "null" : `<${element.tagName.toLowerCase()} aria-label="${element.getAttribute("aria-label") ?? ""}">`;
+  assert.ok(actual === expected, `${message}（実際: ${describe(actual)}、期待: ${describe(expected)}）`);
+};
+
+// console.error に出たものの中の、応答の読み取りで出た TypeError の数。
+const jsonTypeErrors = (errors: unknown[][]): number =>
+  errors.flat().filter((value) => value instanceof TypeError && /json/.test(value.message)).length;
+
+// 送信が失敗しても（例外も含めて）、成功のときと同じく閉じて結果を出し、フォーカスは押した2択へ戻る。
 // 送信中の守りは解けていて、開き直した確認は、開いた直後は送らず、500ms 過ぎた確定を1回だけ送る。
-// やり直しは、1回目と同じ冪等の鍵で送る。
+// やり直しは、1回目と同じ冪等の鍵で送る。例外は console.error に1回だけ出す（docs/design/issue-447.md）。
 test("判断待ちのページで作業の依頼の送信が失敗すると、閉じて失敗の文言を出し、押した2択へフォーカスが戻り、開き直すと 500ms 後の確定を同じ鍵で1回だけ送る", async () => {
   for (const choice of CHOICES) {
     for (const failure of FAILURES) {
       const name = `${choice.trigger}（${failure.name}）`;
-      const page = await mountOperationPage(operation(), (index) => (index === 0 ? failure.response : { kind: "ok" }));
-      try {
-        await page.click(page.trigger(choice.trigger));
-        await page.wait(CONFIRM_DELAY_MS);
-        await page.click(page.dialogButton("confirm"));
-        assert.equal(page.sent.length, 1, `${name}: 確定で1回送る`);
-        await page.settle();
-        assert.equal(page.dialog(), null, `${name}: 失敗の結果が返ったらダイアログを閉じる`);
-        assert.ok((page.container.textContent ?? "").includes(failure.message), `${name}: 失敗の文言を出す`);
-        assert.equal(document.activeElement, page.trigger(choice.trigger), `${name}: 押した2択へフォーカスが戻る`);
-        for (const { trigger } of CHOICES) {
-          assert.equal(page.trigger(trigger).disabled, false, `${name}: 失敗の後、${trigger} は押せる`);
-        }
+      await withCapturedRejections(async (rejections) => withCapturedConsoleErrors(async (errors) => {
+        const page = await mountOperationPage(operation(), (index) => (index === 0 ? failure.response : { kind: "ok" }));
+        try {
+          await page.click(page.trigger(choice.trigger));
+          await page.wait(CONFIRM_DELAY_MS);
+          await page.click(page.dialogButton("confirm"));
+          assert.equal(page.sent.length, 1, `${name}: 確定で1回送る`);
+          await page.settle();
+          await new Promise((resolve) => setImmediate(resolve));
+          assert.equal(rejections.length, 0, `${name}: 未処理の拒否を残さない: ${rejections.map(String).join(", ")}`);
+          assertSameElement(page.dialog(), null, `${name}: 失敗の結果が返ったらダイアログを閉じる`);
+          assert.ok((page.container.textContent ?? "").includes(failure.message), `${name}: 失敗の文言を出す`);
+          assertSameElement(document.activeElement, page.trigger(choice.trigger), `${name}: 押した2択へフォーカスが戻る`);
+          for (const { trigger } of CHOICES) {
+            assert.equal(page.trigger(trigger).disabled, false, `${name}: 失敗の後、${trigger} は押せる`);
+          }
 
-        await page.click(page.trigger(choice.trigger));
-        assert.ok(page.dialog(), `${name}: 開き直す`);
-        await page.click(page.dialogButton("confirm"));
-        assert.equal(page.sent.length, 1, `${name}: 開き直した直後の確定は送らない`);
-        await page.wait(CONFIRM_DELAY_MS - 1);
-        await page.click(page.dialogButton("confirm"));
-        assert.equal(page.sent.length, 1, `${name}: 開き直してから ${CONFIRM_DELAY_MS - 1}ms の確定も送らない`);
-        await page.wait(1);
-        await page.click(page.dialogButton("confirm"));
-        await page.click(page.dialogButton("confirm"));
-        assert.equal(page.sent.length, 2, `${name}: 開き直してから ${CONFIRM_DELAY_MS}ms 過ぎた確定は1回だけ送る`);
-        assert.equal(page.sent[1]?.body.report, choice.report, name);
-        assert.equal(typeof page.sent[0]?.body.idempotencyKey, "string", `${name}: 1回目は冪等の鍵を付ける`);
-        assert.equal(page.sent[1]?.body.idempotencyKey, page.sent[0]?.body.idempotencyKey, `${name}: やり直しは同じ鍵`);
-        await page.settle();
-        assert.equal(page.dialog(), null, `${name}: やり直しの結果が返ったら閉じる`);
-        assert.match(page.container.textContent ?? "", /回答を送信しました。/);
-      } finally {
-        await page.unmount();
-      }
+          await page.click(page.trigger(choice.trigger));
+          assert.ok(page.dialog(), `${name}: 開き直す`);
+          await page.click(page.dialogButton("confirm"));
+          assert.equal(page.sent.length, 1, `${name}: 開き直した直後の確定は送らない`);
+          await page.wait(CONFIRM_DELAY_MS - 1);
+          await page.click(page.dialogButton("confirm"));
+          assert.equal(page.sent.length, 1, `${name}: 開き直してから ${CONFIRM_DELAY_MS - 1}ms の確定も送らない`);
+          await page.wait(1);
+          await page.click(page.dialogButton("confirm"));
+          await page.click(page.dialogButton("confirm"));
+          assert.equal(page.sent.length, 2, `${name}: 開き直してから ${CONFIRM_DELAY_MS}ms 過ぎた確定は1回だけ送る`);
+          assert.equal(page.sent[1]?.body.report, choice.report, name);
+          assert.equal(typeof page.sent[0]?.body.idempotencyKey, "string", `${name}: 1回目は冪等の鍵を付ける`);
+          assert.equal(page.sent[1]?.body.idempotencyKey, page.sent[0]?.body.idempotencyKey, `${name}: やり直しは同じ鍵`);
+          await page.settle();
+          assertSameElement(page.dialog(), null, `${name}: やり直しの結果が返ったら閉じる`);
+          assert.match(page.container.textContent ?? "", /回答を送信しました。/);
+          assert.equal(
+            jsonTypeErrors(errors),
+            failure.response.kind === "no-json" ? 1 : 0,
+            `${name}: 応答を読めない例外だけを console.error に1回出す`,
+          );
+        } finally {
+          await page.unmount();
+        }
+      }));
     }
   }
 });
@@ -811,76 +877,101 @@ test("判断待ちのページで1つの act の中で選択肢を2回押して�
 
 // ---- issue #422: 例外で中断した後の送信ロックと、Tab の既定動作の抑止 ----
 
-// 送信の途中で例外が出ると、run は結果を出さずに Promise を拒否する。node:test は、テストの
-// 実行中に起きた未処理の拒否をそのテストの失敗にするので、このテストの間だけ受け口を外して
-// 拒否を受け取り、例外が出たこと自体を断言する（本番のコードは変えない）。
-const withCapturedRejections = async (body: (rejections: unknown[]) => Promise<void>): Promise<void> => {
-  const saved = process.listeners("unhandledRejection");
-  process.removeAllListeners("unhandledRejection");
-  const rejections: unknown[] = [];
-  const capture = (reason: unknown): void => {
-    rejections.push(reason);
-  };
-  process.on("unhandledRejection", capture);
-  try {
-    await body(rejections);
-  } finally {
-    process.off("unhandledRejection", capture);
-    for (const listener of saved) {
-      process.on("unhandledRejection", listener);
-    }
-  }
-};
-
-// 通信エラーと失敗の応答は submitDecisionAction が失敗の結果に変換するので、run の finally を
-// 通るかどうかを分けて見られない。ここでは、応答を読む口（json）を持たない応答で
-// submitDecisionAction を例外にし、run が結果を出さずに中断しても、送信中フラグ（submitting）と
-// busy が解け、もう一度確定できることを確かめる（docs/design/issue-415.md）。
-test("判断待ちのページで送信の途中に例外が出ても、送信中の守りは解け、ダイアログを閉じずにもう一度確定できる", async () => {
+// 通信エラーと失敗の応答は submitDecisionAction が失敗の結果に変換するので、run の catch と
+// finally を通るかどうかを分けて見られない。ここでは、応答を読む口（json）を持たない応答で
+// submitDecisionAction を例外にし、run が未処理の拒否を残さず、例外を console.error に出し、
+// ふつうの失敗と同じく閉じて結果を確かめられない文言を出し、送信中フラグ（submitting）と busy が
+// 解けることを確かめる（docs/design/issue-447.md）。開き直してからのやり直しは、送信が失敗した
+// ときのテスト（FAILURES の「応答を読めない例外」）が見る。
+test("判断待ちのページで送信の途中に例外が出ても、未処理の拒否を残さず、閉じて結果を確かめられない文言を出し、送信中の守りは解ける", async () => {
   await withCapturedRejections(async (rejections) => {
-    const page = await mountOperationPage(operation(), (index) => (index === 0 ? { kind: "no-json" } : { kind: "ok" }));
-    try {
-      await page.click(page.trigger("実施した"));
-      await page.wait(CONFIRM_DELAY_MS);
-      assert.ok(page.dialog(), "確認ダイアログが出る");
-      await page.click(page.dialogButton("confirm"));
-      assert.equal(page.sent.length, 1, "確定で1回送る");
-      await page.settle();
-      // 拒否はマイクロタスクの終わりに届く。1巡待ってから数える。
-      await new Promise((resolve) => setImmediate(resolve));
-      assert.equal(rejections.length, 1, "応答の読み取りで例外が出て送信が中断する");
-      const rejection = rejections[0];
-      assert.ok(rejection instanceof TypeError, `例外は TypeError: ${String(rejection)}`);
-      assert.match(rejection.message, /json/);
+    await withCapturedConsoleErrors(async (errors) => {
+      const page = await mountOperationPage(operation(), (index) => (index === 0 ? { kind: "no-json" } : { kind: "ok" }));
+      try {
+        await page.click(page.trigger("実施した"));
+        await page.wait(CONFIRM_DELAY_MS);
+        assert.ok(page.dialog(), "確認ダイアログが出る");
+        await page.click(page.dialogButton("confirm"));
+        assert.equal(page.sent.length, 1, "確定で1回送る");
+        await page.settle();
+        // 拒否はマイクロタスクの終わりに届く。1巡待ってから数える。
+        await new Promise((resolve) => setImmediate(resolve));
+        assert.equal(rejections.length, 0, `例外は run の外へ抜けない: ${rejections.map(String).join(", ")}`);
+        assert.equal(jsonTypeErrors(errors), 1, "応答の読み取りで出た TypeError を console.error に1回出す");
 
-      // 送信中フラグか busy が残っていれば、ボタンは無効のままか、押しても handleAction に
-      // 捨てられて書き込みが増えない。ボタンの disabled と、もう一度送れることの両方を見る。
-      assert.ok(page.dialog(), "結果が返っていないのでダイアログは開いたまま");
-      assert.equal(page.dialogButton("cancel")?.disabled, false, "例外の後、やめるは押せる");
-      assert.equal(page.dialogButton("confirm")?.disabled, false, "例外の後、確定は押せる");
-      for (const { trigger } of CHOICES) {
-        assert.equal(page.trigger(trigger).disabled, false, `例外の後、${trigger} は押せる`);
+        // 送信中フラグか busy が残っていれば、2択のボタンは無効のままになる。
+        assertSameElement(page.dialog(), null, "例外の後、ダイアログを閉じる");
+        assert.ok(
+          (page.container.textContent ?? "").includes(UNCONFIRMED_FAILURE_MESSAGE),
+          "例外の後、結果を確かめられない文言を出す",
+        );
+        assert.doesNotMatch(page.container.textContent ?? "", /回答を送信しました。/, "例外は成功として出さない");
+        assertSameElement(document.activeElement, page.trigger("実施した"), "例外の後、押した2択へフォーカスが戻る");
+        for (const { trigger } of CHOICES) {
+          assert.equal(page.trigger(trigger).disabled, false, `例外の後、${trigger} は押せる`);
+        }
+        assert.equal(page.sent.length, 1, "例外の後、ひとりでには送り直さない");
+      } finally {
+        await page.unmount();
       }
-
-      await page.click(page.dialogButton("confirm"));
-      assert.equal(page.sent.length, 2, "例外の後、もう一度確定すると送る");
-      assert.equal(page.sent[1]?.body.report, OPERATION_ANSWER_REPORT.COMPLETED);
-      assert.equal(page.sent[1]?.body.idempotencyKey, page.sent[0]?.body.idempotencyKey, "やり直しは同じ鍵");
-      await page.settle();
-      // 再送の応答も読み終わるまで待つ。受け口はここまで外していないので、再送で新たな未処理の
-      // 拒否が出れば数が増え、次の断言がテストを失敗させる。
-      await new Promise((resolve) => setImmediate(resolve));
-      assert.equal(rejections.length, 1, "再送で新たな未処理の拒否は出ない");
-      assert.equal(page.dialog(), null, "2回目の結果が返ったら閉じる");
-      assert.match(page.container.textContent ?? "", /回答を送信しました。/);
-      assert.equal(page.sent.length, 2);
-    } finally {
-      await page.unmount();
-    }
+    });
     // 後片付け（unmount）でも拒否が出ていないことを、受け口を外す前に見る。
     await new Promise((resolve) => setImmediate(resolve));
-    assert.equal(rejections.length, 1, "後片付けで新たな未処理の拒否は出ない");
+    assert.equal(rejections.length, 0, "後片付けでも未処理の拒否は出ない");
   });
+});
+
+// 送信中に画面が切断し、切断中に失敗（例外も含めて）が返っても、ふつうの結果と同じく閉じて文言を出す。
+// 切断中はトリガーを押せないので、フォーカスは body に落ち、再接続してトリガーが押せるようになったら
+// 押した2択へ戻す。その間に利用者が項目の外へフォーカスを移していたら、上書きしない
+// （docs/design/issue-447.md の「切断との関係」、仕様の restoreAfterClose と resumeRestore）。
+test("判断待ちのページで送信中に切断し、切断中に失敗が返っても、閉じて文言を出し、再接続したら押した2択へフォーカスを戻す", async () => {
+  for (const failure of FAILURES) {
+    for (const movedElsewhere of [false, true]) {
+      const name = `${failure.name}${movedElsewhere ? "、切断中に外へフォーカスを移す" : ""}`;
+      await withCapturedRejections(async (rejections) => withCapturedConsoleErrors(async (errors) => {
+        const page = await mountOperationPage(operation(), (index) => (index === 0 ? failure.response : { kind: "ok" }));
+        const outside = document.createElement("input");
+        document.body.appendChild(outside);
+        try {
+          await page.click(page.trigger("実施した"));
+          await page.wait(CONFIRM_DELAY_MS);
+          await page.click(page.dialogButton("confirm"));
+          assert.equal(page.sent.length, 1, `${name}: 確定で1回送る`);
+          await page.setDisconnected(true);
+          await page.settle();
+          await new Promise((resolve) => setImmediate(resolve));
+          assert.equal(rejections.length, 0, `${name}: 未処理の拒否を残さない: ${rejections.map(String).join(", ")}`);
+          assertSameElement(page.dialog(), null, `${name}: 切断中でも、結果が返ったら閉じる`);
+          assert.ok((page.container.textContent ?? "").includes(failure.message), `${name}: 切断中でも文言を出す`);
+          assert.equal(page.trigger("実施した").disabled, true, `${name}: 切断中は2択を押せない`);
+          assertSameElement(document.activeElement, document.body, `${name}: 切断中はフォーカスが body に落ちる`);
+          assert.equal(
+            jsonTypeErrors(errors),
+            failure.response.kind === "no-json" ? 1 : 0,
+            `${name}: 応答を読めない例外だけを console.error に1回出す`,
+          );
+
+          if (movedElsewhere) {
+            await act(async () => {
+              outside.focus();
+            });
+          }
+          await page.setDisconnected(false);
+          assert.equal(page.trigger("実施した").disabled, false, `${name}: 再接続したら2択を押せる`);
+          assertSameElement(
+            document.activeElement,
+            movedElsewhere ? outside : page.trigger("実施した"),
+            movedElsewhere ? `${name}: 外へ移したフォーカスは上書きしない` : `${name}: 再接続したら押した2択へフォーカスが戻る`,
+          );
+          assert.equal(page.sent.length, 1, `${name}: 再接続しても、ひとりでには送り直さない`);
+        } finally {
+          outside.remove();
+          await page.unmount();
+        }
+      }));
+    }
+  }
 });
 
 // jsdom は Tab でフォーカスを移さず、合成イベントの既定動作も取り消せないので、今までのテストは
@@ -999,7 +1090,7 @@ type Operation = (typeof OPERATIONS)[number];
 // が成り立つ。操作の列は種から作り、除外は付けない（押せないボタンを押す操作も、
 // 利用者が押せないだけで、列からは外さない）。開いたまま2択を押し直した後の待ちを数え直すかは
 // 実装に任せ、その間の確定は、送っても送らなくてもよい（送ったら1回だけ）。
-test("性質: 作業の依頼への任意の操作の列で、書き込みは確定の回数を超えず、開いた直後と切断中は出ない", async () => {
+test("性質: 作業の依頼への任意の操作の列で、1つのダイアログからの書き込みは1回まで、開いた直後と切断中は出ない", async () => {
   const RUNS = 150;
   const MAX_LENGTH = 12;
   for (let seed = 1; seed <= RUNS; seed += 1) {
