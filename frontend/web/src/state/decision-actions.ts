@@ -207,6 +207,7 @@ const SUCCESS_MESSAGES: Record<DecisionAction["kind"], string> = {
 };
 
 const DEFAULT_FAILURE_MESSAGE = "操作に失敗しました。";
+export const UNCONFIRMED_FAILURE_MESSAGE = "操作の結果を確かめられませんでした。状態を確かめてから、必要ならやり直してください。";
 const COMMUNICATION_FAILURE_MESSAGE = "操作を送信できませんでした。通信を確認してください。";
 
 type WriteResponseBody = { ok?: boolean; error?: string };
