@@ -1,9 +1,8 @@
 import type { NextRequest } from "next/server";
-import { DashboardState } from "../../../src/proto/taktdash";
+import { DashboardState, RefreshRate } from "../../../src/proto/taktdash";
 import { getBackendClient, markBackendResponded } from "../../../src/grpc/client";
 import { createScreenStreams } from "../../../src/server/screen-streams";
 import { relayStateStream } from "../../../src/server/state-relay";
-import { RefreshRate } from "../../../src/proto/taktdash";
 import { parseRefreshRateParam } from "../../../src/state/refresh-rate";
 import { parseStreamTicket } from "../../../src/state/stream-ticket";
 
