@@ -6,12 +6,14 @@ import { useLayoutEffect, useRef, useState, type ReactElement } from "react";
 import type { PendingDecision } from "../proto/taktdash";
 import {
   INITIAL_DECISION_DIALOG_STATE,
+  UNCONFIRMED_FAILURE_MESSAGE,
   decisionAttempt,
   submitDecisionAction,
   toDecisionResult,
   type DecisionAction,
   type DecisionAttempt,
   type DecisionDialogState,
+  type DecisionOutcome,
   type DecisionResult,
 } from "../state/decision-actions";
 import {
@@ -52,9 +54,15 @@ export function DecisionActions({ decision, disconnected, onResult }: DecisionAc
     submitting.current = true;
     setBusy(true);
     try {
-      const attempt = decisionAttempt(action, unsettledAttempt.current);
-      unsettledAttempt.current = attempt;
-      const outcome = await submitDecisionAction(action, fetch, attempt.idempotencyKey);
+      let outcome: DecisionOutcome;
+      try {
+        const attempt = decisionAttempt(action, unsettledAttempt.current);
+        unsettledAttempt.current = attempt;
+        outcome = await submitDecisionAction(action, fetch, attempt.idempotencyKey);
+      } catch (error) {
+        console.error(error);
+        outcome = { ok: false, message: UNCONFIRMED_FAILURE_MESSAGE };
+      }
       if (outcome.ok) {
         unsettledAttempt.current = undefined;
       }
