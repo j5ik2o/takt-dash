@@ -64,7 +64,7 @@ module offlineActions_test {
       .then(after::open)
       .then(after::confirm)
       .then(all {
-        assert(after::sent == List({ connected: true })),
+        assert(after::sent == List({ connected: true, open: 1 })),
         assert(after::safety),
         after::settle,
       })
@@ -166,7 +166,7 @@ module offlineActions_test {
     noConfirm::initWith("report")
       .then(noConfirm::pressReport)
       .then(all {
-        assert(noConfirm::sent == List({ connected: true })),
+        assert(noConfirm::sent == List({ connected: true, open: 0 })),
         assert(noConfirm::confirms == 0),
         assert(not(noConfirm::sendOnlyOnConfirm)),
         assert(noConfirm::noSendWhileDisconnected),
@@ -206,8 +206,41 @@ module offlineActions_test {
       .then(after::open)
       .then(after::confirm)
       .then(all {
-        assert(after::sent == List({ connected: true })),
+        assert(after::sent == List({ connected: true, open: 1 })),
         assert(after::confirms == 1),
+        assert(after::safety),
+        after::confirm,
+      })
+      .fail()
+
+  // 修正後。結果が返って閉じた後に開き直せば、もう一度送れる。送った2回は別の開きから出ていて、
+  // 1回の開きにつき高々1回（oneSendPerOpen）を破らない。条件が強すぎないことを見る（issue #450）。
+  run reopenAfterSettleSendsAgainTest =
+    after::initWith("report")
+      .then(after::open)
+      .then(after::confirm)
+      .then(after::settle)
+      .then(after::open)
+      .then(after::confirm)
+      .then(all {
+        assert(after::sent == List({ connected: true, open: 1 }, { connected: true, open: 2 })),
+        assert(after::opens == 2),
+        assert(after::oneSendPerOpen),
+        assert(after::safety),
+        after::settle,
+      })
+
+  // 修正後。やめて開き直してから確定しても、送るのは2回目の開きからの1回だけで、その開きでは
+  // 確定をもう一度押せない。sent.length() <= opens の形の条件なら、2回目の開きで2回送っても
+  // 通ってしまう筋書き（issue #450）。
+  run cancelThenReopenSendsOnceTest =
+    after::initWith("merge")
+      .then(after::open)
+      .then(after::cancel)
+      .then(after::open)
+      .then(after::confirm)
+      .then(all {
+        assert(after::sent == List({ connected: true, open: 2 })),
         assert(after::safety),
         after::confirm,
       })
@@ -225,7 +258,7 @@ module offlineActions_test {
       })
       .then(after::confirm)
       .then(all {
-        assert(after::sent == List({ connected: true })),
+        assert(after::sent == List({ connected: true, open: 1 })),
         assert(after::safety),
         after::settle,
       })

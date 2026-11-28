@@ -22,8 +22,9 @@ module offlineActions {
   const CONFIRM_REPORT: bool
 
   type Focus = str
-  // 送った書き込み。connected は、送った時点で画面が接続中だったか。
-  type Sent = { connected: bool }
+  // 送った書き込み。connected は、送った時点で画面が接続中だったか。open は、確定したダイアログが
+  // 何回目に開いたものか（opens の値）。ダイアログを開かずに送った書き込み（pressReport）は 0。
+  type Sent = { connected: bool, open: int }
 
   pure val DIALOG_FOCUS: Set[Focus] = Set("heading", "confirm", "cancel", "link")
   pure val ITEMS: Set[str] = Set("merge", "report")
@@ -41,6 +42,8 @@ module offlineActions {
   var kind: str
   // 確定を押した回数（履歴の変数）。
   var confirms: int
+  // 確認ダイアログを開いた回数（履歴の変数）。開いたダイアログを、送った書き込みに番号で結ぶ。
+  var opens: int
   // 押すと確認ダイアログを開く項目か。CONFIRM_REPORT = false では、作業の依頼は開かずに送る。
   val opensDialog: bool = kind == "merge" or CONFIRM_REPORT
   // 確認ダイアログにリンク（プルリクエストを開く）があるか。マージの確認にだけある。
@@ -77,6 +80,7 @@ module offlineActions {
   action initWith(k: str): bool = all {
     kind' = k,
     confirms' = 0,
+    opens' = 0,
     connected' = true,
     busy' = false,
     dialog' = false,
@@ -95,7 +99,7 @@ module offlineActions {
   // 押せる「やめる」とリンクのフォーカスは動かさない。ダイアログの外で無効になった
   // トリガーのフォーカスは外して body にそろえる。
   action disconnect = all {
-    kind' = kind, confirms' = confirms,
+    kind' = kind, confirms' = confirms, opens' = opens,
     connected,
     connected' = false,
     focus' =
@@ -107,7 +111,7 @@ module offlineActions {
 
   // 次の状態を受け取る。
   action reconnect = all {
-    kind' = kind, confirms' = confirms,
+    kind' = kind, confirms' = confirms, opens' = opens,
     not(connected),
     connected' = true,
     resumeRestore(true, busy),
@@ -115,7 +119,7 @@ module offlineActions {
   }
 
   action focusTrigger = all {
-    kind' = kind, confirms' = confirms,
+    kind' = kind, confirms' = confirms, opens' = opens,
     triggerEnabled,
     focus' = "trigger",
     connected' = connected, busy' = busy, dialog' = dialog, pendingRestore' = pendingRestore, sent' = sent, stolen' = stolen,
@@ -124,7 +128,7 @@ module offlineActions {
   // 利用者が項目の外（別の判断待ちなど）へフォーカスを移す。ダイアログは閉じ込めるので、
   // 開いている間は外へ出られない。
   action focusElsewhere = all {
-    kind' = kind, confirms' = confirms,
+    kind' = kind, confirms' = confirms, opens' = opens,
     not(dialog),
     focus' = "elsewhere",
     connected' = connected, busy' = busy, dialog' = dialog, pendingRestore' = pendingRestore, sent' = sent, stolen' = stolen,
@@ -136,14 +140,14 @@ module offlineActions {
     not(opensDialog),
     triggerEnabled,
     busy' = true, focus' = "body",
-    sent' = sent.append({ connected: connected }),
-    kind' = kind, confirms' = confirms,
+    sent' = sent.append({ connected: connected, open: 0 }),
+    kind' = kind, confirms' = confirms, opens' = opens,
     connected' = connected, dialog' = dialog, pendingRestore' = pendingRestore, stolen' = stolen,
   }
 
   // 開く。GUARD のときは、操作の入口（acceptsDecisionIntent）でも切断中は受け付けない。
   action open = all {
-    kind' = kind, confirms' = confirms,
+    kind' = kind, confirms' = confirms, opens' = opens + 1,
     opensDialog,
     triggerEnabled,
     dialog' = true, focus' = "heading", pendingRestore' = false,
@@ -156,7 +160,7 @@ module offlineActions {
 
   // ダイアログの中で、フォーカスを target へ移す。
   action focusInDialogTo(target: Focus): bool = all {
-    kind' = kind, confirms' = confirms,
+    kind' = kind, confirms' = confirms, opens' = opens,
     dialog,
     DIALOG_FOCUS.contains(target),
     focusableInDialog(target),
@@ -172,15 +176,15 @@ module offlineActions {
   // 確定。書き込みを送り、送信中は見出しへフォーカスを移す。
   action confirm = all {
     confirmEnabled,
-    kind' = kind, confirms' = confirms + 1,
+    kind' = kind, confirms' = confirms + 1, opens' = opens,
     busy' = true, focus' = "heading",
-    sent' = sent.append({ connected: connected }),
+    sent' = sent.append({ connected: connected, open: opens }),
     connected' = connected, dialog' = dialog, pendingRestore' = pendingRestore, stolen' = stolen,
   }
 
   // 「やめる」か Escape。
   action cancel = all {
-    kind' = kind, confirms' = confirms,
+    kind' = kind, confirms' = confirms, opens' = opens,
     cancelEnabled,
     restoreAfterClose(connected, busy),
     connected' = connected, busy' = busy, sent' = sent,
@@ -189,7 +193,7 @@ module offlineActions {
   // 送った書き込みの結果が返る。送信中に切れても、送った分は最後まで待つ（範囲の外）。
   // ダイアログを開かずに送った書き込み（pressReport）は、閉じるものが無く、フォーカスも動かさない。
   action settle = all {
-    kind' = kind, confirms' = confirms,
+    kind' = kind, confirms' = confirms, opens' = opens,
     busy,
     busy' = false,
     if (dialog) restoreAfterClose(connected, false)
@@ -203,8 +207,17 @@ module offlineActions {
 
   // 切断中の画面からは書き込みを送らない。issue の受け入れ条件。
   val noSendWhileDisconnected: bool = sent.foldl(true, (ok, s) => ok and s.connected)
-  // 書き込みは確定を押したときだけ出て、1回の確定で1回だけ出る（issue #308）。
+  // 書き込みは確定を押したときだけ出る（issue #308）。確定を押さずに送る道（pressReport）を捕まえる。
+  // confirm は1手で確定の数と送った数を1つずつ増やすので、確定を何回押しても送るたびに成り立つ。
+  // 1回の開きでの二重の送信は、この条件では捕まらない（下の oneSendPerOpen、issue #450）。
   val sendOnlyOnConfirm: bool = sent.length() == confirms
+  // 1回開いた確認ダイアログからは、書き込みを高々1回しか送らない（issue #308、#415、#450）。
+  // 確定から送った書き込み（open > 0）は、どの2つも別の開きから出ている。開かずに送った書き込み
+  // （open = 0）は数えない。それは sendOnlyOnConfirm が捕まえる。
+  val oneSendPerOpen: bool =
+    sent.indices().forall(i => sent.indices().forall(j =>
+      (i < j and sent[i].open > 0) implies sent[i].open != sent[j].open
+    ))
   // 無効なボタンにフォーカスが残らない。無いリンクにもフォーカスは無い。
   val focusNotOnDisabled: bool = all {
     focus == "trigger" implies triggerEnabled,
@@ -226,7 +239,14 @@ module offlineActions {
     restoreWaitsOnlyWhileLocked,
     noFocusOverwrite,
     sendOnlyOnConfirm,
+    oneSendPerOpen,
   }
+
+  // 到達条件（--witnesses）。oneSendPerOpen が、2つ以上の送信を比べる状態に届くことを見る。
+  // 開き直して2回目を送った（1回の開きで1回ずつ、合わせて2回）。
+  val witnessSentFromTwoOpens: bool = sent.length() >= 2 and sent[0].open > 0 and sent[1].open > sent[0].open
+  // 送信中に切断し、結果が返った後で、復帰を待っている。
+  val witnessRestoreWaitsAfterSettle: bool = pendingRestore and sent.length() >= 1 and not(connected)
 }
 
 module fixed {

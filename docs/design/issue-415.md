@@ -55,6 +55,8 @@
 
 ## Quint の仕様との対応
 
+> 注記（[j5ik2o/takt-dash#450](https://github.com/j5ik2o/takt-dash/issues/450)）：下の段落の「仕様はもともと `sendOnlyOnConfirm`（送った数と確定の数が等しい）…を不変条件に持ち」と、「守る不変条件」の1（確定1回につき送信は1回）は、`sendOnlyOnConfirm` が1回の開きでの二重送信を捕まえる前提だった。`confirm` が確定の数と送った数を1手で1つずつ増やすので、確定を押すたびに送る版でもこの式は成り立ち、捕まえていなかった。#450 で、開いた回数の履歴の変数 `opens` と不変条件 `oneSendPerOpen`（1回開いた確認からは高々1回）を足した。また、送信の途中で例外が `submitDecisionAction` の外へ抜けた道（#422 のテスト）では、ダイアログは閉じずに同じ確認から同じ鍵でもう一度送れる（通信のエラーと失敗の応答は結果になって閉じる）。下の `settle` の段落と「守る不変条件」の4（次に開いた確認で）は、この道を扱っていない。詳しくは `docs/design/issue-450.md`。
+
 `offlineActions.qnt` の `confirm` は、`confirmEnabled`（開いていて送信中でない）を見て、送信（`sent' = sent.append(…)`）と `busy' = true` を1手でまとめる。今のコードは、`busy` を state で持つので、描き直しの前の2回目の確定も `busy` が false に見え、この1手の原子性と合わない。`run` の頭の ref の守りは、`busy` を見ることと立てることを `await` の前の同期の区間で行うので、`busy` の分については `confirm` の1手と同じ形になる。`confirmEnabled` のもう一方の条件（`dialog`、開いていること）は、ref では守らない。同じ描き直しの区間の「やめる」の後の確定は、`ConfirmDialog` の `released` の守りが止める。
 
 `settle` は、成功と失敗を分けずに、`busy` を戻してダイアログを閉じる。コードも成功と失敗で同じく閉じて守りを解くので、失敗の後のテストは `settle` の後の状態（閉じる、フォーカスの復帰）を確かめることに当たる。
