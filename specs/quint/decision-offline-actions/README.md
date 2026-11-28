@@ -77,6 +77,7 @@ Quint が通ったことだけを合格にしません。(a)〜(d) の詳しい�
 - (b) 各 action に届く：`mutants.sh` が `--mbt` で跡を書き出し、各 action が起きた回数を数えます。`fixed` では `pressReport` を除く 9 つが、1,000 本・30 手でどれも 1,000 回以上起きます（いちばん少ないのは `settle` 1,064 回、`confirm` 1,180 回）。`pressReport` は `CONFIRM_REPORT = true` の `fixed` では起きないので、`withoutReportConfirm` で 1,673 回起きることを見ます。
 - (c) 状態・action と本番のコードの対応：設計の対応表。
 - (d) 検査の大きさと、それで見られないもの：設計の一覧。特に、送信の途中で例外が `submitDecisionAction` の外へ抜けた道（#422）では、コードはダイアログを閉じずに送信中の守りを解き、同じ開きからもう一度確定して送れます（同じ冪等の鍵）。通信のエラーと失敗の応答は失敗の結果になって閉じるので、モデルの `settle` に当たります。モデルの `settle` はいつも閉じるので、例外の道は範囲の外で、そこでの「書き込みは 1 回」は `oneSendPerOpen` ではなく冪等の鍵が受け持ちます。
+  - 注記（[j5ik2o/takt-dash#447](https://github.com/j5ik2o/takt-dash/issues/447)）：#447 で、例外も失敗の結果（「操作の結果を確かめられませんでした。…」）に変え、ダイアログを閉じることに決めました（`docs/design/issue-447.md`）。直した後は、例外の道もモデルの `settle` に当たり、範囲の外ではなくなります。`settle` と同じ遷移になるので、例外の道の action は足しません。直すまでのコードの例外の道は、M21（結果が返ってもダイアログを閉じない）と同じ形で、`oneSendPerOpen` を破ります。
 
 ```sh
 specs/quint/decision-offline-actions/mutants.sh   # リポジトリの根から。約 30 秒
