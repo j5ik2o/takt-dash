@@ -19,7 +19,7 @@ use tokio::sync::broadcast;
 
 use crate::{
   activity::ActivityStore,
-  config::{load_config, Config, HttpMcpServer, McpServer, Project},
+  config::{load_config, Config, HttpMcpServer, McpServer, Project, DEFAULT_INTERVAL_SECONDS},
   domain::PullRequestNumber,
   events::{backend_started, detect, detect_with_terminations},
   mcp::{client_config, HttpReadHandle, McpClientRegistry, ReadToolSet, ToolCallMetrics, ToolError, SHUTDOWN_DEADLINE},
@@ -28,6 +28,7 @@ use crate::{
     ProjectSnapshot, TaskEntry,
   },
   pull_request::{probe_pull_request_with, PullRequestProbe},
+  refresh::RefreshDemand,
   run_progress::RunLogHandles,
   store::{is_human_merge_wait, FinishRequest, StateStore},
   termination::request_finish_goal,
@@ -80,6 +81,10 @@ pub struct Poller {
   /// PR の状態確認に使う gh の実行ファイルのパス。本番は PATH 上の `gh`、テストは偽の gh を
   /// 指します（[`Poller::with_gh_program`]）。
   gh_program:      PathBuf,
+  /// 画面が求める更新間隔の登録簿。gRPC サービスと共有します（[`Poller::with_refresh_demand`]）。
+  refresh_demand:  RefreshDemand,
+  /// 最後に設定から解決した読み取り間隔。周期の待ちを `effective` で計算し直すときに使います。
+  config_interval: Duration,
 }
 
 /// 1 プロジェクトの読み取りハンドルと、そのハンドルを作った接続先。接続先が変わったら
@@ -131,6 +136,8 @@ impl Poller {
       read_barrier: None,
       run_logs: RunLogHandles::default(),
       gh_program: PathBuf::from("gh"),
+      refresh_demand: RefreshDemand::new(),
+      config_interval: Duration::from_secs(DEFAULT_INTERVAL_SECONDS),
     }
   }
 
@@ -149,6 +156,15 @@ impl Poller {
   /// 決定的に再現します。
   pub fn with_gh_program(mut self, program: PathBuf) -> Self {
     self.gh_program = program;
+    self
+  }
+
+  /// 画面が求める更新間隔の登録簿を gRPC サービスと共有する。
+  ///
+  /// 周期ごとに設定の下限を登録簿へ渡し、周期の間隔は登録簿の `effective` で決めます。
+  /// 呼ばない場合は要求なしの登録簿を持ち、今と同じ間隔で読みます。
+  pub fn with_refresh_demand(mut self, demand: RefreshDemand) -> Self {
+    self.refresh_demand = demand;
     self
   }
 
@@ -176,6 +192,8 @@ impl Poller {
     // 起動の記録は、設定の読み込みや読み取りの成否と独立に行います。
     let start_record = self.record_pending_start();
     let config = load_config(&self.config_path)?;
+    self.refresh_demand.set_min_read(config.min_read_interval);
+    self.config_interval = Duration::from_secs(config.interval_seconds);
     let before = match self.last_signature.take() {
       | Some(signature) => signature,
       | None => StoreSignature::capture(&self.store, now),
@@ -197,7 +215,9 @@ impl Poller {
       projects_read:   0,
       projects_failed: 0,
       events_recorded: usize::from(matches!(start_record, Ok(true))),
-      interval:        Duration::from_secs(config.interval_seconds),
+      interval:        self
+        .refresh_demand
+        .effective(Duration::from_secs(config.interval_seconds), tokio::time::Instant::now()),
     };
     let mut metrics = ToolCallMetrics::default();
     // 記録に失敗したプロジェクトがあっても、残りのプロジェクトの読み取りと状態変化の通知を

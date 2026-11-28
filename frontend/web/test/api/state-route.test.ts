@@ -417,3 +417,126 @@ test("SSE は backend の applied を載せ、0 は省いて、画面の復元�
     await server.shutdown();
   }
 });
+
+// issue #40 の PR 1b：`/api/state` の `refresh_ms` を backend の要求へ渡す（設計 E23・D4）。
+// 4 つの選択肢だけが要求になり、それ以外（無い・空・999・10001・1e3・負・文字・繰り返し）は
+// すべて要求なし（レート 0）にして、ストリームは止めない。要求ありで ticket（screen・attempt）が
+// 無ければ要求なしにする（backend の INVALID_ARGUMENT を作らない）。screen・attempt は ticket から渡す。
+const openFirstEvent = async (url: string): Promise<void> => {
+  const response = await GET(new NextRequest(url));
+  assert.equal(response.status, 200, `${url} はストリームを止めない`);
+  assert.match(response.headers.get("content-type") ?? "", /text\/event-stream/);
+  const events = await readEvents(response.body!, 1);
+  assert.equal(events.length, 1, `${url} は最初の状態を届ける`);
+};
+
+test("refresh_ms の 4 つの選択肢は、そのレートと ticket の screen・attempt で backend を購読する", async () => {
+  const server = await startTaktDashServer({ watch: [createDashboardState()] });
+  const expected: Array<{ refreshRate: number; screen: string; attempt: number }> = [];
+  try {
+    await withServerEnv(server.address, async () => {
+      for (const [index, refreshMs] of [1000, 2000, 5000, 10000].entries()) {
+        const screen = freshScreen(SCREEN_B);
+        const attempt = index + 3;
+        await openFirstEvent(`${stateUrl(screen, attempt)}&refresh_ms=${refreshMs}`);
+        expected.push({ refreshRate: refreshMs, screen, attempt });
+      }
+      // 引数の並びに依らない。
+      const screen = freshScreen(SCREEN_B);
+      await openFirstEvent(`http://localhost/api/state?refresh_ms=2000&attempt=7&screen=${screen}`);
+      expected.push({ refreshRate: 2000, screen, attempt: 7 });
+    });
+    assert.deepEqual(server.watchRequests, expected);
+  } finally {
+    await server.shutdown();
+  }
+});
+
+test("選択肢でない refresh_ms は要求なし（レート 0）で購読し、ストリームを止めない", async () => {
+  const server = await startTaktDashServer({ watch: [createDashboardState()] });
+  const invalid = [
+    "",
+    "0",
+    "999",
+    "1001",
+    "10001",
+    "15000",
+    "1e3",
+    "1000.5",
+    "-1000",
+    "abc",
+    "NaN",
+    "REFRESH_RATE_ONE_SECOND",
+  ];
+  const urls: string[] = [];
+  try {
+    await withServerEnv(server.address, async () => {
+      for (const value of invalid) {
+        const url = `${stateUrl(freshScreen(SCREEN_B), 1)}&refresh_ms=${encodeURIComponent(value)}`;
+        urls.push(url);
+        await openFirstEvent(url);
+      }
+      // 繰り返し（同じ値でも、違う値でも）。
+      for (const repeated of ["refresh_ms=1000&refresh_ms=1000", "refresh_ms=1000&refresh_ms=2000"]) {
+        const url = `${stateUrl(freshScreen(SCREEN_B), 1)}&${repeated}`;
+        urls.push(url);
+        await openFirstEvent(url);
+      }
+      // 鍵だけで値が無い。
+      const keyOnly = `${stateUrl(freshScreen(SCREEN_B), 1)}&refresh_ms`;
+      urls.push(keyOnly);
+      await openFirstEvent(keyOnly);
+    });
+    assert.equal(server.watchRequests.length, urls.length);
+    server.watchRequests.forEach((request, index) => {
+      assert.equal(request.refreshRate, 0, `${urls[index]} は要求なし`);
+    });
+  } finally {
+    await server.shutdown();
+  }
+});
+
+test("要求ありでも ticket が無いか形が違えば、要求なし（レート 0・画面は空・試行 0）で購読する", async () => {
+  const server = await startTaktDashServer({ watch: [createDashboardState()] });
+  const urls = [
+    "http://localhost/api/state?refresh_ms=1000",
+    `http://localhost/api/state?refresh_ms=1000&screen=${freshScreen(SCREEN_B)}`,
+    "http://localhost/api/state?refresh_ms=1000&attempt=1",
+    "http://localhost/api/state?refresh_ms=1000&screen=not-a-screen&attempt=1",
+    `http://localhost/api/state?refresh_ms=1000&screen=${freshScreen(SCREEN_B)}&attempt=0`,
+    `http://localhost/api/state?refresh_ms=5000&screen=${freshScreen(SCREEN_B).toUpperCase()}&attempt=1`,
+  ];
+  try {
+    await withServerEnv(server.address, async () => {
+      for (const url of urls) {
+        await openFirstEvent(url);
+      }
+    });
+    assert.deepEqual(
+      server.watchRequests,
+      urls.map(() => ({ refreshRate: 0, screen: "", attempt: 0 })),
+    );
+  } finally {
+    await server.shutdown();
+  }
+});
+
+test("要求ありでも、同じ画面のもっと新しい試行が開いていれば 204 で、backend を購読しない", async () => {
+  const calls: string[] = [];
+  const server = await startTaktDashServer({ watch: [createDashboardState()], holdWatchOpen: true, calls });
+  const screen = freshScreen(SCREEN_A);
+  try {
+    await withServerEnv(server.address, async () => {
+      const newer = await GET(new NextRequest(`${stateUrl(screen, 2)}&refresh_ms=1000`));
+      const newerReader = newer.body!.getReader();
+      assert.equal((await newerReader.read()).done, false);
+      const older = await GET(new NextRequest(`${stateUrl(screen, 1)}&refresh_ms=1000`));
+      assert.equal(older.status, 204);
+      assert.equal(older.body, null);
+      await newerReader.cancel();
+    });
+  } finally {
+    await server.shutdown();
+  }
+  assert.equal(calls.filter((call) => call === "WatchState").length, 1, "断った試行は backend を購読しない");
+});

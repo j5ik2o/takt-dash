@@ -52,6 +52,7 @@ use crate::{
   domain::{GoalId, IdempotencyKey, InstructionId, ProjectName, ReportFilename, RunSlug, ServerId, TaskName},
   mcp::McpClientRegistry,
   model::{self},
+  refresh::{Attempt, RefreshDemand, ScreenId},
   run_log::{ContentRead, InitialRead, Instruction},
   run_progress::{RunLogHandle, RunLogHandles, RunReadFailure},
   store::StateStore,
@@ -74,10 +75,15 @@ const RECENT_EVENTS_LIMIT: usize = 20;
 const ACTIVITY_EVENTS_LIMIT: usize = 100;
 /// WatchState の送信元タスクとストリームの間のバッファの大きさ。
 const WATCH_CHANNEL_CAPACITY: usize = 16;
+/// 要求のある WatchState の送信元タスクとストリームの間のバッファの大きさ（設計 D7）。
+///
+/// 列は 1 件だけにする。読まれない接続では送信が待ちに入り、寿命が切れたら送信タスクが
+/// 閉じられる（E22）。
+const WATCH_DEMAND_CHANNEL_CAPACITY: usize = 1;
 /// 状態が変わらなくても WatchState の状態を再配信するまでの間隔。
 ///
 /// 開いている画面が自動更新を確認できるよう、読み取り間隔（既定30秒）より短い15秒で再送します。
-const WATCH_RESEND_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
+pub(crate) const WATCH_RESEND_INTERVAL: std::time::Duration = std::time::Duration::from_secs(15);
 /// 画面の要求時の読み取りで常駐 HTTP サーバーへ送る 1 呼び出しの期限。
 const READ_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 /// GetRunDetail の総上限（issue #59・#180）。保存場所から読めない run の回り道は takt_get_run を
@@ -144,7 +150,14 @@ pub struct TaktDashServiceImpl {
   write_ledger:      WriteLedger,
   /// GetRunDetail の総上限。既定は [`RUN_DETAIL_BUDGET`]。テストは短い値を入れます。
   run_detail_budget: std::time::Duration,
+  /// 画面が求める更新間隔の登録簿。Poller と共有します。
+  refresh_demand:    RefreshDemand,
+  /// 状態の組み立てで run の一覧を作る関数。テストは止められる関数へ差し替えます。
+  runs_assembler:    RunsAssembler,
 }
+
+/// 状態の組み立てで run の一覧を作る関数の型（設計の「組み立てを差し替える口」）。
+pub type RunsAssembler = Arc<dyn Fn(&[model::ProjectView], &StateStore, DateTime<Utc>) -> Vec<Run> + Send + Sync>;
 
 /// サービスの現在時刻を返す関数。テストは固定時計を注入します。
 pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
@@ -154,13 +167,14 @@ pub type Clock = Arc<dyn Fn() -> DateTime<Utc> + Send + Sync>;
 /// 引数の数が増えすぎないよう、サービスを作る材料を一つにまとめます。各項目の意味は
 /// [`TaktDashServiceImpl::with_clock`] の説明を参照してください。
 pub struct ServiceDeps {
-  pub store:        Arc<StateStore>,
-  pub activity:     Arc<ActivityStore>,
-  pub config_path:  PathBuf,
-  pub conversation: Arc<ConversationReader>,
-  pub changes:      broadcast::Sender<()>,
-  pub shutdown:     watch::Receiver<bool>,
-  pub registry:     McpClientRegistry,
+  pub store:          Arc<StateStore>,
+  pub activity:       Arc<ActivityStore>,
+  pub config_path:    PathBuf,
+  pub conversation:   Arc<ConversationReader>,
+  pub changes:        broadcast::Sender<()>,
+  pub shutdown:       watch::Receiver<bool>,
+  pub registry:       McpClientRegistry,
+  pub refresh_demand: RefreshDemand,
 }
 
 impl TaktDashServiceImpl {
@@ -184,7 +198,7 @@ impl TaktDashServiceImpl {
 
   /// 現在時刻を返す関数を注入してサービスを作る。既定は実時計です。
   pub fn with_clock(deps: ServiceDeps, clock: Clock) -> Self {
-    let ServiceDeps { store, activity, config_path, conversation, changes, shutdown, registry } = deps;
+    let ServiceDeps { store, activity, config_path, conversation, changes, shutdown, registry, refresh_demand } = deps;
     TaktDashServiceImpl {
       store,
       activity,
@@ -197,12 +211,21 @@ impl TaktDashServiceImpl {
       run_logs: Mutex::new(RunLogHandles::with_initial_read(InitialRead::Tail(DETAIL_INITIAL_TAIL_BYTES))),
       write_ledger: WriteLedger::default(),
       run_detail_budget: RUN_DETAIL_BUDGET,
+      refresh_demand,
+      runs_assembler: Arc::new(assemble_runs),
     }
   }
 
   /// GetRunDetail の総上限を差し替える。テストが短い上限で打ち切りを確かめるために使います。
   pub fn with_run_detail_budget(mut self, budget: std::time::Duration) -> Self {
     self.run_detail_budget = budget;
+    self
+  }
+
+  /// 状態の組み立てで run の一覧を作る関数を差し替える。テストが組み立てを止めて、
+  /// 組み立ての最中に寿命や置き換えが起きる様子を確かめるために使います。
+  pub fn with_state_assembler(mut self, assembler: RunsAssembler) -> Self {
+    self.runs_assembler = assembler;
     self
   }
 
@@ -272,6 +295,35 @@ fn assemble_runs(views: &[model::ProjectView], store: &StateStore, now: DateTime
   runs
 }
 
+/// 要求のある接続の次の送信の判断（設計 D4・不変条件 4）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SendDecision {
+  SendNow,
+  WaitUntil(tokio::time::Instant),
+}
+
+/// 次の送信を今するか、前の送信の完了から `interval` 後まで待つか。
+///
+/// 期限は `last_sent + interval`。変化（`dirty`）は期限を早めも遅らせもしない。変化は
+/// 期限まで合流させ、期限に最後の状態を 1 回だけ送る。変化がなくても期限に送る。
+pub(crate) fn send_schedule(
+  now: tokio::time::Instant,
+  last_sent: tokio::time::Instant,
+  interval: std::time::Duration,
+  _dirty: bool,
+) -> SendDecision {
+  let deadline = last_sent + interval;
+  if now >= deadline {
+    SendDecision::SendNow
+  } else {
+    SendDecision::WaitUntil(deadline)
+  }
+}
+
+#[cfg(test)]
+#[path = "send_schedule_tests.rs"]
+mod send_schedule_tests;
+
 /// 書き込み要求の鍵を検証する境界。鍵の無い要求は `None` のまま通します。
 fn idempotency_key(key: &Option<String>) -> Result<Option<IdempotencyKey>, Status> {
   key.as_deref().map(IdempotencyKey::try_from).transpose().map_err(|error| {
@@ -320,7 +372,8 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
     let store = self.store.clone();
     let activity = self.activity.clone();
     let now = self.now();
-    let state = blocking(move || assemble_state_for(&store, &activity, now, assemble_runs)).await?;
+    let assembler = self.runs_assembler.clone();
+    let state = blocking(move || assemble_state_for(&store, &activity, now, assembler.as_ref())).await?;
     Ok(Response::new(state))
   }
 
@@ -348,7 +401,8 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
     let store = self.store.clone();
     let activity = self.activity.clone();
     let now = self.now();
-    let state = blocking(move || assemble_state_for(&store, &activity, now, assemble_runs)).await?;
+    let assembler = self.runs_assembler.clone();
+    let state = blocking(move || assemble_state_for(&store, &activity, now, assembler.as_ref())).await?;
     Ok(Response::new(GetPendingDecisionsResponse { state: Some(state) }))
   }
 
@@ -595,69 +649,201 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
     Ok(Response::new(conversation_response(page)))
   }
 
-  async fn watch_state(
-    &self,
-    _request: Request<WatchStateRequest>,
-  ) -> Result<Response<Self::WatchStateStream>, Status> {
+  async fn watch_state(&self, request: Request<WatchStateRequest>) -> Result<Response<Self::WatchStateStream>, Status> {
+    let request = request.into_inner();
+    if request.refresh_rate == 0 {
+      // 要求なしは今の処理のまま（設計 D4）。screen・attempt は見ない。
+
+      // 購読を初回の組み立てより先に取り、初回送信と変化通知の間に取りこぼしを作りません。
+      let mut changes = self.changes.subscribe();
+      let (tx, rx) = mpsc::channel(WATCH_CHANNEL_CAPACITY);
+      let assembler = self.runs_assembler.clone();
+      let initial = {
+        let store = self.store.clone();
+        let activity = self.activity.clone();
+        let now = self.now();
+        blocking(move || assemble_state_for(&store, &activity, now, assembler.as_ref())).await
+      };
+      match initial {
+        | Ok(state) => {
+          let _ = tx.send(Ok(state)).await;
+        },
+        | Err(status) => {
+          let _ = tx.send(Err(status)).await;
+        },
+      }
+      let sender = tx.clone();
+      let store = self.store.clone();
+      let activity = self.activity.clone();
+      let clock = self.clock.clone();
+      let assembler = self.runs_assembler.clone();
+      let mut shutdown = self.shutdown.clone();
+      tokio::spawn(async move {
+        // 期限到達の再配信のためのタイマー。初回の即時送信の直後から数え始めます。
+        let mut resend = tokio::time::interval(WATCH_RESEND_INTERVAL);
+        resend.tick().await;
+        loop {
+          // 終了判断（クライアント切断・停止通知・購読の終端）と、変化通知・期限到達の
+          // 送信判断を別の分岐に分けます。終了する分岐だけが return し、それ以外は
+          // そのまま下の送信へ進みます。
+          tokio::select! {
+            // クライアントがストリームを閉じたら、次の変化通知を待たずに購読を解放します。
+            _ = sender.closed() => return,
+            _ = shutdown.changed() => return,
+            _ = resend.tick() => (),
+            result = changes.recv() => match result {
+              | Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => (),
+              | Err(broadcast::error::RecvError::Closed) => return,
+            },
+          }
+          let assembled = {
+            let store = store.clone();
+            let activity = activity.clone();
+            let now = (clock)();
+            let assembler = assembler.clone();
+            blocking(move || assemble_state_for(&store, &activity, now, assembler.as_ref())).await
+          };
+          let message = match assembled {
+            | Ok(state) => Ok(state),
+            | Err(status) => Err(status),
+          };
+          // 送信の待機中も停止通知とクライアント切断を監視し、待たずに終了します。
+          tokio::select! {
+            result = sender.send(message) => {
+              if result.is_err() {
+                return;
+              }
+            },
+            _ = sender.closed() => return,
+            _ = shutdown.changed() => return,
+          }
+        }
+      });
+      return Ok(Response::new(ReceiverStream::new(rx)));
+    }
+    // 要求ありの検証。未知のレート・不正な screen・0 の attempt は INVALID_ARGUMENT。
+    let rate = v1::RefreshRate::try_from(request.refresh_rate)
+      .map_err(|_| Status::invalid_argument("refresh_rate が未知の値です。"))?;
+    let rate_duration = match rate {
+      | v1::RefreshRate::OneSecond
+      | v1::RefreshRate::TwoSeconds
+      | v1::RefreshRate::FiveSeconds
+      | v1::RefreshRate::TenSeconds => {
+        std::time::Duration::from_millis(u64::try_from(request.refresh_rate).unwrap_or_default())
+      },
+      | _ => return Err(Status::invalid_argument("refresh_rate が未知の値です。")),
+    };
+    let screen = ScreenId::try_from(request.screen.as_str())
+      .map_err(|error| Status::invalid_argument(format!("screen が不正です: {error}")))?;
+    let attempt = Attempt::try_from(request.attempt)
+      .map_err(|error| Status::invalid_argument(format!("attempt が不正です: {error}")))?;
     // 購読を初回の組み立てより先に取り、初回送信と変化通知の間に取りこぼしを作りません。
     let mut changes = self.changes.subscribe();
-    let (tx, rx) = mpsc::channel(WATCH_CHANNEL_CAPACITY);
+    let (tx, rx) = mpsc::channel(WATCH_DEMAND_CHANNEL_CAPACITY);
+    let assembler = self.runs_assembler.clone();
     let initial = {
       let store = self.store.clone();
       let activity = self.activity.clone();
       let now = self.now();
-      blocking(move || assemble_state_for(&store, &activity, now, assemble_runs)).await
+      blocking(move || assemble_state_for(&store, &activity, now, assembler.as_ref())).await
     };
-    match initial {
-      | Ok(state) => {
-        let _ = tx.send(Ok(state)).await;
-      },
+    let mut state = match initial {
+      | Ok(state) => state,
       | Err(status) => {
         let _ = tx.send(Err(status)).await;
+        return Ok(Response::new(ReceiverStream::new(rx)));
       },
-    }
+    };
+    // 登録は初期状態を送る直前に行う。組み立てが寿命より長くても、送る前に寿命は切れない。
+    // 古い試行は handler から Err(ABORTED) を返す（列へ送ると完了しない。設計の読み B）。
+    let demand = self.refresh_demand.clone();
+    let guard = match demand.acquire(screen, attempt, rate_duration, tokio::time::Instant::now()) {
+      | Ok(guard) => guard,
+      | Err(_) => return Err(Status::aborted("同じ画面にもっと大きい試行が登録済みです。")),
+    };
+    let applied = demand.applied_for(&guard);
+    state.applied_refresh_interval_ms = u32::try_from(applied.as_millis()).unwrap_or(u32::MAX);
+    let _ = tx.send(Ok(state)).await;
     let sender = tx.clone();
     let store = self.store.clone();
     let activity = self.activity.clone();
     let clock = self.clock.clone();
+    let assembler = self.runs_assembler.clone();
     let mut shutdown = self.shutdown.clone();
     tokio::spawn(async move {
-      // 期限到達の再配信のためのタイマー。初回の即時送信の直後から数え始めます。
-      let mut resend = tokio::time::interval(WATCH_RESEND_INTERVAL);
-      resend.tick().await;
+      let mut last_sent = tokio::time::Instant::now();
+      let mut interval = applied;
+      let mut dirty = false;
       loop {
-        // 終了判断（クライアント切断・停止通知・購読の終端）と、変化通知・期限到達の
-        // 送信判断を別の分岐に分けます。終了する分岐だけが return し、それ以外は
-        // そのまま下の送信へ進みます。
-        tokio::select! {
-          // クライアントがストリームを閉じたら、次の変化通知を待たずに購読を解放します。
+        enum Wake {
+          Send,
+          Dirty,
+        }
+        let wake = tokio::select! {
           _ = sender.closed() => return,
           _ = shutdown.changed() => return,
-          _ = resend.tick() => (),
+          _ = guard.superseded() => return,
+          _ = tokio::time::sleep_until(guard.deadline()) => return,
+          _ = tokio::time::sleep_until(match send_schedule(tokio::time::Instant::now(), last_sent, interval, dirty) {
+            | SendDecision::SendNow => tokio::time::Instant::now(),
+            | SendDecision::WaitUntil(deadline) => deadline,
+          }) => Wake::Send,
           result = changes.recv() => match result {
-            | Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => (),
+            | Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => Wake::Dirty,
             | Err(broadcast::error::RecvError::Closed) => return,
           },
+        };
+        match wake {
+          | Wake::Dirty => {
+            dirty = true;
+            continue;
+          },
+          | Wake::Send => {},
         }
         let assembled = {
           let store = store.clone();
           let activity = activity.clone();
           let now = (clock)();
-          blocking(move || assemble_state_for(&store, &activity, now, assemble_runs)).await
+          let assembler = assembler.clone();
+          blocking(move || assemble_state_for(&store, &activity, now, assembler.as_ref())).await
         };
-        let message = match assembled {
+        // 組み立ての後に寿命と置き換えを確かめる（設計 D7）。切れていれば送らずに終わる。
+        if guard.is_superseded() || tokio::time::Instant::now() >= guard.deadline() {
+          return;
+        }
+        let mut message = match assembled {
           | Ok(state) => Ok(state),
           | Err(status) => Err(status),
         };
-        // 送信の待機中も停止通知とクライアント切断を監視し、待たずに終了します。
-        tokio::select! {
-          result = sender.send(message) => {
-            if result.is_err() {
-              return;
-            }
+        // 枠を取る形にする。列が満杯の間に寿命が切れたり置き換えられたりしても、
+        // 空きができた後に古い状態を送らないよう、枠を取った後に確かめ直す。
+        let permit = tokio::select! {
+          result = sender.reserve() => match result {
+            | Ok(permit) => permit,
+            | Err(_) => return,
           },
           _ = sender.closed() => return,
           _ = shutdown.changed() => return,
+          _ = guard.superseded() => return,
+          _ = tokio::time::sleep_until(guard.deadline()) => return,
+        };
+        if guard.is_superseded() || tokio::time::Instant::now() >= guard.deadline() {
+          return;
+        }
+        // 枠を取った後に applied を計算し直す。空きを待つ間に poller が下限を上げても、
+        // 送る値・次の送信の間隔・touch が同じ新しい下限から決まる。
+        let applied_now = demand.applied_for(&guard);
+        if let Ok(state) = &mut message {
+          state.applied_refresh_interval_ms = u32::try_from(applied_now.as_millis()).unwrap_or(u32::MAX);
+        }
+        permit.send(message);
+        let completed = tokio::time::Instant::now();
+        last_sent = completed;
+        interval = applied_now;
+        dirty = false;
+        // 送信の完了で寿命を延ばす。期限を過ぎていれば延ばさずに終わる。
+        if demand.touch(&guard, applied_now, completed).is_err() {
+          return;
         }
       }
     });

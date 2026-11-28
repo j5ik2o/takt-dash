@@ -1,8 +1,9 @@
 import type { NextRequest } from "next/server";
-import { DashboardState } from "../../../src/proto/taktdash";
+import { DashboardState, RefreshRate } from "../../../src/proto/taktdash";
 import { getBackendClient, markBackendResponded } from "../../../src/grpc/client";
 import { createScreenStreams } from "../../../src/server/screen-streams";
 import { relayStateStream } from "../../../src/server/state-relay";
+import { parseRefreshRateParam } from "../../../src/state/refresh-rate";
 import { parseStreamTicket } from "../../../src/state/stream-ticket";
 
 export const dynamic = "force-dynamic";
@@ -21,9 +22,16 @@ const screenStreams = createScreenStreams();
 
 export async function GET(request: NextRequest): Promise<Response> {
   const ticket = parseStreamTicket(request.nextUrl.searchParams);
+  // refresh_ms が選択肢のどれかで、ticket があるときだけ backend へ要求を渡す。
+  // それ以外はすべて要求なしにし、ストリームは止めない（設計 E23・D4）。
+  const refreshRate = parseRefreshRateParam(request.nextUrl.searchParams);
+  const demand =
+    refreshRate !== RefreshRate.REFRESH_RATE_UNSPECIFIED && ticket !== undefined
+      ? { refreshRate, screen: ticket.screen, attempt: ticket.attempt }
+      : { refreshRate: 0, screen: "", attempt: 0 };
   const body = relayStateStream({
     // 共有クライアントはストリームを閉じても破棄しない。SSE ごとに作成・close しない。
-    openStream: () => getBackendClient().watchState(),
+    openStream: () => getBackendClient().watchState(demand),
     signal: request.signal,
     admit: ticket === undefined ? undefined : (close) => screenStreams.admit(ticket, close),
     encode: toSseEvent,
