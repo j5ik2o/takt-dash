@@ -44,6 +44,15 @@ use crate::domain::{InstructionId, ReportFilename, RunSlug};
 const META_FILE: &str = "meta.json";
 const LOGS_DIRECTORY: &str = "logs";
 const BODY_LOG_EXTENSION: &str = "jsonl";
+/// takt の付随の JSONL の名前の接尾辞（takt 0.77.0 の `SESSION_LOG_SIDECAR_SUFFIXES` と同じ一覧）。
+/// これらで終わるファイルは本体ログではないため、`body_log_files` から外します。
+const SESSION_LOG_SIDECAR_SUFFIXES: [&str; 5] = [
+  "-prompts.jsonl",
+  "-provider-events.jsonl",
+  "-usage-events.jsonl",
+  "-usage-events.phase.jsonl",
+  "-otel-session-shadow.jsonl",
+];
 const PHASE1_DIRECTORY: &str = "phase1-execution";
 const REPORTS_DIRECTORY: &str = "reports";
 /// takt の summary が一覧に載せるレポートの名前の接尾辞（takt の `isMarkdownReport` と同じ判定）。
@@ -933,6 +942,12 @@ fn contained_dir(run_dir: &Path, relative: &Path) -> Option<PathBuf> {
 fn body_log_files(directory: &Path) -> Vec<PathBuf> {
   let mut files = regular_files(directory);
   files.retain(|path| path.extension().and_then(|extension| extension.to_str()) == Some(BODY_LOG_EXTENSION));
+  files.retain(|path| {
+    let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+      return false;
+    };
+    !SESSION_LOG_SIDECAR_SUFFIXES.iter().any(|suffix| name.ends_with(suffix))
+  });
   files
 }
 
