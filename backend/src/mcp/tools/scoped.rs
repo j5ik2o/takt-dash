@@ -302,9 +302,9 @@ impl<'a> ToolSetCore<'a> {
     };
 
     let mut tasks_phase: TasksPhase;
-    let inquiries: Vec<InquiryEntry>;
-    let questions_read: BTreeSet<GoalId>;
-    let notifications_phase: NotificationsPhase;
+    let mut inquiries: Vec<InquiryEntry>;
+    let mut questions_read: BTreeSet<GoalId>;
+    let mut notifications_phase: NotificationsPhase;
     let proposals: Vec<crate::model::RegistrationProposalEntry>;
     let mut runs: Vec<crate::model::RunEntry>;
     let tasks_read_at: DateTime<Utc>;
@@ -314,21 +314,57 @@ impl<'a> ToolSetCore<'a> {
       if branches.len() >= 3 {
         let (b0, rest) = branches.split_at_mut(1);
         let (b1, rest2) = rest.split_at_mut(1);
-        let (tasks_result, questions_result, notifications_result, proposals_result) = tokio::join!(
-          self.tasks_phase(prev, false, &opts),
-          async {
-            let standalone = b0[0].standalone_phase(prev).await?;
-            b0[0].questions_phase(&goals, prev, observed_at, standalone).await
-          },
-          b1[0].list_notifications_scoped(&goals, &counts, prev),
-          rest2[0].proposals_phase(prev),
-        );
-        tasks_phase = tasks_result?;
-        (inquiries, questions_read) = questions_result?;
-        notifications_phase = notifications_result?;
-        proposals = proposals_result?;
+        // 中心の読み（タスク）が失敗したら、補助の読みを待たずに周期を終えます。
+        // 補助の未来を落とすことで、その呼び出しを取り消します（周期の所要が
+        // 前の直列より長くならないため）。
+        let mut tasks_fut = Box::pin(self.tasks_phase(prev, false, &opts));
+        let mut questions_fut = Box::pin(async {
+          let standalone = b0[0].standalone_phase(prev).await?;
+          b0[0].questions_phase(&goals, prev, observed_at, standalone).await
+        });
+        let mut notifications_fut = Box::pin(b1[0].list_notifications_scoped(&goals, &counts, prev));
+        let mut proposals_fut = Box::pin(rest2[0].proposals_phase(prev));
+        let mut tasks_result = None;
+        let mut questions_result = None;
+        let mut notifications_result = None;
+        let mut proposals_result = None;
+        loop {
+          if tasks_result.is_some()
+            && questions_result.is_some()
+            && notifications_result.is_some()
+            && proposals_result.is_some()
+          {
+            break;
+          }
+          tokio::select! {
+            result = &mut tasks_fut, if tasks_result.is_none() => {
+              if let Err(error) = result {
+                return Err(error);
+              }
+              tasks_result = Some(result);
+            },
+            result = &mut questions_fut, if questions_result.is_none() => {
+              questions_result = Some(result);
+            },
+            result = &mut notifications_fut, if notifications_result.is_none() => {
+              notifications_result = Some(result);
+            },
+            result = &mut proposals_fut, if proposals_result.is_none() => {
+              proposals_result = Some(result);
+            },
+          }
+        }
+        drop(tasks_fut);
+        drop(questions_fut);
+        drop(notifications_fut);
+        drop(proposals_fut);
+        tasks_phase = tasks_result.expect("タスクの段は終わっています")?;
+        (inquiries, questions_read) = questions_result.expect("質問の段は終わっています")?;
+        notifications_phase = notifications_result.expect("通知の段は終わっています")?;
         tasks_read_at = Utc::now();
+        // run と登録案の両方が輸送の誤りのときは、run の誤りを先に返します。
         runs = self.get_running_runs(&tasks_phase.tasks, prev, run_logs).await?;
+        proposals = proposals_result.expect("登録案の段は終わっています")?;
       } else {
         tasks_phase = self.tasks_phase(prev, false, &opts).await?;
         let standalone = self.standalone_phase(prev).await?;
@@ -341,7 +377,30 @@ impl<'a> ToolSetCore<'a> {
     } else {
       // 速い段：タスクと問い合わせを並べ、上げるか決めてから残りを読む。
       let (tasks_result, standalone_result) = if !branches.is_empty() {
-        tokio::join!(self.tasks_phase(prev, true, &opts), branches[0].standalone_phase(prev))
+        // 中心の読み（タスク）が失敗したら、補助の読みを待たずに周期を終えます。
+        let mut tasks_fut = Box::pin(self.tasks_phase(prev, true, &opts));
+        let mut standalone_fut = Box::pin(branches[0].standalone_phase(prev));
+        let mut tasks_done = None;
+        let mut standalone_done = None;
+        loop {
+          if tasks_done.is_some() && standalone_done.is_some() {
+            break;
+          }
+          tokio::select! {
+            result = &mut tasks_fut, if tasks_done.is_none() => {
+              if let Err(error) = result {
+                return Err(error);
+              }
+              tasks_done = Some(result);
+            },
+            result = &mut standalone_fut, if standalone_done.is_none() => {
+              standalone_done = Some(result);
+            },
+          }
+        }
+        drop(tasks_fut);
+        drop(standalone_fut);
+        (tasks_done.expect("タスクの段は終わっています"), standalone_done.expect("問い合わせの段は終わっています"))
       } else {
         let tasks = self.tasks_phase(prev, true, &opts).await;
         let standalone = self.standalone_phase(prev).await;
@@ -377,14 +436,54 @@ impl<'a> ToolSetCore<'a> {
         );
         (inquiries, questions_read) = questions_result?;
         notifications_phase = notifications_result?;
-        proposals = proposals_result?;
         runs = runs_result?;
+        proposals = proposals_result?;
       } else {
         (inquiries, questions_read) = self.questions_phase(&goals, prev, observed_at, standalone).await?;
         notifications_phase =
           if fast { empty_notifications() } else { self.list_notifications_scoped(&goals, &counts, prev).await? };
-        proposals = self.proposals_phase(prev).await?;
         runs = self.get_running_runs(&tasks_phase.tasks, prev, run_logs).await?;
+        proposals = self.proposals_phase(prev).await?;
+      }
+    }
+
+    // 省いた周期で補助の読みが時間切れになったら、その周期のうちに
+    // `takt_list_tasks` を読む（設計 10 の規則 8）。
+    let mut forced_tasks = false;
+    if tasks_phase.skipped && opts.budget.timed_out() {
+      tasks_phase.tasks = self.list_tasks().await?;
+      tasks_phase.key = None;
+      tasks_phase.skipped = false;
+      forced_tasks = true;
+      runs = self.get_running_runs(&tasks_phase.tasks, prev, run_logs).await?;
+      // 強制で読んだタスクも、ふつうに読んだタスクと同じ上げる判断を通します。
+      // ゴールに属すタスクが変わっていたら、ゴール・質問・通知を読み直して同じ
+      // 周期に全部読みへ上げ、混ざった snapshot を採用しません。
+      if let Some(snapshot) = prev {
+        if goal_tasks_changed(snapshot, &tasks_phase.tasks) {
+          let (new_goals, new_counts) = self.list_goals_with_counts().await?;
+          goals = new_goals;
+          counts = new_counts;
+          let standalone = if branches.is_empty() {
+            self.standalone_phase(prev).await?
+          } else {
+            branches[0].standalone_phase(prev).await?
+          };
+          (inquiries, questions_read) = if branches.is_empty() {
+            self.questions_phase(&goals, prev, observed_at, standalone).await?
+          } else {
+            branches[0].questions_phase(&goals, prev, observed_at, standalone).await?
+          };
+          notifications_phase = if branches.len() >= 2 {
+            branches[1].list_notifications_scoped(&goals, &counts, prev).await?
+          } else if branches.len() == 1 {
+            branches[0].list_notifications_scoped(&goals, &counts, prev).await?
+          } else {
+            self.list_notifications_scoped(&goals, &counts, prev).await?
+          };
+          fast = false;
+          upgraded = true;
+        }
       }
     }
     let read = if fast { ReadScope::Fast } else { ReadScope::Full };
@@ -410,17 +509,6 @@ impl<'a> ToolSetCore<'a> {
       }
       (notifications, read_in_terminal, recorded, degraded)
     };
-
-    // 省いた周期で補助の読みが時間切れになったら、その周期のうちに
-    // `takt_list_tasks` を読む（設計 10 の規則 8）。
-    let mut forced_tasks = false;
-    if tasks_phase.skipped && opts.budget.timed_out() {
-      tasks_phase.tasks = self.list_tasks().await?;
-      tasks_phase.key = None;
-      tasks_phase.skipped = false;
-      forced_tasks = true;
-      runs = self.get_running_runs(&tasks_phase.tasks, prev, run_logs).await?;
-    }
     if tasks_phase.skipped {
       // currentStep は省きの外：この周期に保存場所から読んだ run の値で埋める。
       for task in tasks_phase.tasks.iter_mut().filter(|task| task.status == TaskStatus::Running) {
@@ -433,13 +521,14 @@ impl<'a> ToolSetCore<'a> {
     }
 
     // goal.json の鍵の記録（全部読みで、通知が縮退しなかったときだけ）。
+    // 落ち着く前の goal.json は、読みの前後で中身（バイト列）が違えば記録しません。
     let prev_terminal = prev.map(|snapshot| &snapshot.terminal_reads);
     let goals_key = if fast {
       goals_before.clone().or_else(|| prev_terminal.and_then(|reads| reads.goals_key.clone()))
     } else if opts.use_keys && !notifications_degraded {
       let after = capture_goals(&self.cwd, opts.file_key, opts.key_settle);
       match (goals_before.clone(), after) {
-        | (Some(before), Some(after)) if before.keys == after.keys => {
+        | (Some(before), Some(after)) if before.keys == after.keys && before.unsettled == after.unsettled => {
           let local: BTreeSet<&str> = after.keys.keys().map(String::as_str).collect();
           let answered: BTreeSet<&str> = goals.iter().map(|goal| goal.goal_id.as_str()).collect();
           if local != answered {
