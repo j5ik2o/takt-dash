@@ -32,6 +32,7 @@ mod goal_registration;
 mod notifications;
 mod parse;
 mod previous;
+mod proto_scoped;
 mod run;
 mod sets;
 mod summary_cache;
@@ -49,6 +50,7 @@ use self::{
 };
 pub use self::{
   goal_registration::ApproveGoalRegistrationResult,
+  proto_scoped::{ReadScope, ScopedRead, TasksKeyRecord},
   run::RemoteRun,
   sets::{ReadToolSet, WriteToolSet},
 };
@@ -180,7 +182,8 @@ impl<'a> ToolSetCore<'a> {
       },
       | Err(error) => return Err(error),
     };
-    let terminal_reads = TerminalReads { questions: questions_read, notifications: notifications_read };
+    let terminal_reads =
+      TerminalReads { questions: questions_read, notifications: notifications_read, tasks_key: None };
     Ok(ProjectSnapshot { goals, tasks, inquiries, runs, notifications, proposals, terminal_reads })
   }
 

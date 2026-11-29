@@ -22,7 +22,10 @@ use crate::{
   config::{load_config, Config, HttpMcpServer, McpServer, Project, DEFAULT_INTERVAL_SECONDS},
   domain::PullRequestNumber,
   events::{backend_started, detect, detect_with_terminations},
-  mcp::{client_config, HttpReadHandle, McpClientRegistry, ReadToolSet, ToolCallMetrics, ToolError, SHUTDOWN_DEADLINE},
+  mcp::{
+    client_config, HttpReadHandle, McpClientRegistry, ReadScope, ReadToolSet, ToolCallMetrics, ToolError,
+    SHUTDOWN_DEADLINE,
+  },
   model::{
     ActivityEvent, ConnectionState, ConnectionTransition, EventKind, ExecutionStatus, GoalEntry, GoalStatus,
     ProjectSnapshot, TaskEntry,
@@ -85,6 +88,41 @@ pub struct Poller {
   refresh_demand:  RefreshDemand,
   /// 最後に設定から解決した読み取り間隔。周期の待ちを `effective` で計算し直すときに使います。
   config_interval: Duration,
+  /// 試作（#40）：全部読みを採用したときの周期の始めの時刻と、そのときの書き込みの通し番号。
+  full_reads:      BTreeMap<String, (tokio::time::Instant, u64)>,
+}
+
+/// 試作（#40）の読み方。環境変数 `TAKTDASH_PROTO_MODE_FILE`
+/// のファイルの中身で周期ごとに切り替える。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ProtoMode {
+  /// 今の読み方（毎周期が全部読み）。
+  Off,
+  /// 2 段の読み（#485 の設計の 1 の最小の形）。
+  Fast,
+  /// 2 段の読み＋ tasks.yaml の鍵で takt_list_tasks を省く。
+  FastSkip,
+}
+
+impl ProtoMode {
+  fn current() -> Self {
+    let Some(path) = std::env::var_os("TAKTDASH_PROTO_MODE_FILE") else {
+      return ProtoMode::Off;
+    };
+    match std::fs::read_to_string(path).map(|text| text.trim().to_owned()).as_deref() {
+      | Ok("fast") => ProtoMode::Fast,
+      | Ok("fastskip") => ProtoMode::FastSkip,
+      | _ => ProtoMode::Off,
+    }
+  }
+
+  fn label(self) -> &'static str {
+    match self {
+      | ProtoMode::Off => "off",
+      | ProtoMode::Fast => "fast",
+      | ProtoMode::FastSkip => "fastskip",
+    }
+  }
 }
 
 /// 1 プロジェクトの読み取りハンドルと、そのハンドルを作った接続先。接続先が変わったら
@@ -138,6 +176,7 @@ impl Poller {
       gh_program: PathBuf::from("gh"),
       refresh_demand: RefreshDemand::new(),
       config_interval: Duration::from_secs(DEFAULT_INTERVAL_SECONDS),
+      full_reads: BTreeMap::new(),
     }
   }
 
@@ -189,6 +228,10 @@ impl Poller {
   /// 1行のログに出します。
   pub async fn read_cycle_once_at(&mut self, now: DateTime<Utc>) -> Result<CycleReport, crate::config::ConfigError> {
     let started = Instant::now();
+    let cycle_instant = tokio::time::Instant::now();
+    let proto_mode = ProtoMode::current();
+    let (mut full_projects, mut fast_projects, mut upgraded_projects, mut tasks_skipped) =
+      (0usize, 0usize, 0usize, 0usize);
     // 起動の記録は、設定の読み込みや読み取りの成否と独立に行います。
     let start_record = self.record_pending_start();
     let config = load_config(&self.config_path)?;
@@ -246,8 +289,20 @@ impl Poller {
       self.seed_connection_baseline(project);
       self.forget_answered_terminal_questions(&project.name);
       let prev = self.previous.get(&project.name).cloned();
+      let scope = self.read_scope(
+        proto_mode,
+        &project.name,
+        prev.is_some(),
+        &report,
+        write_sequence_at_start,
+        cycle_instant,
+        &config,
+      );
       let http_read = self.reads.get(&project.name).map(|read| (read.handle.clone(), read.cwd.clone()));
       if let Some((handle, cwd)) = http_read {
+        // HTTP の接続先は型でループバックに限られる（`HttpServerEndpoint`）ので、tasks.yaml
+        // は同じ機械の上にある。
+        let use_tasks_key = proto_mode == ProtoMode::FastSkip;
         // 読み取りが HTTP 接続先のプロジェクトは、常駐サーバーのハンドルから読みます。
         // 書き込みの通し番号は書き込み先（`write_server`）のものを使います。
         let run_logs = self.run_logs.handle_for(&project.name, &cwd);
@@ -255,7 +310,7 @@ impl Poller {
           let read_at = Utc::now();
           let mut handle = handle.lock().await;
           let mut tools = ReadToolSet::new(&mut *handle, cwd);
-          let result = tools.read_snapshot(prev.as_ref(), &run_logs).await;
+          let result = tools.read_snapshot_scoped(prev.as_ref(), &run_logs, scope, use_tasks_key).await;
           let metrics = tools.take_metrics();
           (read_at, result, metrics)
         });
@@ -271,7 +326,7 @@ impl Poller {
             let read_at = Utc::now();
             let mut client = handle.lock().await;
             let mut tools = ReadToolSet::new(&mut *client, cwd);
-            let result = tools.read_snapshot(prev.as_ref(), &run_logs).await;
+            let result = tools.read_snapshot_scoped(prev.as_ref(), &run_logs, scope, false).await;
             let metrics = tools.take_metrics();
             (read_at, result, metrics)
           });
@@ -295,7 +350,11 @@ impl Poller {
         | Ok((read_at, result, project_metrics)) => {
           metrics.merge(project_metrics);
           match result {
-            | Ok(snapshot) => {
+            | Ok(scoped) => {
+              let read_scope = scoped.read;
+              let upgraded = scoped.upgraded;
+              let skipped = scoped.tasks_skipped;
+              let snapshot = scoped.snapshot;
               #[cfg(test)]
               self.pause_read(rebuild_tests::ReadBoundary::BeforeApply).await;
               // 書き込みゲートを保持したまま、古さの確認と反映を行います。書き込み側は
@@ -343,7 +402,9 @@ impl Poller {
               // 確認して記録します。出来事の検出と判断待ちの投影は、この記録を使って判定
               // します。確認は書き込みゲートの保持中に行い、確認と反映の間に書き込みが
               // 割り込まないようにします。
-              self.refresh_pull_request_states(project, &snapshot).await;
+              if read_scope == ReadScope::Full {
+                self.refresh_pull_request_states(project, &snapshot).await;
+              }
               let terminations = self.store.terminations(&project.name);
               let mut events = detect_with_terminations(
                 &project.server,
@@ -363,7 +424,15 @@ impl Poller {
                   // 記録に成功したサイクルだけ、snapshot と差分基準を進めます。
                   self.store.record_success(&project.name, snapshot.clone(), read_at);
                   self.previous.insert(project.name.clone(), snapshot);
-                  adopted_sequences.insert(project.name.clone(), write_sequence);
+                  if read_scope == ReadScope::Full {
+                    adopted_sequences.insert(project.name.clone(), write_sequence);
+                    self.full_reads.insert(project.name.clone(), (cycle_instant, write_sequence_at_start));
+                    full_projects += 1;
+                  } else {
+                    fast_projects += 1;
+                  }
+                  upgraded_projects += usize::from(upgraded);
+                  tasks_skipped += usize::from(skipped);
                   // 記録済みの接続の出来事への照会がまだ成功していないプロジェクトは、
                   // 空の出来事群の記録が成功しても接続状態の比較基準を確定しません。
                   // 確定すると以後のサイクルで照会を試し直せず、未対応の切断に対応する
@@ -410,12 +479,44 @@ impl Poller {
       tool_calls = metrics.total_calls(),
       tool_failures = metrics.total_failures(),
       tool_timeouts = metrics.total_timeouts(),
+      proto_mode = proto_mode.label(),
+      full_projects,
+      fast_projects,
+      upgraded_projects,
+      tasks_skipped,
       tools = %metrics,
       "定期読み取りの1サイクルを終えました。"
     );
     match record_error {
       | Some(error) => Err(error),
       | None => Ok(report),
+    }
+  }
+
+  /// 試作（#40）：1 周期の読みの種類を決める（#485 の設計の `read_scope`）。
+  #[allow(clippy::too_many_arguments)]
+  fn read_scope(
+    &self,
+    mode: ProtoMode,
+    project: &str,
+    has_previous: bool,
+    report: &CycleReport,
+    write_sequence: u64,
+    now: tokio::time::Instant,
+    config: &Config,
+  ) -> ReadScope {
+    let interval = Duration::from_secs(config.interval_seconds);
+    let full = mode == ProtoMode::Off
+      || !has_previous
+      || report.interval == interval
+      || match self.full_reads.get(project) {
+        | None => true,
+        | Some((started, sequence)) => now.duration_since(*started) >= interval || *sequence != write_sequence,
+      };
+    if full {
+      ReadScope::Full
+    } else {
+      ReadScope::Fast
     }
   }
 
@@ -878,6 +979,7 @@ impl Poller {
   /// 旧接続先の snapshot と接続状態を新接続先の所属で投影しないよう、スロットを未読へ戻し、
   /// 前サイクルの差分基準と run の集計も捨てます。新接続先の初回読み取りは基準化のみになります。
   fn reset_project_baseline(&mut self, project: &str) {
+    self.full_reads.remove(project);
     self.previous.remove(project);
     self.run_logs.remove(project);
     self.notified.remove(project);

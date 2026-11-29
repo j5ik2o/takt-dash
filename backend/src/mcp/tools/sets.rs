@@ -47,6 +47,17 @@ impl<'a> ReadToolSet<'a> {
     self.core.read_snapshot(previous, run_logs).await
   }
 
+  /// 試作（#40）：2 段の読みと tasks.yaml の鍵で takt_list_tasks を省く読み。
+  pub async fn read_snapshot_scoped(
+    &mut self,
+    previous: Option<&ProjectSnapshot>,
+    run_logs: &RunLogHandle,
+    scope: super::ReadScope,
+    use_tasks_key: bool,
+  ) -> Result<super::ScopedRead, ToolError> {
+    self.core.read_snapshot_scoped(previous, run_logs, scope, use_tasks_key).await
+  }
+
   /// takt_get_run で run の状態を読む。画面の読み取りのフォールバックが使います。
   pub async fn read_remote_run(&mut self, run_slug: &RunSlug) -> Result<RemoteRun, ToolError> {
     self.core.read_remote_run(run_slug).await

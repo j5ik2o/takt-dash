@@ -444,6 +444,9 @@ pub struct TerminalReads {
   pub questions:     BTreeSet<GoalId>,
   /// 通知（takt_get_goal の notifications）を読めたゴール。
   pub notifications: BTreeSet<GoalId>,
+  /// 試作（#40）：この snapshot の tasks を takt_list_tasks で読んだときの `.takt/tasks.yaml`
+  /// の鍵。 読みの前と後で鍵が同じだったときだけ持ちます。
+  pub tasks_key:     Option<crate::mcp::TasksKeyRecord>,
 }
 
 impl ProjectSnapshot {
