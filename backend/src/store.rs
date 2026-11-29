@@ -229,6 +229,20 @@ impl StateStore {
     }
   }
 
+  /// プロジェクトの自動終了の記録を、渡した内容へ戻す。出来事の記録に失敗して
+  /// snapshot を捨てた周期で、その周期の PR 確認を無かったことにするためです。
+  pub fn restore_terminations(&self, project: &str, records: Option<BTreeMap<GoalId, GoalTermination>>) {
+    let mut inner = self.inner.lock().expect("状態ストアのロックが壊れています");
+    match records {
+      | Some(records) => {
+        inner.terminations.insert(project.to_owned(), records);
+      },
+      | None => {
+        inner.terminations.remove(project);
+      },
+    }
+  }
+
   /// プロジェクトのゴールについて、終了依頼の状態を記録する。
   pub fn record_finish_request(&self, project: &str, goal_id: GoalId, finish_request: FinishRequest) {
     let mut inner = self.inner.lock().expect("状態ストアのロックが壊れています");

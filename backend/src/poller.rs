@@ -21,7 +21,7 @@ pub use crate::mcp::ReadScope;
 use crate::{
   activity::ActivityStore,
   config::{load_config, Config, HttpMcpServer, McpServer, Project, DEFAULT_INTERVAL_SECONDS},
-  domain::{GoalId, PullRequestNumber},
+  domain::{GoalId, PullRequestNumber, PullRequestState},
   events::{backend_started, detect, detect_with_terminations},
   mcp::{
     client_config, tools::read_keys, AuxBudget, HttpReadHandle, McpClientRegistry, ReadToolSet, ScopedOptions,
@@ -373,6 +373,9 @@ impl Poller {
       tool_timeouts:   0,
     };
     let mut counters = CycleCounters::default();
+    // この周期に gh で確かめた PR の状態（プロジェクト・ゴールごと、PR 番号つき）。
+    // 終了依頼はこの周期の確認だけで出し、前回の記録だけでは出しません。
+    let mut verified_pr: BTreeMap<String, BTreeMap<GoalId, (PullRequestNumber, PullRequestState)>> = BTreeMap::new();
     let key_settle = self.key_settle;
     let file_key_fn = self.file_key_fn;
     let tasks_skip_flag = self.tasks_skip;
@@ -568,8 +571,13 @@ impl Poller {
               // 確認して記録します。出来事の検出と判断待ちの投影は、この記録を使って判定
               // します。確認は書き込みゲートの保持中に行い、確認と反映の間に書き込みが
               // 割り込まないようにします。
+              // 出来事の記録に失敗して snapshot を捨てる周期のために、gh の観測の
+              // 巻き戻し先を取っておきます（採用した周期だけが観測を進めます）。
+              let probe_backup = (actual_scope == ReadScope::Full)
+                .then(|| (self.gh_last_probe.clone(), self.store.terminations(&project.name)));
               if actual_scope == ReadScope::Full {
-                self.refresh_pull_request_states(project, &snapshot, prev.as_ref()).await;
+                let verified = verified_pr.entry(project.name.clone()).or_default();
+                self.refresh_pull_request_states(project, &snapshot, prev.as_ref(), verified).await;
               }
               let terminations = self.store.terminations(&project.name);
               let mut events = detect_with_terminations(
@@ -624,6 +632,10 @@ impl Poller {
                   report.events_recorded += events.len();
                 },
                 | Err(error) => {
+                  if let Some((probes, terminations)) = probe_backup {
+                    self.gh_last_probe = probes;
+                    self.store.restore_terminations(&project.name, terminations);
+                  }
                   record_error.get_or_insert(error);
                 },
               }
@@ -642,7 +654,7 @@ impl Poller {
     }
     // snapshot の反映の後に、PR が閉じていると確認できた中止済みゴールへ、manager 経由の
     // 終了依頼を投函します。表示補正のための PR 状態の確認は、反映の前に済ませています。
-    self.auto_terminate_closed_goals(&config, &adopted_sequences).await;
+    self.auto_terminate_closed_goals(&config, &adopted_sequences, &verified_pr).await;
     let after = StoreSignature::capture(&self.store, now);
     let changed = after != before;
     self.last_signature = Some(after);
@@ -661,11 +673,9 @@ impl Poller {
       0
     } else {
       let wait = stop::stall_wait(self.stall_count, self.stall_backoff_base, self.config_interval);
-      let capped = if report.interval < self.config_interval {
-        wait
-      } else {
-        wait.min((instant + self.config_interval).saturating_duration_since(Instant::now()))
-      };
+      // 要求が無い周期では詰まりの待ちは次の周期の開始を遅らせません
+      // （next_cycle_at と同じ頭打ち）。出す値は、実際にその後に待つ時間です。
+      let capped = if report.interval < self.config_interval { wait } else { Duration::ZERO };
       capped.as_millis() as usize
     };
     tracing::info!(
@@ -709,6 +719,7 @@ impl Poller {
     project: &Project,
     snapshot: &ProjectSnapshot,
     prev: Option<&ProjectSnapshot>,
+    verified: &mut BTreeMap<GoalId, (PullRequestNumber, PullRequestState)>,
   ) {
     let merge_tasks: Vec<&TaskEntry> = snapshot.tasks.iter().filter(|task| task.merge_task).collect();
     for goal in &snapshot.goals {
@@ -731,8 +742,15 @@ impl Poller {
       // gh の確かめを間引く（#40 の設計 1）：新しくマージ待ちになったゴール、
       // goal.json の鍵が変わったゴール、前の確かめから読み取り間隔以上たった
       // ゴールだけを確かめ、ほかは前回の記録を使います。
+      // 人のマージ待ちに新しく入った・戻ったゴールを「新しくマージ待ち」とします。
+      // 前の周期に仕上げタスクが走っていて人のマージ待ちでなかったゴールは、status が
+      // awaiting_merge のままでも、人のマージ待ちに戻った周期に確かめ直します。
+      let prev_merge_tasks: Vec<&TaskEntry> =
+        prev.map(|previous| previous.tasks.iter().filter(|task| task.merge_task).collect()).unwrap_or_default();
       let newly_waiting = !prev.is_some_and(|previous| {
-        previous.goals.iter().any(|entry| entry.goal_id == goal.goal_id && entry.status == GoalStatus::AwaitingMerge)
+        previous.goals.iter().any(|entry| {
+          entry.goal_id == goal.goal_id && is_human_merge_wait(entry.status, &entry.goal_id, &prev_merge_tasks)
+        })
       });
       let key_changed = match (
         prev.and_then(|previous| previous.terminal_reads.goals_key.as_ref()),
@@ -754,6 +772,7 @@ impl Poller {
       self.gh_last_probe.insert(probe_key, self.cycle_instant);
       let probe = probe_pull_request_with(&self.gh_program, &project.cwd, pull_request).await;
       if let PullRequestProbe::Confirmed(state) = probe {
+        verified.insert(goal.goal_id.clone(), (pull_request, state));
         self.store.record_pull_request(&project.name, goal.goal_id.clone(), Some(state));
       }
     }
@@ -766,7 +785,12 @@ impl Poller {
   /// 行います。設定 `autoTerminateClosedGoals` が false の場合と、manager 用エントリが
   /// 未設定の場合は依頼を行いません。表示補正は [`Poller::refresh_pull_request_states`] が
   /// 設定に依存せず担います。
-  async fn auto_terminate_closed_goals(&mut self, config: &Config, adopted_sequences: &BTreeMap<String, u64>) {
+  async fn auto_terminate_closed_goals(
+    &mut self,
+    config: &Config,
+    adopted_sequences: &BTreeMap<String, u64>,
+    verified_pr: &BTreeMap<String, BTreeMap<GoalId, (PullRequestNumber, PullRequestState)>>,
+  ) {
     if !config.auto_terminate_closed_goals {
       return;
     }
@@ -786,13 +810,14 @@ impl Poller {
       };
       let merge_tasks: Vec<&TaskEntry> = snapshot.tasks.iter().filter(|task| task.merge_task).collect();
       for goal in &snapshot.goals {
-        let Some(pull_request) = goal.pull_request_number else {
+        if goal.pull_request_number.is_none() {
           continue;
-        };
+        }
         if !self.is_auto_termination_candidate(project, goal, &merge_tasks) {
           continue;
         }
-        self.terminate_goal_if_closed(project, &manager_server, &manager, goal, pull_request, *adopted_sequence).await;
+        let verified = verified_pr.get(&project.name).and_then(|by_goal| by_goal.get(&goal.goal_id)).copied();
+        self.terminate_goal_if_closed(project, &manager_server, &manager, goal, *adopted_sequence, verified).await;
       }
     }
   }
@@ -831,9 +856,12 @@ impl Poller {
     manager_server: &str,
     manager: &crate::config::StdioMcpServer,
     goal: &GoalEntry,
-    pull_request: PullRequestNumber,
     adopted_sequence: u64,
+    verified: Option<(PullRequestNumber, PullRequestState)>,
   ) {
+    let Some(pull_request) = goal.pull_request_number else {
+      return;
+    };
     let write_gate = self.registry.write_gate(&project.write_server, &project.name);
     let _write_gate = write_gate.lock().await;
     if self.registry.write_sequence(&project.write_server, &project.name) != adopted_sequence {
@@ -844,13 +872,13 @@ impl Poller {
       );
       return;
     }
-    // このサイクルの表示補正（refresh_pull_request_states）が確認して記録した
-    // 状態があれば、それを使います。記録が無いときだけ、依頼の直前に gh で
-    // 確かめ直します。
-    let recorded = self.store.termination(&project.name, &goal.goal_id).and_then(|record| record.pull_request);
-    let confirmed = match recorded {
-      | Some(state) => {
-        if !state.is_closed() {
+    // 終了は、この周期に gh で確かめた同じ PR 番号の状態だけで出します。この周期の
+    // 表示補正（refresh_pull_request_states）が確かめた状態があればそれを使い、
+    // 無ければ依頼の直前に gh で確かめ直します。前の周期の記録だけでは出しません
+    // （Unknown・間引き・PR 番号の違いでは出さない）。
+    let confirmed = match verified {
+      | Some((number, state)) => {
+        if number != pull_request || !state.is_closed() {
           return;
         }
         state
