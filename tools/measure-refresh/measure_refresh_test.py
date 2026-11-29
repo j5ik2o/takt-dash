@@ -13,10 +13,14 @@
      周期の開始が前の周期の行の時刻と同じ（重なる周期 1 つ）なら外れ。
   5. L3: 区間 2 の CPU 秒 ÷ 区間の秒数が takt-mcp 50%・backend 10% ちょうどなら合格。
   6. L4: 区間 2 と 1 の p95 の比 1.5 倍ちょうどは合格。p95 は 60 本の上から 3 本目なので、
-     外れ値 2 本は効かず 3 本で効く。200 でない応答が 1 本でもあれば外れ。
+     外れ値 2 本は効かず 3 本で効く。200 でない応答が 1 本でもあれば外れ。区間の長さ ÷ 10 秒の本数に
+     届かなければ外れ。
   7. L5 は 1 接続あたり毎秒のバイト数を記録するだけで、合否に入らない。
   8. 総合は、どの回でも満たすこと。1 回だけ外れても不合格。回が 1 回だけでも不合格。
+     要求の接続が区間の本数だけ無い、または区間の終わりまで続かなかった（curl の終了コードが 28 でない）回は外れ。
   9. run --dry-run は何も実行せず、設定の headers（秘密）を出さない。
+  10. L4 の候補は tasks.yaml を project-status と同じ読み方（下げない並びも）で読む。
+  11. run の区間は、L4 の読みが遅れても次の読みを決まった時刻に始め、CPU の終わりを区間の終わりの時刻に読む。
 
 本物の本番のログ・設定は読まない。すべて一時ディレクトリと固定の例で完結する。
 """
@@ -26,6 +30,7 @@ import os
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from fractions import Fraction
@@ -281,6 +286,14 @@ class L4(unittest.TestCase):
         result = mr.judge_l4(s1, s2)
         self.assertIn("run_updates を読んでいない", result["reasons"])
 
+    def test_undersampled_fails(self):
+        # 600 秒の区間に 1 本だけ（--l4-interval 600）では p95 を決めない。
+        s1 = segment(1, 1, T0, l4={"tasks": l4_samples(["0.1"]), "run_updates": l4_samples(["0.1"])})
+        s2 = segment(1, 2, T0 + 600 * SECOND, l4={"tasks": l4_samples(["0.1"]), "run_updates": l4_samples(["0.1"])})
+        result = mr.judge_l4(s1, s2)
+        self.assertFalse(result["pass"])
+        self.assertIn("tasks の本数 1・1 が 10 秒ごとの 60・60 本に届かない", result["reasons"])
+
     def test_run_detail_is_judged_when_read(self):
         s1 = segment(1, 1, T0)
         s1["l4"]["run_detail"] = l4_samples(["0.2"] * 60)
@@ -320,6 +333,23 @@ class Overall(unittest.TestCase):
         result = self.evaluate([(1, *passing_round(1, T0))])
         self.assertFalse(result["pass"])
 
+    def test_stream_that_did_not_last_fails_the_round(self):
+        r1 = passing_round(1, T0)
+        r2 = passing_round(2, T0 + 1800 * SECOND)
+        r2[0][2]["streams"][1]["exit"] = 0
+        result = self.evaluate([(1, *r1), (2, *r2)])
+        self.assertFalse(result["rounds"][1]["pass"])
+        self.assertIn("負荷: 区間 3 の要求の接続 1 本が区間の終わりまで続かなかった（curl の終了コード [0]）",
+                      result["rounds"][1]["reasons"])
+        self.assertFalse(result["pass"])
+
+    def test_missing_stream_fails_the_round(self):
+        r1 = passing_round(1, T0)
+        r2 = passing_round(2, T0 + 1800 * SECOND)
+        del r2[0][2]["streams"][2]
+        result = self.evaluate([(1, *r1), (2, *r2)])
+        self.assertIn("負荷: 区間 3 の要求の接続が 2 本で 3 本でない", result["rounds"][1]["reasons"])
+
     def test_l5_does_not_affect_pass(self):
         r1 = passing_round(1, T0)
         r2 = passing_round(2, T0 + 1800 * SECOND)
@@ -353,21 +383,68 @@ class Overall(unittest.TestCase):
 
 
 class Run(unittest.TestCase):
-    def test_latest_task(self):
-        text = "\n".join([
-            "tasks:",
-            "  - goal_id: g",
-            "    name: older",
-            "    run_slug: 20261113-163132-older-x",
-            "    completion:",
-            "      name: nested",
-            "  - name: newer",
-            "    status: completed",
-            "    run_slug: '20261124-103658-newer-y'",
-            "  - name: never-ran",
-            "    status: pending",
+    def write_tasks(self, tmp, name, text):
+        cwd = os.path.join(tmp, name)
+        os.makedirs(os.path.join(cwd, ".takt"))
+        with open(os.path.join(cwd, ".takt", "tasks.yaml"), "w") as f:
+            f.write(text)
+        return {"name": name, "server": "m", "cwd": cwd}
+
+    def test_candidates_read_the_task_list_layouts_backend_accepts(self):
+        # 2 つ下げた並び・下げない並び・引用符の値。run_slug の無いタスクは選ばない。
+        with tempfile.TemporaryDirectory() as tmp:
+            indented = self.write_tasks(tmp, "indented", "\n".join([
+                "tasks:",
+                "  - goal_id: g",
+                "    name: older",
+                "    run_slug: 20261113-163132-older-x",
+                "    completion:",
+                "      name: nested",
+                "  - name: newer",
+                "    status: completed",
+                "    run_slug: '20261124-103658-newer-y'",
+                "  - name: never-ran",
+                "    status: pending",
+            ]) + "\n")
+            flat = self.write_tasks(tmp, "flat", "tasks:\n- name: newest\n  run_slug: 20261128-000000-newest-z\n"
+                                                 "- name: old\n  run_slug: 20261101-000000-old-z\n")
+            missing = {"name": "missing", "server": "m", "cwd": os.path.join(tmp, "nowhere")}
+            found = tool.candidates({"projects": [indented, flat, missing]})
+        self.assertEqual(found, [
+            {"project": "indented", "task": "newer", "run_slug": "20261124-103658-newer-y"},
+            {"project": "flat", "task": "newest", "run_slug": "20261128-000000-newest-z"},
         ])
-        self.assertEqual(tool.latest_task(text), ("newer", "20261124-103658-newer-y"))
+
+    def test_l4_reads_stay_on_schedule_and_cpu_ends_at_the_deadline(self):
+        # 読みが 1.5 秒かかっても、2 本目の読みは 1 秒の時刻に始まり、CPU の終わりは 2 秒の時刻に読む。
+        events = []
+        t0 = [None]
+
+        def slow_read(url):
+            events.append(("read", url, time.monotonic() - t0[0]))
+            time.sleep(1.5)
+            return {"at": "%f" % time.monotonic(), "exit": 0, "code": 200, "time_total": "1.5"}
+
+        def ps(pid):
+            if t0[0] is None:
+                t0[0] = time.monotonic()
+            events.append(("ps", pid, time.monotonic() - t0[0]))
+            return "0:00.00"
+
+        saved = (tool.read_once, tool.ps_time)
+        tool.read_once, tool.ps_time = slow_read, ps
+        try:
+            args = tool.parse_args(["run", "--segment-seconds", "2", "--l4-interval", "1"])
+            record = tool.run_segment(args, {"backend": 1}, {"tasks": "u1", "run_updates": "u2"}, 1, 1)
+        finally:
+            tool.read_once, tool.ps_time = saved
+        reads = sorted(t for kind, _, t in events if kind == "read")
+        self.assertEqual(len(reads), 4)
+        self.assertLess(reads[-1], 1.4)
+        ps_end = [t for kind, _, t in events if kind == "ps"][-1]
+        self.assertGreaterEqual(ps_end, 2.0)
+        self.assertLess(ps_end, 2.4)
+        self.assertEqual([len(v) for v in record["l4"].values()], [2, 2])
 
     def test_dry_run_executes_nothing_and_hides_headers(self):
         token = "".join(["sec", "ret-", "token-", "for-", "test"])

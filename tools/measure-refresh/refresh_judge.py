@@ -10,6 +10,9 @@ from fractions import Fraction
 SEGMENT_SECONDS = 600
 SEGMENTS = (1, 2, 3)
 STREAMS_PER_SEGMENT = {1: 0, 2: 1, 3: 3}
+L4_INTERVAL_SECONDS = 10
+# 要求の接続を区間の終わりまで保てたときの curl の終了コード（--max-time に達した）。
+STREAM_HELD_EXIT = 28
 
 L1_P50_LIMIT_US = 1_500_000
 L1_P95_LIMIT_US = 3_000_000
@@ -225,6 +228,10 @@ def judge_l4(seg1, seg2):
         p1, n1, bad1 = l4_p95(seg1["l4"][key])
         p2, n2, bad2 = l4_p95(seg2["l4"][key])
         reasons = []
+        expected = [seg["seconds"] // L4_INTERVAL_SECONDS for seg in (seg1, seg2)]
+        if n1 < expected[0] or n2 < expected[1]:
+            reasons.append("%s の本数 %d・%d が %d 秒ごとの %d・%d 本に届かない" % (
+                key, n1, n2, L4_INTERVAL_SECONDS, expected[0], expected[1]))
         if bad1 or bad2:
             reasons.append("%s で 200 でない応答か失敗が %d 本" % (key, bad1 + bad2))
         if p1 is None or p2 is None:
@@ -243,6 +250,20 @@ def judge_l4(seg1, seg2):
             result["pass"] = False
             result["reasons"].extend(reasons)
     return result
+
+
+def judge_load(segments):
+    """要求の接続が区間ごとの本数だけあり、どれも区間の終わりまで保てたか（実験が成り立つか）。"""
+    reasons = []
+    for seg, record in segments.items():
+        streams = record["streams"]
+        if len(streams) != STREAMS_PER_SEGMENT[seg]:
+            reasons.append("区間 %d の要求の接続が %d 本で %d 本でない" % (seg, len(streams), STREAMS_PER_SEGMENT[seg]))
+        broken = [s for s in streams if s.get("exit") != STREAM_HELD_EXIT or s.get("size_download") is None]
+        if broken:
+            reasons.append("区間 %d の要求の接続 %d 本が区間の終わりまで続かなかった（curl の終了コード %s）" % (
+                seg, len(broken), sorted({s.get("exit") for s in broken}, key=str)))
+    return {"pass": not reasons, "reasons": reasons}
 
 
 def judge_l5(segment):
@@ -268,6 +289,7 @@ def evaluate(meta, segments, cycles):
             "L2": judge_l2(cycles, segs[2], segs[3]),
             "L3": judge_l3(segs[2]),
             "L4": judge_l4(segs[1], segs[2]),
+            "負荷": judge_load(segs),
         }
         reasons = ["%s: %s" % (k, why) for k, v in judged.items() for why in v["reasons"]]
         results.append({

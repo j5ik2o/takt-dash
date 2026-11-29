@@ -31,6 +31,8 @@ python3 tools/measure-refresh/measure_refresh.py report --raw target/measure-ref
 - 周期が区間に入るのは、周期の開始（行の時刻 − `cycle_ms`）が窓の中にあるとき。
 - 分位は下から floor(p·n)+1 本目。60 本の p95 は上から 3 本目。L1 の p50・p95 も同じ規則。
 - L2 の差は区間 2 を基にした比（|区間 3 − 区間 2| ÷ 区間 2）。
-- L4 は 200 でない応答・curl の失敗が 1 本でもあれば、その URL を外れとする。
-- L4 の `/api/tasks/[project]` はタスク名が要る（`?task=`）。各プロジェクトの `.takt/tasks.yaml` の `run_slug` がいちばん新しいタスクを使い、run はそのタスクの `run_slug`。
+- L4 は 200 でない応答・curl の失敗が 1 本でもあれば、その URL を外れとする。本数が区間の長さ ÷ 10 秒に届かなくても外れ。
+- L4 の読みは決まった時刻（始め + 10 秒 × k）に別のスレッドで始め、前の読みが長引いても後ろへずらさない。CPU の終わりは区間の終わりの時刻に読む。
+- 要求の接続が区間の本数（0・1・3）だけ無いか、区間の終わりまで続かなかった（curl の終了コードが 28 でない）回は外れ。
+- L4 の `/api/tasks/[project]` はタスク名が要る（`?task=`）。各プロジェクトの `.takt/tasks.yaml`（`tools/project-status/task_context.py` と同じ読み方）の `run_slug` がいちばん新しいタスクを使い、run はそのタスクの `run_slug`。
 - 総合は、区間 1→2→3 の揃った回が 2 回以上あり、どの回も L1〜L4 を満たし、区間の長さが 600 秒以上のときだけ合格。

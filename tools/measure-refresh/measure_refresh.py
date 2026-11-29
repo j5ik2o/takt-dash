@@ -20,24 +20,30 @@ report は生の記録と backend のログの周期の行から L1〜L5 を出�
     上から 3 本目、3 本の p50 は真ん中。L1 の p50・p95 も同じ規則。
   - L2 の差は区間 2 の 1 秒あたりの呼び出し数を基にした比（|区間3 − 区間2| ÷ 区間2）。
   - L4 は 200 でない応答・curl の失敗が 1 本でもあればその URL を外れとする（落とさない）。
+    本数が区間の長さ ÷ 10 秒に届かなければ外れ。読みは決まった時刻に別のスレッドで始める。
+  - 要求の接続が区間の本数だけ無いか、区間の終わりまで続かなかった（curl の終了コードが 28 でない）回は外れ。
+  - CPU の終わりは区間の終わりの時刻に読む。
 """
 import argparse
 import json
 import os
-import re
 import secrets
 import shlex
 import subprocess
 import sys
+import threading
 import time
 from datetime import datetime, timezone
 from fractions import Fraction
 from urllib.parse import quote, urlparse
 
 from refresh_judge import (
-    P50, SEGMENT_SECONDS, SEGMENTS, STREAMS_PER_SEGMENT, MeasureError, fmt_frac, now_iso, quantile,
+    L4_INTERVAL_SECONDS, P50, SEGMENT_SECONDS, SEGMENTS, STREAMS_PER_SEGMENT, MeasureError, fmt_frac, now_iso, quantile,
 )
 from refresh_report import cmd_report
+
+sys.path.insert(0, os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "project-status"))
+import task_context  # noqa: E402
 
 DEFAULT_DEPLOY_DIR = "/Users/j5ik2o/local/takt-dash-app"
 DEFAULT_BASE_URL = "http://127.0.0.1:3000"
@@ -45,9 +51,7 @@ DEFAULT_BASE_URL = "http://127.0.0.1:3000"
 DEFAULT_LISTEN = "127.0.0.1:50051"
 
 ROUNDS = 2
-L4_INTERVAL_SECONDS = 10
 SELECTION_READS = 3
-TASK_FIELD_RE = re.compile(r"^(?:  - |    )(name|run_slug): *(.+?) *$")
 
 
 # ---------------------------------------------------------------- 設定と対象の決め方
@@ -74,20 +78,11 @@ def mcp_ports(config):
     return sorted(ports)
 
 
-def latest_task(tasks_yaml_text):
-    """tasks.yaml の各タスクから run_slug がいちばん新しいもの（name, run_slug）を返す。
+def latest_task(entries):
+    """tasks.yaml のエントリから run_slug がいちばん新しいもの（name, run_slug）を返す。
 
     run_slug は開始時刻（YYYYMMDD-HHMMSS）で始まるので、文字の順が新しさの順になる。
     """
-    entries = []
-    current = None
-    for line in tasks_yaml_text.splitlines():
-        if line.startswith("  - "):
-            current = {}
-            entries.append(current)
-        m = TASK_FIELD_RE.match(line)
-        if m and current is not None:
-            current[m.group(1)] = m.group(2).strip("'\"")
     entries = [e for e in entries if e.get("name") and e.get("run_slug")]
     if not entries:
         return None
@@ -96,13 +91,13 @@ def latest_task(tasks_yaml_text):
 
 
 def candidates(config):
+    """各プロジェクトの .takt/tasks.yaml（project-status の読み方と同じ）から L4 の候補を作る。"""
     found = []
     for project in config.get("projects", []):
         path = os.path.join(project.get("cwd", ""), ".takt", "tasks.yaml")
         try:
-            with open(path) as f:
-                latest = latest_task(f.read())
-        except OSError:
+            latest = latest_task(task_context.parse_tasks_yaml(path))
+        except task_context.ContextError:
             latest = None
         if latest:
             found.append({"project": project["name"], "task": latest[0], "run_slug": latest[1]})
@@ -231,6 +226,10 @@ def sleep_until(deadline):
 
 
 def run_segment(args, pids, urls, round_no, segment):
+    """1 区間を回す。L4 の読みは決まった時刻に別のスレッドで始め、前の読みの遅れで後ろへずらさない。
+
+    CPU の終わりは区間の終わりの時刻に読み、終わった後の読みの待ちと後始末を L3 に入れない。
+    """
     seconds = args.segment_seconds
     start = now_iso()
     t0 = time.monotonic()
@@ -239,20 +238,28 @@ def run_segment(args, pids, urls, round_no, segment):
     streams = [subprocess.Popen(stream_command(args.base_url, s, seconds), stdout=subprocess.PIPE, text=True)
                for s in screens]
     l4 = {key: [] for key in urls}
+    readers = []
     for tick in range(seconds // args.l4_interval):
         sleep_until(t0 + tick * args.l4_interval)
         for key, url in urls.items():
-            l4[key].append(read_once(url))
+            reader = threading.Thread(target=lambda k=key, u=url: l4[k].append(read_once(u)))
+            reader.start()
+            readers.append(reader)
     sleep_until(t0 + seconds)
+    for name, pid in pids.items():
+        cpu[name]["end"] = ps_time(pid)
+    end = now_iso()
+    for reader in readers:
+        reader.join()
     stream_records = []
     for screen, proc in zip(screens, streams):
         out, _ = proc.communicate(timeout=60)
         text = out.strip()
         stream_records.append({"screen": screen, "exit": proc.returncode,
                                "size_download": int(text) if text.isdigit() else None})
-    for name, pid in pids.items():
-        cpu[name]["end"] = ps_time(pid)
-    return {"type": "segment", "round": round_no, "segment": segment, "start": start, "end": now_iso(),
+    for samples in l4.values():
+        samples.sort(key=lambda sample: sample["at"])
+    return {"type": "segment", "round": round_no, "segment": segment, "start": start, "end": end,
             "seconds": seconds, "cpu": cpu, "l4": l4, "streams": stream_records}
 
 
