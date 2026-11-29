@@ -274,6 +274,15 @@ def judge_l5(segment):
     ]
 
 
+def connections(segment):
+    """要求の接続ごとの生の記録（記録だけで、合否に入らない）。終わりの時刻の無い記録は end が None。"""
+    return {
+        "start": segment["start"],
+        "streams": [{key: s.get(key) for key in ("screen", "end", "exit", "size_download")}
+                    for s in segment["streams"]],
+    }
+
+
 def evaluate(meta, segments, cycles):
     """回ごとの L1〜L5 と、どの回でも満たすかの総合を返す。"""
     rounds = sorted({r for r, _ in segments})
@@ -282,7 +291,12 @@ def evaluate(meta, segments, cycles):
         segs = {s: segments.get((r, s)) for s in SEGMENTS}
         missing = [s for s, v in segs.items() if v is None]
         if missing:
-            results.append({"round": r, "pass": False, "reasons": ["区間 %s が無い" % missing]})
+            results.append({
+                "round": r,
+                "pass": False,
+                "reasons": ["区間 %s が無い" % missing],
+                "connections": {s: connections(v) for s, v in segs.items() if v is not None},
+            })
             continue
         judged = {
             "L1": judge_l1(cycles, segs[2]),
@@ -298,6 +312,7 @@ def evaluate(meta, segments, cycles):
             "reasons": reasons,
             **judged,
             "L5": {2: judge_l5(segs[2]), 3: judge_l5(segs[3])},
+            "connections": {s: connections(v) for s, v in segs.items()},
             "segments": {s: segment_summary(cycles, v) for s, v in segs.items()},
         })
     overall = []

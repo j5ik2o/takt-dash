@@ -4,7 +4,7 @@ import sys
 from fractions import Fraction
 
 from refresh_judge import (
-    MeasureError, evaluate, fmt_frac, fmt_us, parse_cycles,
+    MeasureError, evaluate, fmt_frac, fmt_us, parse_cycles, to_us,
 )
 
 
@@ -38,6 +38,7 @@ def render(meta, evaluation):
         out.append("## 回 %d: %s" % (x["round"], "合格" if x["pass"] else "不合格"))
         if "L1" not in x:
             out.extend("- " + r for r in x["reasons"])
+            out.extend(connection_lines(x["connections"]))
             continue
         for s, v in x["segments"].items():
             l4 = "、".join("%s n=%d p50=%s p95=%s 最大=%s" % (
@@ -65,10 +66,26 @@ def render(meta, evaluation):
             out.append("- L5（記録だけ）区間 %d: %s" % (s, "、".join(
                 "%s… %s B/s" % (v["screen"][:8], fmt_frac(v["bytes_per_second"], 1)) for v in x["L5"][s]) or "—"))
         out.extend("  - " + r for r in x["reasons"])
+        out.extend(connection_lines(x["connections"]))
     out.append("")
     out.append("## 総合（どの回でも満たす）: %s" % ("合格" if evaluation["pass"] else "不合格"))
     out.extend("- " + r for r in evaluation["reasons"])
     return "\n".join(out) + "\n"
+
+
+def connection_lines(connections):
+    """要求の接続ごとの 1 行。screen は backend と web のログと突き合わせるので全部を出す。"""
+    lines = []
+    for segment, record in connections.items():
+        for stream in record["streams"]:
+            end = "—"
+            if stream["end"] is not None:
+                after = Fraction(to_us(stream["end"]) - to_us(record["start"]), 1_000_000)
+                end = "%s（区間の始めから %s 秒）" % (stream["end"], fmt_frac(after, 3))
+            size = "—" if stream["size_download"] is None else "%d B" % stream["size_download"]
+            lines.append("- 接続（記録だけ）区間 %d %s: 終わり %s、curl の終了コード %s、%s" % (
+                segment, stream["screen"], end, "—" if stream["exit"] is None else stream["exit"], size))
+    return lines
 
 
 def mark(result):
