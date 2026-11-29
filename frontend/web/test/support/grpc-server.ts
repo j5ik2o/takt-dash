@@ -78,6 +78,8 @@ export type ServerBehavior = {
   onRunDetailDeadline?: (deadline: grpc.Deadline) => void;
   // ストリームを送り終えた後も接続を保ち、クライアントの切断を待つか。
   holdWatchOpen?: boolean;
+  // ストリームを送り終えた後に、このエラーで WatchState を終える。
+  watchError?: ServerError;
   // WatchState を購読している呼び出しがキャンセルされたときに呼ばれる。
   onWatchCancelled?: () => void;
 };
@@ -327,6 +329,10 @@ export async function startTaktDashServer(behavior: ServerBehavior): Promise<Run
       });
       for (const state of behavior.watch ?? []) {
         call.write(state);
+      }
+      if (behavior.watchError !== undefined) {
+        call.emit("error", behavior.watchError);
+        return;
       }
       if (!behavior.holdWatchOpen) {
         call.end();
