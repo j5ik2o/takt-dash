@@ -557,8 +557,13 @@ const handleToolCall = (name, args) => {
   }
   pageShortened = (state.shortened ?? {})[scopedKey] ?? (state.shortened ?? {})[name];
   switch (name) {
-    case "takt_list_goals":
-      return asText(paged(state.goals ?? [], "goals", args.offset));
+    case "takt_list_goals": {
+      const goals = state.goals ?? [];
+      const listed = state.listNotificationCount
+        ? goals.map((goal) => ({ ...goal, notificationCount: state.notifications?.[goal.id]?.length ?? 0 }))
+        : goals;
+      return asText(paged(listed, "goals", args.offset));
+    }
     case "takt_list_tasks":
       return asText(paged(state.tasks ?? [], "tasks", args.offset));
     case "takt_list_goal_questions": {
@@ -734,6 +739,10 @@ const onLine = async (line) => {
     if (isHung(state, name, args)) {
       return;
     }
+    const trace = (phase) => {
+      if (state.timeline) appendFileSync(state.timeline, JSON.stringify({ phase, name }) + "\n");
+    };
+    trace("start");
     const delayMs = state.delayMs?.[name] ?? 0;
     if (delayMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -766,6 +775,7 @@ const onLine = async (line) => {
       setTimeout(() => reply({ jsonrpc: "2.0", id: message.id, result: handleToolCall(name, args) }), replyDelayMs);
       return;
     }
+    trace("end");
     reply({ jsonrpc: "2.0", id: message.id, result: handleToolCall(name, args) });
     return;
   }

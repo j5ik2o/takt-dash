@@ -254,7 +254,8 @@ const registrationOwnerError = (name, args, pending) => {
 
 // tools/call に応答する。mock_mcp_server.mjs と同じく、状態ファイルの内容を読み取り道具の応答にする。
 const handleToolCall = (name, args) => {
-  const state = loadState();
+  const all = loadState();
+  const state = all.byCwd?.[args.cwd] ?? all;
   const isError = new Set(state.isError ?? []);
   const scopedKey = `${name}:${args.goalId ?? args.runSlug ?? args.workflow ?? ""}`;
   if (isError.has(name) || isError.has(scopedKey)) {
@@ -269,8 +270,13 @@ const handleToolCall = (name, args) => {
     return { content: [{ type: "text", text: state.toolErrors[name] }], isError: true };
   }
   switch (name) {
-    case "takt_list_goals":
-      return asText(paged(state.goals ?? [], "goals", args.offset));
+    case "takt_list_goals": {
+      const goals = state.goals ?? [];
+      const listed = state.listNotificationCount
+        ? goals.map((goal) => ({ ...goal, notificationCount: state.notifications?.[goal.id]?.length ?? 0 }))
+        : goals;
+      return asText(paged(listed, "goals", args.offset));
+    }
     case "takt_list_tasks":
       return asText(paged(state.tasks ?? [], "tasks", args.offset));
     case "takt_list_goal_questions":
@@ -349,6 +355,14 @@ const handleToolCall = (name, args) => {
         },
       });
     }
+    case "takt_get_workflow":
+      return asText(
+        paged(
+          ((state.workflows ?? {})[args.workflow] ?? []).map((name) => ({ name })),
+          "steps",
+          args.offset,
+        ),
+      );
     case "takt_list_goal_registration_proposals":
       return asText({ proposals: withOwner(state.proposals ?? []).map(listedProposal) });
     case "takt_get_goal_registration_proposal":
@@ -560,7 +574,14 @@ const server = createServer((request, response) => {
         return;
       }
       // 状態の delayMs（mock_mcp_server.mjs と同じ形式）で、道具ごとに応答を遅らせる。
-      const delayMs = loadState().delayMs?.[name] ?? 0;
+      const all = loadState();
+      const state = all.byCwd?.[cwd] ?? all;
+      const delayMs = state.delayMs?.[name] ?? 0;
+      if (all.timeline) {
+        const trace = (phase) => appendFileSync(all.timeline, JSON.stringify({ phase, name, cwd, offset: args.offset ?? 0 }) + "\n");
+        trace("start");
+        response.once("close", () => trace("end"));
+      }
       setTimeout(() => {
         jsonBody(response, 200, { jsonrpc: "2.0", id: message.id, result: handleToolCall(name, args) });
       }, delayMs);
