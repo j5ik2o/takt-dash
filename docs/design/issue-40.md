@@ -407,6 +407,7 @@ BFF
 3. 要求が無い：その周期の `report.interval`（`refresh_demand.effective(intervalSeconds, now)`）が `intervalSeconds` と等しい。要求が無いときは毎周期が全部読みで、**段は今と同じ**になる。`intervalSeconds` が下限より短い設定（D16）でも同じく全部読み。ただし、2 の差分読み・3 の並列・4 の時間切れの後の予算と待ちは、要求が無くても効く。周期の行にも欄が増える（下の「変える場所」）。
 4. 期限：前の全部読みの開始（`tokio::time::Instant`）から `intervalSeconds` 以上たった。
 5. 書き込み：前の全部読みの始めの書き込みの通し番号（`registry.write_sequence(write_server, project)`、`mcp/registry.rs:373`）と、今の周期の始めの番号が違う。画面からの判断待ちの回答・マージの承認・ゴール登録の承認の後は、次の周期で全部読む（承認したゴールが本番の 90 秒の間「マージ待ち」に残らない）。
+6. 鍵を使えない：HTTP の読みでない（stdio）、またはローカルの写しの確かめ（10 の規則 2）が合っていない（ローカルに tasks.yaml が無い・最後に比べたタスク名の並びが takt の答えと違った・`.takt/goals` を読めない）。速い段は goal.json の鍵でゴールの変化を拾う前提なので、鍵を使えないプロジェクトは毎周期全部読み（今の読み方）にする（CodeRabbit の指摘。そうしないと、タスクの変化を伴わないゴールの変化と新しいゴールの質問が次の全部読みまで出ず、受け入れ条件 2 の例外（`gh` の補正だけ）と不変条件 9 に反する）。本番の 5 プロジェクトは HTTP で、ローカルの写しが合う。
 
 **同じ周期で全部読みに上げる**：速い段で読んだタスクのうち、**ゴールに属すタスク**（`goal_id` を持つ。仕上げのタスクを含む）が前回の snapshot から変わっていたら（増えた・消えた・状態が変わった）、その周期のうちに `takt_list_goals` と通知も読み、全部読みとして採用する（`full_reads` も更新する）。
 
@@ -423,7 +424,7 @@ BFF
 - 記録は、全部読み（上げた周期を含む）の前と後で鍵が同じときだけ、採用した snapshot と一緒に持つ（`TerminalReads.goals_key`。10 の規則 6 と同じ置き場所）。速い段は前の記録を持ち越す。
 - 中身は比べない（stat が変われば上げる）。goal.json は本番の 5 プロジェクトで 9〜46 個・合わせて 2〜4 MB あり、毎周期読むと重い。takt に goal.json を一定の間隔で書き直す道は無い（`setInterval` を使うのは UI と、tasks.yaml を読むだけの `goalAbortMonitor.ts`）ので、上げるのは出来事のときだけ。
 - 費用：上げた周期は全部読みと同じ呼び出し（ゴールの一覧と通知）。期限の起点（`full_reads`）は、`takt_list_tasks` を読んだ全部読みのときだけ進める（10 の規則 1。上げた周期が tasks.yaml を省いたら進めない）。`gh` の確かめと自動終了は、上げた周期でも走る（実際に読んだ種類が `Full`）。
-- 対象は 10 の規則 2 と同じ（HTTP の読みのプロジェクト）。stdio のプロジェクトは今のまま（上げるのはゴールに属すタスクの変化だけ）。
+- 対象は 10 の規則 2 と同じ（HTTP の読みで、ローカルの写しが合うプロジェクト）。鍵を使えないプロジェクト（stdio など）は、上の決め方の 6 で毎周期全部読みになるので、速い段は無い。
 - Quint の `goalsFresh`（変異 `noGoalsKey` が違反する）。
 
 - 記録 `full_reads: BTreeMap<String, FullRead { started: tokio::time::Instant, write_sequence: u64 }>` は、全部読みの結果を**採用したとき**（`record_success` まで進んだとき）だけ更新する。読みに失敗した全部読み、読み中の書き込みで捨てた全部読み（`read_result_is_stale`、`poller.rs:311-321`）は更新しないので、次の周期も全部読みになる。`reset_project_baseline`（`poller.rs:880`）でそのプロジェクトの記録を消す。
@@ -560,8 +561,8 @@ BFF
 
 | ID | 性質 | 確かめ方 | 置き場所 |
 | --- | --- | --- | --- |
-| E33 | `read_scope`：前回なし・全部読みの記録なし・要求なし（`effective == intervalSeconds`）・期限（開始から `intervalSeconds` 以上。ちょうども全部読み）・書き込みの通し番号の違い、のどれかで `Full`、どれでもなければ `Fast` | 例＋PBT（任意の入力で、`Fast` なら 5 つとも偽） | `backend/src/poller.rs` の `#[cfg(test)]` |
-| E34 | 段ごとの読みの回数と間隔：`intervalSeconds` 30 で 1 秒の要求を登録し、`read_cycle_once_on(now, base + k 秒)` を k = 0・1・2・…・29・30・31 で呼ぶ（各周期の前に `demand.touch(&guard, 1 秒, base + k 秒)` で寿命を延ばす。延ばさないと k = 15 で要求が切れて全部読みになる。その性質も 1 本で確かめる）。k = 0 と 30 だけ `takt_list_goals` を呼び、ほかの周期は呼ばない。`takt_list_tasks`・`takt_list_standalone_inquiries`・`takt_list_goal_registration_proposals` は毎周期 1 回（ページ 1 枚のとき）（プロジェクトに `.takt/tasks.yaml` を置かないので、10 の鍵では省かれない）、`takt_list_goal_questions` は前回のゴールの数だけ。`takt_get_goal` は速い段で 0 回。要求なしでは毎周期 `takt_list_goals` を呼ぶ（今と同じ） | 例（mock の呼び出しの記録） | `backend/tests/poller_tiers_test.rs` |
+| E33 | `read_scope`：前回なし・全部読みの記録なし・要求なし（`effective == intervalSeconds`）・期限（開始から `intervalSeconds` 以上。ちょうども全部読み）・書き込みの通し番号の違い・鍵を使えない（stdio、ローカルの写しが合わない）、のどれかで `Full`、どれでもなければ `Fast` | 例＋PBT（任意の入力で、`Fast` なら 6 つとも偽） | `backend/src/poller.rs` の `#[cfg(test)]` |
+| E34 | 段ごとの読みの回数と間隔：`intervalSeconds` 30 で 1 秒の要求を登録し、`read_cycle_once_on(now, base + k 秒)` を k = 0・1・2・…・29・30・31 で呼ぶ（各周期の前に `demand.touch(&guard, 1 秒, base + k 秒)` で寿命を延ばす。延ばさないと k = 15 で要求が切れて全部読みになる。その性質も 1 本で確かめる）。k = 0 と 30 だけ `takt_list_goals` を呼び、ほかの周期は呼ばない。`takt_list_tasks`・`takt_list_standalone_inquiries`・`takt_list_goal_registration_proposals` は毎周期 1 回（ページ 1 枚のとき）（プロジェクトには mock の状態と同じタスク名の `.takt/tasks.yaml` を置き、試験の口 `with_tasks_skip(false)` で tasks.yaml の省きだけを切る）、`takt_list_goal_questions` は前回のゴールの数だけ。`takt_get_goal` は速い段で 0 回。要求なしでは毎周期 `takt_list_goals` を呼ぶ（今と同じ） | 例（mock の呼び出しの記録） | `backend/tests/poller_tiers_test.rs` |
 | E35 | 速い段は前回のゴール・通知・`awaiting_merge_at` を保ち、ゴールの出来事を出さない。ゴールに属さないタスクの出来事は出す。`gh`（偽の `gh`、`with_gh_program`）は全部読みの周期だけ呼ぶ。自動終了の依頼も全部読みの周期だけ | 例 | 同 |
 | E43 | 全部読みに上げる：速い段の周期で、ゴールに属すタスク（仕上げのタスクを含む）が増える・消える・状態が変わると、同じ周期で `takt_list_goals` と通知を読み、採用した snapshot のゴールは新しい（`full_reads` も更新し、`read_snapshot_scoped` は実際に読んだ種類として `Full` を返す）。上げた周期でも偽の `gh` が呼ばれ、自動終了の依頼も走る。筋書き：ゴール g が `awaiting_merge`、仕上げのタスクが `running` の状態で前回を作り、mock を「仕上げのタスクが `completed`、g が `completed`」に書き換えて速い段を回すと、人のマージ待ちの判断待ちも「人のマージ待ちになりました」の出来事も出ない（上げない版では出る）。一覧に無いゴールを指すタスクが現れた周期も上げ、採用の後はゴールの一覧とタスクがそろう。ゴールに属さないタスクだけが変わった周期は上げない | 例 | 同 |
 | E36 | 書き込みの後：`record_write` の後の最初の周期は、期限の前でも全部読み。全部読みの途中で書き込みがあれば、その結果を捨て（`full_reads` を更新しない）、次の周期も全部読み | 例（`poller_write_gate_tests.rs` の止め方を使う） | `backend/src/poller_write_gate_tests.rs` |
@@ -639,7 +640,7 @@ BFF
 1. **省くのは速い段だけ**。全部読み（`read_scope` が `Full`。要求が無い周期、前の全部読みから `intervalSeconds` 以上、書き込みの後、前回なし）は、鍵が同じでも必ず `takt_list_tasks` を呼ぶ。これが**逃げ道**（元帥の条件 3）。期限の起点（`full_reads`）を進めるのは、`takt_list_tasks` を読んで採用した全部読みだけ（goal.json の鍵やゴールに属すタスクの変化で上げた周期が tasks.yaml を省いたときは進めない。進めると、goal.json が変わり続ける間、逃げ道が延び続ける。Quint の変異 `upgradeResetsDeadline`）。`intervalSeconds` は全部読みを**始める**条件で、変化が見えるまでの時間ではない。
    - **全部読みの開始**：前の全部読みの開始から `intervalSeconds`（本番 90 秒）以上たって始まる最初の周期が全部読みになる。周期は重ならないので、その時点で走っている速い段の周期の終わりを待つ。4 の詰まりの後の待ち（`stall_wait(n)`。5・10・20・40・80・90 秒）の間は、周期の始まりそのものが遅れる。
    - **変化が見えるまで**：全部読みの開始に、その全部読みの所要（試作の測りで 4.5〜22 秒）を足した時刻。時間切れの無いときは、見落とした変化が画面に出るのは前の全部読みの開始から「`intervalSeconds` ＋ 速い段の 1 周期の残り ＋ 全部読みの所要」以内（本番で 90 秒＋数秒〜数十秒）。時間切れがあると、その周期の所要（道具 1 回 15 秒、一覧は 1 回読み直す）と詰まりの後の待ち（最大 `intervalSeconds`）が足される。全部読みが失敗した周期は `full_reads` を更新しないので次の周期も全部読みになり、全部読みが採用されるまで直らない（その間、そのプロジェクトは遅延中・応答なしとして画面に出る）。
-2. **対象は HTTP の読みのプロジェクトだけで、ローカルの写しと takt の答えが合うときだけ**（敵対的な読みの中10）。HTTP の接続先は型で `127.0.0.1` に限られる（`HttpServerEndpoint`、`config.rs:134-149`）が、`ssh -L` のポート転送やポートを公開したコンテナの takt-mcp も `127.0.0.1` に見えるので、「同じ機械の同じファイル」は型だけでは言えない。そこで、鍵を記録するたびに、backend が読んだ tasks.yaml の項目の `name` の並び（takt の `stringifyYaml` の形：`tasks:` の下の 2 字下げの `- ` が項目の始まり、4 字下げが項目の直下の鍵。ブロックスカラーの本文は読み飛ばす）と、`takt_list_tasks` の答えのタスク名の並びを比べ、違えば鍵を記録しない（その周期の後も毎周期読む）。周期の行の `local_mismatch` に数える。ファイルが無ければ鍵なしで省かない。stdio の接続先は、`command` が `ssh` で別の機械の takt を起こす形がありうるので外す（本番の 5 プロジェクトは HTTP）。前提として「影響」に書く：同じパスに別の写し（古い clone）があり、名前の並びまで同じで中身だけ違う、という組み合わせは見分けられない（そのときも全部読みで直る）。
+2. **対象は HTTP の読みのプロジェクトだけで、ローカルの写しと takt の答えが合うときだけ**（敵対的な読みの中10）。HTTP の接続先は型で `127.0.0.1` に限られる（`HttpServerEndpoint`、`config.rs:134-149`）が、`ssh -L` のポート転送やポートを公開したコンテナの takt-mcp も `127.0.0.1` に見えるので、「同じ機械の同じファイル」は型だけでは言えない。そこで、鍵を記録するたびに、backend が読んだ tasks.yaml の項目の `name` の並び（takt の `stringifyYaml` の形：`tasks:` の下の 2 字下げの `- ` が項目の始まり、4 字下げが項目の直下の鍵。ブロックスカラーの本文は読み飛ばす）と、`takt_list_tasks` の答えのタスク名の並びを比べ、違えば鍵を記録しない。合わない間は、そのプロジェクトを速い段にせず毎周期全部読みにする（1 の決め方の 6。goal.json の鍵も、ローカルの写しが takt の見るものと同じでなければ使えないため）。周期の行の `local_mismatch` に数える。ファイルが無いときも同じ。stdio の接続先は、`command` が `ssh` で別の機械の takt を起こす形がありうるので外す（本番の 5 プロジェクトは HTTP）。前提として「影響」に書く：同じパスに別の写し（古い clone）があり、名前の並びまで同じで中身だけ違う、という組み合わせは見分けられない（そのときも全部読みで直る）。
 3. **鍵**（元帥の条件 2）：`.takt/tasks.yaml` の `symlink_metadata` から `(dev, ino, size, mtime_ns, ctime_ns)`（stat の鍵）と、**中身のバイト列**。通常のファイルでない・無い・読めないときは鍵なしで、省かない。
 4. **省くか決める手順**（敵対的な読みの重1・軽1）：
    1. stat の鍵が記録と同じで、記録が落ち着いていれば（記録を取った時刻が `max(mtime, ctime)` から 2 秒以上たっていた。git の racy-clean と同じ考え）、中身を読まずに省く。
@@ -738,7 +739,7 @@ BFF
 - `backend/src/model.rs`：`TerminalReads` に `tasks_key`・`goals_key`（規則 6）。literal は `mcp/tools/mod.rs:183` の 1 か所。
 - `backend/src/poller.rs`：HTTP の読み（`ReadTask::spawn` の 1 つ目）だけ `use_keys = true`。`full_reads` は `takt_list_tasks` を読んだ全部読みだけ更新する（規則 1）。プロジェクトごとの workflow の覚え（規則 10）。周期の行の欄（規則 11）。
 
-**テストの観点**（red を書く人向け。置き場所は `backend/tests/poller_tiers_test.rs`、HTTP の mock。tasks.yaml と goal.json は各テストの一時のプロジェクトの `.takt/` に置き、mock の状態ファイルとは別に書く。tasks.yaml は、mock の状態のタスク名と同じ名前の並びを、takt の形（`tasks:`、2 字下げの `- name:`）で書く（規則 2 の確かめのため）。落ち着きの 2 秒は、試験の口 `with_key_settle(Duration)` で縮めてよい。省くのは要求のある周期の速い段の HTTP の読みだけなので、既存のテスト（要求を登録しないか、要求を登録する `poller_test.rs:3272-3451` はプロジェクトの無い設定）と E33〜E43 は変わらない。E33〜E43 の一時のプロジェクトには `.takt/tasks.yaml` と `.takt/goals/` を置かない（置くと速い段で省かれ・上げられ、E34 の回数が変わる）。置くのは E44〜E58 だけ）：
+**テストの観点**（red を書く人向け。置き場所は `backend/tests/poller_tiers_test.rs`、HTTP の mock。tasks.yaml と goal.json は各テストの一時のプロジェクトの `.takt/` に置き、mock の状態ファイルとは別に書く。tasks.yaml は、mock の状態のタスク名と同じ名前の並びを、takt の形（`tasks:`、2 字下げの `- name:`）で書く（規則 2 の確かめのため）。落ち着きの 2 秒は、試験の口 `with_key_settle(Duration)` で縮めてよい。省くのは要求のある周期の速い段の HTTP の読みだけなので、既存のテスト（要求を登録しないか、要求を登録する `poller_test.rs:3272-3451` はプロジェクトの無い設定）と E33〜E43 は変わらない。E33〜E43 の一時のプロジェクトにも、mock の状態と同じタスク名の `.takt/tasks.yaml` を置く（置かないと鍵を使えず、1 の決め方の 6 で毎周期全部読みになる）。`.takt/goals/` は置かず（ゴールの変化は mock の状態だけで起こすので、goal.json の鍵は変わらない）、試験の口 `with_tasks_skip(false)` で tasks.yaml の省きだけを切る（E34 の回数を今の期待のまま数えるため）。省きと上げ方を確かめるのは E44〜E58）：
 
 | ID | 性質 | 確かめ方 |
 | --- | --- | --- |
@@ -747,7 +748,7 @@ BFF
 | E46 | rename の書き込み（一時ファイル＋rename、中身が違う）の後の最初の速い段で呼び、新しいタスクを採用する。次の周期は（落ち着く前でも）中身が同じなので呼ばない（書き込み 1 回につき 1 回。軽1） | 例 |
 | E47 | 同じ inode に中身を変えて上書きした後で呼ぶ。上書きの後に mtime を元の値へ戻しても（`File::set_modified`）、stat（ctime）が変わるので中身を読み、違うので呼ぶ | 例 |
 | E48 | 読みの途中の書き込み：mock の `takt_list_tasks` を 2 ページにして 1 ページ目の後で tasks.yaml の中身を変えると、鍵を記録せず、次の速い段で呼ぶ。1 ページ目の後で同じ中身を書き直しただけなら記録する | 例（mock の `delayMs` と書き込みの合図） |
-| E49 | ローカルの写しの確かめ：tasks.yaml のタスク名の並びが mock の答えと違うと、鍵を記録せず毎周期呼ぶ（`local_mismatch`）。tasks.yaml が無い・シンボリックリンク・ディレクトリのときも毎周期呼ぶ。stdio のプロジェクトは省かない | 例 |
+| E49 | ローカルの写しの確かめ：tasks.yaml のタスク名の並びが mock の答えと違うと、鍵を記録せず毎周期呼ぶ（`local_mismatch`）。そのプロジェクトは速い段にせず毎周期全部読み（1 の決め方の 6）。tasks.yaml が無い・シンボリックリンク・ディレクトリのときも同じ。stdio のプロジェクトは毎周期全部読み（要求があっても `takt_list_goals` を毎周期呼ぶ） | 例 |
 | E50 | 逃げ道：tasks.yaml を変えずに mock の状態だけを変えると、その変化は、前の全部読みの開始から `intervalSeconds` 以上たって始まる最初の周期（全部読み）を採用したときに現れ、それより前の速い段では現れない。時間切れの無い筋書きでは、その全部読みの開始は前の全部読みの開始から「`intervalSeconds` ＋ 速い段の 1 周期の所要」以内。時間切れを起こす筋書き（`delayMs` と `with_read_timeout`）では、全部読みの開始が詰まりの後の待ちの分だけ遅れ、変化は全部読みが採用された周期で現れる（`intervalSeconds` 以内には現れないことも確かめる） | 例（実時間。`intervalSeconds` を小さく。周期の行の時刻と `cycle_ms`・`full_projects` で、全部読みの開始と採用を数える） |
 | E51 | 省いた周期で補助の読みが時間切れになると、同じ周期で `takt_list_tasks` を呼び（`forced_tasks`）、読めれば補助の読みは前回値へ縮退して採用する（プロジェクトは失敗にしない。省かなかった周期と同じ）。`takt_list_tasks` も時間切れなら、今と同じくプロジェクトの失敗で、snapshot も `last_read_at` も進まない。失敗が続いたときに応答なしへ移るまでの数（`connection_failure_count`・`connection_delay_seconds`）は、省かなかった周期と同じ | 例（`with_read_timeout(200ms)` と `delayMs`） |
 | E52 | 省いた周期の実行中のタスクの `current_step` は、その周期の run の `meta.json` の `currentStep` | 例（保存場所の run を用意する。`poller_rebuild_tests.rs:235` の形） |
