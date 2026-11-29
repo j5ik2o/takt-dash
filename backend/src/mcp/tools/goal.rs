@@ -12,7 +12,7 @@ use crate::{
   domain::{GoalId, InquiryId, ProjectName, PullRequestNumber, RunSlug, TaskName},
   model::{
     ExecutionStatus, GoalEntry, GoalQuestionEntry, GoalStatus, GoalWorkLogEntry, InquiryEntry, InquiryKind,
-    NotificationEntry, PreviewText, ProjectSnapshot, TaskDetail, TaskEntry, TaskStatus,
+    InquiryRecipient, NotificationEntry, PreviewText, ProjectSnapshot, TaskDetail, TaskEntry, TaskStatus,
   },
 };
 
@@ -33,6 +33,7 @@ pub(super) fn prev_inquiries(
       inquiry_id: entry.inquiry_id.clone(),
       goal_id:    entry.goal_id.clone(),
       kind:       entry.kind,
+      recipient:  entry.recipient,
       body:       entry.body.clone(),
       options:    entry.options.clone(),
       answered:   entry.answered,
@@ -286,6 +287,7 @@ pub(super) struct ParsedInquiry {
   inquiry_id: InquiryId,
   goal_id:    Option<GoalId>,
   kind:       InquiryKind,
+  recipient:  InquiryRecipient,
   body:       PreviewText,
   options:    Vec<String>,
   answered:   bool,
@@ -325,10 +327,15 @@ pub(super) fn parse_inquiry(
       | None => None,
     },
   };
+  let recipient = match value.get("recipient").and_then(Value::as_str) {
+    | Some("director") => InquiryRecipient::Director,
+    | _ => InquiryRecipient::Human,
+  };
   Ok(Some(ParsedInquiry {
     inquiry_id,
     goal_id,
     kind,
+    recipient,
     body: shortened.preview(value, "body"),
     options,
     answered,
@@ -358,6 +365,7 @@ pub(super) fn resolve_inquiry(
     inquiry_id: parsed.inquiry_id,
     goal_id: parsed.goal_id,
     kind: parsed.kind,
+    recipient: parsed.recipient,
     body: parsed.body,
     options: parsed.options,
     answered: parsed.answered,

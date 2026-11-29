@@ -12,7 +12,8 @@ use chrono::{DateTime, Utc};
 use crate::{
   domain::{GoalId, RunSlug},
   model::{
-    ActivityEvent, ConnectionState, ConnectionTransition, EventKind, ProjectSnapshot, RunStatus, TaskEntry, TaskStatus,
+    ActivityEvent, ConnectionState, ConnectionTransition, EventKind, InquiryRecipient, ProjectSnapshot, RunStatus,
+    TaskEntry, TaskStatus,
   },
   store::{is_human_merge_wait, GoalTermination},
 };
@@ -256,10 +257,13 @@ fn detect_inquiries(
   events: &mut Vec<ActivityEvent>,
 ) {
   for inquiry in &next.inquiries {
-    if inquiry.answered {
+    if inquiry.answered || inquiry.recipient == InquiryRecipient::Director {
       continue;
     }
-    let known = prev.inquiries.iter().any(|entry| entry.inquiry_id == inquiry.inquiry_id);
+    let known = prev
+      .inquiries
+      .iter()
+      .any(|entry| entry.inquiry_id == inquiry.inquiry_id && entry.recipient != InquiryRecipient::Director);
     if !known {
       events.push(event(
         now,

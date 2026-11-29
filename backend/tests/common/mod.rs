@@ -14,8 +14,8 @@ use takt_dash_backend::{
   domain::{GoalId, InquiryId, PullRequestNumber, SilentMinutes, StaleMinutes, TaskName},
   mcp::{McpClient, McpClientConfig, ReadToolSet, WriteToolSet},
   model::{
-    ExecutionStatus, GoalEntry, GoalStatus, InquiryEntry, InquiryKind, NotificationEntry, ProjectSnapshot, RunEntry,
-    TaskEntry, TaskStatus,
+    ExecutionStatus, GoalEntry, GoalStatus, InquiryEntry, InquiryKind, InquiryRecipient, NotificationEntry,
+    ProjectSnapshot, RunEntry, TaskEntry, TaskStatus,
   },
 };
 
@@ -183,6 +183,7 @@ pub fn inquiry(id: &str, answered: bool, created_at: DateTime<Utc>) -> InquiryEn
     inquiry_id: InquiryId::try_from(id).expect("テストの inquiry ID は有効です"),
     goal_id: None,
     kind: InquiryKind::Question,
+    recipient: InquiryRecipient::Human,
     body: format!("問い合わせ {id}").into(),
     options: vec!["はい".to_owned(), "いいえ".to_owned()],
     answered,

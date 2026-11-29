@@ -203,6 +203,13 @@ pub enum InquiryKind {
   OperationRequest,
 }
 
+/// 問い合わせの宛先。宛先が無い・null・知らない値は Human とみなす。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InquiryRecipient {
+  Director,
+  Human,
+}
+
 /// ゴールの一覧に含まれるゴール。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GoalEntry {
@@ -324,6 +331,7 @@ pub struct InquiryEntry {
   pub inquiry_id: InquiryId,
   pub goal_id:    Option<GoalId>,
   pub kind:       InquiryKind,
+  pub recipient:  InquiryRecipient,
   pub body:       PreviewText,
   pub options:    Vec<String>,
   pub answered:   bool,
