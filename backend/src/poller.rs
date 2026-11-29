@@ -92,6 +92,12 @@ pub struct Poller {
   full_reads:      BTreeMap<String, (tokio::time::Instant, u64)>,
   /// 試作（#40）：プロジェクトごとの workflow のステップの覚え。速い段だけ前の周期の覚えを使う。
   workflow_cache:  BTreeMap<String, crate::mcp::WorkflowSteps>,
+  /// 試作（#40）：鍵を使えないプロジェクト（ローカルの写しが合わない・読めない）。速い段にしない。
+  keys_unusable:   BTreeSet<String>,
+  /// 試作（#40）：ゴールごとの最後の gh の確かめの時刻（中2）。
+  gh_probed:       BTreeMap<(String, String), tokio::time::Instant>,
+  /// 試作（#40）：この周期の gh の呼び出しの数（周期の行に出す）。
+  gh_probes:       usize,
 }
 
 /// 試作（#40）の読み方。環境変数 `TAKTDASH_PROTO_MODE_FILE`
@@ -180,6 +186,9 @@ impl Poller {
       config_interval: Duration::from_secs(DEFAULT_INTERVAL_SECONDS),
       full_reads: BTreeMap::new(),
       workflow_cache: BTreeMap::new(),
+      keys_unusable: BTreeSet::new(),
+      gh_probed: BTreeMap::new(),
+      gh_probes: 0,
     }
   }
 
@@ -367,6 +376,14 @@ impl Poller {
               let upgraded = scoped.upgraded;
               let skipped = scoped.tasks_skipped;
               let flags = (scoped.goals_upgraded, scoped.content_skip, scoped.forced_tasks, scoped.local_mismatch);
+              if proto_mode == ProtoMode::FastSkip && self.reads.contains_key(&project.name) {
+                if scoped.keys_usable {
+                  self.keys_unusable.remove(&project.name);
+                } else {
+                  self.keys_unusable.insert(project.name.clone());
+                }
+              }
+              let changed_goals = scoped.changed_goals.clone();
               let snapshot = scoped.snapshot;
               #[cfg(test)]
               self.pause_read(rebuild_tests::ReadBoundary::BeforeApply).await;
@@ -416,7 +433,8 @@ impl Poller {
               // します。確認は書き込みゲートの保持中に行い、確認と反映の間に書き込みが
               // 割り込まないようにします。
               if read_scope == ReadScope::Full {
-                self.refresh_pull_request_states(project, &snapshot).await;
+                let throttle = (proto_mode != ProtoMode::Off).then_some(Duration::from_secs(config.interval_seconds));
+                self.refresh_pull_request_states(project, &snapshot, prev.as_ref(), &changed_goals, throttle).await;
               }
               let terminations = self.store.terminations(&project.name);
               let mut events = detect_with_terminations(
@@ -509,6 +527,7 @@ impl Poller {
       goals_upgraded,
       forced_tasks,
       local_mismatch,
+      gh_probes = std::mem::take(&mut self.gh_probes),
       tools = %metrics,
       "定期読み取りの1サイクルを終えました。"
     );
@@ -533,6 +552,7 @@ impl Poller {
     let interval = Duration::from_secs(config.interval_seconds);
     let full = mode == ProtoMode::Off
       || !has_previous
+      || (mode == ProtoMode::FastSkip && self.keys_unusable.contains(project))
       || report.interval == interval
       || match self.full_reads.get(project) {
         | None => true,
@@ -553,7 +573,14 @@ impl Poller {
   /// 変わっても表示へ影響しないため確認を省きます。この確認は、採用した snapshot への
   /// 出来事の検出より前に行います。今回の確認結果が、出来事の検出と判断待ちの投影の
   /// 両方へ同じ周期で効くためです。
-  async fn refresh_pull_request_states(&mut self, project: &Project, snapshot: &ProjectSnapshot) {
+  async fn refresh_pull_request_states(
+    &mut self,
+    project: &Project,
+    snapshot: &ProjectSnapshot,
+    prev: Option<&ProjectSnapshot>,
+    changed_goals: &[String],
+    throttle: Option<Duration>,
+  ) {
     let merge_tasks: Vec<&TaskEntry> = snapshot.tasks.iter().filter(|task| task.merge_task).collect();
     for goal in &snapshot.goals {
       if goal.status != GoalStatus::AwaitingMerge {
@@ -572,6 +599,21 @@ impl Poller {
       if already_requested {
         continue;
       }
+      // 試作（中2）：新しくマージ待ちになったゴール、goal.json が変わったゴール、前の確かめから
+      // intervalSeconds 以上たったゴールだけを確かめる。
+      let key = (project.name.clone(), goal.goal_id.as_str().to_owned());
+      if let Some(interval) = throttle {
+        let newly = !prev.is_some_and(|prev| {
+          prev.goals.iter().any(|entry| entry.goal_id == goal.goal_id && entry.status == GoalStatus::AwaitingMerge)
+        });
+        let changed = changed_goals.iter().any(|id| id == goal.goal_id.as_str());
+        let due = self.gh_probed.get(&key).is_none_or(|at| at.elapsed() >= interval);
+        if !(newly || changed || due) {
+          continue;
+        }
+      }
+      self.gh_probed.insert(key, tokio::time::Instant::now());
+      self.gh_probes += 1;
       let probe = probe_pull_request_with(&self.gh_program, &project.cwd, pull_request).await;
       if let PullRequestProbe::Confirmed(state) = probe {
         self.store.record_pull_request(&project.name, goal.goal_id.clone(), Some(state));

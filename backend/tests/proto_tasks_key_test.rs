@@ -33,6 +33,12 @@ fn state(tasks: Value) -> Value {
   json!({ "goals": [], "tasks": tasks })
 }
 
+/// ゴール g1 を持つ状態（ローカルに .takt/goals/g1 を置いた後。写しの確かめはゴールの ID
+/// も比べる）。
+fn state_with_g1(tasks: Value) -> Value {
+  json!({ "goals": [ { "id": "g1", "status": "created", "executionStatus": "active", "objective": "g1", "integrationBranch": "takt/g1" } ], "tasks": tasks })
+}
+
 /// takt と同じく、一時ファイルへ書いて rename で置き換える。
 fn write_atomic(path: &Path, content: &str) {
   let temporary = path.with_file_name(format!(".tasks.yaml.{}.tmp", std::process::id()));
@@ -74,7 +80,7 @@ async fn tasks_and_goals_keys_skip_and_upgrade_as_designed() {
   std::fs::create_dir_all(project_dir.join(".takt")).unwrap();
   let cwd = std::fs::canonicalize(&project_dir).unwrap();
   let tasks_yaml = cwd.join(".takt").join("tasks.yaml");
-  write_atomic(&tasks_yaml, "tasks:\n  - name: t1\n");
+  write_atomic(&tasks_yaml, "tasks:\n  - name: t1\n    status: pending\n");
   let config_path = directory.path().join("taktdash.config.json");
   write_json(
     &config_path,
@@ -129,13 +135,13 @@ async fn tasks_and_goals_keys_skip_and_upgrade_as_designed() {
   assert_eq!((list_tasks_calls(&server), list_goals_calls(&server)), (1, 1), "鍵が同じなら takt_list_tasks を省く");
 
   // 3. 同じ中身を rename で書き直す（takt の空の claim）→ stat は変わるが中身が同じなので省く。
-  write_atomic(&tasks_yaml, "tasks:\n  - name: t1\n");
+  write_atomic(&tasks_yaml, "tasks:\n  - name: t1\n    status: pending\n");
   cycle!("同じ中身の書き直し");
   assert_eq!(list_tasks_calls(&server), 1, "中身が同じなら省く");
 
   // 4. rename で違う中身を書く（同じ大きさ）→ 読む。次の周期は落ち着く前でも中身が同じなので省く。
   write_json(&state_path, &state(json!([{ "name": "t2", "status": "pending" }])));
-  write_atomic(&tasks_yaml, "tasks:\n  - name: t2\n");
+  write_atomic(&tasks_yaml, "tasks:\n  - name: t2\n    status: pending\n");
   cycle!("rename の後");
   assert_eq!(list_tasks_calls(&server), 2, "中身が変わったので読む");
   assert_eq!(task_names(&store), vec!["t2"]);
@@ -144,13 +150,14 @@ async fn tasks_and_goals_keys_skip_and_upgrade_as_designed() {
 
   // 5. 同じ inode に同じ大きさで上書き → 読む。
   write_json(&state_path, &state(json!([{ "name": "t3", "status": "pending" }])));
-  write_in_place(&tasks_yaml, "tasks:\n  - name: t3\n");
+  write_in_place(&tasks_yaml, "tasks:\n  - name: t3\n    status: pending\n");
   cycle!("上書きの後");
   assert_eq!(list_tasks_calls(&server), 3, "中身が変わったので読む");
   assert_eq!(task_names(&store), vec!["t3"]);
 
   // 6. goal.json ができる → 速い段を全部読みに上げる（takt_list_goals を呼ぶ）。tasks
   //    は省いたまま。
+  write_json(&state_path, &state_with_g1(json!([{ "name": "t3", "status": "pending" }])));
   std::fs::create_dir_all(cwd.join(".takt").join("goals").join("g1")).unwrap();
   std::fs::write(cwd.join(".takt").join("goals").join("g1").join("goal.json"), "{}").unwrap();
   let goals_before = list_goals_calls(&server);
@@ -160,13 +167,13 @@ async fn tasks_and_goals_keys_skip_and_upgrade_as_designed() {
   tokio::time::sleep(Duration::from_millis(2100)).await;
   cycle!("goal.json の鍵が落ち着く");
   cycle!("goal.json が変わらない");
-  assert_eq!(list_goals_calls(&server), goals_before + 2, "落ち着いた鍵が同じなら上げない");
+  assert_eq!(list_goals_calls(&server), goals_before + 1, "落ち着く前の記録は中身を比べ、同じなら上げ直さない（軽3）");
 
   // 7. 逃げ道：tasks.yaml を変えずに mock の状態だけを変えると、takt_list_tasks を読んだ全部読みの
   //    開始から intervalSeconds（8
   //    秒）以上たって始まる全部読みで現れる。上げた周期は起点を進めない。
   let before = list_tasks_calls(&server);
-  write_json(&state_path, &state(json!([{ "name": "t4", "status": "pending" }])));
+  write_json(&state_path, &state_with_g1(json!([{ "name": "t4", "status": "pending" }])));
   cycle!("鍵は同じ");
   assert_eq!(list_tasks_calls(&server), before, "鍵が同じなので省く（tasks.yaml の外の変化はまだ見えない）");
   assert_eq!(task_names(&store), vec!["t3"]);
