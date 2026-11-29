@@ -30,6 +30,7 @@ test:
 	python3 .takt/scripts/notify_orca_test.py
 	python3 tools/project-status/task_context_test.py
 	python3 tools/prod-check/prod_log_test.py
+	python3 tools/measure-refresh/measure_refresh_test.py
 
 typecheck:
 	npm --prefix frontend/web run typecheck
