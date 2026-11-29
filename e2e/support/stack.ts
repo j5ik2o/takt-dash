@@ -1,7 +1,7 @@
 import { spawn, type ChildProcess } from "node:child_process";
 import { closeSync, openSync, readFileSync } from "node:fs";
 import { appendFile, mkdir, mkdtemp, readFile, rename, rm, writeFile } from "node:fs/promises";
-import { createServer, connect, type AddressInfo } from "node:net";
+import { createServer, connect, type AddressInfo, type Server } from "node:net";
 import os from "node:os";
 import path from "node:path";
 import {
@@ -61,17 +61,34 @@ const nonLoopbackAddress = (): string | undefined => {
   return addresses.find((address) => PRIVATE_IPV4.test(address)) ?? addresses[0];
 };
 
-// 実行時に空きポートを確保する。固定ポート（本番や並行タスクが使う）を避ける。
-const freePort = (): Promise<number> =>
+// 空きポートで listen したソケットを返す。番号を読むまで握っておくために使う。
+const listenOnFreePort = (host: string): Promise<Server> =>
   new Promise((resolve, reject) => {
     const server = createServer();
     server.once("error", reject);
-    server.listen(0, "127.0.0.1", () => {
-      const address = server.address() as AddressInfo;
-      const port = address.port;
-      server.close((error) => (error === undefined ? resolve(port) : reject(error)));
-    });
+    server.listen(0, host, () => resolve(server));
   });
+
+const closeServer = (server: Server): Promise<void> =>
+  new Promise((resolve, reject) => server.close((error) => (error === undefined ? resolve() : reject(error))));
+
+// 実行時に空きポートを確保する。固定ポート（本番や並行タスクが使う）を避ける。
+// 待ち受けるホストごとに、すべてのソケットを開いたまま番号を読んでから閉じる。1つずつ閉じてから
+// 次を取ると、閉じたばかりの番号が次にも返り、同じ番号を2つのプロセスへ渡してしまう（#479）。
+const freePorts = async (hosts: readonly string[]): Promise<number[]> => {
+  const servers: Server[] = [];
+  try {
+    for (const host of hosts) {
+      servers.push(await listenOnFreePort(host));
+    }
+    return servers.map((server) => (server.address() as AddressInfo).port);
+  } finally {
+    await Promise.all(servers.map(closeServer));
+  }
+};
+
+// web が番号を取られて起動に失敗したとき（EADDRINUSE）に、番号を取り直して起動し直す回数の上限。
+const WEB_START_ATTEMPTS = 3;
 
 const canConnect = (port: number): Promise<boolean> =>
   new Promise((resolve) => {
@@ -268,6 +285,8 @@ export type StartStackOptions = {
   mockState?: (now: Date) => Record<string, unknown>;
   // backend の起動前に、一時ホーム（manager の会話の保存先）へ記録を置く。
   seedHome?: (homeDir: string, projectDir: string) => Promise<void>;
+  // web を起動する直前に、その回に使う番号を受け取る。番号の取り合いを再現するテスト（#479）だけが使う。
+  beforeWebStart?: (port: number) => Promise<void>;
 };
 
 type StackConfigInput = {
@@ -324,7 +343,8 @@ export async function startStack(options: StartStackOptions = {}): Promise<Stack
   const mockPidPath = path.join(tempDir, "mock.pid");
   const delayPath = path.join(tempDir, "mock-delay.json");
   const backendLog = path.join(tempDir, "backend.log");
-  const webLog = path.join(tempDir, "web.log");
+  // web を起動し直したときに前の回の EADDRINUSE を読まないよう、ログは回ごとに分ける。
+  let webLog = path.join(tempDir, "web.log");
   const homeDir = path.join(tempDir, "home");
   const runDir = path.join(projectDir, ".takt", "runs", RUN_SLUG);
   const runBodyLogPath = path.join(runDir, "logs", RUN_BODY_LOG);
@@ -332,7 +352,6 @@ export async function startStack(options: StartStackOptions = {}): Promise<Stack
   let backend: ChildProcess | undefined;
   let web: ChildProcess | undefined;
   let backendExited = false;
-  let webExited = false;
 
   const stopBackendProcess = async (): Promise<void> => {
     if (backend?.pid !== undefined) {
@@ -473,18 +492,14 @@ export async function startStack(options: StartStackOptions = {}): Promise<Stack
     await writeFile(delayPath, JSON.stringify({ stdoutDelayMs: 0 }), "utf8");
     await mkdir(homeDir, { recursive: true });
     await options.seedHome?.(homeDir, projectDir);
-    const backendPort = await freePort();
+    const [backendPort, firstWebPort] = await freePorts(["127.0.0.1", "0.0.0.0"]);
     backendAddress = `127.0.0.1:${backendPort}`;
     await writeFile(
       configPath,
       JSON.stringify(buildConfig({ backendAddress, projectDir, statePath, callsPath, mockPidPath, delayPath, projects, serverName })),
       "utf8",
     );
-    const webPort = await freePort();
-    // 本番と同じく Web は 0.0.0.0 で待ち受け、利用側は listen 名と違う 127.0.0.1 から開く。
-    webUrl = `http://127.0.0.1:${webPort}`;
     const lanAddress = nonLoopbackAddress();
-    lanWebUrl = lanAddress === undefined ? undefined : `http://${lanAddress}:${webPort}`;
     // 本番と同じく、許可ホストの環境変数は設定しない。実行する環境の値も引き継がない。
     const webEnv: ProcessEnv = { ...process.env, TAKTDASH_BACKEND_ADDR: backendAddress };
     delete webEnv.TAKTDASH_ALLOWED_HOSTS;
@@ -504,21 +519,44 @@ export async function startStack(options: StartStackOptions = {}): Promise<Stack
     });
     await waitForPort(backendPort, 30_000, "backend", () => backendExited);
 
-    web = spawnWithLog(
-      NEXT_BIN,
-      ["start", "-H", "0.0.0.0", "-p", String(webPort)],
-      WEB_DIR,
-      webLog,
-      webEnv,
-    );
-    if (web.pid === undefined) {
-      throw new Error("web を起動できませんでした。");
+    // 取った番号は起動までの間に他のプロセスに取られうる。web が EADDRINUSE で終わったときだけ、
+    // 番号を取り直して起動し直す。それ以外の失敗は隠さず、そのまま投げる。
+    let webPort = firstWebPort;
+    for (let attempt = 1; ; attempt += 1) {
+      await options.beforeWebStart?.(webPort);
+      // 本番と同じく Web は 0.0.0.0 で待ち受け、利用側は listen 名と違う 127.0.0.1 から開く。
+      webUrl = `http://127.0.0.1:${webPort}`;
+      lanWebUrl = lanAddress === undefined ? undefined : `http://${lanAddress}:${webPort}`;
+      webLog = path.join(tempDir, attempt === 1 ? "web.log" : `web-${attempt}.log`);
+      const child = spawnWithLog(
+        NEXT_BIN,
+        ["start", "-H", "0.0.0.0", "-p", String(webPort)],
+        WEB_DIR,
+        webLog,
+        webEnv,
+      );
+      web = child;
+      if (child.pid === undefined) {
+        throw new Error("web を起動できませんでした。");
+      }
+      let webExited = false;
+      child.once("exit", () => {
+        webExited = true;
+      });
+      try {
+        await waitForHttp(webUrl, 60_000, () => webExited);
+      } catch (error) {
+        const addressInUse = webExited && (await readFile(webLog, "utf8").catch(() => "")).includes("EADDRINUSE");
+        if (!addressInUse || attempt >= WEB_START_ATTEMPTS) {
+          throw error;
+        }
+        await stopGroup(child.pid);
+        [webPort] = await freePorts(["0.0.0.0"]);
+        continue;
+      }
+      await waitForBackendReady(webUrl, 30_000, () => webExited);
+      break;
     }
-    web.once("exit", () => {
-      webExited = true;
-    });
-    await waitForHttp(webUrl, 60_000, () => webExited);
-    await waitForBackendReady(webUrl, 30_000, () => webExited);
   } catch (error) {
     const backendTail = await logTail(backendLog);
     const webTail = await logTail(webLog);
