@@ -201,6 +201,7 @@ test("backend の end で閉じたら upstream_end の行を 1 本だけ出し�
   }
   assert.deepEqual(log.lines, [], "開いている間と状態の中継では行を出さない");
   relay.stream!.emit("end");
+  assertOneWatchLine(log.lines, "upstream_end");
   // 終わった後の出来事と後始末は、行を増やさず、最初の理由を変えない。
   relay.stream!.emit("error", new Error("late"));
   relay.abort.abort();
@@ -214,6 +215,7 @@ test("backend のエラーで閉じたら upstream_error の行に gRPC の状�
   const relay = openRelay(createScreenStreams(), { screen: SCREEN_A, attempt: 1 });
   // 4 は DEADLINE_EXCEEDED。
   relay.stream!.emit("error", Object.assign(new Error("deadline"), { code: 4 }));
+  assertOneWatchLine(log.lines, "upstream_error");
   relay.stream!.emit("end");
   relay.abort.abort();
   const line = assertOneWatchLine(log.lines, "upstream_error");
@@ -225,6 +227,7 @@ test("要求の abort で閉じたら client_gone の行を 1 本だけ出し、
   t.after(log.restore);
   const relay = openRelay(createScreenStreams(), { screen: SCREEN_A, attempt: 1 });
   relay.abort.abort();
+  assertOneWatchLine(log.lines, "client_gone");
   // 自分で閉じた gRPC は、後から CANCELLED（1）のエラーを返す。
   relay.stream!.emit("error", Object.assign(new Error("cancelled"), { code: 1 }));
   assertOneWatchLine(log.lines, "client_gone");
@@ -235,6 +238,8 @@ test("本文の cancel で閉じたら client_gone の行を 1 本出す", async
   t.after(log.restore);
   const relay = openRelay(createScreenStreams(), { screen: SCREEN_A, attempt: 1 });
   await relay.body!.cancel();
+  // 後の abort が先の出し忘れを隠すので、cancel の直後に確かめる。
+  assertOneWatchLine(log.lines, "client_gone");
   relay.abort.abort();
   assertOneWatchLine(log.lines, "client_gone");
 });
@@ -264,6 +269,7 @@ test("受け手への送信が失敗して閉じたら send_failed の行を 1 �
   assert.ok(body);
   stream.emit("data", stateOf(1));
   assert.equal(stream.cancels, 1, "自分で gRPC を閉じる");
+  assertOneWatchLine(log.lines, "send_failed");
   abort.abort();
   assertOneWatchLine(log.lines, "send_failed");
 });

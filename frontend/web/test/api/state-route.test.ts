@@ -617,7 +617,13 @@ for (const [how, leave] of [
         assert.equal((await reader.read()).done, false);
         assert.deepEqual(log.lines, [], "開いている間は行を出さない");
         await leave(controller, reader);
-        await reader.cancel();
+        // 後始末の cancel が先に終わらせると、この去り方の行の出し忘れが隠れるので、先に確かめる。
+        try {
+          assertTicketLine(log.lines, "client_gone", screen, 4);
+        } finally {
+          // 落ちても接続を残さない。残すと、後のテストの取り込みに行が混ざる。
+          await reader.cancel();
+        }
       });
     } finally {
       await server.shutdown();
