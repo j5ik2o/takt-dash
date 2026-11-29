@@ -31,10 +31,27 @@ use super::{
 };
 use crate::{
   domain::GoalId,
-  mcp::client::AuxBudget,
+  mcp::client::{AuxBudget, AuxBudgetSlot},
   model::{GoalEntry, InquiryEntry, ProjectSnapshot, TaskEntry, TaskStatus, TerminalReads},
   run_progress::RunLogHandle,
 };
+
+/// 段つき読みの終わりに、補助の読みの予算を必ず外すための番人。
+///
+/// 予算は 1 回の段つき読みの間だけ全部の枝で共有し、終わり（成功・誤り・取り消し）で
+/// 必ず外します。番人は入れ物（[`AuxBudgetSlot`]）への共有参照だけを持つため、
+/// 読みの未来が取り消しで落ちても掃除が走り、未来の Send 性にも影響しません。
+struct BudgetGuard {
+  slots: Vec<Arc<AuxBudgetSlot>>,
+}
+
+impl Drop for BudgetGuard {
+  fn drop(&mut self) {
+    for slot in &self.slots {
+      slot.set(None);
+    }
+  }
+}
 
 /// 1 周期の読みの種類。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -264,10 +281,26 @@ impl<'a> ToolSetCore<'a> {
     branches: &mut [&mut ToolSetCore<'a>],
     opts: ScopedOptions,
   ) -> Result<ScopedRead, ToolError> {
-    self.shared = Some(opts.budget.clone());
+    // 予算はこの読みの間だけ、全部の枝で共有します。終わり（成功・誤り・取り消し）では
+    // 番人が必ず外すため、使い回した道具のまとまりへ次の読みで予算が残りません。
+    self.shared.set(Some(opts.budget.clone()));
     for branch in branches.iter_mut() {
-      branch.shared = Some(opts.budget.clone());
+      branch.shared.set(Some(opts.budget.clone()));
     }
+    let _budget_guard = BudgetGuard {
+      slots: std::iter::once(self.shared.clone()).chain(branches.iter().map(|branch| branch.shared.clone())).collect(),
+    };
+    self.read_snapshot_scoped_body(prev, run_logs, branches, opts).await
+  }
+
+  /// 段つき読みの本体。予算の出し入れは [`Self::read_snapshot_scoped`] が担います。
+  async fn read_snapshot_scoped_body(
+    &mut self,
+    prev: Option<&ProjectSnapshot>,
+    run_logs: &RunLogHandle,
+    branches: &mut [&mut ToolSetCore<'a>],
+    opts: ScopedOptions,
+  ) -> Result<ScopedRead, ToolError> {
     self.workflows = opts.workflows.clone();
     let observed_at = Utc::now();
     let goals_before: Option<GoalsKeyRecord> =
@@ -307,7 +340,7 @@ impl<'a> ToolSetCore<'a> {
     let mut notifications_phase: NotificationsPhase;
     let proposals: Vec<crate::model::RegistrationProposalEntry>;
     let mut runs: Vec<crate::model::RunEntry>;
-    let tasks_read_at: DateTime<Utc>;
+    let mut tasks_read_at: DateTime<Utc>;
 
     if !initial_fast {
       // 全部読み：ゴールが先に決まっているので、残りの段を並べられる。
@@ -337,6 +370,7 @@ impl<'a> ToolSetCore<'a> {
             break;
           }
           tokio::select! {
+            biased;
             result = &mut tasks_fut, if tasks_result.is_none() => {
               if let Err(error) = result {
                 return Err(error);
@@ -387,6 +421,7 @@ impl<'a> ToolSetCore<'a> {
             break;
           }
           tokio::select! {
+            biased;
             result = &mut tasks_fut, if tasks_done.is_none() => {
               if let Err(error) = result {
                 return Err(error);
@@ -452,28 +487,35 @@ impl<'a> ToolSetCore<'a> {
     let mut forced_tasks = false;
     if tasks_phase.skipped && opts.budget.timed_out() {
       tasks_phase.tasks = self.list_tasks().await?;
+      // マージ待ちの起点は、強制で読んだタスクの応答が返った後の時刻で決めます。
+      tasks_read_at = Utc::now();
       tasks_phase.key = None;
       tasks_phase.skipped = false;
       forced_tasks = true;
       runs = self.get_running_runs(&tasks_phase.tasks, prev, run_logs).await?;
       // 強制で読んだタスクも、ふつうに読んだタスクと同じ上げる判断を通します。
-      // ゴールに属すタスクが変わっていたら、ゴール・質問・通知を読み直して同じ
+      // ゴールに属すタスクが変わっていたら、ゴール・通知を読み直して同じ
       // 周期に全部読みへ上げ、混ざった snapshot を採用しません。
       if let Some(snapshot) = prev {
         if goal_tasks_changed(snapshot, &tasks_phase.tasks) {
           let (new_goals, new_counts) = self.list_goals_with_counts().await?;
+          // この周期に読めた補助の結果（standalone の答え、既知のゴールの答え）は
+          // 捨てません。読み直すのは新しいゴールの質問だけで、それも予算が尽きて
+          // 読めなかった分は次の周期で出ます。
+          let known: BTreeSet<GoalId> = goals.iter().map(|goal| goal.goal_id.clone()).collect();
+          let fresh_goals: Vec<GoalEntry> =
+            new_goals.iter().filter(|goal| !known.contains(&goal.goal_id)).cloned().collect();
+          if !fresh_goals.is_empty() {
+            let (extra, extra_read) = if branches.is_empty() {
+              self.questions_phase(&fresh_goals, prev, observed_at, Vec::new()).await?
+            } else {
+              branches[0].questions_phase(&fresh_goals, prev, observed_at, Vec::new()).await?
+            };
+            inquiries.extend(extra);
+            questions_read.extend(extra_read);
+          }
           goals = new_goals;
           counts = new_counts;
-          let standalone = if branches.is_empty() {
-            self.standalone_phase(prev).await?
-          } else {
-            branches[0].standalone_phase(prev).await?
-          };
-          (inquiries, questions_read) = if branches.is_empty() {
-            self.questions_phase(&goals, prev, observed_at, standalone).await?
-          } else {
-            branches[0].questions_phase(&goals, prev, observed_at, standalone).await?
-          };
           notifications_phase = if branches.len() >= 2 {
             branches[1].list_notifications_scoped(&goals, &counts, prev).await?
           } else if branches.len() == 1 {
