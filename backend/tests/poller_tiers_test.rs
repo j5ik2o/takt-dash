@@ -197,7 +197,17 @@ async fn e38_endpoint_permits_bound_overlapping_http_calls() {
     let mut tasks = false;
     let mut inquiries = false;
     let mut overlap = false;
-    for event in timeline(&trace) {
+    let events = timeline(&trace);
+    if projects == 2 {
+      let short = json!(fixture.cwd.with_file_name("short"));
+      let short_end = events.iter().rposition(|e| e["cwd"] == short && e["phase"] == "end").unwrap();
+      let first_inquiry = events
+        .iter()
+        .position(|e| e["cwd"] == json!(fixture.cwd) && e["name"] == INQUIRIES && e["phase"] == "start")
+        .unwrap();
+      assert!(short_end < first_inquiry, "{events:?}");
+    }
+    for event in events {
       let start = event["phase"] == "start";
       if start {
         active += 1
@@ -245,17 +255,16 @@ async fn e39_timeout_skips_remaining_questions_but_adopts_all_task_pages() {
   assert_eq!((report.projects_read, report.projects_failed), (2, 0));
   let calls = fixture.server.recorded_calls().split_off(before);
   // Two permits let task pages continue while the first question is outstanding.
-  // Inspect only this project's sends; other requests can already be in flight.
-  let starts: Vec<_> =
-    timeline(&trace).into_iter().filter(|e| e["phase"] == "start" && e["cwd"] == json!(fixture.cwd)).collect();
+  // Compare receipt and cancellation in the order recorded by this one HTTP mock.
+  let events: Vec<_> = timeline(&trace).into_iter().filter(|e| e["cwd"] == json!(fixture.cwd)).collect();
+  let starts: Vec<_> = events.iter().filter(|e| e["phase"] == "start").cloned().collect();
   assert_eq!(count(&starts, TASKS), 21);
   assert_eq!(count(&starts, QUESTIONS), 1);
-  let question = starts.iter().find(|e| e["name"] == QUESTIONS).unwrap();
-  assert_eq!(question["goalId"], "g1");
-  let timeout_at = question["ms"].as_f64().unwrap() + 200.0;
-  let after_timeout: Vec<_> = starts.iter().filter(|e| e["ms"].as_f64().unwrap() >= timeout_at).collect();
-  assert!(after_timeout.iter().any(|e| e["name"] == TASKS && e["offset"].as_u64().unwrap() > 0));
-  assert!(after_timeout.iter().all(|e| e["name"] == TASKS));
+  let cutoff =
+    events.iter().position(|e| e["phase"] == "cancel" && e["name"] == QUESTIONS && e["goalId"] == "g1").unwrap();
+  let mut later = events[cutoff + 1..].iter().filter(|e| e["phase"] == "start").peekable();
+  assert!(later.peek().is_some(), "expected task pages after the cancelled question");
+  assert!(later.all(|e| e["name"] == TASKS && e["offset"].as_u64().unwrap() > 0));
   assert_eq!(fixture.snapshot().tasks.len(), 1001);
   let snapshot = fixture.snapshot();
   let ids: std::collections::BTreeSet<_> = snapshot.inquiries.iter().map(|q| q.inquiry_id.as_str()).collect();
@@ -634,7 +643,10 @@ async fn e58_failed_promotion_retries_both_change_sources() {
       state["delayMs"] = json!({});
       state["isError"] = json!([]);
       fixture.save(&state);
+      let (logs, _guard) = common::capture_logs();
       assert_eq!(count(&fixture.cycle(&mut poller, 2).await, GOALS), 1);
+      assert_cycle_counter(&logs, "upgraded_projects", 1);
+      assert_cycle_counter(&logs, "goals_upgraded", usize::from(goal_key));
       assert_eq!(fixture.snapshot().goals[0].objective.text.as_str(), "changed");
       assert_eq!(count(&fixture.cycle(&mut poller, 3).await, GOALS), 0);
     }
@@ -752,7 +764,10 @@ fn fake_gh(fixture: &Fixture, state: &str) -> std::path::PathBuf {
 async fn e35_e43_e55_gh_and_manager_observe_only_adopted_full_reads() {
   for goal_key in [false, true] {
     let mut state = state();
-    state["goals"][0]["status"] = json!("awaiting_merge");
+    let mut waiting = goal("g2");
+    waiting["status"] = json!("awaiting_merge");
+    waiting["pullRequest"] = json!({"number":13,"url":"https://example.test/pr/13"});
+    state["goals"].as_array_mut().unwrap().push(waiting);
     state["goals"][0]["pullRequest"] = json!({"number":12,"url":"https://example.test/pr/12"});
     let fixture = Fixture::new(&state);
     let gh = fake_gh(&fixture, "CLOSED");
@@ -772,7 +787,8 @@ async fn e35_e43_e55_gh_and_manager_observe_only_adopted_full_reads() {
     assert_eq!(count(&fixture.cycle(&mut poller, 1).await, GOALS), 0);
     assert_eq!(probes(), 1);
     assert!(timeline(&manager).is_empty());
-    // The aborted goal becomes eligible for automatic termination on either upgrade.
+    // g1 newly enters merge wait, so either upgrade must probe it before asking the manager.
+    state["goals"][0]["status"] = json!("awaiting_merge");
     state["goals"][0]["executionStatus"] = json!("aborted");
     if goal_key {
       replace(&goal_file(&fixture.cwd, "g1"), state["goals"][0].to_string());
@@ -793,8 +809,22 @@ async fn e35_e43_e55_gh_and_manager_observe_only_adopted_full_reads() {
     assert_eq!(count(&fixture.cycle(&mut poller, 3).await, GOALS), 0);
     assert_eq!(probes(), after_upgrade);
     assert_eq!(count(&timeline(&manager), "takt_finish_goal"), 1);
-    fixture.write();
-    fixture.cycle(&mut poller, 4).await;
+    // Both waiting goals are due for a probe. A concurrent write discards this full read.
+    state["holdPage"] = json!({"name":GOALS,"offset":0});
+    fixture.save(&state);
+    let before = count(&fixture.server.recorded_calls(), GOALS);
+    let invalidate = async {
+      wait_for(|| count(&fixture.server.recorded_calls(), GOALS) > before).await;
+      fixture.write();
+      state.as_object_mut().unwrap().remove("holdPage");
+      fixture.save(&state);
+    };
+    let (stale, ()) = tokio::join!(fixture.read(&mut poller, 32), invalidate);
+    assert_eq!(stale.projects_read, 0);
+    assert_eq!(probes(), after_upgrade);
+    assert_eq!(count(&timeline(&manager), "takt_finish_goal"), 1);
+    assert_eq!(count(&fixture.cycle(&mut poller, 33).await, GOALS), 1);
+    assert_eq!(probes(), after_upgrade + 2);
     assert_eq!(count(&timeline(&manager), "takt_finish_goal"), 2);
     poller.shutdown().await;
   }
@@ -943,6 +973,15 @@ async fn e50_real_full_read_deadline_and_stall_delay() {
     tokio::join!(run_until_stopped(&mut poller, rx), control);
     let t = cycle_times(&logs);
     let last = t.last().unwrap();
+    let counts: Vec<_> = logs
+      .contents()
+      .lines()
+      .filter(|line| line.contains("cycle_ms="))
+      .map(|line| field(line, "full_projects"))
+      .collect();
+    assert_eq!(counts.first(), Some(&1));
+    assert_eq!(counts.last(), Some(&1), "outside must be adopted by a full read");
+    assert!(counts[1..counts.len() - 1].iter().all(|&n| n == 0), "{counts:?}");
     let gap = last.0 - t[0].0;
     assert!(gap >= 2998);
     if stall {
@@ -1022,7 +1061,8 @@ async fn e55_gh_probes_only_changed_or_newly_waiting_goal() {
   fixture.save(&state);
   fixture.cycle(&mut poller, 1).await;
   let all = fs::read_to_string(&probes).unwrap();
-  let numbers: std::collections::BTreeSet<_> =
+  let mut numbers: Vec<_> =
     all.strip_prefix(&first).unwrap().lines().map(|line| line.split_whitespace().nth(2).unwrap()).collect();
-  assert_eq!(numbers, ["2", "3"].into_iter().collect());
+  numbers.sort_unstable();
+  assert_eq!(numbers, ["2", "3"]);
 }

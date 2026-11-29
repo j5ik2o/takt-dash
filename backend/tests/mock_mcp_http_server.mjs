@@ -591,7 +591,7 @@ const server = createServer((request, response) => {
           appendFileSync(all.timeline, JSON.stringify(event) + "\n");
         };
         trace("start");
-        response.once("close", () => trace("end"));
+        response.once("close", () => trace(response.writableFinished ? "end" : "cancel"));
       }
       const answer = () => jsonBody(response, 200, { jsonrpc: "2.0", id: message.id, result: handleToolCall(name, args) });
       if (all.holdPage?.name === name && all.holdPage.offset === (args.offset ?? 0)) {
