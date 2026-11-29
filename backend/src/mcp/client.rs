@@ -71,7 +71,54 @@ pub enum CallError {
 /// サーバーとの往復（[`crate::mcp::HttpReadHandle`]）の両方を [`crate::mcp::ToolSet`] が
 /// 同じ形で扱えるようにします。`async fn` をトレイトオブジェクトにするため、返り値は
 /// ボックス化した `Future` にします。
+/// 補助の読みの予算（#40 の設計 4）。1 プロジェクトの読みの中で共有し、
+/// 補助の読みが 1 回時間切れになったら印を立てます。許可を待つ間に印が立った
+/// 補助の読みを送らないため、HTTP ハンドルも同じ印を見ます。
+pub struct AuxBudget {
+  timed_out: std::sync::atomic::AtomicBool,
+  skipped:   std::sync::atomic::AtomicUsize,
+}
+
+impl AuxBudget {
+  pub fn new() -> Self {
+    AuxBudget {
+      timed_out: std::sync::atomic::AtomicBool::new(false),
+      skipped:   std::sync::atomic::AtomicUsize::new(0),
+    }
+  }
+
+  pub fn timed_out(&self) -> bool {
+    self.timed_out.load(std::sync::atomic::Ordering::SeqCst)
+  }
+
+  pub fn mark_timed_out(&self) {
+    self.timed_out.store(true, std::sync::atomic::Ordering::SeqCst);
+  }
+
+  pub fn record_skip(&self) {
+    self.skipped.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+  }
+
+  pub fn skipped(&self) -> usize {
+    self.skipped.load(std::sync::atomic::Ordering::SeqCst)
+  }
+}
+
+impl Default for AuxBudget {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
+/// 予算で送らなかった補助の読みを表す `NotSent` の文。道具のまとまりが
+/// 「送らなかった」ことを見分けるために使います。
+pub const AUX_BUDGET_NOT_SENT: &str = "補助の読みの予算が尽きたため送りませんでした";
+
 pub trait ToolCaller: Send {
+  /// 次の呼び出しが補助の読みかどうかを知らせる。許可を持つ呼び出し側が、
+  /// 許可を取った後に予算を見るために使います。既定では何もしません。
+  fn set_aux(&mut self, _aux: bool) {}
+
   fn call_tool<'a>(
     &'a mut self,
     name: &'a str,
