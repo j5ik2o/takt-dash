@@ -115,13 +115,50 @@ fn capture_goals(cwd: &Path) -> Option<GoalsKeyRecord> {
   Some(GoalsKeyRecord { keys, settled })
 }
 
-/// tasks.yaml の項目の `name` の並び（takt の `stringifyYaml` の形の `- name:` 行）。
+/// tasks.yaml の項目の `name` の並び。takt の `stringifyYaml` の形（`tasks:` の下、2 字下げの `- `
+/// で 項目が始まり、項目の直下の鍵は 4 字下げ。ブロックスカラーの本文は読み飛ばす）だけを読む。
 fn local_task_names(content: &[u8]) -> Vec<String> {
-  String::from_utf8_lossy(content)
-    .lines()
-    .filter_map(|line| line.trim_start().strip_prefix("- name:"))
-    .map(|value| value.trim().trim_matches('"').trim_matches('\'').to_owned())
-    .collect()
+  let text = String::from_utf8_lossy(content);
+  let mut names = Vec::new();
+  let mut current: Option<String> = None;
+  let mut in_entry = false;
+  let mut block: Option<usize> = None;
+  for line in text.lines() {
+    let indent = line.len() - line.trim_start().len();
+    let trimmed = line.trim();
+    if let Some(column) = block {
+      if trimmed.is_empty() || indent > column {
+        continue;
+      }
+      block = None;
+    }
+    let body = if indent == 2 && trimmed.starts_with("- ") {
+      if in_entry {
+        names.push(current.take().unwrap_or_default());
+      }
+      in_entry = true;
+      &trimmed[2..]
+    } else if in_entry && indent == 4 {
+      trimmed
+    } else {
+      continue;
+    };
+    let Some((key, value)) = body.split_once(':') else {
+      continue;
+    };
+    let value = value.trim();
+    if matches!(value, "|" | "|-" | "|+" | ">" | ">-" | ">+") {
+      block = Some(4);
+      continue;
+    }
+    if key.trim() == "name" {
+      current = Some(value.trim_matches('"').trim_matches('\'').to_owned());
+    }
+  }
+  if in_entry {
+    names.push(current.unwrap_or_default());
+  }
+  names
 }
 
 /// 試作の読みの結果。
