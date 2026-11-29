@@ -1,4 +1,4 @@
-import { createServer, type Server } from "node:net";
+import { createServer, type Server } from "node:http";
 import { expect, test } from "@playwright/test";
 import { startStack } from "../support/stack";
 
@@ -7,10 +7,11 @@ import { startStack } from "../support/stack";
 // スタックが番号を取り直して起動できることを確かめる。
 
 // web と同じ 0.0.0.0 で待ち受けて番号を塞ぐ。127.0.0.1 で塞ぐと、macOS では web が 0.0.0.0 へ
-// 重ねて bind できてしまい、取り合いを再現できない。HTTP は話さず、接続はすぐに切る。
+// 重ねて bind できてしまい、取り合いを再現できない。塞ぐ側は HTTP 200 を返し、
+// スタックがその応答を web の起動と取り違えないことも確かめる。
 const occupy = (port: number): Promise<Server> =>
   new Promise((resolve, reject) => {
-    const server = createServer((socket) => socket.destroy());
+    const server = createServer((_request, response) => response.end("blocker"));
     server.once("error", reject);
     server.listen(port, "0.0.0.0", () => resolve(server));
   });
@@ -34,12 +35,16 @@ test("web に渡す番号を先に塞がれても、番号を取り直して起�
       expect(webPort).toBe(offered[offered.length - 1]);
       const response = await fetch(stack.webUrl);
       expect(response.ok).toBe(true);
+      expect(await response.text()).not.toBe("blocker");
     } finally {
       await stack.stop();
     }
   } finally {
     await Promise.all(
-      blockers.map((server) => new Promise<void>((resolve) => server.close(() => resolve()))),
+      blockers.map((server) => {
+        server.closeAllConnections();
+        return new Promise<void>((resolve) => server.close(() => resolve()));
+      }),
     );
   }
 });

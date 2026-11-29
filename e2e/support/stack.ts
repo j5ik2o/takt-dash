@@ -150,6 +150,22 @@ const waitForHttp = async (url: string, timeoutMs: number, hasExited: () => bool
   throw new Error(`${url} が応答しませんでした: ${lastError}`);
 };
 
+// next start は自身の listen が終わったとき（listening）に「Ready in」をログへ出す。HTTP の応答だけを
+// 待つと、番号を先に取った別のプロセスの応答を web の起動と取り違えるため、先にこのログを待つ。
+const waitForWebListening = async (logPath: string, timeoutMs: number, hasExited: () => boolean): Promise<void> => {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    if (hasExited()) {
+      throw new Error(`web が待ち受ける前に終了しました。`);
+    }
+    if ((await readFile(logPath, "utf8").catch(() => "")).includes("Ready in")) {
+      return;
+    }
+    await delay(100);
+  }
+  throw new Error(`web が ${logPath} に待ち受けの開始を記録しませんでした。`);
+};
+
 // backend は起動直後の最初の集約を終えるまで概要を返せない。ポートの待ち受けだけでは
 // 足りないため、レイアウトが backend 不達の告知を出さなくなるまで待つ。
 const waitForBackendReady = async (url: string, timeoutMs: number, hasExited: () => boolean): Promise<void> => {
@@ -556,7 +572,7 @@ export async function startStack(options: StartStackOptions = {}): Promise<Stack
         webExited = true;
       });
       try {
-        await waitForHttp(webUrl, 60_000, () => webExited);
+        await waitForWebListening(webLog, 60_000, () => webExited);
       } catch (error) {
         const addressInUse = webExited && (await readFile(webLog, "utf8").catch(() => "")).includes("EADDRINUSE");
         if (!addressInUse || attempt >= WEB_START_ATTEMPTS) {
@@ -566,6 +582,7 @@ export async function startStack(options: StartStackOptions = {}): Promise<Stack
         [webPort] = await freePorts(["0.0.0.0"], [backendPort]);
         continue;
       }
+      await waitForHttp(webUrl, 60_000, () => webExited);
       await waitForBackendReady(webUrl, 30_000, () => webExited);
       break;
     }
