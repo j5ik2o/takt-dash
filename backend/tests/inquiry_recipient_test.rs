@@ -271,18 +271,22 @@ async fn question_with_an_unknown_recipient_is_shown_to_the_human() {
 #[tokio::test]
 async fn director_question_stays_out_while_the_goal_question_read_fails() {
   // 質問の読み取りが道具エラーの周期は、前回の質問を引き継ぐ。引き継いだ director 宛ての質問も
-  // 人の判断待ちに出さない。
+  // 人の判断待ちに出さない。失敗の周期の一覧は空にして、human 宛ての質問が前回値の引き継ぎからだけ
+  // 来るようにする（道具エラーが起きなければ判断待ちは空になって落ちる）。
   let harness = Harness::new(state_with_goal_questions(vec![director_question(), human_question()]));
   let mut poller = harness.poller();
   poller.read_cycle_once().await.expect("初回の周期を実行できます");
 
-  let mut failing = state_with_goal_questions(vec![director_question(), human_question()]);
+  let mut failing = state_with_goal_questions(vec![]);
   failing["isError"] = json!([format!("takt_list_goal_questions:{GOAL_ID}")]);
   harness.rewrite_state(failing);
   poller.read_cycle_once().await.expect("道具エラーでも周期は完了します");
   poller.shutdown().await;
 
-  harness.assert_pending_inquiries(&[HUMAN_QUESTION_ID], "引き継いだ director 宛ての質問も人の判断待ちに出しません");
+  harness.assert_pending_inquiries(
+    &[HUMAN_QUESTION_ID],
+    "引き継いだ human 宛ての質問は出し、director 宛ての質問は出しません",
+  );
 }
 
 #[tokio::test]
