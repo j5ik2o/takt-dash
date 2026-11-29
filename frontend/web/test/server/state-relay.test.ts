@@ -10,6 +10,7 @@ import { DashboardState } from "../../src/proto/taktdash.ts";
 import { createScreenStreams, type ScreenStreams } from "../../src/server/screen-streams.ts";
 import { relayStateStream, type WatchStream } from "../../src/server/state-relay.ts";
 import { parseStreamTicket, withStreamTicket, type StreamTicket } from "../../src/state/stream-ticket.ts";
+import { assertOneWatchLine, captureWatchLog, watchLogField } from "../support/watch-log.ts";
 
 // on と emit は EventEmitter のものを使う（gRPC の ClientReadableStream と同じ）。
 class FakeWatchStream extends EventEmitter implements WatchStream {
@@ -185,6 +186,86 @@ test("backend の end のあとは gRPC を閉じ直さず、遅れた data も�
   await reader.cancel();
   assert.equal(relay.stream!.cancels, 0);
   assert.equal(screens.size(), 0);
+});
+
+// ===== 終わりの理由の行（#483） =====
+
+test("backend の end で閉じたら upstream_end の行を 1 本だけ出し、状態の中継では出さない", async (t) => {
+  const log = captureWatchLog();
+  t.after(log.restore);
+  const relay = openRelay(createScreenStreams(), { screen: SCREEN_A, attempt: 1 });
+  const reader = relay.body!.getReader();
+  for (let version = 1; version <= 3; version += 1) {
+    relay.stream!.emit("data", stateOf(version));
+    assert.equal(decode((await reader.read()).value!), version);
+  }
+  assert.deepEqual(log.lines, [], "開いている間と状態の中継では行を出さない");
+  relay.stream!.emit("end");
+  // 終わった後の出来事と後始末は、行を増やさず、最初の理由を変えない。
+  relay.stream!.emit("error", new Error("late"));
+  relay.abort.abort();
+  await reader.cancel();
+  assertOneWatchLine(log.lines, "upstream_end");
+});
+
+test("backend のエラーで閉じたら upstream_error の行に gRPC の状態の番号を付ける", (t) => {
+  const log = captureWatchLog();
+  t.after(log.restore);
+  const relay = openRelay(createScreenStreams(), { screen: SCREEN_A, attempt: 1 });
+  // 4 は DEADLINE_EXCEEDED。
+  relay.stream!.emit("error", Object.assign(new Error("deadline"), { code: 4 }));
+  relay.stream!.emit("end");
+  relay.abort.abort();
+  const line = assertOneWatchLine(log.lines, "upstream_error");
+  assert.equal(watchLogField(line, "code"), "4", line);
+});
+
+test("要求の abort で閉じたら client_gone の行を 1 本だけ出し、遅れて届くキャンセルのエラーでは増やさない", (t) => {
+  const log = captureWatchLog();
+  t.after(log.restore);
+  const relay = openRelay(createScreenStreams(), { screen: SCREEN_A, attempt: 1 });
+  relay.abort.abort();
+  // 自分で閉じた gRPC は、後から CANCELLED（1）のエラーを返す。
+  relay.stream!.emit("error", Object.assign(new Error("cancelled"), { code: 1 }));
+  assertOneWatchLine(log.lines, "client_gone");
+});
+
+test("本文の cancel で閉じたら client_gone の行を 1 本出す", async (t) => {
+  const log = captureWatchLog();
+  t.after(log.restore);
+  const relay = openRelay(createScreenStreams(), { screen: SCREEN_A, attempt: 1 });
+  await relay.body!.cancel();
+  relay.abort.abort();
+  assertOneWatchLine(log.lines, "client_gone");
+});
+
+test("同じ画面の新しい試行に付け替えたら、古い接続だけが superseded の行を出す", (t) => {
+  const log = captureWatchLog();
+  t.after(log.restore);
+  const screens = createScreenStreams();
+  openRelay(screens, { screen: SCREEN_A, attempt: 1 });
+  const newer = openRelay(screens, { screen: SCREEN_A, attempt: 2 });
+  assertOneWatchLine(log.lines, "superseded");
+  newer.abort.abort();
+});
+
+test("受け手への送信が失敗して閉じたら send_failed の行を 1 本出す", (t) => {
+  const log = captureWatchLog();
+  t.after(log.restore);
+  const abort = new AbortController();
+  const stream = new FakeWatchStream();
+  const body = relayStateStream({
+    openStream: () => stream,
+    signal: abort.signal,
+    encode: () => {
+      throw new Error("encode");
+    },
+  });
+  assert.ok(body);
+  stream.emit("data", stateOf(1));
+  assert.equal(stream.cancels, 1, "自分で gRPC を閉じる");
+  abort.abort();
+  assertOneWatchLine(log.lines, "send_failed");
 });
 
 // ===== URL の識別子と番号の境界 =====
