@@ -50,7 +50,7 @@ use self::{
 };
 pub use self::{
   goal_registration::ApproveGoalRegistrationResult,
-  proto_scoped::{ReadScope, ScopedRead, TasksKeyRecord},
+  proto_scoped::{GoalsKeyRecord, ReadScope, ScopedRead, TasksKeyRecord},
   run::RemoteRun,
   sets::{ReadToolSet, WriteToolSet},
 };
@@ -112,8 +112,11 @@ struct ToolSetCore<'a> {
   client:    &'a mut dyn ToolCaller,
   cwd:       PathBuf,
   metrics:   ToolCallMetrics,
-  workflows: HashMap<String, Option<Vec<String>>>,
+  workflows: WorkflowSteps,
 }
+
+/// workflow の名前ごとのステップ名の覚え（読めなかったものは `None`）。
+pub type WorkflowSteps = HashMap<String, Option<Vec<String>>>;
 
 /// ページ形式の一覧を全件集めるための上限。無限追従を避けます。
 const MAX_PAGES: usize = 100;
@@ -182,8 +185,12 @@ impl<'a> ToolSetCore<'a> {
       },
       | Err(error) => return Err(error),
     };
-    let terminal_reads =
-      TerminalReads { questions: questions_read, notifications: notifications_read, tasks_key: None };
+    let terminal_reads = TerminalReads {
+      questions:     questions_read,
+      notifications: notifications_read,
+      tasks_key:     None,
+      goals_key:     None,
+    };
     Ok(ProjectSnapshot { goals, tasks, inquiries, runs, notifications, proposals, terminal_reads })
   }
 

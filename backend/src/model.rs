@@ -447,6 +447,8 @@ pub struct TerminalReads {
   /// 試作（#40）：この snapshot の tasks を takt_list_tasks で読んだときの `.takt/tasks.yaml`
   /// の鍵。 読みの前と後で鍵が同じだったときだけ持ちます。
   pub tasks_key:     Option<crate::mcp::TasksKeyRecord>,
+  /// 試作（#40）：この snapshot のゴールを読んだときの `.takt/goals/*/goal.json` の鍵。
+  pub goals_key:     Option<crate::mcp::GoalsKeyRecord>,
 }
 
 impl ProjectSnapshot {

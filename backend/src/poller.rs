@@ -90,6 +90,8 @@ pub struct Poller {
   config_interval: Duration,
   /// 試作（#40）：全部読みを採用したときの周期の始めの時刻と、そのときの書き込みの通し番号。
   full_reads:      BTreeMap<String, (tokio::time::Instant, u64)>,
+  /// 試作（#40）：プロジェクトごとの workflow のステップの覚え。速い段だけ前の周期の覚えを使う。
+  workflow_cache:  BTreeMap<String, crate::mcp::WorkflowSteps>,
 }
 
 /// 試作（#40）の読み方。環境変数 `TAKTDASH_PROTO_MODE_FILE`
@@ -177,6 +179,7 @@ impl Poller {
       refresh_demand: RefreshDemand::new(),
       config_interval: Duration::from_secs(DEFAULT_INTERVAL_SECONDS),
       full_reads: BTreeMap::new(),
+      workflow_cache: BTreeMap::new(),
     }
   }
 
@@ -231,6 +234,8 @@ impl Poller {
     let cycle_instant = tokio::time::Instant::now();
     let proto_mode = ProtoMode::current();
     let (mut full_projects, mut fast_projects, mut upgraded_projects, mut tasks_skipped) =
+      (0usize, 0usize, 0usize, 0usize);
+    let (mut goals_upgraded, mut content_skipped, mut forced_tasks, mut local_mismatch) =
       (0usize, 0usize, 0usize, 0usize);
     // 起動の記録は、設定の読み込みや読み取りの成否と独立に行います。
     let start_record = self.record_pending_start();
@@ -303,6 +308,9 @@ impl Poller {
         // HTTP の接続先は型でループバックに限られる（`HttpServerEndpoint`）ので、tasks.yaml
         // は同じ機械の上にある。
         let use_tasks_key = proto_mode == ProtoMode::FastSkip;
+        let seed = (proto_mode != ProtoMode::Off && scope == ReadScope::Fast)
+          .then(|| self.workflow_cache.get(&project.name).cloned())
+          .flatten();
         // 読み取りが HTTP 接続先のプロジェクトは、常駐サーバーのハンドルから読みます。
         // 書き込みの通し番号は書き込み先（`write_server`）のものを使います。
         let run_logs = self.run_logs.handle_for(&project.name, &cwd);
@@ -310,9 +318,12 @@ impl Poller {
           let read_at = Utc::now();
           let mut handle = handle.lock().await;
           let mut tools = ReadToolSet::new(&mut *handle, cwd);
+          if let Some(seed) = seed {
+            tools.seed_workflows(seed);
+          }
           let result = tools.read_snapshot_scoped(prev.as_ref(), &run_logs, scope, use_tasks_key).await;
           let metrics = tools.take_metrics();
-          (read_at, result, metrics)
+          (read_at, result, metrics, tools.take_workflows())
         });
         handles.push(Some((task, write_sequence_at_start)));
         continue;
@@ -328,7 +339,7 @@ impl Poller {
             let mut tools = ReadToolSet::new(&mut *client, cwd);
             let result = tools.read_snapshot_scoped(prev.as_ref(), &run_logs, scope, false).await;
             let metrics = tools.take_metrics();
-            (read_at, result, metrics)
+            (read_at, result, metrics, crate::mcp::WorkflowSteps::default())
           });
           handles.push(Some((task, write_sequence_at_start)));
         },
@@ -347,13 +358,15 @@ impl Poller {
         continue;
       };
       match handle.await {
-        | Ok((read_at, result, project_metrics)) => {
+        | Ok((read_at, result, project_metrics, workflows)) => {
           metrics.merge(project_metrics);
+          self.workflow_cache.insert(project.name.clone(), workflows);
           match result {
             | Ok(scoped) => {
               let read_scope = scoped.read;
               let upgraded = scoped.upgraded;
               let skipped = scoped.tasks_skipped;
+              let flags = (scoped.goals_upgraded, scoped.content_skip, scoped.forced_tasks, scoped.local_mismatch);
               let snapshot = scoped.snapshot;
               #[cfg(test)]
               self.pause_read(rebuild_tests::ReadBoundary::BeforeApply).await;
@@ -426,13 +439,21 @@ impl Poller {
                   self.previous.insert(project.name.clone(), snapshot);
                   if read_scope == ReadScope::Full {
                     adopted_sequences.insert(project.name.clone(), write_sequence);
-                    self.full_reads.insert(project.name.clone(), (cycle_instant, write_sequence_at_start));
+                    // 期限の起点を進めるのは takt_list_tasks
+                    // を読んだ全部読みだけ（逃げ道を延ばさない）。
+                    if !skipped {
+                      self.full_reads.insert(project.name.clone(), (cycle_instant, write_sequence_at_start));
+                    }
                     full_projects += 1;
                   } else {
                     fast_projects += 1;
                   }
                   upgraded_projects += usize::from(upgraded);
                   tasks_skipped += usize::from(skipped);
+                  goals_upgraded += usize::from(flags.0);
+                  content_skipped += usize::from(flags.1);
+                  forced_tasks += usize::from(flags.2);
+                  local_mismatch += usize::from(flags.3);
                   // 記録済みの接続の出来事への照会がまだ成功していないプロジェクトは、
                   // 空の出来事群の記録が成功しても接続状態の比較基準を確定しません。
                   // 確定すると以後のサイクルで照会を試し直せず、未対応の切断に対応する
@@ -484,6 +505,10 @@ impl Poller {
       fast_projects,
       upgraded_projects,
       tasks_skipped,
+      content_skipped,
+      goals_upgraded,
+      forced_tasks,
+      local_mismatch,
       tools = %metrics,
       "定期読み取りの1サイクルを終えました。"
     );
@@ -980,6 +1005,7 @@ impl Poller {
   /// 前サイクルの差分基準と run の集計も捨てます。新接続先の初回読み取りは基準化のみになります。
   fn reset_project_baseline(&mut self, project: &str) {
     self.full_reads.remove(project);
+    self.workflow_cache.remove(project);
     self.previous.remove(project);
     self.run_logs.remove(project);
     self.notified.remove(project);

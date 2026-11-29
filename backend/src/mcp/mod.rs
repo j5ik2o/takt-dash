@@ -47,6 +47,6 @@ pub use http::{HttpReadHandle, HttpSession};
 pub use metrics::{ToolCallMetrics, ToolCallOutcome, ToolCallStat};
 pub use registry::{ClientHandle, Lane, McpClientRegistry, SHUTDOWN_DEADLINE};
 pub use tools::{
-  client_config, ApproveGoalRegistrationResult, MergeGoalPrResult, ReadScope, ReadToolSet, RemoteRun, ScopedRead,
-  TasksKeyRecord, ToolError, WriteToolSet,
+  client_config, ApproveGoalRegistrationResult, GoalsKeyRecord, MergeGoalPrResult, ReadScope, ReadToolSet, RemoteRun,
+  ScopedRead, TasksKeyRecord, ToolError, WorkflowSteps, WriteToolSet,
 };

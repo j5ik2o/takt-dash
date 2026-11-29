@@ -47,6 +47,16 @@ impl<'a> ReadToolSet<'a> {
     self.core.read_snapshot(previous, run_logs).await
   }
 
+  /// 試作（#40）：前の周期の workflow のステップの覚えを渡す（速い段）。
+  pub fn seed_workflows(&mut self, workflows: super::WorkflowSteps) {
+    self.core.workflows = workflows;
+  }
+
+  /// 試作（#40）：この周期の workflow のステップの覚えを取り出す。
+  pub fn take_workflows(&mut self) -> super::WorkflowSteps {
+    std::mem::take(&mut self.core.workflows)
+  }
+
   /// 試作（#40）：2 段の読みと tasks.yaml の鍵で takt_list_tasks を省く読み。
   pub async fn read_snapshot_scoped(
     &mut self,

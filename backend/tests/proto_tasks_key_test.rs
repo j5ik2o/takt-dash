@@ -65,7 +65,7 @@ fn task_names(store: &StateStore) -> Vec<String> {
 }
 
 #[tokio::test]
-async fn tasks_key_skips_only_while_the_file_is_unchanged_and_settled() {
+async fn tasks_and_goals_keys_skip_and_upgrade_as_designed() {
   let directory = tempfile::tempdir().expect("一時ディレクトリを作れます");
   let state_path = directory.path().join("state.json");
   write_json(&state_path, &state(json!([{ "name": "t1", "status": "pending" }])));
@@ -128,32 +128,43 @@ async fn tasks_key_skips_only_while_the_file_is_unchanged_and_settled() {
   cycle!("2 回目");
   assert_eq!((list_tasks_calls(&server), list_goals_calls(&server)), (1, 1), "鍵が同じなら takt_list_tasks を省く");
 
-  // 3. rename で書く（同じ大きさ）→ 読む。落ち着く前の鍵は次の周期で使わない。
+  // 3. 同じ中身を rename で書き直す（takt の空の claim）→ stat は変わるが中身が同じなので省く。
+  write_atomic(&tasks_yaml, "tasks:\n  - name: t1\n");
+  cycle!("同じ中身の書き直し");
+  assert_eq!(list_tasks_calls(&server), 1, "中身が同じなら省く");
+
+  // 4. rename で違う中身を書く（同じ大きさ）→ 読む。次の周期は落ち着く前でも中身が同じなので省く。
   write_json(&state_path, &state(json!([{ "name": "t2", "status": "pending" }])));
   write_atomic(&tasks_yaml, "tasks:\n  - name: t2\n");
   cycle!("rename の後");
-  assert_eq!(list_tasks_calls(&server), 2, "rename で inode が変わったので読む");
+  assert_eq!(list_tasks_calls(&server), 2, "中身が変わったので読む");
   assert_eq!(task_names(&store), vec!["t2"]);
   cycle!("落ち着く前");
-  assert_eq!(list_tasks_calls(&server), 3, "記録した鍵が落ち着く前に取ったものなので読む");
-  tokio::time::sleep(Duration::from_millis(2100)).await;
-  cycle!("落ち着いた後の 1 回目");
-  assert_eq!(list_tasks_calls(&server), 4, "記録した鍵がまだ落ち着く前のもの");
-  cycle!("落ち着いた後の 2 回目");
-  assert_eq!(list_tasks_calls(&server), 4, "落ち着いた鍵が同じなので省く");
+  assert_eq!(list_tasks_calls(&server), 2, "stat は落ち着いていないが中身が同じなので省く");
 
-  // 4. 同じ inode に同じ大きさで上書き → 読む。
+  // 5. 同じ inode に同じ大きさで上書き → 読む。
   write_json(&state_path, &state(json!([{ "name": "t3", "status": "pending" }])));
   write_in_place(&tasks_yaml, "tasks:\n  - name: t3\n");
   cycle!("上書きの後");
-  assert_eq!(list_tasks_calls(&server), 5, "mtime・ctime が変わったので読む");
+  assert_eq!(list_tasks_calls(&server), 3, "中身が変わったので読む");
   assert_eq!(task_names(&store), vec!["t3"]);
 
-  // 5. 逃げ道：鍵が同じでも、前の全部読みから intervalSeconds（8 秒）たてば全部読む。 mock
-  //    の状態だけを変え（tasks.yaml は変えない）、intervalSeconds の後に現れることを見る。
+  // 6. goal.json ができる → 速い段を全部読みに上げる（takt_list_goals を呼ぶ）。tasks
+  //    は省いたまま。
+  std::fs::create_dir_all(cwd.join(".takt").join("goals").join("g1")).unwrap();
+  std::fs::write(cwd.join(".takt").join("goals").join("g1").join("goal.json"), "{}").unwrap();
+  let goals_before = list_goals_calls(&server);
+  cycle!("goal.json の後");
+  assert_eq!(list_goals_calls(&server), goals_before + 1, "goal.json の鍵が変わったので上げる");
+  assert_eq!(list_tasks_calls(&server), 3, "tasks.yaml は変わらないので省く");
   tokio::time::sleep(Duration::from_millis(2100)).await;
-  cycle!("落ち着かせる");
-  cycle!("省く");
+  cycle!("goal.json の鍵が落ち着く");
+  cycle!("goal.json が変わらない");
+  assert_eq!(list_goals_calls(&server), goals_before + 2, "落ち着いた鍵が同じなら上げない");
+
+  // 7. 逃げ道：tasks.yaml を変えずに mock の状態だけを変えると、takt_list_tasks を読んだ全部読みの
+  //    開始から intervalSeconds（8
+  //    秒）以上たって始まる全部読みで現れる。上げた周期は起点を進めない。
   let before = list_tasks_calls(&server);
   write_json(&state_path, &state(json!([{ "name": "t4", "status": "pending" }])));
   cycle!("鍵は同じ");
@@ -163,6 +174,9 @@ async fn tasks_key_skips_only_while_the_file_is_unchanged_and_settled() {
   cycle!("逃げ道");
   assert_eq!(list_tasks_calls(&server), before + 1, "intervalSeconds ごとに必ず読む");
   assert_eq!(task_names(&store), vec!["t4"]);
+  // ローカルの tasks.yaml（t3）と takt の答え（t4）が合わないので鍵を記録せず、次も読む。
+  cycle!("合わない");
+  assert_eq!(list_tasks_calls(&server), before + 2, "ローカルと合わなければ省かない");
 
   // 6. 試作を切ると毎周期読む。
   std::fs::write(&mode_file, "off").unwrap();
