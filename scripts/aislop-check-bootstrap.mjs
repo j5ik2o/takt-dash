@@ -1,4 +1,4 @@
-/**
+/** 
  * aislop 検査の正本（j5ik2o/ci の aislop/check-aislop.mjs）を、版を固定して
  * 取り寄せて実行する小さな起動役。正本と同じく j5ik2o/ci の aislop/bootstrap.mjs
  * が正で、各リポジトリはこのファイルを scripts/aislop-check-bootstrap.mjs へ
