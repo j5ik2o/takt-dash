@@ -668,3 +668,196 @@ async fn dropping_a_session_during_an_establishment_longer_than_the_close_wait_c
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
   }
 }
+
+// 中C: the inquiry times out while the proposal branch renews its session after a 404.
+#[tokio::test]
+async fn review_488_reconnect_rechecks_auxiliary_budget_before_retry() {
+  use std::{sync::Arc, time::Duration};
+
+  use takt_dash_backend::mcp::{tools::read_keys::default_file_key, AuxBudget, ReadScope, ReadToolSet, ScopedOptions};
+  let directory = tempfile::tempdir().unwrap();
+  let proposals = "takt_list_goal_registration_proposals";
+  let inquiries = "takt_list_standalone_inquiries";
+  let state = write_state(
+    directory.path(),
+    json!({"goals":[],"tasks":[],"delayMs":{inquiries:2500},"httpStatus":{proposals:404}}),
+  );
+  let cwd = project_dir(directory.path());
+  let server = HttpMockServer::start(&state, Some("slow-initialize:600"));
+  let session = HttpSession::new(server.connection());
+  let mut root = HttpReadHandle::with_session(session.clone(), Duration::from_secs(5));
+  root.connect().await.unwrap();
+  let budget = Arc::new(AuxBudget::new());
+  let permits = Arc::new(tokio::sync::Semaphore::new(4));
+  root.set_permits(Some(permits.clone()));
+  root.set_budget(Some(budget.clone()));
+  // Only the inquiry has a short deadline. The renewal itself has time to finish.
+  let mut inquiry = HttpReadHandle::with_session(session, Duration::from_millis(700));
+  inquiry.set_permits(Some(permits));
+  inquiry.set_budget(Some(budget.clone()));
+  let mut notices = root.fork();
+  let mut proposal = root.fork();
+  let mut core = ReadToolSet::new(&mut root, cwd.clone());
+  let mut branches = [
+    ReadToolSet::new(&mut inquiry, cwd.clone()),
+    ReadToolSet::new(&mut notices, cwd.clone()),
+    ReadToolSet::new(&mut proposal, cwd.clone()),
+  ];
+  let options = ScopedOptions {
+    scope:      ReadScope::Full,
+    use_keys:   false,
+    tasks_skip: false,
+    key_settle: Duration::ZERO,
+    file_key:   default_file_key,
+    workflows:  Default::default(),
+    budget:     budget.clone(),
+  };
+  let logs = run_logs(&cwd);
+  let renewing = async {
+    server.wait_for_live_sessions(2).await;
+    assert!(!budget.timed_out());
+    assert!(server.recorded_calls().iter().any(|c| c["name"] == inquiries));
+  };
+  let (read, ()) = tokio::join!(core.read_snapshot_scoped(None, &logs, &mut branches, options), renewing);
+  assert!(budget.timed_out());
+  assert_eq!(
+    server.recorded_calls().iter().filter(|c| c["name"] == proposals).count(),
+    1,
+    "only the original request that received 404 may reach the server"
+  );
+  assert!(read.is_ok(), "{read:?}");
+}
+
+enum ScopedExit {
+  Success,
+  Error,
+  Cancel,
+}
+
+async fn check_remote_reads_after_scoped_exit(exit: ScopedExit) {
+  use std::{sync::Arc, time::Duration};
+
+  use takt_dash_backend::{
+    domain::RunSlug,
+    mcp::{tools::read_keys::default_file_key, AuxBudget, ReadScope, ReadToolSet, ScopedOptions},
+  };
+
+  let directory = tempfile::tempdir().unwrap();
+  let mut state = json!({
+    "goals":[], "tasks":[],
+    "runs":{"r1":{"runSlug":"r1","status":"running","startedAt":"2026-11-13T09:00:00Z"}},
+    "holdPage":{"name":"takt_list_tasks","offset":0}, "delayMs":{"takt_list_standalone_inquiries":1500}
+  });
+  if matches!(exit, ScopedExit::Error) {
+    state["tasks"] = json!([{"name":"t1","status":"invalid-task-status"}]);
+  }
+  let path = write_state(directory.path(), state.clone());
+  let server = HttpMockServer::start(&path, None);
+  let cwd = project_dir(directory.path());
+  let session = HttpSession::new(server.connection());
+  let mut root = HttpReadHandle::with_session(session.clone(), Duration::from_secs(5));
+  let mut inquiry = HttpReadHandle::with_session(session, Duration::from_millis(200));
+  let mut notices = root.fork();
+  let mut proposals = root.fork();
+  let mut core = ReadToolSet::new(&mut root, cwd.clone());
+  let mut branches = [
+    ReadToolSet::new(&mut inquiry, cwd.clone()),
+    ReadToolSet::new(&mut notices, cwd.clone()),
+    ReadToolSet::new(&mut proposals, cwd.clone()),
+  ];
+  let budget = Arc::new(AuxBudget::new());
+  let options = ScopedOptions {
+    scope:      ReadScope::Full,
+    use_keys:   false,
+    tasks_skip: false,
+    key_settle: Duration::ZERO,
+    file_key:   default_file_key,
+    workflows:  Default::default(),
+    budget:     budget.clone(),
+  };
+  let logs = run_logs(&cwd);
+  {
+    let mut scoped = Box::pin(core.read_snapshot_scoped(None, &logs, &mut branches, options));
+    // Hold the core response until the inquiry branch exhausts this cycle's budget.
+    let depleted = async {
+      while !budget.timed_out() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+    };
+    tokio::select! {
+      result = &mut scoped => panic!("scoped read finished before the task list was released: {result:?}"),
+      () = depleted => {}
+    }
+    match exit {
+      | ScopedExit::Cancel => drop(scoped),
+      | ScopedExit::Success | ScopedExit::Error => {
+        state.as_object_mut().unwrap().remove("holdPage");
+        let next = directory.path().join("next.json");
+        std::fs::write(&next, state.to_string()).unwrap();
+        std::fs::rename(next, &path).unwrap();
+        let result = scoped.await;
+        assert!(
+          matches!((exit, &result), (ScopedExit::Success, Ok(_)) | (ScopedExit::Error, Err(ToolError::Parse(_)))),
+          "{result:?}"
+        );
+      },
+    }
+  }
+
+  let slug = RunSlug::try_from("r1").unwrap();
+  let mut results = Vec::new();
+  for tools in std::iter::once(&mut core).chain(&mut branches) {
+    results.push(tools.read_remote_run(&slug).await.map(|run| run.run_slug));
+  }
+  let sent = server
+    .recorded_calls()
+    .into_iter()
+    .filter(|c| c["name"] == "takt_get_run" && c["arguments"]["runSlug"] == "r1")
+    .count();
+  assert_eq!(sent, 4, "each reused tool set must send its run detail request: {results:?}");
+  for result in results {
+    assert_eq!(result.unwrap(), slug);
+  }
+}
+
+#[tokio::test]
+async fn remote_run_after_scoped_success_reaches_server() {
+  check_remote_reads_after_scoped_exit(ScopedExit::Success).await;
+}
+
+#[tokio::test]
+async fn remote_run_after_scoped_error_reaches_server() {
+  check_remote_reads_after_scoped_exit(ScopedExit::Error).await;
+}
+
+#[tokio::test]
+async fn remote_run_after_scoped_cancel_reaches_server() {
+  check_remote_reads_after_scoped_exit(ScopedExit::Cancel).await;
+}
+
+#[tokio::test]
+async fn initial_session_establishment_rechecks_auxiliary_budget_before_send() {
+  use std::{sync::Arc, time::Duration};
+
+  use takt_dash_backend::mcp::{AuxBudget, CallError, ToolCaller};
+  let directory = tempfile::tempdir().unwrap();
+  let release = directory.path().join("release-initialize");
+  let state = write_state(directory.path(), json!({"standaloneInquiries":[], "initializeReleaseFile":release}));
+  let server = HttpMockServer::start(&state, Some("hold-initialize"));
+  let mut handle = HttpReadHandle::with_session(HttpSession::new(server.connection()), Duration::from_secs(5));
+  let budget = Arc::new(AuxBudget::new());
+  handle.set_budget(Some(budget.clone()));
+  handle.set_aux(true);
+  let name = "takt_list_standalone_inquiries";
+  let exhaust_during_initialize = async {
+    server.wait_for_live_sessions(1).await;
+    assert!(server.recorded_calls().is_empty());
+    budget.mark_timed_out();
+    std::fs::write(&release, "").unwrap();
+  };
+  let (result, ()) = tokio::join!(handle.call_tool(name, json!({"cwd":directory.path()})), exhaust_during_initialize);
+  // notifications/initialized reached the server, so establishment itself succeeded.
+  assert!(server.session_events().iter().any(|event| event.starts_with("reuse ")));
+  assert!(server.recorded_calls().is_empty(), "an exhausted auxiliary reached the server");
+  assert!(matches!(result, Err(CallError::Transport(TransportError::NotSent(_)))));
+}

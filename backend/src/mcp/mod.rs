@@ -42,10 +42,11 @@ pub(crate) fn response_excerpt(text: &str) -> String {
   excerpt(text, RESPONSE_EXCERPT_CHARS)
 }
 
-pub use client::{CallError, McpClient, McpClientConfig, ToolCallError, ToolCaller, TransportError};
+pub use client::{AuxBudget, CallError, McpClient, McpClientConfig, ToolCallError, ToolCaller, TransportError};
 pub use http::{HttpReadHandle, HttpSession};
 pub use metrics::{ToolCallMetrics, ToolCallOutcome, ToolCallStat};
 pub use registry::{ClientHandle, Lane, McpClientRegistry, SHUTDOWN_DEADLINE};
 pub use tools::{
-  client_config, ApproveGoalRegistrationResult, MergeGoalPrResult, ReadToolSet, RemoteRun, ToolError, WriteToolSet,
+  client_config, ApproveGoalRegistrationResult, MergeGoalPrResult, ReadScope, ReadToolSet, RemoteRun, ScopedOptions,
+  ScopedRead, ToolError, WriteToolSet,
 };

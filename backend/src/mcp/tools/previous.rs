@@ -26,7 +26,7 @@ pub(super) fn is_timeout(error: &ToolError) -> bool {
 /// 輸送エラー（プロセス終了・起動失敗など）は接続自体が壊れている兆候として、
 /// 従来どおり全体の失敗にします。
 pub(super) fn degrades_to_previous(error: &ToolError) -> bool {
-  matches!(error, ToolError::Tool(_)) || is_timeout(error)
+  matches!(error, ToolError::Tool(_) | ToolError::Skipped) || is_timeout(error)
 }
 
 /// 道具呼び出しの結果を集計用の結果へ分類する。応答の解析エラーは道具呼び出し自体の結果では
@@ -84,9 +84,23 @@ pub(super) fn inherit_previous_notifications(
     return;
   };
   notifications.extend(prev.notifications.iter().filter(|entry| entry.goal_id == goal.goal_id).cloned());
-  if let Some(recorded_at) =
-    prev.goals.iter().find(|entry| entry.goal_id == goal.goal_id).and_then(|entry| entry.awaiting_merge_at)
-  {
+  // マージ待ちの起点は、前回の投影の起点だけでなく、前回の通知そのものの記録時刻からも
+  // 引けます。仕上げタスクが走っていた間は投影の起点が無いため、通知の記録時刻が
+  // 残っていないと、タスクが消えた周期に今回の観測時刻で起点を作り直してしまいます。
+  let from_notifications = prev
+    .notifications
+    .iter()
+    .filter(|entry| entry.goal_id == goal.goal_id && entry.kind == "awaiting_merge")
+    .map(|entry| entry.recorded_at)
+    .max();
+  let from_projection =
+    prev.goals.iter().find(|entry| entry.goal_id == goal.goal_id).and_then(|entry| entry.awaiting_merge_at);
+  // 引き継ぐのは通知由来の起点だけです。通知が無く観測時刻だけで付けた前回の起点は
+  // 引き継ぎません（Completed へ移ったゴールに観測時刻が残ってしまいます。前の全部読みと
+  // 同じ扱いです）。通知があるときは、前回の投影の起点の方が遅ければそちらを使い、
+  // 起点が前へ戻らないようにします。
+  if let Some(recorded_at) = from_notifications {
+    let recorded_at = from_projection.map_or(recorded_at, |projection| projection.max(recorded_at));
     awaiting_merge_at.insert(goal.goal_id.clone(), recorded_at);
   }
 }

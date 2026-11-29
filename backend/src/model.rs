@@ -441,9 +441,15 @@ pub struct ProjectSnapshot {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct TerminalReads {
   /// 質問（takt_list_goal_questions）を読めたゴール。
-  pub questions:     BTreeSet<GoalId>,
+  pub questions:           BTreeSet<GoalId>,
   /// 通知（takt_get_goal の notifications）を読めたゴール。
-  pub notifications: BTreeSet<GoalId>,
+  pub notifications:       BTreeSet<GoalId>,
+  /// 通知を読めたときの一覧の件数（#40 の設計 2 の差分読みの記録）。
+  pub notification_counts: BTreeMap<GoalId, u64>,
+  /// `.takt/tasks.yaml` の鍵の記録（#40 の設計 10）。
+  pub tasks_key:           Option<crate::mcp::tools::read_keys::TasksKeyRecord>,
+  /// `.takt/goals/*/goal.json` の鍵の記録（#40 の設計 1・10）。
+  pub goals_key:           Option<crate::mcp::tools::read_keys::GoalsKeyRecord>,
 }
 
 impl ProjectSnapshot {

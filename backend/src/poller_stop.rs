@@ -4,7 +4,7 @@
 
 use std::time::Duration;
 
-use tokio::sync::watch;
+use tokio::{sync::watch, time::Instant};
 
 use super::{CycleReport, Poller};
 use crate::{config::DEFAULT_INTERVAL_SECONDS, mcp::SHUTDOWN_DEADLINE};
@@ -61,6 +61,52 @@ impl<T> Drop for ReadTask<T> {
   }
 }
 
+/// 詰まりの後の待ち（#40 の設計 4）：`min(読み取り間隔, 基数 × 2^(n−1))`。
+pub(super) fn stall_wait(stalls: u32, base: Duration, config_interval: Duration) -> Duration {
+  if stalls == 0 {
+    return Duration::ZERO;
+  }
+  let mut wait = base;
+  for _ in 1..stalls {
+    wait = wait.saturating_mul(2);
+    if wait >= config_interval {
+      return config_interval;
+    }
+  }
+  wait.min(config_interval)
+}
+
+/// 次の周期の開始時刻（#40 の設計 4）。待ちの基数は 5 秒固定です。
+///
+/// 時間切れが無ければ「前の周期の開始 + 実効間隔」。n 回続いたら、要求がある
+/// 間は「前の周期の終わり + `stall_wait(n)`」との遅いほう。要求が無いときは
+/// `stall_wait` を「前の周期の開始 + 読み取り間隔」で頭打ちにするため、
+/// 今の本番（開始 + 実効間隔）より遅くはなりません。
+pub fn next_cycle_at(
+  started: Instant,
+  ended: Instant,
+  effective: Duration,
+  stalls: u32,
+  config_interval: Duration,
+) -> Instant {
+  next_cycle_at_with_base(started, ended, effective, stalls, config_interval, Duration::from_secs(5))
+}
+
+pub(super) fn next_cycle_at_with_base(
+  started: Instant,
+  ended: Instant,
+  effective: Duration,
+  stalls: u32,
+  config_interval: Duration,
+  base: Duration,
+) -> Instant {
+  let nominal = started + effective;
+  if stalls == 0 || effective >= config_interval {
+    return nominal;
+  }
+  nominal.max(ended + stall_wait(stalls, base, config_interval))
+}
+
 /// 読み取りサイクルを周期実行する。停止の合図が立つまで回ります。
 ///
 /// 各サイクルの設定解決は 1 回で、read_cycle_once が返す間隔をそのまま次の待機に使います。
@@ -98,11 +144,22 @@ pub async fn run_until_stopped(poller: &mut Poller, mut stop: watch::Receiver<bo
     // 待ちは単調時計（tokio::time::Instant）で数える（設計 D17）。要求の登録・解放・下限の
     // 変更の通知を受けたら、今の effective で期限を計算し直す（短くなれば切り上げ、
     // 長くなれば前の周期の開始から待ち直す。Quint の pollerNotLate）。
+    // 詰まりの後の待ちは、要求の変化で期限を計算し直しても残します（設計 4 の 3）。
+    let cycle_started = poller.last_cycle_started.unwrap_or(started);
+    let cycle_ended = poller.last_cycle_ended.unwrap_or_else(tokio::time::Instant::now);
     'wait: loop {
       let mut demand_changes = poller.refresh_demand.subscribe();
       let effective = poller.refresh_demand.effective(base, tokio::time::Instant::now());
+      let deadline = next_cycle_at_with_base(
+        cycle_started,
+        cycle_ended,
+        effective,
+        poller.stall_count,
+        base,
+        poller.stall_backoff_base,
+      );
       tokio::select! {
-        _ = tokio::time::sleep_until(started + effective) => break 'wait,
+        _ = tokio::time::sleep_until(deadline) => break 'wait,
         changed = demand_changes.changed() => {
           if changed.is_err() {
             break 'wait;

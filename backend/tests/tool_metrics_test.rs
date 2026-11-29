@@ -131,3 +131,52 @@ fn displays_every_per_tool_field_in_tool_name_order() {
     "道具エントリは道具名順に、回数・失敗・タイムアウト・合計・最大・p95 をすべて出力します"
   );
 }
+
+mod common;
+#[allow(dead_code)]
+mod tiers;
+
+/// Both measurement programs consume this exact emitted line, including the tools suffix.
+#[tokio::test]
+async fn e42_e54_cycle_counters_preserve_both_log_parsers() {
+  let f = tiers::Fixture::new(&tiers::state());
+  let (logs, _guard) = common::capture_logs();
+  let mut p = f.base_poller();
+  p.read_cycle_once().await.unwrap();
+  let log = logs.contents();
+  let line = log.lines().find(|l| l.contains("cycle_ms=")).unwrap();
+  let (_, rest) = line.split_once("tool_timeouts=0 ").unwrap();
+  let (added, tools) = rest.split_once("tools=").unwrap();
+  let fields: Vec<_> = added.split_whitespace().collect();
+  for expected in [
+    "full_projects=1",
+    "fast_projects=0",
+    "upgraded_projects=0",
+    "tool_skipped=0",
+    "stall_wait_ms=0",
+    "tasks_skipped=0",
+    "content_skipped=0",
+    "goals_upgraded=0",
+    "forced_tasks=0",
+    "local_mismatch=0",
+  ] {
+    assert_eq!(fields.iter().filter(|v| **v == expected).count(), 1, "{expected}: {line}");
+  }
+  let script = r#"import sys
+from prod_log import CYCLE_RE
+from refresh_judge import parse_cycles
+line, tools = sys.argv[1:]
+match = CYCLE_RE.search(line)
+assert match and match.groups()[1:] == ('1','1','0','0','6','0','0'), line
+[row] = parse_cycles(line)
+assert row['tool_calls'] == 6 and row['tools'] == tools, row
+"#;
+  let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+  let paths = std::env::join_paths([root.join("tools/prod-check"), root.join("tools/measure-refresh")]).unwrap();
+  assert!(std::process::Command::new("python3")
+    .args(["-B", "-c", script, line, tools])
+    .env("PYTHONPATH", paths)
+    .status()
+    .unwrap()
+    .success());
+}

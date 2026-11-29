@@ -24,7 +24,7 @@
 //   --calls <path>         受け取った tools/call を {"name","arguments"} の JSONL で追記する
 //   --session-log <path>   セッションの採番・再利用・破棄のたびに "new" / "reuse" / "close" を追記する
 //   --require-auth <token> 期待する Authorization の値（未指定なら "Bearer test-token"）
-import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { isAbsolute } from "node:path";
 
@@ -36,6 +36,7 @@ const option = (name) => {
 
 const behavior = option("--behavior") ?? "ok";
 let initializeHung = false;
+const delayedFirstCalls = new Set();
 // drop-connection-once で、最初の tools/call だけ応答を返さずに接続を切ったかどうか。
 let connectionDropped = false;
 const statePath = option("--state");
@@ -46,6 +47,21 @@ const port = Number(option("--port") ?? 0);
 const expectedAuthorization = option("--require-auth") ?? "Bearer test-token";
 
 const PAGE_SIZE = 50;
+
+// テストの書き込みを待つ。期限に達した場合は成功の応答を返さず、待ち合わせの失敗にする。
+const holdResponse = (response, released, answer) => {
+  const deadline = Date.now() + 10_000;
+  const timer = setInterval(() => {
+    if (released()) {
+      clearInterval(timer);
+      answer();
+    } else if (Date.now() >= deadline) {
+      clearInterval(timer);
+      response.writeHead(504).end();
+    }
+  }, 5);
+  response.once("close", () => clearInterval(timer));
+};
 
 const loadState = () => {
   if (!statePath) {
@@ -254,7 +270,8 @@ const registrationOwnerError = (name, args, pending) => {
 
 // tools/call に応答する。mock_mcp_server.mjs と同じく、状態ファイルの内容を読み取り道具の応答にする。
 const handleToolCall = (name, args) => {
-  const state = loadState();
+  const all = loadState();
+  const state = all.byCwd?.[args.cwd] ?? all;
   const isError = new Set(state.isError ?? []);
   const scopedKey = `${name}:${args.goalId ?? args.runSlug ?? args.workflow ?? ""}`;
   if (isError.has(name) || isError.has(scopedKey)) {
@@ -269,8 +286,13 @@ const handleToolCall = (name, args) => {
     return { content: [{ type: "text", text: state.toolErrors[name] }], isError: true };
   }
   switch (name) {
-    case "takt_list_goals":
-      return asText(paged(state.goals ?? [], "goals", args.offset));
+    case "takt_list_goals": {
+      const goals = state.goals ?? [];
+      const listed = state.listNotificationCount
+        ? goals.map((goal) => ({ ...goal, notificationCount: state.notifications?.[goal.id]?.length ?? 0 }))
+        : goals;
+      return asText(paged(listed, "goals", args.offset));
+    }
     case "takt_list_tasks":
       return asText(paged(state.tasks ?? [], "tasks", args.offset));
     case "takt_list_goal_questions":
@@ -349,6 +371,14 @@ const handleToolCall = (name, args) => {
         },
       });
     }
+    case "takt_get_workflow":
+      return asText(
+        paged(
+          ((state.workflows ?? {})[args.workflow] ?? []).map((name) => ({ name })),
+          "steps",
+          args.offset,
+        ),
+      );
     case "takt_list_goal_registration_proposals":
       return asText({ proposals: withOwner(state.proposals ?? []).map(listedProposal) });
     case "takt_get_goal_registration_proposal":
@@ -490,7 +520,7 @@ const server = createServer((request, response) => {
         }, delay);
         return;
       }
-      jsonBody(
+      const answer = () => jsonBody(
         response,
         200,
         {
@@ -504,6 +534,12 @@ const server = createServer((request, response) => {
         },
         { "mcp-session-id": sessionId },
       );
+      if (behavior === "hold-initialize") {
+        const releaseFile = loadState().initializeReleaseFile;
+        holdResponse(response, () => existsSync(releaseFile), answer);
+      } else {
+        answer();
+      }
       return;
     }
     const sessionId = request.headers["mcp-session-id"];
@@ -560,10 +596,35 @@ const server = createServer((request, response) => {
         return;
       }
       // 状態の delayMs（mock_mcp_server.mjs と同じ形式）で、道具ごとに応答を遅らせる。
-      const delayMs = loadState().delayMs?.[name] ?? 0;
-      setTimeout(() => {
-        jsonBody(response, 200, { jsonrpc: "2.0", id: message.id, result: handleToolCall(name, args) });
-      }, delayMs);
+      const all = loadState();
+      const state = all.byCwd?.[cwd] ?? all;
+      if (state.httpStatus?.[name] !== undefined) {
+        response.writeHead(state.httpStatus[name]).end();
+        return;
+      }
+      let delayMs = state.delayMs?.[name] ?? 0;
+      if (state.delayFirstMs?.[name] !== undefined) {
+        const key = JSON.stringify([cwd, name]);
+        if (!delayedFirstCalls.has(key)) {
+          delayedFirstCalls.add(key);
+          delayMs = state.delayFirstMs[name];
+        }
+      }
+      if (all.timeline) {
+        const trace = (phase) => {
+          const event = { phase, name, cwd, goalId: args.goalId, offset: args.offset ?? 0, ms: performance.now() };
+          appendFileSync(all.timeline, JSON.stringify(event) + "\n");
+        };
+        trace("start");
+        response.once("close", () => trace(response.writableFinished ? "end" : "cancel"));
+      }
+      const answer = () => jsonBody(response, 200, { jsonrpc: "2.0", id: message.id, result: handleToolCall(name, args) });
+      if (all.holdPage?.name === name && all.holdPage.offset === (args.offset ?? 0)) {
+        // Release this response only after the test publishes its concurrent write.
+        holdResponse(response, () => !loadState().holdPage, answer);
+      } else {
+        setTimeout(answer, delayMs);
+      }
       return;
     }
     if (message.id !== undefined) {

@@ -79,7 +79,7 @@ pub(super) fn remote_failure_status(local: RunReadFailure, remote: &ToolError) -
     | ToolError::Transport(error) => {
       Status::unavailable(format!("takt-mcp から run の詳細を読めませんでした: {error}（保存場所: {local}）。"))
     },
-    | ToolError::Tool(_) | ToolError::Parse(_) => run_read_failure_status(local),
+    | ToolError::Tool(_) | ToolError::Parse(_) | ToolError::Skipped => run_read_failure_status(local),
   }
 }
 

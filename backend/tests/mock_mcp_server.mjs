@@ -557,8 +557,13 @@ const handleToolCall = (name, args) => {
   }
   pageShortened = (state.shortened ?? {})[scopedKey] ?? (state.shortened ?? {})[name];
   switch (name) {
-    case "takt_list_goals":
-      return asText(paged(state.goals ?? [], "goals", args.offset));
+    case "takt_list_goals": {
+      const goals = state.goals ?? [];
+      const listed = state.listNotificationCount
+        ? goals.map((goal) => ({ ...goal, notificationCount: state.notifications?.[goal.id]?.length ?? 0 }))
+        : goals;
+      return asText(paged(listed, "goals", args.offset));
+    }
     case "takt_list_tasks":
       return asText(paged(state.tasks ?? [], "tasks", args.offset));
     case "takt_list_goal_questions": {

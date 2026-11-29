@@ -381,6 +381,12 @@ pub struct HttpReadHandle {
   /// 接続の失敗（I/O エラー）で同じ要求を送り直すか。読み取りは送り直し、書き込みは
   /// 送り直しません（適用済みの書き込みを重複送信しないため）。
   retry_on_io_error: bool,
+  /// 接続先ごとの同時呼び出しの許可（#40 の設計 3）。poller の読みだけが持ちます。
+  permits:           Option<std::sync::Arc<tokio::sync::Semaphore>>,
+  /// 補助の読みの予算（#40 の設計 4）。poller の段つき読みだけが持ちます。
+  budget:            Option<std::sync::Arc<super::client::AuxBudget>>,
+  /// 次の呼び出しが補助の読みか（`ToolCaller::set_aux` で知らせる）。
+  next_aux:          bool,
 }
 
 impl HttpReadHandle {
@@ -400,13 +406,36 @@ impl HttpReadHandle {
 
   /// 共有するセッションを使う読み取り用のハンドルを作る。
   pub fn with_session(session: HttpSession, request_timeout: Duration) -> Self {
-    HttpReadHandle { session, request_timeout, retry_on_io_error: true }
+    HttpReadHandle { session, request_timeout, retry_on_io_error: true, permits: None, budget: None, next_aux: false }
   }
 
   /// 共有するセッションを使う書き込み用のハンドルを作る。再試行の扱いは
   /// [`Self::new_for_write`] と同じです。
   pub fn with_session_for_write(session: HttpSession, request_timeout: Duration) -> Self {
-    HttpReadHandle { session, request_timeout, retry_on_io_error: false }
+    HttpReadHandle { session, request_timeout, retry_on_io_error: false, permits: None, budget: None, next_aux: false }
+  }
+
+  /// 同じセッション・同じ期限・同じ許可と予算を共有する分岐ハンドルを作る
+  /// （#40 の設計 3）。プロジェクトの中の呼び出しを並べるために使います。
+  pub fn fork(&self) -> Self {
+    HttpReadHandle {
+      session:           self.session.clone(),
+      request_timeout:   self.request_timeout,
+      retry_on_io_error: self.retry_on_io_error,
+      permits:           self.permits.clone(),
+      budget:            self.budget.clone(),
+      next_aux:          false,
+    }
+  }
+
+  /// 接続先ごとの同時呼び出しの許可を差し替える。
+  pub fn set_permits(&mut self, permits: Option<std::sync::Arc<tokio::sync::Semaphore>>) {
+    self.permits = permits;
+  }
+
+  /// 補助の読みの予算を差し替える。
+  pub fn set_budget(&mut self, budget: Option<std::sync::Arc<super::client::AuxBudget>>) {
+    self.budget = budget;
   }
 
   /// このハンドルのセッションが確立済みかどうかを数で返す（0 または 1）。
@@ -444,6 +473,11 @@ impl HttpReadHandle {
       .map_err(|error| TransportError::Io(format!("HTTP セッションの確立が中断されました: {error}")))?
   }
 
+  /// 次の呼び出しが補助の読みで、予算の印が立っているか。
+  fn aux_budget_exhausted(&self) -> bool {
+    self.next_aux && self.budget.as_ref().is_some_and(|budget| budget.timed_out())
+  }
+
   /// 1 回の tools/call を送る。
   ///
   /// 接続の失敗は、読み取りだけ同じセッションで 1 回送り直します。書き込み用の
@@ -459,11 +493,19 @@ impl HttpReadHandle {
     // 要求が 404 を受けて共有セッションを手放していると、ここで作り直します。その失敗も
     // 「送る前の失敗」として返します。
     let session = self.ensure_session().await.map_err(not_sent)?;
+    // セッションの確立を待つ間に別の枝が時間切れになっていたら、送りません。
+    // 確かめは、call_once で実際に送る直前ごとに行います。
+    if self.aux_budget_exhausted() {
+      return Err(TransportError::NotSent(super::client::AUX_BUDGET_NOT_SENT.to_owned()));
+    }
     let mut failure = match self.call_once(name, &arguments, &session).await {
       | Ok(incoming) => return unwrap_result(incoming),
       | Err(error) => error,
     };
     if failure.connection_failed() && self.retry_on_io_error {
+      if self.aux_budget_exhausted() {
+        return Err(TransportError::NotSent(super::client::AUX_BUDGET_NOT_SENT.to_owned()));
+      }
       failure = match self.call_once(name, &arguments, &session).await {
         | Ok(incoming) => return unwrap_result(incoming),
         | Err(error) => error,
@@ -475,8 +517,17 @@ impl HttpReadHandle {
     // セッションが消えた（サーバー再起動など）。セッションを作り直して 1 回だけ再試行します。
     // 404 を受けた要求は処理されておらず、作り直しに失敗すれば再試行も送っていません。
     // 作り直しの失敗は、種類によらず「送る前の失敗」として返します。
+    // セッションの張り直しの間に別の枝が時間切れになっていたら、再試行を送りません。
+    // 送る直前にもう一度予算の印を見ます。
+    if self.aux_budget_exhausted() {
+      return Err(TransportError::NotSent(super::client::AUX_BUDGET_NOT_SENT.to_owned()));
+    }
     self.session.inner.forget(&session);
     let session = self.ensure_session().await.map_err(not_sent)?;
+    // 張り直しの await の間に別の枝が時間切れになっていたら、再試行を送りません。
+    if self.aux_budget_exhausted() {
+      return Err(TransportError::NotSent(super::client::AUX_BUDGET_NOT_SENT.to_owned()));
+    }
     match self.call_once(name, &arguments, &session).await {
       | Ok(incoming) => unwrap_result(incoming),
       | Err(error) => Err(error.into_transport()),
@@ -680,12 +731,34 @@ impl ToolCaller for HttpReadHandle {
     http_connection_key(&self.session.inner.server)
   }
 
+  fn set_aux(&mut self, aux: bool) {
+    self.next_aux = aux;
+  }
+
   fn call_tool<'a>(
     &'a mut self,
     name: &'a str,
     arguments: Value,
   ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<String, CallError>> + Send + 'a>> {
     Box::pin(async move {
+      // 許可は呼び出しの間だけ持ちます。呼び出しが打ち切られたら許可も戻ります。
+      let _permit = match &self.permits {
+        | Some(semaphore) => Some(
+          semaphore
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| CallError::Transport(TransportError::NotSent("読み取りの許可が閉じました".to_owned())))?,
+        ),
+        | None => None,
+      };
+      if self.next_aux {
+        if let Some(budget) = &self.budget {
+          if budget.timed_out() {
+            return Err(CallError::Transport(TransportError::NotSent(super::client::AUX_BUDGET_NOT_SENT.to_owned())));
+          }
+        }
+      }
       let result = self.tools_call(name, arguments).await?;
       extract_tool_text(name, &result).map_err(CallError::from)
     })

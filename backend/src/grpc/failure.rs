@@ -89,6 +89,9 @@ pub(super) fn tool_error_status(error: ToolError) -> Status {
     | ToolError::Transport(TransportError::Timeout(seconds)) => Status::unavailable(format!(
       "takt-mcp から {seconds} 秒以内に応答がありませんでした。しばらくおいてから、もう一度操作してください。"
     )),
+    | ToolError::Skipped => Status::unavailable(format!(
+      "takt-mcp の読み取りを省いたため、結果がありません。しばらくおいてから、もう一度操作してください。{SEE_LOG}"
+    )),
     | ToolError::Transport(
       TransportError::Spawn(_)
       | TransportError::Io(_)
@@ -147,6 +150,7 @@ pub(super) fn write_failure(error: ToolError) -> WriteFailure {
       )))
     },
     | error @ (ToolError::Tool(_)
+    | ToolError::Skipped
     | ToolError::Transport(
       TransportError::Rpc { .. }
       | TransportError::Http(_)
