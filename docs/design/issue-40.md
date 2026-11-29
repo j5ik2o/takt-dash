@@ -604,7 +604,9 @@ BFF
 
 **規則**（1 の 2 段の読みの速い段の中だけ）：
 
-1. **省くのは速い段だけ**。全部読み（`read_scope` が `Full`。要求が無い周期、前の全部読みから `intervalSeconds` 以上、書き込みの後、前回なし）は、鍵が同じでも必ず `takt_list_tasks` を呼ぶ。これが**逃げ道**（元帥の条件 3）。本番の `intervalSeconds` 90 なら、どんな見落としも 90 秒で直る。
+1. **省くのは速い段だけ**。全部読み（`read_scope` が `Full`。要求が無い周期、前の全部読みから `intervalSeconds` 以上、書き込みの後、前回なし）は、鍵が同じでも必ず `takt_list_tasks` を呼ぶ。これが**逃げ道**（元帥の条件 3）。`intervalSeconds` は全部読みを**始める**条件で、変化が見えるまでの時間ではない。
+   - **全部読みの開始**：前の全部読みの開始から `intervalSeconds`（本番 90 秒）以上たって始まる最初の周期が全部読みになる。周期は重ならないので、その時点で走っている速い段の周期の終わりを待つ。4 の詰まりの後の待ち（`stall_wait(n)`。5・10・20・40・80・90 秒）の間は、周期の始まりそのものが遅れる。
+   - **変化が見えるまで**：全部読みの開始に、その全部読みの所要（試作の測りで 4.5〜22 秒）を足した時刻。時間切れの無いときは、見落とした変化が画面に出るのは前の全部読みの開始から「`intervalSeconds` ＋ 速い段の 1 周期の残り ＋ 全部読みの所要」以内（本番で 90 秒＋数秒〜数十秒）。時間切れがあると、その周期の所要（道具 1 回 15 秒、一覧は 1 回読み直す）と詰まりの後の待ち（最大 `intervalSeconds`）が足される。全部読みが失敗した周期は `full_reads` を更新しないので次の周期も全部読みになり、全部読みが採用されるまで直らない（その間、そのプロジェクトは遅延中・応答なしとして画面に出る）。
 2. **対象は HTTP の読みのプロジェクトだけ**。HTTP の接続先は型でループバックに限られる（`HttpServerEndpoint`、`config.rs:135-140`。`http://127.0.0.1` だけを表せる）ので、takt-mcp と backend は同じ機械の同じファイルを見る。stdio の接続先は、`command` が `ssh` で別の機械の takt を起こす形がありうるので外す（本番の 5 プロジェクトは HTTP）。
 3. **鍵**（元帥の条件 2）：`.takt/tasks.yaml` の `symlink_metadata` から `(dev, ino, size, mtime_ns, ctime_ns)`。通常のファイルでない・無い・読めないときは鍵なしで、省かない。
 4. **落ち着いた鍵だけを使う**：鍵を取った時刻が `max(mtime, ctime)` から 2 秒以上たっていたときだけ、その鍵を「落ち着いた」とする（git の racy-clean と同じ考え）。前回の鍵が落ち着いていなければ、鍵が同じでも読む。
@@ -622,7 +624,7 @@ BFF
 | `name`・`executionId`・`goalId`・`summary`・`status`・`mergeTask`・`prNumber`・`completion`（仕上げのタスク）・`startedAt`・`createdAt`・`completedAt`・`sourceRunSlug`・`workflow`（tasks.yaml にあるとき）・`runtimeAssignment`・`runSlug` | tasks.yaml の項目（`toTaskState`、`mapper.ts:200-236`） | `name`・`goalId`・`status`・`startedAt`・`completedAt`・`runSlug`・`sourceRunSlug`・`mergeTask` を使う | 鍵で省く |
 | ページ（`totalCount`・`nextOffset`） | tasks.yaml の項目の数 | `nextOffset` を使う | 鍵で省く |
 | 先端だけにある `workerName`・`retryReservation`・`restartReason`・`waitingReason` | tasks.yaml の `worker_name`・`remote_assignment`・`waiting_reason` | 使わない | 鍵で省く（使うようになっても tasks.yaml から来る） |
-| `currentStep` | run の `meta.json`（`readRunMetaBySlug`。`<runCwd>/.takt/runs/<runSlug>/meta.json`。`runCwd` は `worktree_path` か cwd、先端では遠隔の割り当てのとき cwd） | `TaskEntry.current_step` に入る。画面には出ない（画面のステップは `RunEntry.current_step`、`grpc/mod.rs:280`） | **省きの外**：規則 7 で、実行中のタスクは同じ周期の run の読みで埋める。終わったタスクの値は、次の全部読み（最大 `intervalSeconds`）で直る |
+| `currentStep` | run の `meta.json`（`readRunMetaBySlug`。`<runCwd>/.takt/runs/<runSlug>/meta.json`。`runCwd` は `worktree_path` か cwd、先端では遠隔の割り当てのとき cwd） | `TaskEntry.current_step` に入る。画面には出ない（画面のステップは `RunEntry.current_step`、`grpc/mod.rs:280`） | **省きの外**：規則 7 で、実行中のタスクは同じ周期の run の読みで埋める。終わったタスクの値は、次の全部読みで直る（規則 1 の「変化が見えるまで」） |
 | `workflow`（tasks.yaml に無いとき） | `meta.json` | 使わない | 外（使わないので古さが表示に出ない） |
 | `error` | `meta.json` の読みの失敗、worktree の持ち主の確かめ（`assertTaskStateWorktreeOwnership`） | 使わない | 外（同上） |
 | `goalIntegration`・`goalIntegrationReason` | git（ゴールのブランチの SHA と `completion.sha` の包含、`git cat-file`）と `GoalStore`（ゴールのブランチ名） | 使わない | 外（同上）。使うようになったら、その欄は全部読みでだけ読むか、ゴールのブランチの ref（`.git/refs/heads/…`・`packed-refs`）の鍵を足す |
@@ -689,7 +691,7 @@ BFF
 | E47 | 落ち着き：mtime・ctime から 2 秒（試験では縮めた値）たつ前に取った鍵は、次の周期で同じでも使わない。落ち着いた鍵を記録した次の周期から省く | 例 |
 | E48 | 読みの途中の書き込み：mock の `takt_list_tasks` を 2 ページにして 1 ページ目の後で tasks.yaml を書くと、鍵を記録せず、次の速い段で読む | 例（mock の `delayMs` と書き込みの合図） |
 | E49 | tasks.yaml が無い・シンボリックリンク・ディレクトリのときは毎周期読む。stdio のプロジェクトは省かない | 例 |
-| E50 | 逃げ道：tasks.yaml を変えずに mock の状態だけを変えると、その変化は前の全部読みから `intervalSeconds` 以内の全部読みで現れ、それより前の速い段では現れない | 例（実時間。`intervalSeconds` を小さく） |
+| E50 | 逃げ道：tasks.yaml を変えずに mock の状態だけを変えると、その変化は、前の全部読みの開始から `intervalSeconds` 以上たって始まる最初の周期（全部読み）を採用したときに現れ、それより前の速い段では現れない。時間切れの無い筋書きでは、その全部読みの開始は前の全部読みの開始から「`intervalSeconds` ＋ 速い段の 1 周期の所要」以内。時間切れを起こす筋書き（`delayMs` と `with_read_timeout`）では、全部読みの開始が詰まりの後の待ちの分だけ遅れ、変化は全部読みが採用された周期で現れる（`intervalSeconds` 以内には現れないことも確かめる） | 例（実時間。`intervalSeconds` を小さく。周期の行の時刻と `cycle_ms`・`full_projects` で、全部読みの開始と採用を数える） |
 | E51 | 省いた周期で補助の読みが時間切れになると、そのプロジェクトは失敗（`projects_failed`）で、snapshot も `last_read_at` も進まない。省かなかった周期の時間切れは今と同じく縮退 | 例（`with_read_timeout(200ms)` と `delayMs`） |
 | E52 | 省いた周期の実行中のタスクの `current_step` は、その周期の run の `meta.json` の `currentStep` | 例（保存場所の run を用意する。`poller_rebuild_tests.rs:235` の形） |
 | E53 | 鍵は採用した snapshot と一緒にだけ進む：読み中の書き込みで捨てた周期（`read_result_is_stale`）と記録に失敗した周期の後は、次の周期で読む。`reset_project_baseline` の後も読む | 例（`poller_write_gate_tests.rs` の止め方） |
@@ -968,7 +970,7 @@ PBT は既存の frontend と同じく、シード固定の PRNG で操作列を
 
 ## 影響
 
-- **上流（takt、takt-mcp）**：変えない。takt の読み取りは、画面が開いて見えている間だけ増える。画面が無いとき・すべて hidden のときは `intervalSeconds`（既定 30 秒、本番は 90 秒）。読みを減らす PR の通知の差分読みは、takt の通知が追記だけであること（`appendGoalNotification`）と、`takt_list_goals` が `notificationCount` を返すことに頼る。takt がどちらかを変えたら、件数の無い応答は毎回読むので壊れないが、件数を残したまま通知を書き換えるようになると取りこぼす。`takt_list_tasks` を鍵で省く読み（読みを減らす PR の 10）は、takt-dash が使う `takt_list_tasks` の欄が tasks.yaml だけから作られること（`currentStep` は除く）と、takt が tasks.yaml を一時ファイル＋rename で書くこと（`writeAtomic`）に頼る。takt が tasks.yaml の外から作る欄を足し、takt-dash がそれを使うようになったら、その欄は省きの外にする（10 の欄の表）。どちらが崩れても、見落としは全部読みの間隔（`intervalSeconds`）で直る。
+- **上流（takt、takt-mcp）**：変えない。takt の読み取りは、画面が開いて見えている間だけ増える。画面が無いとき・すべて hidden のときは `intervalSeconds`（既定 30 秒、本番は 90 秒）。読みを減らす PR の通知の差分読みは、takt の通知が追記だけであること（`appendGoalNotification`）と、`takt_list_goals` が `notificationCount` を返すことに頼る。takt がどちらかを変えたら、件数の無い応答は毎回読むので壊れないが、件数を残したまま通知を書き換えるようになると取りこぼす。`takt_list_tasks` を鍵で省く読み（読みを減らす PR の 10）は、takt-dash が使う `takt_list_tasks` の欄が tasks.yaml だけから作られること（`currentStep` は除く）と、takt が tasks.yaml を一時ファイル＋rename で書くこと（`writeAtomic`）に頼る。takt が tasks.yaml の外から作る欄を足し、takt-dash がそれを使うようになったら、その欄は省きの外にする（10 の欄の表）。どちらが崩れても、見落としは次の全部読み（前の全部読みの開始から `intervalSeconds` 以上たって始まり、所要と詰まりの後の待ちの分だけ遅れる。10 の規則 1）が採用されたときに直る。
 - **保存データ**：なし。
 - **公開 API**：先頭の表のとおり。CLI は変えない。
 - **守りの仕組み**：先頭の表のとおり。
