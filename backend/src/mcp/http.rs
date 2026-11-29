@@ -473,6 +473,11 @@ impl HttpReadHandle {
       .map_err(|error| TransportError::Io(format!("HTTP セッションの確立が中断されました: {error}")))?
   }
 
+  /// 次の呼び出しが補助の読みで、予算の印が立っているか。
+  fn aux_budget_exhausted(&self) -> bool {
+    self.next_aux && self.budget.as_ref().is_some_and(|budget| budget.timed_out())
+  }
+
   /// 1 回の tools/call を送る。
   ///
   /// 接続の失敗は、読み取りだけ同じセッションで 1 回送り直します。書き込み用の
@@ -493,6 +498,9 @@ impl HttpReadHandle {
       | Err(error) => error,
     };
     if failure.connection_failed() && self.retry_on_io_error {
+      if self.aux_budget_exhausted() {
+        return Err(TransportError::NotSent(super::client::AUX_BUDGET_NOT_SENT.to_owned()));
+      }
       failure = match self.call_once(name, &arguments, &session).await {
         | Ok(incoming) => return unwrap_result(incoming),
         | Err(error) => error,
@@ -504,8 +512,17 @@ impl HttpReadHandle {
     // セッションが消えた（サーバー再起動など）。セッションを作り直して 1 回だけ再試行します。
     // 404 を受けた要求は処理されておらず、作り直しに失敗すれば再試行も送っていません。
     // 作り直しの失敗は、種類によらず「送る前の失敗」として返します。
+    // セッションの張り直しの間に別の枝が時間切れになっていたら、再試行を送りません。
+    // 送る直前にもう一度予算の印を見ます。
+    if self.aux_budget_exhausted() {
+      return Err(TransportError::NotSent(super::client::AUX_BUDGET_NOT_SENT.to_owned()));
+    }
     self.session.inner.forget(&session);
     let session = self.ensure_session().await.map_err(not_sent)?;
+    // 張り直しの await の間に別の枝が時間切れになっていたら、再試行を送りません。
+    if self.aux_budget_exhausted() {
+      return Err(TransportError::NotSent(super::client::AUX_BUDGET_NOT_SENT.to_owned()));
+    }
     match self.call_once(name, &arguments, &session).await {
       | Ok(incoming) => unwrap_result(incoming),
       | Err(error) => Err(error.into_transport()),

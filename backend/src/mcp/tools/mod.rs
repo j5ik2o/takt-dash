@@ -428,7 +428,7 @@ impl<'a> ToolSetCore<'a> {
       running.push(run_slug.clone());
       let (mut run, workflow) = match read_run(handle, run_slug.clone()).await {
         | Ok(view) => (view.run_entry(&run_slug, task), view.workflow),
-        | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
+        | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Missing | RunReadFailure::Unreadable(_))) => {
           match self.read_remote_run(&run_slug).await {
             | Ok(remote) => (remote.run_entry(task), remote.workflow),
             | Err(error) if matches!(error, ToolError::Parse(_)) || degrades_to_previous(&error) => {
@@ -523,6 +523,9 @@ impl<'a> ToolSetCore<'a> {
     }
     let steps = match self.fetch_workflow_steps(workflow).await {
       | Ok(steps) => steps,
+      // 予算で省いた読みは「読めなかった」ではありません。覚えを None で上書きせず、
+      // 省いたこと自体を返して、呼び出し側が前回の run を引き継げるようにします。
+      | Err(ToolError::Skipped) => return Err(ToolError::Skipped),
       | Err(ToolError::Transport(error)) => return Err(ToolError::Transport(error)),
       | Err(_) => None,
     };
