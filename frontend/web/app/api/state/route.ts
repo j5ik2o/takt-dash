@@ -34,6 +34,7 @@ export async function GET(request: NextRequest): Promise<Response> {
     openStream: () => getBackendClient().watchState(demand),
     signal: request.signal,
     admit: ticket === undefined ? undefined : (close) => screenStreams.admit(ticket, close),
+    ticket,
     encode: toSseEvent,
     onState: markBackendResponded,
   });

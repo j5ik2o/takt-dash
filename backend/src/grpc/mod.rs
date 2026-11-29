@@ -679,21 +679,22 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
       let assembler = self.runs_assembler.clone();
       let mut shutdown = self.shutdown.clone();
       tokio::spawn(async move {
+        let started = tokio::time::Instant::now();
         // 期限到達の再配信のためのタイマー。初回の即時送信の直後から数え始めます。
         let mut resend = tokio::time::interval(WATCH_RESEND_INTERVAL);
         resend.tick().await;
-        loop {
+        let reason: &'static str = loop {
           // 終了判断（クライアント切断・停止通知・購読の終端）と、変化通知・期限到達の
           // 送信判断を別の分岐に分けます。終了する分岐だけが return し、それ以外は
           // そのまま下の送信へ進みます。
           tokio::select! {
             // クライアントがストリームを閉じたら、次の変化通知を待たずに購読を解放します。
-            _ = sender.closed() => return,
-            _ = shutdown.changed() => return,
+            _ = sender.closed() => break "client_closed",
+            _ = shutdown.changed() => break "shutdown",
             _ = resend.tick() => (),
             result = changes.recv() => match result {
               | Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => (),
-              | Err(broadcast::error::RecvError::Closed) => return,
+              | Err(broadcast::error::RecvError::Closed) => break "shutdown",
             },
           }
           let assembled = {
@@ -708,16 +709,28 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
             | Err(status) => Err(status),
           };
           // 送信の待機中も停止通知とクライアント切断を監視し、待たずに終了します。
-          tokio::select! {
+          let send_reason = tokio::select! {
             result = sender.send(message) => {
               if result.is_err() {
-                return;
+                Some("send_failed")
+              } else {
+                None
               }
             },
-            _ = sender.closed() => return,
-            _ = shutdown.changed() => return,
+            _ = sender.closed() => Some("client_closed"),
+            _ = shutdown.changed() => Some("shutdown"),
+          };
+          if let Some(send_reason) = send_reason {
+            break send_reason;
           }
-        }
+        };
+        tracing::info!(
+          reason,
+          screen = "",
+          attempt = 0_u64,
+          duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+          "WatchState の接続が終わりました。"
+        );
       });
       return Ok(Response::new(ReceiverStream::new(rx)));
     }
@@ -756,6 +769,8 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
     };
     // 登録は初期状態を送る直前に行う。組み立てが寿命より長くても、送る前に寿命は切れない。
     // 古い試行は handler から Err(ABORTED) を返す（列へ送ると完了しない。設計の読み B）。
+    let screen_log = screen.as_str().to_owned();
+    let attempt_log = attempt.get();
     let demand = self.refresh_demand.clone();
     let guard = match demand.acquire(screen, attempt, rate_duration, tokio::time::Instant::now()) {
       | Ok(guard) => guard,
@@ -771,26 +786,27 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
     let assembler = self.runs_assembler.clone();
     let mut shutdown = self.shutdown.clone();
     tokio::spawn(async move {
+      let started = tokio::time::Instant::now();
       let mut last_sent = tokio::time::Instant::now();
       let mut interval = applied;
       let mut dirty = false;
-      loop {
+      let reason: &'static str = loop {
         enum Wake {
           Send,
           Dirty,
         }
         let wake = tokio::select! {
-          _ = sender.closed() => return,
-          _ = shutdown.changed() => return,
-          _ = guard.superseded() => return,
-          _ = tokio::time::sleep_until(guard.deadline()) => return,
+          _ = sender.closed() => break "client_closed",
+          _ = shutdown.changed() => break "shutdown",
+          _ = guard.superseded() => break "superseded",
+          _ = tokio::time::sleep_until(guard.deadline()) => break "expired_send_queue",
           _ = tokio::time::sleep_until(match send_schedule(tokio::time::Instant::now(), last_sent, interval, dirty) {
             | SendDecision::SendNow => tokio::time::Instant::now(),
             | SendDecision::WaitUntil(deadline) => deadline,
           }) => Wake::Send,
           result = changes.recv() => match result {
             | Ok(()) | Err(broadcast::error::RecvError::Lagged(_)) => Wake::Dirty,
-            | Err(broadcast::error::RecvError::Closed) => return,
+            | Err(broadcast::error::RecvError::Closed) => break "shutdown",
           },
         };
         match wake {
@@ -808,12 +824,15 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
             let assembler = assembler.clone();
             blocking(move || assemble_state_for(&store, &activity, now, assembler.as_ref())).await
           } => assembled,
-          _ = sender.closed() => return,
-          _ = shutdown.changed() => return,
+          _ = sender.closed() => break "client_closed",
+          _ = shutdown.changed() => break "shutdown",
         };
         // 組み立ての後に寿命と置き換えを確かめる（設計 D7）。切れていれば送らずに終わる。
-        if guard.is_superseded() || tokio::time::Instant::now() >= guard.deadline() {
-          return;
+        if guard.is_superseded() {
+          break "superseded";
+        }
+        if tokio::time::Instant::now() >= guard.deadline() {
+          break "expired_after_assembly";
         }
         let mut message = match assembled {
           | Ok(state) => Ok(state),
@@ -824,15 +843,18 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
         let permit = tokio::select! {
           result = sender.reserve() => match result {
             | Ok(permit) => permit,
-            | Err(_) => return,
+            | Err(_) => break "send_failed",
           },
-          _ = sender.closed() => return,
-          _ = shutdown.changed() => return,
-          _ = guard.superseded() => return,
-          _ = tokio::time::sleep_until(guard.deadline()) => return,
+          _ = sender.closed() => break "client_closed",
+          _ = shutdown.changed() => break "shutdown",
+          _ = guard.superseded() => break "superseded",
+          _ = tokio::time::sleep_until(guard.deadline()) => break "expired_send_queue",
         };
-        if guard.is_superseded() || tokio::time::Instant::now() >= guard.deadline() {
-          return;
+        if guard.is_superseded() {
+          break "superseded";
+        }
+        if tokio::time::Instant::now() >= guard.deadline() {
+          break "expired_send_queue";
         }
         // 枠を取った後に applied を計算し直す。空きを待つ間に poller が下限を上げても、
         // 送る値・次の送信の間隔・touch が同じ新しい下限から決まる。
@@ -847,9 +869,16 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
         dirty = false;
         // 送信の完了で寿命を延ばす。期限を過ぎていれば延ばさずに終わる。
         if demand.touch(&guard, applied_now, completed).is_err() {
-          return;
+          break if guard.is_superseded() { "superseded" } else { "expired_send_queue" };
         }
-      }
+      };
+      tracing::info!(
+        reason,
+        screen = screen_log.as_str(),
+        attempt = attempt_log,
+        duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX),
+        "WatchState の接続が終わりました。"
+      );
     });
     Ok(Response::new(ReceiverStream::new(rx)))
   }
