@@ -95,7 +95,12 @@ pub(super) fn inherit_previous_notifications(
     .max();
   let from_projection =
     prev.goals.iter().find(|entry| entry.goal_id == goal.goal_id).and_then(|entry| entry.awaiting_merge_at);
-  if let Some(recorded_at) = from_notifications.max(from_projection) {
+  // 引き継ぐのは通知由来の起点だけです。通知が無く観測時刻だけで付けた前回の起点は
+  // 引き継ぎません（Completed へ移ったゴールに観測時刻が残ってしまいます。前の全部読みと
+  // 同じ扱いです）。通知があるときは、前回の投影の起点の方が遅ければそちらを使い、
+  // 起点が前へ戻らないようにします。
+  if let Some(recorded_at) = from_notifications {
+    let recorded_at = from_projection.map_or(recorded_at, |projection| projection.max(recorded_at));
     awaiting_merge_at.insert(goal.goal_id.clone(), recorded_at);
   }
 }

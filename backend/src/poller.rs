@@ -43,83 +43,91 @@ const READ_TIMEOUT_SECONDS: u64 = 15;
 
 /// 定期読み取りを1サイクル実行するための調整役。
 pub struct Poller {
-  config_path:        PathBuf,
-  activity:           Arc<ActivityStore>,
-  store:              Arc<StateStore>,
-  registry:           McpClientRegistry,
-  reads:              BTreeMap<String, ProjectRead>,
-  previous:           BTreeMap<String, ProjectSnapshot>,
+  config_path:         PathBuf,
+  activity:            Arc<ActivityStore>,
+  store:               Arc<StateStore>,
+  registry:            McpClientRegistry,
+  reads:               BTreeMap<String, ProjectRead>,
+  previous:            BTreeMap<String, ProjectSnapshot>,
   /// 最後に出来事の記録へ成功した接続状態。接続断・復帰の再検出を防ぐ比較基準。
-  notified:           BTreeMap<String, ConnectionState>,
+  notified:            BTreeMap<String, ConnectionState>,
   /// 記録済みの切断から基準化したプロジェクトについて、その切断を記録した時刻。
   /// 復帰の出来事へ切断していた時間を入れるとき、状態ストアの起点が再起動で
   /// 消えている代わりに、この時刻から数えます。
-  seeded_outages:     BTreeMap<String, DateTime<Utc>>,
+  seeded_outages:      BTreeMap<String, DateTime<Utc>>,
   /// 記録済みの接続の出来事への照会がまだ成功していないプロジェクト。
   /// 照会が一時的に失敗したサイクルでは接続状態の比較基準を確定せず、
   /// 照会が成功するまでサイクルのたびに照会を試し直します。確定を保留している
   /// 間は、読み取りの成否で比較基準を進めません。
-  seed_pending:       BTreeSet<String>,
+  seed_pending:        BTreeSet<String>,
   /// 照会の保留中に状態ストアが応答なしへ跨いだプロジェクトについて、その跨ぎの
   /// 遷移と時刻。保留中は接続の出来事を記録しないため、このままでは跨ぎが失われ、
   /// 照会が成功した後に比較基準だけが応答なしとして確定して、回復したときに
   /// 切断の無い復帰だけが残ります。照会が成功した時点で、履歴に未対応の切断が
   /// 無ければこの切断を1件だけ記録して調整します（`seed_connection_baseline`）。
-  deferred_lost:      BTreeMap<String, (DateTime<Utc>, ConnectionTransition)>,
+  deferred_lost:       BTreeMap<String, (DateTime<Utc>, ConnectionTransition)>,
   /// 検出したが記録に失敗した接続断の出来事。比較基準（`notified`）は記録に成功するまで
   /// 進めないため、読み取りの失敗が続く間は同じ差分を再検出できます。しかし記録より先に
   /// 読み取りが回復すると、基準も今回の状態も接続中になり、差分からは接続断を再検出
   /// できません。検出した出来事そのものをここへ残し、記録に成功するまで周期のたびに
   /// 同じ1件を記録し直します。
-  unrecorded_lost:    BTreeMap<String, ActivityEvent>,
+  unrecorded_lost:     BTreeMap<String, ActivityEvent>,
   /// まだ記録に成功していない backend の起動の出来事。記録に成功するまで周期のたびに
   /// 同じ1件を記録し直し、成功したら捨てます。
-  pending_start:      Option<ActivityEvent>,
-  changes:            broadcast::Sender<()>,
-  last_signature:     Option<StoreSignature>,
+  pending_start:       Option<ActivityEvent>,
+  changes:             broadcast::Sender<()>,
+  last_signature:      Option<StoreSignature>,
   #[cfg(test)]
-  read_barrier:       Option<rebuild_tests::ReadBarrier>,
+  read_barrier:        Option<rebuild_tests::ReadBarrier>,
   /// プロジェクトごとの run の集計と、その集計を作ったときの cwd。周期をまたいで持ち、
   /// run の本体ログを前回の続きから読むために使います。
-  run_logs:           RunLogHandles<String>,
+  run_logs:            RunLogHandles<String>,
   /// PR の状態確認に使う gh の実行ファイルのパス。本番は PATH 上の `gh`、テストは偽の gh を
   /// 指します（[`Poller::with_gh_program`]）。
-  gh_program:         PathBuf,
+  gh_program:          PathBuf,
   /// 画面が求める更新間隔の登録簿。gRPC サービスと共有します（[`Poller::with_refresh_demand`]）。
-  refresh_demand:     RefreshDemand,
+  refresh_demand:      RefreshDemand,
   /// 最後に設定から解決した読み取り間隔。周期の待ちを `effective` で計算し直すときに使います。
-  config_interval:    Duration,
+  config_interval:     Duration,
   /// 採用した全部読みの記録（開始時刻と、その開始時の書き込みの通し番号）。
   /// 速い段にするかの決め方（[`read_scope`]）に使います。
-  full_reads:         BTreeMap<String, FullRead>,
+  full_reads:          BTreeMap<String, FullRead>,
   /// ローカルの写しの鍵を使えるプロジェクトか（最後の段つき読みの結果）。
-  keys_usable:        BTreeMap<String, bool>,
+  keys_usable:         BTreeMap<String, bool>,
   /// 接続先ごとの読みの許可（URL → プロジェクト数とセマフォ）。
-  read_permits:       BTreeMap<String, (usize, Arc<tokio::sync::Semaphore>)>,
+  read_permits:        BTreeMap<String, (usize, Arc<tokio::sync::Semaphore>)>,
   /// 試験が差し替えた接続先ごとの許可。
-  permit_overrides:   BTreeMap<String, Arc<tokio::sync::Semaphore>>,
+  permit_overrides:    BTreeMap<String, Arc<tokio::sync::Semaphore>>,
   /// ゴールごとに最後に `gh` で確かめた周期の開始時刻（確かめの間引き）。
-  gh_last_probe:      BTreeMap<(String, GoalId), Instant>,
+  gh_last_probe:       BTreeMap<(String, GoalId), Instant>,
   /// プロジェクトごとの workflow の覚え（速い段だけ周期をまたいで持ちます）。
-  workflows_cache:    BTreeMap<String, HashMap<String, Option<Vec<String>>>>,
+  workflows_cache:     BTreeMap<String, WorkflowCache>,
+  /// workflow の覚えを最後に読み直した周期の開始時刻（覚えの期限の起点）。
+  workflows_cached_at: BTreeMap<String, Instant>,
   /// 時間切れのあった周期が続いた数（詰まりの後の待ちに使います）。
-  stall_count:        u32,
+  stall_count:         u32,
   /// 最後の周期の開始と終了（`run_until_stopped` の待ちに使います）。
-  last_cycle_started: Option<Instant>,
-  last_cycle_ended:   Option<Instant>,
+  last_cycle_started:  Option<Instant>,
+  last_cycle_ended:    Option<Instant>,
   /// 今の周期の開始時刻（試験の口で渡したもの。gh の確かめの間引きに使います）。
-  cycle_instant:      Instant,
+  cycle_instant:       Instant,
   /// HTTP 読みの期限（試験の口 `with_read_timeout`）。
-  read_timeout:       Duration,
+  read_timeout:        Duration,
   /// 詰まりの後の待ちの基数（試験の口 `with_stall_backoff_base`）。
-  stall_backoff_base: Duration,
+  stall_backoff_base:  Duration,
   /// 鍵が落ち着くまでの時間（試験の口 `with_key_settle`）。
-  key_settle:         Duration,
+  key_settle:          Duration,
   /// tasks.yaml の鍵で `takt_list_tasks` を省くか（試験の口 `with_tasks_skip`）。
-  tasks_skip:         bool,
+  tasks_skip:          bool,
   /// stat の 5 成分の取り方（試験の口 `with_file_key`）。
-  file_key_fn:        read_keys::FileKeyFn,
+  file_key_fn:         read_keys::FileKeyFn,
 }
+
+/// プロジェクトごとの workflow の覚え。
+type WorkflowCache = HashMap<String, Option<Vec<String>>>;
+
+/// 周期の始めに取り出した workflow の覚えと、その期限の起点（読みに失敗した周期で戻す）。
+type WorkflowBackup = Option<(WorkflowCache, Option<Instant>)>;
 
 /// 採用した全部読みの記録。
 #[derive(Debug, Clone, Copy)]
@@ -232,6 +240,7 @@ impl Poller {
       permit_overrides: BTreeMap::new(),
       gh_last_probe: BTreeMap::new(),
       workflows_cache: BTreeMap::new(),
+      workflows_cached_at: BTreeMap::new(),
       stall_count: 0,
       last_cycle_started: None,
       last_cycle_ended: None,
@@ -384,6 +393,10 @@ impl Poller {
     // 続けるため、最初の記録エラーだけを保持してサイクルの末尾で返します。
     let mut record_error: Option<crate::config::ConfigError> = start_record.err();
     let mut handles = Vec::with_capacity(config.projects.len());
+    // 周期の始めに取り出した workflow の覚えの戻し先と、この周期に読み直すか。
+    // 読みに失敗した周期では覚えを消さず、取り出した状態へ戻します。
+    let mut workflow_backups: Vec<WorkflowBackup> = Vec::with_capacity(config.projects.len());
+    let mut workflow_refreshes: Vec<bool> = Vec::with_capacity(config.projects.len());
     for project in &config.projects {
       #[cfg(test)]
       self.pause_read(rebuild_tests::ReadBoundary::BeforeAcquisition).await;
@@ -423,11 +436,20 @@ impl Poller {
         write_sequence_at_start,
         usable_keys,
       );
-      let workflows = if scope == ReadScope::Fast {
-        self.workflows_cache.remove(&project.name).unwrap_or_default()
+      let (workflows, workflow_backup, workflow_refresh) = if scope == ReadScope::Fast {
+        let taken = self.workflows_cache.remove(&project.name).unwrap_or_default();
+        let cached_at = self.workflows_cached_at.get(&project.name).copied();
+        // 昇格した周期も workflow の覚えの期限を数えます。期限（読み取り間隔）を
+        // 過ぎたら、速い段から上げた周期でも覚えを捨てて読み直します。
+        let expired = cached_at.is_some_and(|at| instant.saturating_duration_since(at) >= self.config_interval);
+        let refresh = expired || cached_at.is_none();
+        let backup = (taken.clone(), cached_at);
+        (if expired { HashMap::new() } else { taken }, Some(backup), refresh)
       } else {
-        HashMap::new()
+        (HashMap::new(), None, true)
       };
+      workflow_backups.push(workflow_backup);
+      workflow_refreshes.push(workflow_refresh);
       if let Some((handle, cwd, url)) = http_read {
         // 読み取りが HTTP 接続先のプロジェクトは、常駐サーバーのハンドルから読みます。
         // 書き込みの通し番号は書き込み先（`write_server`）のものを使います。
@@ -499,7 +521,7 @@ impl Poller {
     // 終了依頼は、採用したプロジェクトについてだけ、通し番号が変わっていない条件で
     // 行います。
     let mut adopted_sequences: BTreeMap<String, u64> = BTreeMap::new();
-    for (project, handle) in config.projects.iter().zip(handles) {
+    for (index, (project, handle)) in config.projects.iter().zip(handles).enumerate() {
       let prev = self.previous.get(&project.name).cloned();
       let Some((handle, write_sequence_at_start)) = handle else {
         let error = ToolError::Parse(format!("プロジェクト {} の子プロセスがありません", project.name));
@@ -579,7 +601,17 @@ impl Poller {
                 let verified = verified_pr.entry(project.name.clone()).or_default();
                 self.refresh_pull_request_states(project, &snapshot, prev.as_ref(), verified).await;
               }
-              let terminations = self.store.terminations(&project.name);
+              // 周期の中の PR の状態は周期の手元に持ち、共有のストアへは採用のときに
+              // 1 回で書きます。出来事の検出には、この周期に確かめた状態を重ねた
+              // 手元の記録を使います（採用前の周期の途中では、前の snapshot のまま
+              // 見えます）。
+              let mut terminations = self.store.terminations(&project.name);
+              if let Some(verified) = verified_pr.get(&project.name) {
+                for (goal_id, (_, state)) in verified {
+                  terminations.get_or_insert_with(BTreeMap::new).entry(goal_id.clone()).or_default().pull_request =
+                    Some(*state);
+                }
+              }
               let mut events = detect_with_terminations(
                 &project.server,
                 &project.name,
@@ -620,6 +652,16 @@ impl Poller {
                     self.keys_usable.insert(project.name.clone(), scoped_keys_usable);
                   }
                   self.workflows_cache.insert(project.name.clone(), workflows);
+                  if workflow_refreshes[index] {
+                    self.workflows_cached_at.insert(project.name.clone(), instant);
+                  }
+                  // 採用が決まったので、この周期に確かめた PR の状態を共有のストアへ
+                  // 1 回で書きます。
+                  if let Some(verified) = verified_pr.get(&project.name) {
+                    for (goal_id, (_, state)) in verified {
+                      self.store.record_pull_request(&project.name, goal_id.clone(), Some(*state));
+                    }
+                  }
                   // 記録済みの接続の出来事への照会がまだ成功していないプロジェクトは、
                   // 空の出来事群の記録が成功しても接続状態の比較基準を確定しません。
                   // 確定すると以後のサイクルで照会を試し直せず、未対応の切断に対応する
@@ -641,6 +683,19 @@ impl Poller {
               }
             },
             | Err(error) => {
+              // 読みに失敗した周期では workflow の覚えを消しません。周期の始めに
+              // 取り出した覚えと、その期限の起点を戻します。
+              if let Some((cache, cached_at)) = &workflow_backups[index] {
+                self.workflows_cache.insert(project.name.clone(), cache.clone());
+                match cached_at {
+                  | Some(at) => {
+                    self.workflows_cached_at.insert(project.name.clone(), *at);
+                  },
+                  | None => {
+                    self.workflows_cached_at.remove(&project.name);
+                  },
+                }
+              }
               self.apply_failure(project, &error, prev.as_ref(), read_at, &mut report, &mut record_error);
             },
           }
@@ -772,8 +827,9 @@ impl Poller {
       self.gh_last_probe.insert(probe_key, self.cycle_instant);
       let probe = probe_pull_request_with(&self.gh_program, &project.cwd, pull_request).await;
       if let PullRequestProbe::Confirmed(state) = probe {
+        // 共有のストアへは書かず、周期の手元（verified）にだけ持ちます。ストアへの
+        // 反映は、snapshot を採用するときに 1 回で行います。
         verified.insert(goal.goal_id.clone(), (pull_request, state));
-        self.store.record_pull_request(&project.name, goal.goal_id.clone(), Some(state));
       }
     }
   }
@@ -1241,6 +1297,7 @@ impl Poller {
     self.full_reads.remove(project);
     self.keys_usable.remove(project);
     self.workflows_cache.remove(project);
+    self.workflows_cached_at.remove(project);
     self.gh_last_probe.retain(|(name, _), _| name != project);
     self.previous.remove(project);
     self.run_logs.remove(project);
