@@ -8,21 +8,25 @@
 //! へ記録します。
 
 use std::{
-  collections::{BTreeMap, BTreeSet},
+  collections::{BTreeMap, BTreeSet, HashMap},
   path::PathBuf,
   sync::Arc,
-  time::{Duration, Instant},
+  time::Duration,
 };
 
 use chrono::{DateTime, Utc};
-use tokio::sync::broadcast;
+use tokio::{sync::broadcast, time::Instant};
 
+pub use crate::mcp::ReadScope;
 use crate::{
   activity::ActivityStore,
   config::{load_config, Config, HttpMcpServer, McpServer, Project, DEFAULT_INTERVAL_SECONDS},
-  domain::PullRequestNumber,
+  domain::{GoalId, PullRequestNumber},
   events::{backend_started, detect, detect_with_terminations},
-  mcp::{client_config, HttpReadHandle, McpClientRegistry, ReadToolSet, ToolCallMetrics, ToolError, SHUTDOWN_DEADLINE},
+  mcp::{
+    client_config, tools::read_keys, AuxBudget, HttpReadHandle, McpClientRegistry, ReadToolSet, ScopedOptions,
+    ToolCallMetrics, ToolError, SHUTDOWN_DEADLINE,
+  },
   model::{
     ActivityEvent, ConnectionState, ConnectionTransition, EventKind, ExecutionStatus, GoalEntry, GoalStatus,
     ProjectSnapshot, TaskEntry,
@@ -39,52 +43,134 @@ const READ_TIMEOUT_SECONDS: u64 = 15;
 
 /// 定期読み取りを1サイクル実行するための調整役。
 pub struct Poller {
-  config_path:     PathBuf,
-  activity:        Arc<ActivityStore>,
-  store:           Arc<StateStore>,
-  registry:        McpClientRegistry,
-  reads:           BTreeMap<String, ProjectRead>,
-  previous:        BTreeMap<String, ProjectSnapshot>,
+  config_path:        PathBuf,
+  activity:           Arc<ActivityStore>,
+  store:              Arc<StateStore>,
+  registry:           McpClientRegistry,
+  reads:              BTreeMap<String, ProjectRead>,
+  previous:           BTreeMap<String, ProjectSnapshot>,
   /// 最後に出来事の記録へ成功した接続状態。接続断・復帰の再検出を防ぐ比較基準。
-  notified:        BTreeMap<String, ConnectionState>,
+  notified:           BTreeMap<String, ConnectionState>,
   /// 記録済みの切断から基準化したプロジェクトについて、その切断を記録した時刻。
   /// 復帰の出来事へ切断していた時間を入れるとき、状態ストアの起点が再起動で
   /// 消えている代わりに、この時刻から数えます。
-  seeded_outages:  BTreeMap<String, DateTime<Utc>>,
+  seeded_outages:     BTreeMap<String, DateTime<Utc>>,
   /// 記録済みの接続の出来事への照会がまだ成功していないプロジェクト。
   /// 照会が一時的に失敗したサイクルでは接続状態の比較基準を確定せず、
   /// 照会が成功するまでサイクルのたびに照会を試し直します。確定を保留している
   /// 間は、読み取りの成否で比較基準を進めません。
-  seed_pending:    BTreeSet<String>,
+  seed_pending:       BTreeSet<String>,
   /// 照会の保留中に状態ストアが応答なしへ跨いだプロジェクトについて、その跨ぎの
   /// 遷移と時刻。保留中は接続の出来事を記録しないため、このままでは跨ぎが失われ、
   /// 照会が成功した後に比較基準だけが応答なしとして確定して、回復したときに
   /// 切断の無い復帰だけが残ります。照会が成功した時点で、履歴に未対応の切断が
   /// 無ければこの切断を1件だけ記録して調整します（`seed_connection_baseline`）。
-  deferred_lost:   BTreeMap<String, (DateTime<Utc>, ConnectionTransition)>,
+  deferred_lost:      BTreeMap<String, (DateTime<Utc>, ConnectionTransition)>,
   /// 検出したが記録に失敗した接続断の出来事。比較基準（`notified`）は記録に成功するまで
   /// 進めないため、読み取りの失敗が続く間は同じ差分を再検出できます。しかし記録より先に
   /// 読み取りが回復すると、基準も今回の状態も接続中になり、差分からは接続断を再検出
   /// できません。検出した出来事そのものをここへ残し、記録に成功するまで周期のたびに
   /// 同じ1件を記録し直します。
-  unrecorded_lost: BTreeMap<String, ActivityEvent>,
+  unrecorded_lost:    BTreeMap<String, ActivityEvent>,
   /// まだ記録に成功していない backend の起動の出来事。記録に成功するまで周期のたびに
   /// 同じ1件を記録し直し、成功したら捨てます。
-  pending_start:   Option<ActivityEvent>,
-  changes:         broadcast::Sender<()>,
-  last_signature:  Option<StoreSignature>,
+  pending_start:      Option<ActivityEvent>,
+  changes:            broadcast::Sender<()>,
+  last_signature:     Option<StoreSignature>,
   #[cfg(test)]
-  read_barrier:    Option<rebuild_tests::ReadBarrier>,
+  read_barrier:       Option<rebuild_tests::ReadBarrier>,
   /// プロジェクトごとの run の集計と、その集計を作ったときの cwd。周期をまたいで持ち、
   /// run の本体ログを前回の続きから読むために使います。
-  run_logs:        RunLogHandles<String>,
+  run_logs:           RunLogHandles<String>,
   /// PR の状態確認に使う gh の実行ファイルのパス。本番は PATH 上の `gh`、テストは偽の gh を
   /// 指します（[`Poller::with_gh_program`]）。
-  gh_program:      PathBuf,
+  gh_program:         PathBuf,
   /// 画面が求める更新間隔の登録簿。gRPC サービスと共有します（[`Poller::with_refresh_demand`]）。
-  refresh_demand:  RefreshDemand,
+  refresh_demand:     RefreshDemand,
   /// 最後に設定から解決した読み取り間隔。周期の待ちを `effective` で計算し直すときに使います。
+  config_interval:    Duration,
+  /// 採用した全部読みの記録（開始時刻と、その開始時の書き込みの通し番号）。
+  /// 速い段にするかの決め方（[`read_scope`]）に使います。
+  full_reads:         BTreeMap<String, FullRead>,
+  /// ローカルの写しの鍵を使えるプロジェクトか（最後の段つき読みの結果）。
+  keys_usable:        BTreeMap<String, bool>,
+  /// 接続先ごとの読みの許可（URL → プロジェクト数とセマフォ）。
+  read_permits:       BTreeMap<String, (usize, Arc<tokio::sync::Semaphore>)>,
+  /// 試験が差し替えた接続先ごとの許可。
+  permit_overrides:   BTreeMap<String, Arc<tokio::sync::Semaphore>>,
+  /// ゴールごとに最後に `gh` で確かめた周期の開始時刻（確かめの間引き）。
+  gh_last_probe:      BTreeMap<(String, GoalId), Instant>,
+  /// プロジェクトごとの workflow の覚え（速い段だけ周期をまたいで持ちます）。
+  workflows_cache:    BTreeMap<String, HashMap<String, Option<Vec<String>>>>,
+  /// 時間切れのあった周期が続いた数（詰まりの後の待ちに使います）。
+  stall_count:        u32,
+  /// 最後の周期の開始と終了（`run_until_stopped` の待ちに使います）。
+  last_cycle_started: Option<Instant>,
+  last_cycle_ended:   Option<Instant>,
+  /// 今の周期の開始時刻（試験の口で渡したもの。gh の確かめの間引きに使います）。
+  cycle_instant:      Instant,
+  /// HTTP 読みの期限（試験の口 `with_read_timeout`）。
+  read_timeout:       Duration,
+  /// 詰まりの後の待ちの基数（試験の口 `with_stall_backoff_base`）。
+  stall_backoff_base: Duration,
+  /// 鍵が落ち着くまでの時間（試験の口 `with_key_settle`）。
+  key_settle:         Duration,
+  /// tasks.yaml の鍵で `takt_list_tasks` を省くか（試験の口 `with_tasks_skip`）。
+  tasks_skip:         bool,
+  /// stat の 5 成分の取り方（試験の口 `with_file_key`）。
+  file_key_fn:        read_keys::FileKeyFn,
+}
+
+/// 採用した全部読みの記録。
+#[derive(Debug, Clone, Copy)]
+struct FullRead {
+  started:        Instant,
+  write_sequence: u64,
+}
+
+/// 周期の行へ出す段ごとの数え。
+#[derive(Debug, Default, Clone, Copy)]
+struct CycleCounters {
+  full_projects:     usize,
+  fast_projects:     usize,
+  upgraded_projects: usize,
+  tool_skipped:      usize,
+  tasks_skipped:     usize,
+  content_skipped:   usize,
+  goals_upgraded:    usize,
+  forced_tasks:      usize,
+  local_mismatch:    usize,
+}
+
+/// 1 周期の始めに、プロジェクトの読みの種類を決める純粋関数（#40 の設計 1）。
+///
+/// 次のどれかなら全部読み（`Full`）、どれでもなければ速い段（`Fast`）です：
+/// 前回の snapshot が無い、全部読みの記録が無い、要求が無い
+/// （`effective == config_interval`）、前の全部読みの開始から `config_interval`
+/// 以上たった、書き込みの通し番号が違う、鍵を使えない。
+pub fn read_scope(
+  has_snapshot: bool,
+  last_full: Option<(Instant, u64)>,
+  effective: Duration,
   config_interval: Duration,
+  now: Instant,
+  write_sequence: u64,
+  usable_keys: bool,
+) -> ReadScope {
+  let fast = has_snapshot
+    && usable_keys
+    && effective < config_interval
+    && match last_full {
+      | Some((started, sequence)) => {
+        sequence == write_sequence && now.saturating_duration_since(started) < config_interval
+      },
+      | None => false,
+    };
+  if fast {
+    ReadScope::Fast
+  } else {
+    ReadScope::Full
+  }
 }
 
 /// 1 プロジェクトの読み取りハンドルと、そのハンドルを作った接続先。接続先が変わったら
@@ -103,6 +189,8 @@ pub struct CycleReport {
   pub events_recorded: usize,
   /// このサイクルで解決した読み取り間隔。次のサイクル待機にそのまま使います。
   pub interval:        Duration,
+  /// このサイクルで時間切れになった道具呼び出しの数。詰まりの後の待ちに使います。
+  pub tool_timeouts:   usize,
 }
 
 impl Poller {
@@ -138,7 +226,59 @@ impl Poller {
       gh_program: PathBuf::from("gh"),
       refresh_demand: RefreshDemand::new(),
       config_interval: Duration::from_secs(DEFAULT_INTERVAL_SECONDS),
+      full_reads: BTreeMap::new(),
+      keys_usable: BTreeMap::new(),
+      read_permits: BTreeMap::new(),
+      permit_overrides: BTreeMap::new(),
+      gh_last_probe: BTreeMap::new(),
+      workflows_cache: BTreeMap::new(),
+      stall_count: 0,
+      last_cycle_started: None,
+      last_cycle_ended: None,
+      cycle_instant: Instant::now(),
+      read_timeout: Duration::from_secs(READ_TIMEOUT_SECONDS),
+      stall_backoff_base: Duration::from_secs(5),
+      key_settle: Duration::from_secs(2),
+      tasks_skip: true,
+      file_key_fn: read_keys::default_file_key,
     }
+  }
+
+  /// HTTP 読みの期限を差し替える（テスト用）。
+  pub fn with_read_timeout(mut self, timeout: Duration) -> Self {
+    self.read_timeout = timeout;
+    self
+  }
+
+  /// 詰まりの後の待ちの基数を差し替える（テスト用）。
+  pub fn with_stall_backoff_base(mut self, base: Duration) -> Self {
+    self.stall_backoff_base = base;
+    self
+  }
+
+  /// 鍵が落ち着くまでの時間を差し替える（テスト用）。
+  pub fn with_key_settle(mut self, settle: Duration) -> Self {
+    self.key_settle = settle;
+    self
+  }
+
+  /// tasks.yaml の鍵で `takt_list_tasks` を省くかを差し替える（テスト用）。
+  pub fn with_tasks_skip(mut self, skip: bool) -> Self {
+    self.tasks_skip = skip;
+    self
+  }
+
+  /// stat の 5 成分の取り方を差し替える（テスト用）。返す順は
+  /// `dev, ino, size, mtime_ns, ctime_ns` です。
+  pub fn with_file_key(mut self, file_key: read_keys::FileKeyFn) -> Self {
+    self.file_key_fn = file_key;
+    self
+  }
+
+  /// HTTP 接続先の URL ごとの読みの許可を差し替える（テスト用）。
+  pub fn with_read_permits(mut self, url: &str, permits: Arc<tokio::sync::Semaphore>) -> Self {
+    self.permit_overrides.insert(url.to_owned(), permits);
+    self
   }
 
   /// backend の起動を、アクティビティへ1回記録する出来事として持たせる。
@@ -188,7 +328,21 @@ impl Poller {
   /// 設定順に結果を回収します。回収した道具呼び出しの集計はマージし、サイクルの末尾で
   /// 1行のログに出します。
   pub async fn read_cycle_once_at(&mut self, now: DateTime<Utc>) -> Result<CycleReport, crate::config::ConfigError> {
-    let started = Instant::now();
+    self.read_cycle_once_on(now, Instant::now()).await
+  }
+
+  /// 周期の開始時刻（単調時計）を渡して1サイクル分を実行する（テスト用）。
+  ///
+  /// 渡した時刻は、段の決め方（[`read_scope`]）と要求の実効間隔の両方に使います
+  /// （1 周期に時計は 1 つ）。
+  pub async fn read_cycle_once_on(
+    &mut self,
+    now: DateTime<Utc>,
+    instant: Instant,
+  ) -> Result<CycleReport, crate::config::ConfigError> {
+    let started = std::time::Instant::now();
+    self.cycle_instant = instant;
+    self.last_cycle_started = Some(instant);
     // 起動の記録は、設定の読み込みや読み取りの成否と独立に行います。
     let start_record = self.record_pending_start();
     let config = load_config(&self.config_path)?;
@@ -215,10 +369,13 @@ impl Poller {
       projects_read:   0,
       projects_failed: 0,
       events_recorded: usize::from(matches!(start_record, Ok(true))),
-      interval:        self
-        .refresh_demand
-        .effective(Duration::from_secs(config.interval_seconds), tokio::time::Instant::now()),
+      interval:        self.refresh_demand.effective(Duration::from_secs(config.interval_seconds), instant),
+      tool_timeouts:   0,
     };
+    let mut counters = CycleCounters::default();
+    let key_settle = self.key_settle;
+    let file_key_fn = self.file_key_fn;
+    let tasks_skip_flag = self.tasks_skip;
     let mut metrics = ToolCallMetrics::default();
     // 記録に失敗したプロジェクトがあっても、残りのプロジェクトの読み取りと状態変化の通知を
     // 続けるため、最初の記録エラーだけを保持してサイクルの末尾で返します。
@@ -246,17 +403,62 @@ impl Poller {
       self.seed_connection_baseline(project);
       self.forget_answered_terminal_questions(&project.name);
       let prev = self.previous.get(&project.name).cloned();
-      let http_read = self.reads.get(&project.name).map(|read| (read.handle.clone(), read.cwd.clone()));
-      if let Some((handle, cwd)) = http_read {
+      let http_read =
+        self.reads.get(&project.name).map(|read| (read.handle.clone(), read.cwd.clone(), read.server.endpoint.url()));
+      // 段の決め方。鍵を使えるのは HTTP の読みで、最後の読みで写しが合っていた
+      // プロジェクトだけです（stdio は毎周期全部読み）。
+      let usable_keys = match &http_read {
+        | Some(_) => self.keys_usable.get(&project.name).copied().unwrap_or(true),
+        | None => false,
+      };
+      let scope = read_scope(
+        prev.is_some(),
+        self.full_reads.get(&project.name).map(|full| (full.started, full.write_sequence)),
+        report.interval,
+        self.config_interval,
+        instant,
+        write_sequence_at_start,
+        usable_keys,
+      );
+      let workflows = if scope == ReadScope::Fast {
+        self.workflows_cache.remove(&project.name).unwrap_or_default()
+      } else {
+        HashMap::new()
+      };
+      if let Some((handle, cwd, url)) = http_read {
         // 読み取りが HTTP 接続先のプロジェクトは、常駐サーバーのハンドルから読みます。
         // 書き込みの通し番号は書き込み先（`write_server`）のものを使います。
+        let permits = self
+          .permit_overrides
+          .get(&url)
+          .cloned()
+          .or_else(|| self.read_permits.get(&url).map(|(_, semaphore)| semaphore.clone()));
+        let budget = Arc::new(AuxBudget::new());
         let run_logs = self.run_logs.handle_for(&project.name, &cwd);
         let task = ReadTask::spawn(async move {
           let read_at = Utc::now();
-          let mut handle = handle.lock().await;
-          let mut tools = ReadToolSet::new(&mut *handle, cwd);
-          let result = tools.read_snapshot(prev.as_ref(), &run_logs).await;
-          let metrics = tools.take_metrics();
+          let mut forks: Vec<HttpReadHandle> = {
+            let mut handle = handle.lock().await;
+            handle.set_permits(permits);
+            handle.set_budget(Some(budget.clone()));
+            (0..5).map(|_| handle.fork()).collect()
+          };
+          let mut sets: Vec<ReadToolSet> = forks.iter_mut().map(|fork| ReadToolSet::new(fork, cwd.clone())).collect();
+          let (main_set, branch_sets) = sets.split_at_mut(1);
+          let opts = ScopedOptions {
+            scope,
+            use_keys: true,
+            tasks_skip: tasks_skip_flag,
+            key_settle,
+            file_key: file_key_fn,
+            workflows,
+            budget,
+          };
+          let result = main_set[0].read_snapshot_scoped(prev.as_ref(), &run_logs, branch_sets, opts).await;
+          let mut metrics = ToolCallMetrics::default();
+          for set in sets.iter_mut() {
+            metrics.merge(set.take_metrics());
+          }
           (read_at, result, metrics)
         });
         handles.push(Some((task, write_sequence_at_start)));
@@ -271,7 +473,17 @@ impl Poller {
             let read_at = Utc::now();
             let mut client = handle.lock().await;
             let mut tools = ReadToolSet::new(&mut *client, cwd);
-            let result = tools.read_snapshot(prev.as_ref(), &run_logs).await;
+            let opts = ScopedOptions {
+              scope: ReadScope::Full,
+              use_keys: false,
+              tasks_skip: false,
+              key_settle,
+              file_key: file_key_fn,
+              workflows: HashMap::new(),
+              budget: Arc::new(AuxBudget::new()),
+            };
+            let mut branches: Vec<ReadToolSet> = Vec::new();
+            let result = tools.read_snapshot_scoped(prev.as_ref(), &run_logs, &mut branches, opts).await;
             let metrics = tools.take_metrics();
             (read_at, result, metrics)
           });
@@ -295,7 +507,20 @@ impl Poller {
         | Ok((read_at, result, project_metrics)) => {
           metrics.merge(project_metrics);
           match result {
-            | Ok(snapshot) => {
+            | Ok(scoped) => {
+              let crate::mcp::ScopedRead {
+                snapshot,
+                read: actual_scope,
+                upgraded,
+                goals_upgraded,
+                tasks_skipped,
+                content_skipped,
+                forced_tasks,
+                local_mismatch,
+                keys_usable: scoped_keys_usable,
+                tool_skipped,
+                workflows,
+              } = scoped;
               #[cfg(test)]
               self.pause_read(rebuild_tests::ReadBoundary::BeforeApply).await;
               // 書き込みゲートを保持したまま、古さの確認と反映を行います。書き込み側は
@@ -343,7 +568,9 @@ impl Poller {
               // 確認して記録します。出来事の検出と判断待ちの投影は、この記録を使って判定
               // します。確認は書き込みゲートの保持中に行い、確認と反映の間に書き込みが
               // 割り込まないようにします。
-              self.refresh_pull_request_states(project, &snapshot).await;
+              if actual_scope == ReadScope::Full {
+                self.refresh_pull_request_states(project, &snapshot, prev.as_ref()).await;
+              }
               let terminations = self.store.terminations(&project.name);
               let mut events = detect_with_terminations(
                 &project.server,
@@ -363,7 +590,28 @@ impl Poller {
                   // 記録に成功したサイクルだけ、snapshot と差分基準を進めます。
                   self.store.record_success(&project.name, snapshot.clone(), read_at);
                   self.previous.insert(project.name.clone(), snapshot);
-                  adopted_sequences.insert(project.name.clone(), write_sequence);
+                  if actual_scope == ReadScope::Full {
+                    adopted_sequences.insert(project.name.clone(), write_sequence);
+                    if !tasks_skipped {
+                      self.full_reads.insert(project.name.clone(), FullRead {
+                        started:        instant,
+                        write_sequence: write_sequence_at_start,
+                      });
+                    }
+                  }
+                  counters.full_projects += usize::from(actual_scope == ReadScope::Full);
+                  counters.fast_projects += usize::from(actual_scope == ReadScope::Fast);
+                  counters.upgraded_projects += usize::from(upgraded);
+                  counters.tool_skipped += tool_skipped;
+                  counters.tasks_skipped += usize::from(tasks_skipped);
+                  counters.content_skipped += usize::from(content_skipped);
+                  counters.goals_upgraded += usize::from(goals_upgraded);
+                  counters.forced_tasks += usize::from(forced_tasks);
+                  counters.local_mismatch += usize::from(local_mismatch);
+                  if self.reads.contains_key(&project.name) {
+                    self.keys_usable.insert(project.name.clone(), scoped_keys_usable);
+                  }
+                  self.workflows_cache.insert(project.name.clone(), workflows);
                   // 記録済みの接続の出来事への照会がまだ成功していないプロジェクトは、
                   // 空の出来事群の記録が成功しても接続状態の比較基準を確定しません。
                   // 確定すると以後のサイクルで照会を試し直せず、未対応の切断に対応する
@@ -401,6 +649,25 @@ impl Poller {
     if changed {
       let _ = self.changes.send(());
     }
+    let timeouts = metrics.total_timeouts();
+    report.tool_timeouts = timeouts;
+    if timeouts > 0 {
+      self.stall_count = self.stall_count.saturating_add(1);
+    } else {
+      self.stall_count = 0;
+    }
+    self.last_cycle_ended = Some(Instant::now());
+    let stall_wait_ms = if timeouts == 0 {
+      0
+    } else {
+      let wait = stop::stall_wait(self.stall_count, self.stall_backoff_base, self.config_interval);
+      let capped = if report.interval < self.config_interval {
+        wait
+      } else {
+        wait.min((instant + self.config_interval).saturating_duration_since(Instant::now()))
+      };
+      capped.as_millis() as usize
+    };
     tracing::info!(
       cycle_ms = started.elapsed().as_millis(),
       projects = config.projects.len(),
@@ -410,6 +677,16 @@ impl Poller {
       tool_calls = metrics.total_calls(),
       tool_failures = metrics.total_failures(),
       tool_timeouts = metrics.total_timeouts(),
+      full_projects = counters.full_projects,
+      fast_projects = counters.fast_projects,
+      upgraded_projects = counters.upgraded_projects,
+      tool_skipped = counters.tool_skipped,
+      stall_wait_ms = stall_wait_ms,
+      tasks_skipped = counters.tasks_skipped,
+      content_skipped = counters.content_skipped,
+      goals_upgraded = counters.goals_upgraded,
+      forced_tasks = counters.forced_tasks,
+      local_mismatch = counters.local_mismatch,
       tools = %metrics,
       "定期読み取りの1サイクルを終えました。"
     );
@@ -427,7 +704,12 @@ impl Poller {
   /// 変わっても表示へ影響しないため確認を省きます。この確認は、採用した snapshot への
   /// 出来事の検出より前に行います。今回の確認結果が、出来事の検出と判断待ちの投影の
   /// 両方へ同じ周期で効くためです。
-  async fn refresh_pull_request_states(&mut self, project: &Project, snapshot: &ProjectSnapshot) {
+  async fn refresh_pull_request_states(
+    &mut self,
+    project: &Project,
+    snapshot: &ProjectSnapshot,
+    prev: Option<&ProjectSnapshot>,
+  ) {
     let merge_tasks: Vec<&TaskEntry> = snapshot.tasks.iter().filter(|task| task.merge_task).collect();
     for goal in &snapshot.goals {
       if goal.status != GoalStatus::AwaitingMerge {
@@ -446,6 +728,30 @@ impl Poller {
       if already_requested {
         continue;
       }
+      // gh の確かめを間引く（#40 の設計 1）：新しくマージ待ちになったゴール、
+      // goal.json の鍵が変わったゴール、前の確かめから読み取り間隔以上たった
+      // ゴールだけを確かめ、ほかは前回の記録を使います。
+      let newly_waiting = !prev.is_some_and(|previous| {
+        previous.goals.iter().any(|entry| entry.goal_id == goal.goal_id && entry.status == GoalStatus::AwaitingMerge)
+      });
+      let key_changed = match (
+        prev.and_then(|previous| previous.terminal_reads.goals_key.as_ref()),
+        snapshot.terminal_reads.goals_key.as_ref(),
+      ) {
+        | (Some(before), Some(after)) => {
+          before.keys.get(goal.goal_id.as_str()) != after.keys.get(goal.goal_id.as_str())
+        },
+        | _ => false,
+      };
+      let probe_key = (project.name.clone(), goal.goal_id.clone());
+      let due = match self.gh_last_probe.get(&probe_key) {
+        | Some(last) => self.cycle_instant.saturating_duration_since(*last) >= self.config_interval,
+        | None => true,
+      };
+      if !newly_waiting && !key_changed && !due {
+        continue;
+      }
+      self.gh_last_probe.insert(probe_key, self.cycle_instant);
       let probe = probe_pull_request_with(&self.gh_program, &project.cwd, pull_request).await;
       if let PullRequestProbe::Confirmed(state) = probe {
         self.store.record_pull_request(&project.name, goal.goal_id.clone(), Some(state));
@@ -538,16 +844,30 @@ impl Poller {
       );
       return;
     }
-    let probe = probe_pull_request_with(&self.gh_program, &project.cwd, pull_request).await;
-    let confirmed = match probe {
-      | PullRequestProbe::Confirmed(state) => {
-        self.store.record_pull_request(&project.name, goal.goal_id.clone(), Some(state));
+    // このサイクルの表示補正（refresh_pull_request_states）が確認して記録した
+    // 状態があれば、それを使います。記録が無いときだけ、依頼の直前に gh で
+    // 確かめ直します。
+    let recorded = self.store.termination(&project.name, &goal.goal_id).and_then(|record| record.pull_request);
+    let confirmed = match recorded {
+      | Some(state) => {
         if !state.is_closed() {
           return;
         }
         state
       },
-      | PullRequestProbe::Unknown => return,
+      | None => {
+        let probe = probe_pull_request_with(&self.gh_program, &project.cwd, pull_request).await;
+        match probe {
+          | PullRequestProbe::Confirmed(state) => {
+            self.store.record_pull_request(&project.name, goal.goal_id.clone(), Some(state));
+            if !state.is_closed() {
+              return;
+            }
+            state
+          },
+          | PullRequestProbe::Unknown => return,
+        }
+      },
     };
     // 終了の理由は、確認したプルリクエストの状態を含む文にします（takt_finish_goal の必須入力）。
     let reason = format!(
@@ -839,10 +1159,7 @@ impl Poller {
           next.insert(project.name.clone(), read);
         },
         | _ => {
-          let handle = HttpReadHandle::new(
-            McpServer::Http(server.clone()).connection(),
-            Duration::from_secs(READ_TIMEOUT_SECONDS),
-          );
+          let handle = HttpReadHandle::new(McpServer::Http(server.clone()).connection(), self.read_timeout);
           next.insert(project.name.clone(), ProjectRead {
             server: server.clone(),
             cwd:    project.cwd.clone(),
@@ -850,6 +1167,21 @@ impl Poller {
           });
           rebuilt.push(project.name.clone());
         },
+      }
+    }
+    // 接続先ごとの許可（その接続先を HTTP で読むプロジェクトの数）を用意します。
+    // 数が変わった接続先だけセマフォを作り直します。
+    let mut permit_counts: BTreeMap<String, usize> = BTreeMap::new();
+    for project in &config.projects {
+      if let Some(McpServer::Http(server)) = config.servers.get(&project.server) {
+        *permit_counts.entry(server.endpoint.url()).or_default() += 1;
+      }
+    }
+    self.read_permits.retain(|url, _| permit_counts.contains_key(url));
+    for (url, count) in permit_counts {
+      let stale = self.read_permits.get(&url).is_none_or(|(existing, _)| *existing != count);
+      if stale {
+        self.read_permits.insert(url, (count, Arc::new(tokio::sync::Semaphore::new(count.max(1)))));
       }
     }
     let dropped: Vec<String> = self.reads.keys().filter(|name| !next.contains_key(*name)).cloned().collect();
@@ -878,6 +1210,10 @@ impl Poller {
   /// 旧接続先の snapshot と接続状態を新接続先の所属で投影しないよう、スロットを未読へ戻し、
   /// 前サイクルの差分基準と run の集計も捨てます。新接続先の初回読み取りは基準化のみになります。
   fn reset_project_baseline(&mut self, project: &str) {
+    self.full_reads.remove(project);
+    self.keys_usable.remove(project);
+    self.workflows_cache.remove(project);
+    self.gh_last_probe.retain(|(name, _), _| name != project);
     self.previous.remove(project);
     self.run_logs.remove(project);
     self.notified.remove(project);
@@ -898,8 +1234,8 @@ mod stop;
 use signature::StoreSignature;
 use stop::ReadTask;
 pub use stop::{
-  run_until_stop_deadline, run_until_stopped, CYCLE_GRACE, LAUNCHD_EXIT_TIMEOUT, RUNTIME_SHUTDOWN_TIMEOUT,
-  STOP_DEADLINE,
+  next_cycle_at, run_until_stop_deadline, run_until_stopped, CYCLE_GRACE, LAUNCHD_EXIT_TIMEOUT,
+  RUNTIME_SHUTDOWN_TIMEOUT, STOP_DEADLINE,
 };
 
 /// 読み取り結果が古いかどうかを、書き込みの通し番号で判定する。
