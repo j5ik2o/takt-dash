@@ -17,7 +17,9 @@ use grpc_harness::{client, start_server, GrpcHarness};
 use serde_json::{json, Value};
 use takt_dash_backend::{
   domain::{GoalId, InquiryId, RegistrationRevision},
-  model::{EventKind, ExecutionStatus, InquiryEntry, InquiryKind, ProjectSnapshot, RegistrationProposalEntry},
+  model::{
+    EventKind, ExecutionStatus, InquiryEntry, InquiryKind, InquiryRecipient, ProjectSnapshot, RegistrationProposalEntry,
+  },
   poller::Poller,
   takt_dash::v1::{
     AnswerInquiryRequest, ApproveGoalMergeRequest, ApproveGoalRegistrationRequest, GetPendingDecisionsRequest,
@@ -57,6 +59,7 @@ async fn pending_decision_inquiry_id_is_the_identifier_used_for_answering() {
           GoalId::try_from("3f9c1a54-2b41-4d1e-9d2e-2c1a5b8f7e11").expect("テストのゴール ID は有効です"),
         ),
         kind:       InquiryKind::Question,
+        recipient:  InquiryRecipient::Human,
         body:       "続けてよいですか".to_owned().into(),
         options:    vec!["はい".to_owned(), "いいえ".to_owned()],
         answered:   false,
@@ -127,6 +130,7 @@ async fn answered_inquiry_is_absent_from_pending_decisions() {
           GoalId::try_from("3f9c1a54-2b41-4d1e-9d2e-2c1a5b8f7e11").expect("テストのゴール ID は有効です"),
         ),
         kind:       InquiryKind::Question,
+        recipient:  InquiryRecipient::Human,
         body:       "回答済み".to_owned().into(),
         options:    vec![],
         answered:   true,
@@ -1132,6 +1136,7 @@ fn inquiry_entry(inquiry_id: &str, goal_id: &str, kind: InquiryKind) -> InquiryE
     inquiry_id: InquiryId::try_from(inquiry_id).expect("テストの inquiry ID は有効です"),
     goal_id: Some(GoalId::try_from(goal_id).expect("テストのゴール ID は有効です")),
     kind,
+    recipient: InquiryRecipient::Human,
     body: "確認をお願いします".to_owned().into(),
     options: vec!["はい".to_owned(), "いいえ".to_owned()],
     answered: false,

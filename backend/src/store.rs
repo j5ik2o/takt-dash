@@ -16,8 +16,8 @@ use crate::{
   config::{Project, ServerMeta, Thresholds},
   domain::{GoalId, ProjectName, PullRequestState, RunSlug, ServerId},
   model::{
-    ConnectionState, ConnectionTransition, GoalStatus, PendingDecision, PendingDecisionFilter, PendingDecisionType,
-    ProjectSnapshot, ProjectView, RegistrationProposalEntry, RunEntry, TaskEntry,
+    ConnectionState, ConnectionTransition, GoalStatus, InquiryRecipient, PendingDecision, PendingDecisionFilter,
+    PendingDecisionType, ProjectSnapshot, ProjectView, RegistrationProposalEntry, RunEntry, TaskEntry,
   },
 };
 
@@ -435,7 +435,7 @@ fn inquiry_decisions(
   snapshot
     .inquiries
     .iter()
-    .filter(|inquiry| !inquiry.answered)
+    .filter(|inquiry| !inquiry.answered && inquiry.recipient != InquiryRecipient::Director)
     .map(|inquiry| {
       let wait = now.signed_duration_since(inquiry.created_at);
       PendingDecision {
