@@ -164,7 +164,9 @@ async fn e37_notification_counts_are_committed_on_success() {
   }
 }
 fn timeline(path: &Path) -> Vec<Value> {
-  fs::read_to_string(path).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
+  let log = fs::read_to_string(path).unwrap_or_default();
+  let complete = log.rsplit_once('\n').map_or("", |(complete, _)| complete);
+  complete.lines().map(|line| serde_json::from_str(line).unwrap()).collect()
 }
 fn add_short_project(fixture: &Fixture, state: &mut Value) {
   let a = fixture.cwd.with_file_name("short");
@@ -186,25 +188,58 @@ async fn e38_endpoint_permits_bound_overlapping_http_calls() {
     let fixture = Fixture::new(&state);
     let trace = fixture.cwd.join("timeline");
     state["timeline"] = json!(trace);
-    state["delayMs"] = json!({GOALS:200,TASKS:200,INQUIRIES:200});
+    let primary = json!(fixture.cwd);
+    let short = json!(fixture.cwd.with_file_name("short"));
     if projects == 2 {
       add_short_project(&fixture, &mut state);
+      state["holdPages"] = json!([
+        {"name":GOALS,"offset":0}, {"name":TASKS,"offset":0}, {"name":INQUIRIES,"offset":0}
+      ]);
     }
     fixture.save(&state);
     let mut poller = fixture.poller(false);
-    assert_eq!(fixture.read(&mut poller, 0).await.projects_read, projects);
+    let release = async {
+      if projects == 2 {
+        // Keep the primary project's goal read outstanding until the short project
+        // finishes its HTTP calls and both endpoint permits can serve the primary project.
+        wait_for(|| {
+          let events = timeline(&trace);
+          [GOALS, TASKS, INQUIRIES, PROPOSALS].iter().all(|name| {
+            events.iter().any(|event| event["cwd"] == short && event["name"] == *name && event["phase"] == "end")
+          })
+        })
+        .await;
+        state["holdPages"].as_array_mut().unwrap().retain(|page| page["name"] != GOALS);
+        fixture.save(&state);
+        // Either request may reach the mock first. Hold both until both have started.
+        wait_for(|| {
+          let events = timeline(&trace);
+          [TASKS, INQUIRIES].iter().all(|name| {
+            events.iter().any(|event| event["cwd"] == primary && event["name"] == *name && event["phase"] == "start")
+          })
+        })
+        .await;
+        state.as_object_mut().unwrap().remove("holdPages");
+        fixture.save(&state);
+      }
+    };
+    let (report, ()) = tokio::join!(fixture.read(&mut poller, 0), release);
+    assert_eq!(report.projects_read, projects);
+    // The client can finish reading the last body before the server logs its close.
+    wait_for(|| {
+      let events = timeline(&trace);
+      events.iter().filter(|event| event["phase"] == "start").count() * 2 == events.len()
+    })
+    .await;
     let mut active = 0;
     let mut tasks = false;
     let mut inquiries = false;
     let mut overlap = false;
     let events = timeline(&trace);
     if projects == 2 {
-      let short = json!(fixture.cwd.with_file_name("short"));
       let short_end = events.iter().rposition(|e| e["cwd"] == short && e["phase"] == "end").unwrap();
-      let first_inquiry = events
-        .iter()
-        .position(|e| e["cwd"] == json!(fixture.cwd) && e["name"] == INQUIRIES && e["phase"] == "start")
-        .unwrap();
+      let first_inquiry =
+        events.iter().position(|e| e["cwd"] == primary && e["name"] == INQUIRIES && e["phase"] == "start").unwrap();
       assert!(short_end < first_inquiry, "{events:?}");
     }
     for event in events {
@@ -214,8 +249,8 @@ async fn e38_endpoint_permits_bound_overlapping_http_calls() {
       } else {
         active -= 1
       }
-      assert!((0..=projects as isize).contains(&active));
-      if event["cwd"] == json!(fixture.cwd) {
+      assert!((0..=projects as isize).contains(&active), "{projects} projects, {active} active after {event}");
+      if event["cwd"] == primary {
         if event["name"] == TASKS {
           tasks = start;
         }

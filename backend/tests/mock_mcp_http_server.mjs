@@ -619,9 +619,16 @@ const server = createServer((request, response) => {
         response.once("close", () => trace(response.writableFinished ? "end" : "cancel"));
       }
       const answer = () => jsonBody(response, 200, { jsonrpc: "2.0", id: message.id, result: handleToolCall(name, args) });
+      const pageHeld = (projectState) =>
+        projectState.holdPages?.some((page) => page.name === name && page.offset === (args.offset ?? 0));
       if (all.holdPage?.name === name && all.holdPage.offset === (args.offset ?? 0)) {
         // Release this response only after the test publishes its concurrent write.
         holdResponse(response, () => !loadState().holdPage, answer);
+      } else if (pageHeld(state)) {
+        holdResponse(response, () => {
+          const current = loadState();
+          return !pageHeld(current.byCwd?.[cwd] ?? current);
+        }, answer);
       } else {
         setTimeout(answer, delayMs);
       }
