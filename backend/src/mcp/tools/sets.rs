@@ -8,7 +8,10 @@ use std::path::PathBuf;
 
 use serde_json::Value;
 
-use super::{run::RemoteRun, ApproveGoalRegistrationResult, MergeGoalPrResult, ToolError, ToolSetCore};
+use super::{
+  run::RemoteRun, scoped::ScopedRead, ApproveGoalRegistrationResult, MergeGoalPrResult, ScopedOptions, ToolError,
+  ToolSetCore,
+};
 use crate::{
   domain::{
     ConversationId, GoalId, InquiryId, InstructionId, MergeUntil, ProjectName, PullRequestNumber, RegistrationRevision,
@@ -45,6 +48,19 @@ impl<'a> ReadToolSet<'a> {
     run_logs: &RunLogHandle,
   ) -> Result<ProjectSnapshot, ToolError> {
     self.core.read_snapshot(previous, run_logs).await
+  }
+
+  /// 段つきの読み取り（全部読み・速い段）。poller の定期読み取りが使います。
+  /// `branches` はプロジェクトの中の呼び出しを並べる枝です（HTTP の読みだけ）。
+  pub async fn read_snapshot_scoped(
+    &mut self,
+    previous: Option<&ProjectSnapshot>,
+    run_logs: &RunLogHandle,
+    branches: &mut [ReadToolSet<'a>],
+    opts: ScopedOptions,
+  ) -> Result<ScopedRead, ToolError> {
+    let mut cores: Vec<&mut ToolSetCore<'a>> = branches.iter_mut().map(|branch| &mut branch.core).collect();
+    self.core.read_snapshot_scoped(previous, run_logs, &mut cores, opts).await
   }
 
   /// takt_get_run で run の状態を読む。画面の読み取りのフォールバックが使います。

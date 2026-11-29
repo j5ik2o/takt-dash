@@ -32,7 +32,9 @@ mod goal_registration;
 mod notifications;
 mod parse;
 mod previous;
+pub mod read_keys;
 mod run;
+mod scoped;
 mod sets;
 mod summary_cache;
 
@@ -50,6 +52,7 @@ use self::{
 pub use self::{
   goal_registration::ApproveGoalRegistrationResult,
   run::RemoteRun,
+  scoped::{ReadScope, ScopedOptions, ScopedRead},
   sets::{ReadToolSet, WriteToolSet},
 };
 
@@ -89,6 +92,9 @@ pub enum ToolError {
   Tool(#[from] super::client::ToolCallError),
   #[error("takt-mcp の応答を解析できませんでした: {0}")]
   Parse(String),
+  /// 補助の読みを予算のため送らなかった（#40 の設計 4）。呼び出しとして数えません。
+  #[error("補助の読みを予算のため省きました")]
+  Skipped,
 }
 
 impl From<CallError> for ToolError {
@@ -111,6 +117,8 @@ struct ToolSetCore<'a> {
   cwd:       PathBuf,
   metrics:   ToolCallMetrics,
   workflows: HashMap<String, Option<Vec<String>>>,
+  /// 補助の読みの予算。段つき読みの間だけ持ちます。
+  shared:    Option<std::sync::Arc<super::client::AuxBudget>>,
 }
 
 /// ページ形式の一覧を全件集めるための上限。無限追従を避けます。
@@ -121,7 +129,7 @@ const SPECIFICATION_NOTATIONS: [&str; 3] = ["gherkin", "quint", "alloy"];
 
 impl<'a> ToolSetCore<'a> {
   pub fn new(client: &'a mut dyn ToolCaller, cwd: PathBuf) -> Self {
-    ToolSetCore { client, cwd, metrics: ToolCallMetrics::default(), workflows: HashMap::new() }
+    ToolSetCore { client, cwd, metrics: ToolCallMetrics::default(), workflows: HashMap::new(), shared: None }
   }
 
   /// この道具のまとまりが記録した呼び出しの集計を取り出す。
@@ -180,17 +188,60 @@ impl<'a> ToolSetCore<'a> {
       },
       | Err(error) => return Err(error),
     };
-    let terminal_reads = TerminalReads { questions: questions_read, notifications: notifications_read };
+    let terminal_reads = TerminalReads {
+      questions:           questions_read,
+      notifications:       notifications_read,
+      notification_counts: prev.map(|snapshot| snapshot.terminal_reads.notification_counts.clone()).unwrap_or_default(),
+      tasks_key:           None,
+      goals_key:           None,
+    };
     Ok(ProjectSnapshot { goals, tasks, inquiries, runs, notifications, proposals, terminal_reads })
   }
 
+  /// 補助の読みの呼び出し。予算が立っていれば送らずに [`ToolError::Skipped`] を返し、
+  /// 時間切れになったら予算の印を立てます（#40 の設計 4）。
   async fn call_json(&mut self, name: &str, extra: Value) -> Result<Value, ToolError> {
+    self.call_json_kind(name, extra, false).await
+  }
+
+  /// 一覧（ゴール・タスク）の呼び出し。予算の印は立てず、印も見ません。
+  async fn call_json_core(&mut self, name: &str, extra: Value) -> Result<Value, ToolError> {
+    self.call_json_kind(name, extra, true).await
+  }
+
+  async fn call_json_kind(&mut self, name: &str, extra: Value, core: bool) -> Result<Value, ToolError> {
     let arguments = self.arguments(extra);
+    self.client.set_aux(!core);
+    if !core {
+      if let Some(shared) = &self.shared {
+        if shared.timed_out() {
+          shared.record_skip();
+          return Err(ToolError::Skipped);
+        }
+      }
+    }
     // 子プロセスの起動と initialize は道具呼び出しではないため、計時を始める前に済ませます。
     self.client.ensure_started().await?;
     let started = Instant::now();
     let result = self.client.call_tool(name, arguments).await;
-    self.metrics.record(name, started.elapsed(), call_outcome(&result));
+    if !core {
+      if let Some(shared) = &self.shared {
+        // 許可を待つ間に予算が立った呼び出しは、送っていないので数えません。
+        if shared.timed_out()
+          && matches!(&result, Err(super::client::CallError::Transport(super::client::TransportError::NotSent(message))) if message == super::client::AUX_BUDGET_NOT_SENT)
+        {
+          shared.record_skip();
+          return Err(ToolError::Skipped);
+        }
+      }
+    }
+    let outcome = call_outcome(&result);
+    self.metrics.record(name, started.elapsed(), outcome);
+    if !core && outcome == super::metrics::ToolCallOutcome::TimedOut {
+      if let Some(shared) = &self.shared {
+        shared.mark_timed_out();
+      }
+    }
     let text = result?;
     serde_json::from_str(&text).map_err(|error| ToolError::Parse(format!("{name}: {error}")))
   }
@@ -206,20 +257,39 @@ impl<'a> ToolSetCore<'a> {
   }
 
   async fn fetch_goals(&mut self) -> Result<Vec<GoalEntry>, ToolError> {
+    Ok(self.fetch_goals_with_counts().await?.0)
+  }
+
+  /// ゴール一覧と、ゴールごとの通知の件数（応答に `notificationCount` が
+  /// あるゴールだけ）を全ページ集める。
+  async fn fetch_goals_with_counts(&mut self) -> Result<(Vec<GoalEntry>, BTreeMap<GoalId, Option<u64>>), ToolError> {
     let mut entries = Vec::new();
+    let mut counts = BTreeMap::new();
     let mut offset = 0;
     for _ in 0..MAX_PAGES {
-      let value = self.call_json("takt_list_goals", json!({ "offset": offset })).await?;
+      let value = self.call_json_core("takt_list_goals", json!({ "offset": offset })).await?;
       let page = Page::from_value(&value, "goals")?;
       for item in &page.items {
-        entries.push(parse_goal(item, &page.shortened)?);
+        let entry = parse_goal(item, &page.shortened)?;
+        counts.insert(entry.goal_id.clone(), item.get("notificationCount").and_then(Value::as_u64));
+        entries.push(entry);
       }
       match page.next_offset {
         | Some(next) => offset = next,
-        | None => return Ok(entries),
+        | None => return Ok((entries, counts)),
       }
     }
     Err(ToolError::Parse("takt_list_goals のページ追従が上限に達しました".to_owned()))
+  }
+
+  /// ゴール一覧と通知の件数を集める。輸送の期限切れのときだけ読み直します。
+  pub(super) async fn list_goals_with_counts(
+    &mut self,
+  ) -> Result<(Vec<GoalEntry>, BTreeMap<GoalId, Option<u64>>), ToolError> {
+    match self.fetch_goals_with_counts().await {
+      | Err(error) if is_timeout(&error) => self.fetch_goals_with_counts().await,
+      | result => result,
+    }
   }
 
   /// タスク一覧を全ページ集める。ゴール一覧と同じく、輸送の期限切れのときだけ
@@ -235,7 +305,7 @@ impl<'a> ToolSetCore<'a> {
     let mut entries = Vec::new();
     let mut offset = 0;
     for _ in 0..MAX_PAGES {
-      let value = self.call_json("takt_list_tasks", json!({ "offset": offset })).await?;
+      let value = self.call_json_core("takt_list_tasks", json!({ "offset": offset })).await?;
       let page = Page::from_value(&value, "tasks")?;
       for item in &page.items {
         entries.push(parse_task(item)?);

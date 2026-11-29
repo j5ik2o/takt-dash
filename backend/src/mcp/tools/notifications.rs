@@ -52,6 +52,72 @@ impl<'a> ToolSetCore<'a> {
     Ok((notifications, awaiting_merge_at, read_in_terminal))
   }
 
+  /// 段つき読み用の通知の読み取り（設計 2 の差分読み）。
+  ///
+  /// 一覧の `notificationCount` が前回読めたときの記録と同じゴールは
+  /// `takt_get_goal` を呼ばずに前回の通知を引き継ぎます。件数の記録は、
+  /// 最後のページまで読めたときだけ更新します。読みが縮退したゴールは
+  /// 記録せず、縮退したことを 5 つ目の値で返します。
+  pub(super) async fn list_notifications_scoped(
+    &mut self,
+    goals: &[GoalEntry],
+    counts: &BTreeMap<GoalId, Option<u64>>,
+    prev: Option<&ProjectSnapshot>,
+  ) -> Result<
+    (Vec<NotificationEntry>, BTreeMap<GoalId, DateTime<Utc>>, BTreeSet<GoalId>, BTreeMap<GoalId, u64>, bool),
+    ToolError,
+  > {
+    let mut notifications = Vec::new();
+    let mut awaiting_merge_at = BTreeMap::new();
+    let mut read_in_terminal = BTreeSet::new();
+    let mut recorded_counts: BTreeMap<GoalId, u64> = BTreeMap::new();
+    let mut degraded = false;
+    for goal in goals {
+      let listed = counts.get(&goal.goal_id).copied().flatten();
+      if is_unchanged_terminal_goal(goal, prev, |reads| &reads.notifications) {
+        inherit_previous_notifications(&mut notifications, &mut awaiting_merge_at, goal, prev);
+        read_in_terminal.insert(goal.goal_id.clone());
+        if let Some(previous) = prev.and_then(|snapshot| snapshot.terminal_reads.notification_counts.get(&goal.goal_id))
+        {
+          recorded_counts.insert(goal.goal_id.clone(), *previous);
+        }
+        continue;
+      }
+      if let (Some(listed), Some(previous)) =
+        (listed, prev.and_then(|snapshot| snapshot.terminal_reads.notification_counts.get(&goal.goal_id).copied()))
+      {
+        if listed == previous {
+          inherit_previous_notifications(&mut notifications, &mut awaiting_merge_at, goal, prev);
+          recorded_counts.insert(goal.goal_id.clone(), listed);
+          if is_terminal(goal) {
+            read_in_terminal.insert(goal.goal_id.clone());
+          }
+          continue;
+        }
+      }
+      match self.list_goal_notifications(&goal.goal_id).await {
+        | Ok((goal_notifications, goal_awaiting_merge_at)) => {
+          if let Some(recorded_at) = goal_awaiting_merge_at {
+            awaiting_merge_at.insert(goal.goal_id.clone(), recorded_at);
+          }
+          notifications.extend(goal_notifications);
+          if is_terminal(goal) {
+            read_in_terminal.insert(goal.goal_id.clone());
+          }
+          if let Some(listed) = listed {
+            recorded_counts.insert(goal.goal_id.clone(), listed);
+          }
+        },
+        | Err(error) if degrades_to_previous(&error) => {
+          degraded = true;
+          inherit_previous_notifications(&mut notifications, &mut awaiting_merge_at, goal, prev);
+        },
+        | Err(error) => return Err(error),
+      }
+    }
+    Ok((notifications, awaiting_merge_at, read_in_terminal, recorded_counts, degraded))
+  }
+
   /// 1 ゴールの通知を nextOffset が null になるまで追従して集める。あわせて、そのゴールの
   /// awaiting_merge 通知のうち最も新しい recordedAt を返す。
   async fn list_goal_notifications(

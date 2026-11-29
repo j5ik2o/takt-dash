@@ -26,7 +26,7 @@ pub(super) fn is_timeout(error: &ToolError) -> bool {
 /// 輸送エラー（プロセス終了・起動失敗など）は接続自体が壊れている兆候として、
 /// 従来どおり全体の失敗にします。
 pub(super) fn degrades_to_previous(error: &ToolError) -> bool {
-  matches!(error, ToolError::Tool(_)) || is_timeout(error)
+  matches!(error, ToolError::Tool(_) | ToolError::Skipped) || is_timeout(error)
 }
 
 /// 道具呼び出しの結果を集計用の結果へ分類する。応答の解析エラーは道具呼び出し自体の結果では
