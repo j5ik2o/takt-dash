@@ -578,7 +578,10 @@ const server = createServer((request, response) => {
       const state = all.byCwd?.[cwd] ?? all;
       const delayMs = state.delayMs?.[name] ?? 0;
       if (all.timeline) {
-        const trace = (phase) => appendFileSync(all.timeline, JSON.stringify({ phase, name, cwd, offset: args.offset ?? 0 }) + "\n");
+        const trace = (phase) => {
+          const event = { phase, name, cwd, goalId: args.goalId, offset: args.offset ?? 0, ms: performance.now() };
+          appendFileSync(all.timeline, JSON.stringify(event) + "\n");
+        };
         trace("start");
         response.once("close", () => trace("end"));
       }

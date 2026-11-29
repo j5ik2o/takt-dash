@@ -162,6 +162,19 @@ async fn e37_notification_counts_are_committed_on_success() {
 fn timeline(path: &Path) -> Vec<Value> {
   fs::read_to_string(path).unwrap_or_default().lines().map(|l| serde_json::from_str(l).unwrap()).collect()
 }
+fn add_short_project(fixture: &Fixture, state: &mut Value) {
+  let a = fixture.cwd.with_file_name("short");
+  let empty = json!({"goals":[],"tasks":[]});
+  mirror(&a, &empty);
+  state["byCwd"] = json!({a.to_str().unwrap():empty});
+  fixture.config_edit(|cfg| {
+    let mut project = cfg["projects"][0].clone();
+    project["name"] = json!("short");
+    project["cwd"] = json!(a);
+    cfg["projects"].as_array_mut().unwrap().push(project);
+  });
+}
+
 #[tokio::test]
 async fn e38_endpoint_permits_bound_overlapping_http_calls() {
   for projects in [1, 2] {
@@ -171,16 +184,7 @@ async fn e38_endpoint_permits_bound_overlapping_http_calls() {
     state["timeline"] = json!(trace);
     state["delayMs"] = json!({GOALS:200,TASKS:200,INQUIRIES:200});
     if projects == 2 {
-      let a = fixture.cwd.with_file_name("short");
-      let empty = json!({"goals":[],"tasks":[]});
-      mirror(&a, &empty);
-      state["byCwd"] = json!({a.to_str().unwrap():empty});
-      fixture.config_edit(|cfg| {
-        let mut project = cfg["projects"][0].clone();
-        project["name"] = json!("short");
-        project["cwd"] = json!(a);
-        cfg["projects"].as_array_mut().unwrap().push(project);
-      });
+      add_short_project(&fixture, &mut state);
     }
     fixture.save(&state);
     let mut poller = fixture.poller(false);
@@ -217,27 +221,38 @@ async fn e39_timeout_skips_remaining_questions_but_adopts_all_task_pages() {
   state["goals"] = json!([goal("g1"), goal("g2")]);
   state["goalQuestions"] = json!({"g2":[question()]});
   let fixture = Fixture::new(&state);
+  add_short_project(&fixture, &mut state);
+  fixture.save(&state);
   fs::remove_file(fixture.tasks()).unwrap();
   let mut poller = fixture.poller(false).with_read_timeout(Duration::from_millis(200));
-  fixture.cycle(&mut poller, 0).await;
-  state["delayMs"] = json!({QUESTIONS:600});
+  assert_eq!(fixture.read(&mut poller, 0).await.projects_read, 2);
+  let trace = fixture.cwd.join("budget.timeline");
+  state["timeline"] = json!(trace);
+  state["delayMs"] = json!({QUESTIONS:800,TASKS:50});
   state["goalQuestions"] = json!({});
   let mut standalone = question();
   standalone["id"] = json!("s1");
   state["standaloneInquiries"] = json!([standalone]);
-  state["tasks"] = json!((0..201).map(|i| json!({"name":format!("t{i}"),"status":"pending"})).collect::<Vec<_>>());
+  state["tasks"] = json!((0..1001).map(|i| json!({"name":format!("t{i}"),"status":"pending"})).collect::<Vec<_>>());
   fixture.save(&state);
   let (logs, _guard) = common::capture_logs();
-  let calls = fixture.cycle(&mut poller, 1).await;
-  assert_eq!(count(&calls, TASKS), 5);
-  assert_eq!(count(&calls, QUESTIONS), 1);
-  let stopped = calls.iter().position(|call| call["name"] == QUESTIONS).unwrap();
-  assert_eq!(calls[stopped]["arguments"]["goalId"], "g1");
-  assert!(calls[stopped + 1..]
-    .iter()
-    .any(|call| call["name"] == TASKS && call["arguments"]["offset"].as_u64().unwrap_or(0) > 0));
-  assert!(calls[stopped + 1..].iter().all(|call| call["name"] == TASKS));
-  assert_eq!(fixture.snapshot().tasks.len(), 201);
+  let before = fixture.server.recorded_calls().len();
+  let report = fixture.read(&mut poller, 1).await;
+  assert_eq!((report.projects_read, report.projects_failed), (2, 0));
+  let calls = fixture.server.recorded_calls().split_off(before);
+  // Two permits let task pages continue while the first question is outstanding.
+  // Inspect only this project's sends; other requests can already be in flight.
+  let starts: Vec<_> =
+    timeline(&trace).into_iter().filter(|e| e["phase"] == "start" && e["cwd"] == json!(fixture.cwd)).collect();
+  assert_eq!(count(&starts, TASKS), 21);
+  assert_eq!(count(&starts, QUESTIONS), 1);
+  let question = starts.iter().find(|e| e["name"] == QUESTIONS).unwrap();
+  assert_eq!(question["goalId"], "g1");
+  let timeout_at = question["ms"].as_f64().unwrap() + 200.0;
+  let after_timeout: Vec<_> = starts.iter().filter(|e| e["ms"].as_f64().unwrap() >= timeout_at).collect();
+  assert!(after_timeout.iter().any(|e| e["name"] == TASKS && e["offset"].as_u64().unwrap() > 0));
+  assert!(after_timeout.iter().all(|e| e["name"] == TASKS));
+  assert_eq!(fixture.snapshot().tasks.len(), 1001);
   let snapshot = fixture.snapshot();
   let ids: std::collections::BTreeSet<_> = snapshot.inquiries.iter().map(|q| q.inquiry_id.as_str()).collect();
   assert_eq!(ids, ["q1", "s1"].into_iter().collect());
