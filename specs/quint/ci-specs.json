@@ -173,6 +173,20 @@
       ]
     },
     {
+      "dir": "poller-tiers",
+      "spec": "pollerTiers.qnt",
+      "test": "pollerTiers_test.qnt",
+      "test_modules": ["pollerTiers_test"],
+      "runs": [
+        {
+          "main": "fixed",
+          "invariant": "safety",
+          "max_steps": 100,
+          "max_samples": 10000
+        }
+      ]
+    },
+    {
       "dir": "refresh-demand",
       "spec": "refreshDemand.qnt",
       "test": "refreshDemand_test.qnt",

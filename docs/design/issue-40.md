@@ -5,7 +5,7 @@
 大きさの基準：[j5ik2o/takt-dash#361](https://github.com/j5ik2o/takt-dash/pull/361) = 1（+23 −2、1 ファイル）、[j5ik2o/takt-dash#362](https://github.com/j5ik2o/takt-dash/pull/362) = 5（+1147 −122、18 ファイル）
 
 確かめたコード：`7917195`（`main`）。前の版が見た `d7e6d5b` からの差分は `tools/prod-check/prod_log_test.py` だけで、この設計が参照するコードの行は変わっていない。その後に付け直した `a49595b` までの差分も `.github/workflows/review-thread-resolution.yml` だけ。この版で付け直した `a59ca97` までの差分は `docs/design/issue-134.md` と `specs/quint/review-thread-ack/` だけで、参照する行は変わっていない（3 回目の読みが足した `frontend/cli` の 2 か所、`client.ts:26`、`grpc/mod.rs:80,233,598-665`、`lib.rs:11-25`、`last-loaded.ts:43-44`、`poller.rs:384-393` も `a59ca97` で読み直した）。
-この版は、前の版（`584bd07`）への 3 回目の敵対的な読み（A〜O）と、takt-dash中将の採否（すべて採る）と決め 1〜6 を入れたもの。どれをどこに入れたかは末尾の「3 回目の読みとの対応表」にある。2 回目（22 件）と 1 回目（20 件）の対応表もその下に残した。
+この版は、前の版（`584bd07`）への 3 回目の敵対的な読み（A〜O）と、takt-dash中将の採否（すべて採る）と決め 1〜6 を入れたもの。そのうえで、2026-11-29 の本番の実測（不合格）を受けて「読みを減らす PR」の節を実装に入れる細部まで書き足し（その節の行番号は `73fabae` で確かめた）、#483 の切り分けで見つかった D7 の言い方の揺れをそろえ、新しい Quint `specs/quint/poller-tiers/` を足した。どれをどこに入れたかは末尾の「3 回目の読みとの対応表」にある。2 回目（22 件）と 1 回目（20 件）の対応表もその下に残した。
 
 ## 先頭のまとめ
 
@@ -17,13 +17,13 @@
 | 公開 API（HTTP） | **はい** | `/api/state` に省略可能な `refresh_ms` を足す。BFF に `/api/activity` と `/api/runs/[slug]` を足す。どれも画面専用で、既存の URL と引数の意味は変えない。新しい Route Handler は既存と同じく `dynamic = "force-dynamic"` と `Cache-Control: no-store`。 |
 | 保存データ | **いいえ** | DB の表・列・索引・保存形式、設定以外のファイルを変えない。画面の選択は `localStorage`（origin ごと）だけに置く。設定ファイルに任意の `minReadIntervalMs` を足す（無ければ既定 1000）。 |
 | 秘密 | **いいえ** | 秘密・認証・接続元の制限を増やさない。LAN・Tailscale・SoftEther VPN の中は信頼する範囲、というオーナーの決定のまま。`refresh_ms`・`screen`・`attempt` は秘密ではない。 |
-| 守りの仕組み | **一部** | CI・関門・ルールセット・`make done` の定義は変えない。この設計の PR で `specs/quint/refresh-demand/` を足し、`specs/quint/ci-specs.json` に 1 件登録するので、既存の `quint` ジョブ（`scripts/quint-check-specs.sh`）がこの仕様も検査する（`fixed` を 150 ステップ・10,000 サンプル。手元で約 7 秒）。変異を流し直す `specs/quint/refresh-demand/mutants.sh` も置くが、CI には載せない（手元で流す道具。`review-thread-ack/mutants.sh` と同じ扱い）。実装の PR はテストを足すだけ。 |
+| 守りの仕組み | **一部** | CI・関門・ルールセット・`make done` の定義は変えない。この設計の PR で `specs/quint/refresh-demand/` を足し（読みを減らす PR の設計の PR で `specs/quint/poller-tiers/` も足した。`fixed` を 100 ステップ・10,000 サンプル、手元で約 10 秒）、`specs/quint/ci-specs.json` に登録するので、既存の `quint` ジョブ（`scripts/quint-check-specs.sh`）がこの仕様も検査する（`fixed` を 150 ステップ・10,000 サンプル。手元で約 7 秒）。変異を流し直す `specs/quint/refresh-demand/mutants.sh` も置くが、CI には載せない（手元で流す道具。`review-thread-ack/mutants.sh` と同じ扱い）。実装の PR はテストを足すだけ。 |
 
 ### 大きさ
 
 **合わせて 30 を見込みとする。8 を超えるので 7 本に分ける（1a：2、1b：5、2a：5、2b：3、読みを減らす PR：5、3：8、4：2）。** 分け方と、それぞれが単独でマージできる理由は「分け方」の節にある。
 
-- 読みを減らす PR は、#130 の実測（「負荷の合格線」の節）が合格線を外れたときだけ入れる（決め 1）。**今の本番の実測では外れる見込みが高い**（1 周期の所要が p50 9.4 秒）ので、見込みには入れて 30 とする（決め 1 の最後）。合格線を満たせば 25。
+- 読みを減らす PR は、#130 の実測（「負荷の合格線」の節）が合格線を外れたときだけ入れる（決め 1）。**2026-11-29 の本番の実測で外れた**（L1 の p50 5.4 秒・7.9 秒、takt-mcp の CPU 67%・53%）ので入れる。合わせて 30。この PR だけでは L1・L3 を満たさない見込みが高い（その節の「測り直しと合格の見込み」）。
 - 2 回目の読みで 20 から 25 に増えたのは、PR 1 の型の追従（`applied` のフィールドを PR 1 に前倒しし、`assembly.rs`・試験の literal・`restore-state.ts`・`client.ts` を直す）、内容の部品を画面の型へ移す変更とそのテスト、ローダーを Provider の外で描くテストの描き方と Context の literal、組み立ての後の寿命の確かめ、時計の一本化、#130 の合格線の実測のため。
 - 3 回目の読みで足した作業（PR 1a の `frontend/cli` の literal 2 か所と `client.ts` の import、PR 1b の組み立てを差し替える口、PR 3 の「読み取りに N 秒かかっています」）は、どれも各 PR の段の中に収まり、段を変えない（理由は「分け方」の節）。
 - PR 1 は 8 になるので 1a（proto と型の追従）と 1b（backend の要求）に分けた。PR 2 は 8 を超えるので 2a・2b に分けた。PR 3 は変えるファイルが 28 前後で #362 の 18 より多いので 8。
@@ -157,6 +157,7 @@ enum RefreshRate {
     - 起点はストリームを開くたびに捨てる（hidden → visible、レート変更、中の再接続。D8 の開き直しの経路のどれでも）。開き直した後の最初の受信は起点を作るだけで、N を出さない。捨てないと、hidden や切断の間の時間が最初の受信で N に出てしまう。
     - 出す条件は `N ≥ 2 × max(選んだ間隔, applied)`。消すのは、それを下回る間隔を 1 回受けたとき。SSE の最初の受信より前と、`applied` が 0（要求なし）のときは出さない。
     - 判定は純粋関数 `readLag(previous, received, nowMs)`（`src/state/refresh-rate.ts`）に置き、`live-sidebar.tsx` が受信ごとに呼ぶ。proto は変えない（PR 1a を開き直さない）。
+  - 読みを減らす PR（2 段の読み）を入れたので、1 つ目と 3 つ目の文の「ゴール」は嘘になる。文は「読みを減らす PR」の節の 5 の表の 1・2 の文に替える（ゴールの一覧とマージ待ちは、これより長い間隔で変わる）。N は速い段の周期を表す。替えた文を常に出すかは takt-dash中将の判断待ち（同じ節の「中将の判断が要る点」）。
   - 通知は SSE の配信と poller に従う内容のことだけを言う。タスク詳細・ゴール詳細・会話・run 詳細・run ログは画面の要求のたびに takt を読むので、`minReadIntervalMs` に関わらず選んだレートで変わる（通知の対象に書かない）。
 
 ### D7. 要求の寿命（TTL）は「最後の送信の完了から max(3 × applied, 15 秒)」
@@ -165,7 +166,11 @@ enum RefreshRate {
 - **理由**
   - 15 秒の下限は、要求なしの接続の再送の間隔（`WATCH_RESEND_INTERVAL`）と同じ。「健全な接続は 15 秒以内に次を受ける」という今の前提（`state-stream-watchdog` の `RESEND_INTERVAL`）にそろえ、それより短い詰まりでは要求を外さない。前の版の 3 × 1 秒 = 3 秒は、Next の処理の遅れや組み立ての遅れ（本番では数秒ありうる）で健全な接続まで切っていた。
   - 3 倍は、遅い間隔（10 秒）で送信 2 回分の遅れを許して 3 回目で見切る値。
-- **寿命が効くのは、backend の送信の列が詰まったときだけ**：寿命を延ばすのは送信の完了（列に入ったとき）で、Next の中継は gRPC を読み続ける（#385 の間引きで、画面へ送れない間は最新の 1 件だけを持つ）。だから画面と Next の間が半開きでも backend の列は詰まらず、寿命は切れない。詰まるのは Next が gRPC を読まないとき（Next のプロセスやイベントループが止まる、Next と backend の h2 の窓が埋まる）。
+- **寿命が効くのは、backend の送信タスクが期限までに次の送信を終えられないときだけ**（言い方は #483 の切り分けでそろえた）。寿命を延ばすのは送信の完了（列に入ったとき）だけなので、切れる経路は次の 2 つに限られる。どちらも backend の中で送信が進まないときで、#483 の「WatchState の接続が終わりました」の行の `reason` で区別できる（`grpc/mod.rs:793-875`、73fabae）。
+  1. **送信の列が詰まる**（`reason=expired_send_queue`）：列 1 件が空かないまま期限が来る。Next が gRPC を読まないとき（Next のプロセスやイベントループが止まる、Next と backend の h2 の窓が埋まる）に起きる。列は 1 件なので、Next が読むのを止めると、h2 の窓に収まらない分の次の 1 件で列が埋まる（状態 1 件は本番で約 93 KB。h2 の窓の大きさは確かめていない）。
+  2. **定期の組み立てが寿命より長い**（`reason=expired_after_assembly`）：下の「組み立ての時間」。backend がひどく詰まったとき。
+  - Next の中継は gRPC を読み続ける（#385 の間引きで、画面へ送れない間は最新の 1 件だけを持つ）。だから画面と Next の間が半開きでも backend の列は詰まらず、寿命は切れない（下の「寿命で捕まえられないもの」）。
+  - takt-mcp の詰まりは、それだけでは寿命を切らない。送信タスクの組み立て（`assemble_state_for`、`grpc/assembly.rs:219-243`）は store と activity と `runs_assembler` だけを読み、takt-mcp を呼ばないため。切れるのは、詰まりが 1 か 2 を経由したときだけ。
 - **見張り 40 秒との関係**：前の版の「30 秒 < 40 秒なので、画面が見張りで開き直す前に backend の古い要求が外れる」は、半開きでは偽だった（半開きでは寿命は切れない）。詰まりの場合も、画面が開き直した新しい試行は古い試行を置き換える（D8）ので、置き換えの正しさは 30 < 40 に頼らない。30 < 40 は「詰まった接続の要求が、画面の開き直しより長く poller を速いまま保たない」ための上限として残す（`refresh.rs` の `const` assert）。
 - **寿命を延ばすもの**：`sender.send(message)` が完了したときだけ。`touch(&guard, applied, now)` は、期限の前なら `deadline = now + ttl(applied)` にし、期限を過ぎていれば延ばさずに `Err(Expired)` を返す（送信タスクは閉じる）。要求のある接続の送信の列は 1 件（`WATCH_DEMAND_CHANNEL_CAPACITY = 1`）にする。最新の状態だけが意味を持つので、深い列は遅れを増やすだけだから。要求なしの接続は今の 16 件（`grpc/mod.rs:76`）のまま。
 - **組み立ての時間**（2 回目の読みの指摘 5）：送信タスクは定期の組み立て（`assemble_state_for`、`grpc/mod.rs:642-647` の `blocking(...)`）の間は `select!` の外にいて、寿命の期限の分岐を待てない。そこで次の 2 つを置く。
@@ -173,10 +178,10 @@ enum RefreshRate {
   2. 送信の `select!`（`grpc/mod.rs:652-661` の形）にも、寿命の期限と置き換えの分岐を入れる。
   - 期限を過ぎた要求は `effective` が数えないので、確かめずに送ると、poller は `intervalSeconds` に戻ったのに画面には `applied = 1000` が届き、`touch` が寿命を延ばし直して poller がまた速くなる。Quint の変異 `noPostAssemblyCheck` が不変条件 `noSendAfterExpiry` に違反することで、この経路を示した。
   - 組み立てを `select!` に入れる案は採らない。`spawn_blocking` の組み立ては途中で止められず、待つのをやめても CPU を使い続けるので、結果は「組み立ての後に確かめる」と同じで、作りだけが重くなる。
-  - 組み立てが寿命より長い（1 秒の要求で 14 秒を超える）のは backend がひどく詰まったときで、そのときストリームを閉じて画面に開き直させるのは正しい（poller はもうその要求を数えていない）。
+  - 組み立てが寿命より長い（1 秒の要求で 14 秒を超える）のは backend がひどく詰まったときで、そのときストリームを閉じて画面に開き直させるのは正しい（poller はもうその要求を数えていない）。これが上の「寿命が効くのは」の 2（`expired_after_assembly`）で、1（`expired_send_queue`）と並ぶ 2 つ目の経路。
 - **寿命切れでしたこと**：登録簿から外し、**送信タスクも閉じる**（`select!` の `sleep_until(guard.deadline())` の分岐、または組み立ての後の確かめで `return`）。ストリームが終わるので、Next の中継が終わり、画面の EventSource は `onerror` から再接続し、次の試行で要求が戻る。寿命切れの後も要求なしとして送り続けて `applied` を偽る経路は無い（Quint の `expiryKeepsTask` と `noPostAssemblyCheck` が違反を返す）。
 - **初期の組み立てとの順序**：要求は初期状態を送り終えてから登録する（`acquire` は初期送信の後）。組み立てがどれだけ長くても、最初の送信の前に寿命は切れない。その間、poller はまだ速くならないが、初期状態は組み立てた時点の最新なので困らない（Quint の `acquireEarly` が、受け付けで登録すると最初の送信の前に切れることを示す）。
-- **寿命で捕まえられないもの**：画面と Next の間の半開き（上のとおり backend の列は詰まらない）。画面が生きていれば見張り（40 秒）で開き直して置き換わり、画面が消えていれば Next の TCP が再送をあきらめたときに中継が閉じ、backend の `sender.closed()` で外れる（OS の再送の上限まで、分の単位で残りうる）。タブが hidden になれば D9 で画面が先に閉じる。**残る要求は既知の制限として受け入れる**（決め 5。寿命が効くのは backend の列が詰まったときだけ、と書いたまま）。Next の中継が「画面へ送れない時間」を見て閉じる案は #385 の作りに触れるので、この issue では入れない。
+- **寿命で捕まえられないもの**：画面と Next の間の半開き（上のとおり backend の列は詰まらない）。画面が生きていれば見張り（40 秒）で開き直して置き換わり、画面が消えていれば Next の TCP が再送をあきらめたときに中継が閉じ、backend の `sender.closed()` で外れる（OS の再送の上限まで、分の単位で残りうる）。タブが hidden になれば D9 で画面が先に閉じる。**残る要求は既知の制限として受け入れる**（決め 5。寿命が効くのは backend の送信タスクが期限までに次の送信を終えられないとき、つまり列の詰まりか組み立ての超過だけ、と書いたまま）。Next の中継が「画面へ送れない時間」を見て閉じる案は #385 の作りに触れるので、この issue では入れない。
 
 ### D8. 画面の識別子と試行番号は Provider が持ち、開き直しでも戻さない
 
@@ -222,7 +227,7 @@ enum RefreshRate {
 
 ### D12. requirements は 2.7 の読み取りの行を書き換え、第 5 章は注記だけ
 
-- `docs/requirements.md:66`（2.7）の「バックエンドは Mac mini の takt-mcp から30秒ごとに状態を読み取る。」を、次に書き換える：「バックエンドは Mac mini の takt-mcp から状態を読み取る。画面が開いて更新間隔を求めている間は、その間隔（`minReadIntervalMs` 以上）で読む。画面が無いときは30秒ごと（設定の `intervalSeconds`）に読む。」2 章は要件の正なので書き換えてよい。
+- `docs/requirements.md:66`（2.7）の「バックエンドは Mac mini の takt-mcp から30秒ごとに状態を読み取る。」を、次に書き換える：「バックエンドは Mac mini の takt-mcp から状態を読み取る。画面が開いて更新間隔を求めている間は、タスク・判断待ち・run をその間隔（`minReadIntervalMs` 以上）で読み、ゴールの一覧は30秒ごと（設定の `intervalSeconds`）に読む（画面からの操作の後は次の読み取りで読む）。画面が無いときは、すべてを30秒ごとに読む。」（読みを減らす PR の 2 段の読みに合わせた）2 章は要件の正なので書き換えてよい。
 - `docs/requirements.md:90` は第 5 章を「質疑の記録、要件の正は 2 章」と定めているので、質問 12（`:104`）の回答は書き換えない。行の末尾に「（2.7 で置き換えた。issue #40）」と注記する。
 - PR 3 で入れる（画面が実際に要求を出すのが PR 3 からなので）。
 
@@ -376,25 +381,206 @@ BFF
 - ローダーを本物の `RootLayout` の中で描く試験を 1 本足す（D14）。
 - 既存テストの直し（「既存テストで変わるもの」の 2b の行）。
 
-### 読みを減らす PR（大きさ 5。合格線を外れたときだけ）
+### 読みを減らす PR（大きさ 5。入れる条件を満たした）
 
-**入れる条件**：PR 1b の後の実測（「負荷の合格線」）が外れたとき（決め 1）。既定の 1 秒は変えない（受け入れ条件 1）。PR 3 の前に入れ、入れた後に L1〜L5 を測り直す。PR 1b は外れてもマージしてよい（決め 6）。
+この節の行番号は `73fabae`（`main`）で確かめた。設計は takt-dash中将の決め 1 の中身（2 段の読み・`takt_get_goal` の差分読み・1 プロジェクトの中を並べる）を、実装に入れる細部まで書いたもの。Quint は `specs/quint/poller-tiers/`（新規。下の「Quint」）。
 
-**中身**（決め 1。「負荷の合格線」の「外れたときにすること」の 1〜3 のとおり。細部はこの PR の設計で書く）：
+**入れる条件**：満たした。PR 1b の後の本番の実測（2026-11-29、本番 `7532351` = `main` `5e068c7`）は総合で不合格だった（[#40 の記録](https://github.com/j5ik2o/takt-dash/issues/40#issuecomment-7249561447)、[#130 の記録](https://github.com/j5ik2o/takt-dash/issues/130#issuecomment-7249561247)）。L1 は区間 2 の周期 97 本・62 本、p50 5.4 秒・7.9 秒、p95 10.6 秒・20.5 秒。L2・L3・L4 も外れ、takt-mcp の CPU は 67%・53%。takt-mcp が 1 周期に最大 164 秒詰まる時間があり、要求の無い区間（回 2 の区間 1、64 秒）でも起きた。接続が終わった理由のログ（#483、[#484](https://github.com/j5ik2o/takt-dash/pull/484) のテストと `grpc/mod.rs:793-880` の本番）も入ったので、測り直しで閉じた理由が分かる。既定の 1 秒は変えない（受け入れ条件 1）。PR 3 の前に入れ、入れた後に L1〜L5 を測り直す。PR 1b は戻さない（決め 6）。
 
-1. 2 段の読み。要求がある間に速く（`effective` で）読むのは `takt_list_tasks` と判断待ちの 3 つ（`takt_list_goal_questions`・`takt_list_standalone_inquiries`・`takt_list_goal_registration_proposals`）だけにする。`takt_list_goals`・`takt_get_goal`（1 周期 36 回）は遅い段（`intervalSeconds`）で読む。
-2. `takt_get_goal` は、一覧の更新時刻が変わったゴールだけを読む（差分読み）。
-3. 1 プロジェクトの中の呼び出しを並べる（今は直列）。
+**先に見込み**（下の「測り直しと合格の見込み」で数を出した）：この PR だけでは **L1 と L3 は通らない見込みが高い**。速い段の 1 周期にも、いちばん重い `takt_list_tasks` が残る。1 回の最大の p50 は 1.6〜2.7 秒で、それだけで L1 の 1.5 秒を超える。周期は休まず回るので、1 周期の読みを減らした分は周期の数に置き換わり、takt-mcp の CPU は下がらない。通らなければ、決め 1 の「それでも 1.5 秒を切らないとき」（takt-mcp 側の変更を別の issue に）へ進む。この PR は、そのときも入れる価値がある：ゴールの一覧（1 周期 15 回）と `takt_get_goal`（21 回）の読みが 1 秒の要求のたびに走らなくなり、`gh` の確かめが毎周期走らなくなり、takt-mcp が詰まったときに休まず叩き続けなくなる。
 
-変える場所の見込み：`poller.rs`（`read_cycle_once_at` を 2 段にし、段ごとの道具の内訳をログに出す）、`poller_stop.rs`（待ちの期限を段ごとに持つ）、`backend/tests/poller_test.rs`、Quint。
+#### 1. 2 段の読み（全部読みと速い段）
 
-**この PR の設計で合わせるもの**（3 回目の読みの I）：ゴールを遅い段で読むと、次の 3 つが嘘になるか、モデルが本番を表さなくなる。
+**形**：2 本のループにはしない。1 周期の始めに、プロジェクトごとに読みの種類（`ReadScope::Full` か `ReadScope::Fast`）を決める。周期の待ち・重ならないこと（L2 の重なり 0）・停止の扱いは今の `run_until_stopped` のまま。
 
-- **D6 の通知文**：1 つ目の「概要・判断待ち・プロジェクト・ゴール・アクティビティの内容はこの間隔で変わります」と、3 つ目の「読み取りに N 秒かかっています」は、ゴールの一覧にとって嘘になる。ゴールの一覧（ゴールの画面と概要のゴールの欄）は遅い段の間隔で変わる、と分けて言う文に直す。ゴール詳細（BFF が要求のたびに takt を読む）は選んだレートのまま。`readLag` の N を、どちらの段の `last_read_at` で出すかも決める。
-- **受け入れ条件 2 の言い方**：「どのページでも表示中の情報が選んだレートで更新される」は、ゴールの一覧が遅い段になる分だけ満たさなくなる。受け入れの対応表にどう書くかは受け入れ条件の読み方に触れるので、この PR の設計で takt-dash中将の判断を受ける（オーナーへは元帥経由。決め 1 と同じ経路。作業者からオーナーには聞かない）。
-- **Quint**：今の `pollerRead` は 1 本の読みで、2 段を表していない。速い段と遅い段を別の遷移と別の `lastReadAt` にし、`pollerNotLate` を速い段にかけ、遅い段には「`intervalSeconds` を越えて待たない」を足す。2 段を 1 段に戻した変異などで、新しい不変条件が恒真でないことを `mutants.sh` で確かめる。
+| 種類 | 呼ぶ道具 | 前回値を使うもの |
+| --- | --- | --- |
+| 全部読み（`Full`。今の読み方） | `takt_list_goals`、`takt_list_tasks`、`takt_list_standalone_inquiries`、ゴールごとの `takt_list_goal_questions`、ゴールごとの `takt_get_goal`（`path=notifications`。下の 2 の差分読み）、run の `takt_get_run`・`takt_get_workflow`（保存場所で読めない run だけ）、`takt_list_goal_registration_proposals` | なし（今と同じ） |
+| 速い段（`Fast`） | `takt_list_tasks`、`takt_list_standalone_inquiries`、ゴールごとの `takt_list_goal_questions`（前回のゴールの一覧の ID で）、run の読み、`takt_list_goal_registration_proposals` | ゴールの一覧（状態・実行状態・目的・PR・`awaiting_merge_at`・`paused_reason`）、通知、`terminal_reads.notifications` と通知の件数の記録（2） |
 
-**それでも 1.5 秒を切らないとき**（決め 1）：takt-mcp 側の変更（軽い「変化の有無」の道具など）を別の issue にし、受け入れ条件 4 の読み方は元帥経由でオーナーに仰ぐ（takt-dash中将からオーナーには聞かない）。PR 3 はその答えが出るまでマージしない。
+**決め方**（純粋関数 `read_scope`。`backend/src/poller.rs` に置く）：次のどれかなら `Full`、どれでもなければ `Fast`。
+
+1. 前回の snapshot が無い（初回、`reset_project_baseline` の後、接続先の作り直しの後）。
+2. 全部読みの記録が無い（`full_reads` にそのプロジェクトが無い）。
+3. 要求が無い：その周期の `report.interval`（`refresh_demand.effective(intervalSeconds, now)`）が `intervalSeconds` と等しい。要求が無いときは毎周期が全部読みになり、**今と同じ読み方・同じ 1 行のログ**になる（既存のテストは変わらない）。`intervalSeconds` が下限より短い設定（D16）でも同じく全部読み。
+4. 期限：前の全部読みの開始（`tokio::time::Instant`）から `intervalSeconds` 以上たった。
+5. 書き込み：前の全部読みの始めの書き込みの通し番号（`registry.write_sequence(write_server, project)`、`mcp/registry.rs:373`）と、今の周期の始めの番号が違う。画面からの判断待ちの回答・マージの承認・ゴール登録の承認の後は、次の周期で全部読む（承認したゴールが本番の 90 秒の間「マージ待ち」に残らない）。
+
+- 記録 `full_reads: BTreeMap<String, FullRead { started: tokio::time::Instant, write_sequence: u64 }>` は、全部読みの結果を**採用したとき**（`record_success` まで進んだとき）だけ更新する。読みに失敗した全部読み、読み中の書き込みで捨てた全部読み（`read_result_is_stale`、`poller.rs:309-320`）は更新しないので、次の周期も全部読みになる。`reset_project_baseline`（`poller.rs:880`）でそのプロジェクトの記録を消す。
+- 時刻は待ちと同じ `tokio::time::Instant`（D17）。周期の始めに 1 回だけ取り、全プロジェクトで同じ値を使う。試験のため、`read_cycle_once_at(now)`（`poller.rs:190`）の中身を `read_cycle_once_on(now: DateTime<Utc>, instant: tokio::time::Instant)`（`pub`）へ移し、`read_cycle_once_at` はそれを `tokio::time::Instant::now()` で呼ぶ。
+- 速い段では、ゴールが前回と同じなので、ゴールの出来事は出ない。タスク・判断待ち・run の出来事は今と同じく検出する（`detect_with_terminations`、`poller.rs:347-355`）。新しいタスクと古いゴールが混ざった snapshot になるが、出来事の検出は対象ごとの前回との差分なので、混ざっても誤った出来事は出ない。ゴールの状態の変化の出来事は、次の全部読みで出る（最大 `intervalSeconds` 遅れる）。
+- **`gh` の確かめと自動終了は全部読みだけ**：`refresh_pull_request_states`（`poller.rs:346`。人のマージ待ちのゴールごとに `gh` を 1 回呼ぶ）と、`auto_terminate_closed_goals`（`poller.rs:397`）の対象を、その周期に全部読みを採用したプロジェクトに限る。速い段ではゴールが変わらないので、確かめる意味が無く、1 秒の要求のたびに GitHub を読むことになる（今の `main` は、人のマージ待ちのゴールがあれば、1 秒の要求の間は周期ごとに `gh` を呼んでいる）。
+- `last_read_at`（`store.rs:169` の `record_success`）は、速い段の採用でも進む。だから D6 の `readLag` の N と、応答なしの判定（連続の失敗の数と時間）は**速い段の周期**を表す。ゴールの一覧の新しさは N に入らない（下の 5 の「合わせるもの」）。
+
+変える場所：
+
+- `backend/src/poller.rs`
+  - `read_cycle_once_at`（`:190-421`）：周期の始めの `tokio::time::Instant` を取り、プロジェクトごとの読み（`:226-282`）の前に `read_scope` で種類を決め、`ReadTask::spawn` の中（`:254-260`・`:270-276`）の `read_snapshot` を `read_snapshot_scoped(prev, &run_logs, scope)` に替える。採用の後（`:361-367`）で、`Full` なら `full_reads` を更新する。`refresh_pull_request_states`（`:346`）は `Full` のときだけ呼ぶ。`adopted_sequences`（`:366`）は `Full` を採用したプロジェクトだけに入れる（自動終了の対象を限るため）。
+  - 周期の行（`:404-416`）に `full_projects`・`fast_projects`・`stall_wait_ms`（4）を足す。置き場所は `tool_timeouts` の後、`tools` の前。`tools/prod-check/prod_log.py:18-22` の正規表現が `cycle_ms` から `tool_timeouts` までの並びを前から読み、`tools/measure-refresh/refresh_judge.py:38` が `tools=` を行の末尾まで読むので、その間だけが空いている。
+  - `Poller` に `full_reads`、`read_permits`（3）、`stall_count`（4）、試験の口 `with_read_timeout(Duration)`・`with_stall_backoff_base(Duration)`。
+  - `CycleReport`（`:101-109`）に `tool_timeouts: usize`（4 の待ちに使う）。`CycleReport` の構造体の literal は `poller.rs` の 1 か所だけ。
+- `backend/src/mcp/tools/mod.rs`：`read_snapshot`（`:157-185`）を `read_snapshot_scoped(prev, runs, scope)` に分ける。`Full` は今の並び、`Fast` は `prev` のゴール・通知・`awaiting_merge_at` を使い、`list_goals`（`:201`）と `list_notifications`（`:169`）を呼ばない。今の `read_snapshot` は `read_snapshot_scoped(prev, runs, ReadScope::Full)` を呼ぶだけにして残す（`http_read_test.rs:62` などの呼び出しを変えない）。
+- `backend/src/mcp/tools/sets.rs:42-48`・`backend/src/mcp/http.rs:570-577`：`read_snapshot_scoped` を足す（`read_snapshot` は残す）。
+
+#### 2. `takt_get_goal` の差分読み（通知の件数で）
+
+**前提の直し**：決め 1 は「一覧の更新時刻が変わったゴールだけ」と書いたが、**`takt_list_goals` の応答に更新時刻は無い**。本番が読む takt（`~/local/takt-custom/dist/features/mcp/goalResponse.js:43-70` の `goalSummary`）が返すのは `id`・`status`・`executionStatus`・`branch`・`integrationBranch`・`pullRequest`・`completion`・`objective`・`questions`（未回答の先頭 3 件）・`pendingQuestionCount`・`questionCount`・`workLog`（最後の 3 件）・`workLogCount`・`notificationCount` などで、`updatedAt` は無い（`backend/src/mcp/tools/goal.rs:142-163` の `parse_goal` も読んでいない）。poller の `takt_get_goal` は通知（`path=notifications`、`notifications.rs:66`）を読むためだけに呼んでいるので、**鍵は一覧の `notificationCount`** にする。
+
+- **通知は追記だけ**（確かめた）：takt の通知を書くのは `dist/infra/goals/notifications.js:5-13` の `appendGoalNotification`（同じ ID を拒み、配列の末尾に足すだけ）と、`dist/infra/daemon/persistedFiles.js:90`（同じく末尾に足す）の 2 か所だけで、消す・書き換える・切り詰める経路は無い。保存の schema（`dist/infra/goals/schema.js:173-175`）にも件数の上限は無い。だから件数が同じなら中身も同じ。takt がこの性質を変えたら、この差分読みは通知を取りこぼすので、前提として「影響」に書く。
+- **規則**：全部読みで、ゴール g の通知を読むのは次のどれかのとき。
+  1. 一覧の応答に `notificationCount` が無い（古い takt。今と同じく毎回読む）。
+  2. 前回の snapshot に、g の通知を読めたときの件数の記録が無い（初回、前回の読みが失敗・縮退した）。
+  3. 記録した件数と、今回の一覧の件数が違う。
+- **記録は読めたときだけ**：`takt_get_goal` を最後のページまで読めたときだけ、そのときの一覧の件数を記録する。道具エラー・時間切れで前回値へ縮退したゴールは記録しない（次の全部読みで読み直す）。今の本番は毎周期 `takt_get_goal` が 3 回失敗している（区間 2 の p50 で `failures=3`）ので、その 3 つのゴールは毎回読み直す。
+- 終端のゴールを省く今の規則（`is_unchanged_terminal_goal`、`notifications.rs:31`、`previous.rs`）は残す。
+- 置き場所：件数の記録は `TerminalReads`（`model.rs:442-448`）に `notification_counts: BTreeMap<GoalId, u64>` として足す。`GoalEntry`・`ProjectSnapshot` に欄を足すと、構造体の literal（`ProjectSnapshot` は 50 か所を超え、`GoalEntry` は 17 か所前後。`backend/tests` が大半）が落ちるため。`TerminalReads` の literal は `mcp/tools/mod.rs:183` の 1 か所だけで、ほかは `TerminalReads::default()`。`poller_signature.rs:67` は `terminal_reads` を比べないので、記録が変わっても状態の変化の通知は出ない。一覧の件数は `list_goals` が `parse_goal` とは別に読み、`(Vec<GoalEntry>, BTreeMap<GoalId, u64>)` として `list_notifications`（`notifications.rs:22-52`）へ渡す。
+- 効き：全部読みの `takt_get_goal` は、通知の増えたゴールと失敗したゴールだけになる（今の 21 回から、ふだんは 3 回前後）。1 で `takt_get_goal` は速い段から消えるので、**L1 にはほぼ効かない**。効くのは全部読みの周期の所要（区間 2 の p50 で `takt_get_goal` の合計 1.0〜1.4 秒）と、要求の無いときの今の周期（90 秒ごと）の読み。
+
+#### 3. 1 プロジェクトの中の呼び出しを並べる（HTTP の読みだけ）
+
+プロジェクトどうしは今も並べている（`poller.rs:254` の `ReadTask::spawn`。5 つとも同じ takt-mcp の HTTP サーバー 1 本を読む）。並べるのは 1 プロジェクトの中の道具の呼び出し。
+
+- **対象は HTTP の読みだけ**：stdio の子プロセス（`McpClient`）は 1 本の標準入出力で要求と応答を順に交わす（`mcp/client.rs:369-411` の `exchange`）ので並べられない。stdio のプロジェクトは今のまま直列。本番の 5 プロジェクトは HTTP。
+- **形**：`HttpSession` は複製して共有できる（`mcp/http.rs:63-66`、`HttpReadHandle::with_session` は `:402-404`）。`HttpReadHandle` に `fork(&self) -> HttpReadHandle`（同じセッション・同じ期限・同じ再試行）を足し、`read_snapshot_scoped` の中で次の流れを `tokio::join!` で並べる。各流れは自分の `HttpReadHandle` の上に `ReadToolSet` を作る（`ToolSetCore` は `&mut dyn ToolCaller` を持つので、1 つの道具のまとまりの中は直列のまま）。
+  1. 全部読みだけ：まず `takt_list_goals`（ゴールの ID が質問と通知に要るので、これだけは先）。
+  2. 並べる流れ：(A) `takt_list_tasks` → run の読み（run は実行中のタスクから決まる）、(B) `takt_list_standalone_inquiries` → ゴールごとの `takt_list_goal_questions`、(C) `takt_list_goal_registration_proposals`、(D) 全部読みだけ：ゴールごとの通知（2 の差分読み）。
+  3. どの流れも最後まで待ち、結果を合わせる。縮退（前回値）は今と同じ規則。全体の失敗にする誤りが複数あれば、今の直列の順（ゴール → タスク → 問い合わせ → 通知 → run → 登録案）で最初のものを返す（どの順で終わっても同じ誤りになる）。
+  4. 道具ごとの集計（`ToolCallMetrics`）は流れごとに取り、合わせる。
+- **上限**（takt-mcp を詰まらせない）：接続先（takt-mcp の HTTP サーバー）ごとに `tokio::sync::Semaphore` を 1 つ持ち、poller の道具の呼び出しは 1 回ごとに許可を 1 つ取る（`ToolCaller` を包む `PermitCaller`。`mcp/http.rs:678-690` の `impl ToolCaller for HttpReadHandle` の外側）。許可の数は**その接続先を HTTP で読むプロジェクトの数**（今の同時の呼び出しの最大。本番は 5）。L3（takt-mcp の CPU）と L4（画面の詳細の読み、1.96 倍で外れた）がすでに外れているので、poller が同時に投げる数は今より増やさない。並べた流れは、ほかのプロジェクトが読み終えて空いた許可を使う。画面の読み（タスク詳細など）は別のセッションなので、この上限に入らない。許可は `sync_reads`（`poller.rs:830-862`）で、数が変わったときに作り直す。
+- **効き**（控えめに見る）：周期の所要は、いちばん遅いプロジェクトの直列の道のりで決まる。速い段ではその大半が `takt_list_tasks` のページの連なりで、ページは前のページの `nextOffset` が要るので並べられない。並べて縮むのは、そのプロジェクトの `takt_list_tasks` 以外の呼び出し（区間 2 の p50 で、5 プロジェクト合わせて 1 周期 1.0 秒前後。1 プロジェクトでは 0.2〜0.5 秒の見込み）。takt-mcp は node の 1 本（`ps` で確かめた）で、`takt_list_tasks` はページごとに全タスクの状態を同期で読む（`dist/features/mcp/operations.js:152-158` の `listTaktTasks` が、ページごとに `TaskRunner.listTaskStateItems()` で全タスクを読んでから切り出す）ので、同時に投げても takt-mcp の中で順に処理される分は縮まない。
+
+#### 4. takt-mcp が詰まったとき
+
+**今**：HTTP の読みの期限は道具 1 回 15 秒（`poller.rs:38` の `READ_TIMEOUT_SECONDS`。60 秒の `LIST_READ_TIMEOUT`（`mcp/tools/mod.rs:60`）は stdio だけ）。15 秒は応答の頭（`mcp/http.rs:314`）と本文（`:332`）に別々に掛かり、接続の失敗は 1 回送り直し、ゴールとタスクの一覧は時間切れで 1 回読み直す（`mod.rs:201-207`・`:227-233`）。補助の読み（質問・通知・登録案・run）は 1 件ずつ 15 秒待って前回値へ縮退するので、直列のままだと詰まった 1 プロジェクトで分の単位になる。周期は全プロジェクトを待つので、164 秒の周期（`takt_list_tasks` が 4 回時間切れ、合計 89 秒）の間、ほかのプロジェクトも新しくならない。周期が終わると、1 秒の要求があれば休まず次の周期を始め、まだ詰まっている takt-mcp をまた叩く。**詰まりは要求の無い区間でも起きている**（回 2 の区間 1 に 64 秒の周期。5 プロジェクトとも時間切れ）ので、原因は poller だけではない。
+
+**決め**：
+
+1. **1 プロジェクトの読みの中の予算**：1 プロジェクトの読みで道具の呼び出しが 1 回時間切れになったら、その読みの残りの補助の読み（質問・通知・登録案・run の `takt_get_run`・`takt_get_workflow`）は呼ばずに前回値にする（今の「時間切れは前回値へ縮退」と同じ結果を、15 秒待たずに出す）。並べた流れで共有する印（`Arc<AtomicBool>`）を `call_json`（`mod.rs:187`）の前で見る。ゴールとタスクの一覧（全体の失敗になる読み）は今のまま（1 回読み直し）。
+2. **詰まりの後の待ち**：時間切れのあった周期（`CycleReport.tool_timeouts > 0`）が n 回続いたら、次の周期は「前の周期の開始 + 実効間隔」と「前の周期の終わり + `stall_wait(n)`」の遅いほうまで待つ。`stall_wait(n) = min(intervalSeconds, STALL_BACKOFF_BASE × 2^(n−1))`、`STALL_BACKOFF_BASE = 5 秒`（本番の `intervalSeconds` 90 なら 5・10・20・40・80・90 秒）。時間切れの無い周期で n を 0 に戻す。5 秒は今の速い周期の所要（p50 5.4 秒）とほぼ同じで、1 回きりの時間切れなら失うのは 1 周期分。純粋関数 `next_cycle_at(started, ended, effective, stalls, config_interval) -> Instant` を `poller_stop.rs` に置き、`run_until_stopped`（`poller_stop.rs:73-117`）の `sleep_until(started + effective)`（`:105`）をその値にする。
+3. **要求の変化で縮めない**：要求の変化の通知（`:101-113` の `demand_changes.changed()`）で期限を計算し直すときも、2 の待ちは残す。詰まりの間は寿命切れや画面の開き直しで要求が変わりやすく、そのたびに待ちを捨てると詰まった takt-mcp をすぐまた読むため（Quint の変異 `wakeCutsBackoff`）。
+4. 周期は今のとおり重ならない（L2 の重なり 0）。待ちの上限は `intervalSeconds` で、要求が無いときの読みより遅くはならない。
+5. 画面への見え方：周期が長くなると、`last_read_at` が進まないので、D6 の「読み取りに N 秒かかっています」が出る（PR 3）。要求の寿命は、takt-mcp の詰まりだけでは切れない（D7。組み立ては takt-mcp を呼ばない）。切れたら #483 の行の `reason` に出る。
+6. 応答なしの判定（`connection_failure_count` 回の連続の失敗と `connection_delay_seconds` の両方）は、2 の待ちで失敗の回数が増えにくくなるので、応答なしに移るのが今より遅れうる。両方を満たす最初の失敗で移る規則は変えない。
+
+#### 5. 3 回目の読みの I：ゴールを遅い段で読むことで嘘になるもの、モデルが本番を表さなくなるもの
+
+| # | 嘘になるもの・本番を表さなくなるもの | 合わせ方 |
+| --- | --- | --- |
+| 1 | D6 の通知の 1 つ目「概要・判断待ち・プロジェクト・ゴール・アクティビティの内容はこの間隔で変わります」 | ゴールの一覧・プロジェクトの画面のゴールの行（`projects-content.tsx:18-27`）・概要のゴールの欄・判断待ちのマージ待ちは、この間隔で変わらない。文を「概要・判断待ち・プロジェクト・アクティビティの内容はこの間隔で変わります。ゴールの一覧とマージ待ちは、これより長い間隔（backend の設定）で変わります。画面から承認・回答した直後は、次の読み取りで変わります。」に替える（PR 3。D6 の文はこの PR を入れた時点で替える）。数（`intervalSeconds`）は画面に届いていない（proto に欄が無い）ので文に入れない |
+| 2 | D6 の通知の 3 つ目「読み取りに N 秒かかっています」の N | N は `last_read_at`（速い段の採用でも進む）から出すので、速い段の周期を表す。ゴールの一覧の古さは N に入れない（遅い段は決まった間隔なので、N の通知の文に「ゴールの一覧とマージ待ちは別」と 1 の文を足す）。`readLag` の式は変えない |
+| 3 | 判断待ちのマージ待ち（`store.rs:478-486`。`goal.status == AwaitingMerge` から作る）と、その起点 `awaiting_merge_at`（通知から作る） | ゴールの状態と通知は全部読みでしか変わらないので、マージ待ちが現れるのは最大 `intervalSeconds` 遅れる。消えるのは、仕上げのタスクが動き始めたとき（`is_human_merge_wait` はタスクを見るので速い段で消える）と、画面からの承認の後（1 の決め方の 5 で次の周期が全部読み）。質問の判断待ち（`takt_list_goal_questions`）・ゴールに属さない問い合わせ・登録案は速い段で変わる |
+| 4 | 受け入れ条件 2「どのページでも表示中の情報が選んだレートで更新される」 | ゴールの一覧・ゴールの行・マージ待ちが外れる。言い方は takt-dash中将の判断を受ける（下の「中将の判断が要る点」）。案は、受け入れの対応表の 2 の行に「ゴールの一覧とマージ待ちは `intervalSeconds` ごと（画面からの書き込みの後は次の周期）。takt-mcp の負荷のため（#130）」と書き、画面には 1 の文を出す |
+| 5 | 受け入れ条件 4「1 秒で takt の変化がおおむね 1 秒で現れる」 | 対象はタスク・質問・問い合わせ・登録案・run。ゴールの状態の変化は外れる（4 と同じ言い方） |
+| 6 | 不変条件 6「poller は生きている要求の最小値で読む」と不変条件 9「1 秒の遅れの約束」 | 6 に「要求の最小値で読むのは速い段。ゴールの一覧と通知は `intervalSeconds` ごと、書き込みの後は次の周期。時間切れの後は待つ」を、9 に「ゴールの一覧とマージ待ちは含まない」を足す（下の「ほかの節への戻し」で直した） |
+| 7 | D12 の requirements の 2.7 の文「その間隔で読む」 | 「画面が開いて更新間隔を求めている間は、タスク・判断待ち・run をその間隔（`minReadIntervalMs` 以上）で読み、ゴールの一覧は `intervalSeconds` ごとに読む」に替えた |
+| 8 | 影響の「負荷」の「全プロジェクトを 1 秒で読む」 | 速い段の道具だけを 1 秒で読む、に直した |
+| 9 | E16（PR 3 の e2e：1 秒のとき SSE の画面の変更が 3 秒以内）と E18（PR 4：既定 30 秒で 3 秒以内） | 変化はタスクか質問で起こす。ゴールの状態の変化は遅い段なので使わない（E16・E18 の行に書いた）。PR 4 の実測で、ゴールの状態の変化を待つ spec は 30 秒の既定では待ち切れないので `fastPollIsolatedStack`（`intervalSeconds` 1）へ移す（PR 4 の判断の基準に足した） |
+| 10 | Quint `refresh-demand` の `pollerRead`（1 本の読み、所要 0） | モデルは変えない。`pollerRead` は「周期の開始（速い段か全部読み）」に対応させ、段の選び方・詰まりの後の待ち・所要は新しい `poller-tiers` が受け持つと、(c)・(d) と README に書いた。`pollerNotLate` は、詰まりの後の待ちの間は本番を表さない（`poller-tiers` の `notLate` が代わる） |
+| 11 | 出来事（アクティビティ）のうちゴールの状態の変化 | 次の全部読みで出る（最大 `intervalSeconds` 遅れ）。アクティビティの画面の言い方は 1 の文に含める（「ゴールの一覧」の中で扱う） |
+
+**中将の判断が要る点（1 行）**：ゴールの一覧とマージ待ちが `intervalSeconds`（本番 90 秒）ごとになることを、更新間隔の下に常に小さく出すか（案：5 の 1 の文を、`applied` の通知が無いときも出す）、受け入れの対応表に例外として書くだけにするか。
+
+#### 6. Quint
+
+**決め**：新しい仕様 `specs/quint/poller-tiers/` にした（`pollerTiers.qnt`・`pollerTiers_test.qnt`・`README.md`・`mutants.sh`。`specs/quint/ci-specs.json` に 1 件足した。CI は `fixed` を 100 ステップ・10,000 サンプル、手元で約 10 秒）。`refresh-demand` に足さなかった理由：あちらは登録簿と送信と寿命の状態機械で、どの action も全部の var を代入する作り（14 の action・12 の var）なので、2 段の読みと所要と詰まりを入れると全部の action に手が入り、(a) の 110 回の matrix（約 1 時間半）を流し直すことになる。この PR が変えるのは poller の周期の選び方と待ちだけで、要求は「有る・無い」で足りる。`refresh-demand` のモデルは変えず、README と下の (c)・(d) で対応だけを直した。
+
+**確かめたこと（quint 0.32.0）**：`quint typecheck` は 2 ファイルともエラーなし、`quint test` は 18 件すべて成功、`fixed` の `safety` は seed 0x40 の 10,000 サンプル・100 ステップと、seed を固定しない 50,000 サンプル × 2 回で反例なし。
+
+- (a) 不変条件が恒真でない：8 の定数のうち 1 つだけを `false` にした変異 8 個に、5 の不変条件を 1 つずつ渡した（`mutants.sh --matrix`、40 回、100 ステップ・10,000 サンプル・seed 0x40、手元で約 5 分）。違反した組は次の表と過不足なく一致し、表に無い違反は無かった。どの不変条件も少なくとも 1 つの変異で違反し、どの変異もちょうど 1 つの不変条件に違反する。
+
+  | 不変条件 | 違反を返す変異（外したもの） | 再現の seed |
+  | --- | --- | --- |
+  | `noFastWhenFullDue`（全部読みが要るのに速い段を始めない） | `noSlowDeadline`（遅い段の期限）、`noWriteForce`（書き込みの後の全部読み） | `0x40`、`0xe50` |
+  | `goalsNotOverRead`（要らないのにゴールを読まない） | `oneTier`（毎周期全部読む。今の読み方） | `0x40` |
+  | `notificationsCurrent`（全部読みの後、一覧の件数の通知を持つ） | `statusSkip`（件数でなく「一度読めたか」で省く）、`recordOnFailure`（失敗でも件数を記録） | `0xe50`、`0x3c4` |
+  | `backoffRespected`（詰まりの後の待ちの間に始めない） | `noBackoff`（今の `run_until_stopped`）、`wakeCutsBackoff`（要求の変化で待ちを捨てる） | `0x40`、`0x40` |
+  | `notLate`（待ちが実効間隔・詰まりの待ち・要求の変化を越えない） | `uncappedBackoff`（待ちに上限が無い） | `0x69b8` |
+
+  18 件のテストのうち 8 件は、変異が違反に至る筋書き（`oneTierReadsGoalsEveryCycleTest` など）で、10 件は案の筋書き（要求の無い周期は全部読み、要求がある間は期限まで速い段、書き込みの後は全部読み、読み中の書き込みは捨てて読み直す、待ちは 3・6・10 秒で上限、要求の変化で待ちを縮めない、通知は件数が変わったときだけ、失敗した通知は読み直す）。
+- (b) 各 action が少なくとも 1 回起きる：`--witnesses` で 18 の到達条件を数えた（100 ステップ・10,000 サンプル・seed 0x40）。9 の遷移はどれも 90% 以上の跡で起き、意味のある到達（速い段 3 回以上 93.5%、期限による全部読み 95.4%、書き込みによる全部読み 32.0%、書き込みで捨てる 42.0%、通知を省く 87.3%、通知の読みの失敗 63.5%、読み直し 27.6%、詰まりの後に待った 88.9%、待ちが上限で止まる 3.8%）もすべて 1% を超えた。どの跡も 101 状態まで伸びた。待ちの最初の値は本番の 5 秒を縮めると 2 だが、2 では上限に届く跡が 0.5% を切ったので 3 にした（式は同じ）。
+- (c) 本番との対応：
+
+  | Quint | 本番（予定） |
+  | --- | --- |
+  | `State.kind`（`Full`・`Fast`）、`begin` の `pollerChoosesFull` | `ReadScope`、`read_scope`（周期の始めにプロジェクトごと） |
+  | `lastFullStart`・`fullWriteSeq` | `full_reads` の `FullRead { started, write_sequence }` |
+  | `writeSeq`・`startWriteSeq`、`finish` の `stale` | `registry.write_sequence`、読みの始めの `write_sequence_at_start`、`read_result_is_stale`（`poller.rs:309-320`） |
+  | `demand`・`eff` | `refresh_demand.effective(intervalSeconds, now) < intervalSeconds`（要求あり） |
+  | `finish(notifFails)` | 時間切れの無い周期の採用。`notifFails` は通知の読みの縮退 |
+  | `finishStalled` | `tool_timeouts > 0` の周期（読みは採用しないと単純化した。本番は縮退で採用することもある） |
+  | `stallCount`・`backoffUntil`・`stallWait` | `Poller.stall_count`、`next_cycle_at` の `stall_wait(n)` |
+  | `pollerDue`・`tick` の止まり方 | `run_until_stopped` の `sleep_until(next_cycle_at(...))` |
+  | `demandChange`（`stallCount` を残す） | `demand_changes.changed()` で期限を計算し直す分岐 |
+  | `taktNotifs`・`notify` | takt の `appendGoalNotification`（追記だけ） |
+  | `listedNotifs`・`readCount`・`shownNotifs` | 一覧の `notificationCount`、`TerminalReads.notification_counts`、snapshot の通知 |
+  | `fastWhileDue`・`fullWhileNotDue`・`startedInBackoff`・`missedNotifs`、`fired` | 対応なし（不変条件と witness のための記録） |
+
+- (d) 範囲と見られないもの：1 プロジェクト（プロジェクトどうしは同じ規則を独立に満たす）、時刻 80 秒まで、書き込み 3 回、通知 3 件、`intervalSeconds` 10・実効間隔 1・待ち 3/6/10・時間切れ 3（本番の数を縮めた。式は同じ）。見られないもの：速い段の中身（どの道具を呼ぶか。E34）、並べた呼び出しの数と上限（E37）、1 の「1 プロジェクトの読みの中の予算」（E38）、`gh` の確かめを全部読みに限ること（E35）、出来事の検出、複数プロジェクトが 1 つの takt-mcp を取り合う所要、要求の登録簿（`refresh-demand`）。「反例が見つからなかった」のは上の大きさでサンプルした跡の中だけ。
+- `refresh-demand` の側：モデル・テスト・CI の設定は変えていない（`quint test` 21 件と `quint run` の結果は前と同じ。PR に記録した）。`mutants.sh` は流し直していない（モデルを変えていないため）。
+
+#### 7. テストの観点（red を書く人向け）
+
+置き場所は、純粋関数は `backend/src` の中の `#[cfg(test)]`（`poller_stop.rs` の `stop_deadline_tests` と同じ形）、poller を回すものは新しい `backend/tests/poller_tiers_test.rs`（`poller_test.rs` は 3,451 行あるので足さない）。mock の takt-mcp（`backend/tests/mock_mcp_server.mjs`・`mock_mcp_http_server.mjs`）は、状態に `"listNotificationCount": true` があるときだけ `takt_list_goals` の各ゴールに `notificationCount`（通知の数）を出す（既定では出さない。既存のテストが「通知の中身を書き換える」筋書きを持つため。下の「変わるもの」）。
+
+| ID | 性質 | 確かめ方 | 置き場所 |
+| --- | --- | --- | --- |
+| E33 | `read_scope`：前回なし・全部読みの記録なし・要求なし（`effective == intervalSeconds`）・期限（開始から `intervalSeconds` 以上。ちょうども全部読み）・書き込みの通し番号の違い、のどれかで `Full`、どれでもなければ `Fast` | 例＋PBT（任意の入力で、`Fast` なら 5 つとも偽） | `backend/src/poller.rs` の `#[cfg(test)]` |
+| E34 | 段ごとの読みの回数と間隔：`intervalSeconds` 30 で 1 秒の要求を登録し、`read_cycle_once_on(now, base + k 秒)` を k = 0・1・2・…・29・30・31 で呼ぶ。k = 0 と 30 だけ `takt_list_goals` を呼び、ほかの周期は呼ばない。`takt_list_tasks`・`takt_list_standalone_inquiries`・`takt_list_goal_registration_proposals` は毎周期 1 回（ページ 1 枚のとき）、`takt_list_goal_questions` は前回のゴールの数だけ。`takt_get_goal` は速い段で 0 回。要求なしでは毎周期 `takt_list_goals` を呼ぶ（今と同じ） | 例（mock の呼び出しの記録） | `backend/tests/poller_tiers_test.rs` |
+| E35 | 速い段は前回のゴール・通知・`awaiting_merge_at` を保ち、ゴールの出来事を出さない。タスクの出来事は出す。`gh`（偽の `gh`、`with_gh_program`）は全部読みの周期だけ呼ぶ。自動終了の依頼も全部読みの周期だけ | 例 | 同 |
+| E36 | 書き込みの後：`record_write` の後の最初の周期は、期限の前でも全部読み。全部読みの途中で書き込みがあれば、その結果を捨て（`full_reads` を更新しない）、次の周期も全部読み | 例（`poller_write_gate_tests.rs` の止め方を使う） | `backend/src/poller_write_gate_tests.rs` |
+| E37 | 差分読み：`listNotificationCount` ありで、件数が同じゴールは `takt_get_goal` を呼ばない。通知を 1 件足すと、そのゴールだけ呼ぶ。`notificationCount` の無い応答では毎回呼ぶ（今と同じ）。`takt_get_goal:g1` を `isError` にした周期は件数を記録せず、次の全部読みで呼ぶ。失敗の後も通知の表示は前回値 | 例 | `backend/tests/poller_tiers_test.rs` |
+| E38 | 並べた呼び出しの数：mock の HTTP サーバーが各呼び出しの始めと終わりを記録し（`delayMs` で各道具を 200ms 遅らせる）、1 プロジェクトで `takt_list_standalone_inquiries` が `takt_list_tasks` の終わりより前に始まる（並んでいる）。同じ接続先の同時の呼び出しは、どの時点でもその接続先を読むプロジェクトの数以下。stdio のプロジェクトは重ならない | 例 | `backend/tests/http_read_test.rs`（mock に記録を足す） |
+| E39 | 1 プロジェクトの読みの中の予算：`takt_list_goal_questions` を最初のゴールで時間切れにする（`with_read_timeout(200ms)` と mock の `delayMs`）と、残りのゴールの質問・通知・登録案を呼ばずに前回値にし、プロジェクトは失敗にしない。タスクの一覧の時間切れは今と同じく 1 回読み直し、だめなら失敗 | 例 | `backend/tests/poller_tiers_test.rs` |
+| E40 | `next_cycle_at`：時間切れが無ければ `started + effective`。n 回続いたら `max(started + effective, ended + min(intervalSeconds, base × 2^(n−1)))`。上限は `intervalSeconds` | 例＋PBT | `backend/src/poller_stop.rs` の `#[cfg(test)]` |
+| E41 | 詰まりの後の待ち：`with_read_timeout(200ms)`・`with_stall_backoff_base(1s)` と、`takt_list_tasks` を遅らせた mock で、時間切れの周期の後の次の周期は終わりから 1 秒以上あとに始まる。続けば 2 秒。時間切れの無い周期の後は元の間隔。待ちの間に 1 秒の要求を登録し直しても待ちは縮まない | 例（実時間。周期の行の時刻と `cycle_ms` で数える） | `backend/tests/poller_tiers_test.rs` |
+| E42 | 周期の行：`full_projects`・`fast_projects`・`stall_wait_ms` が `tool_timeouts` の後・`tools` の前にあり、`tools/prod-check/prod_log.py` の `CYCLE_RE` と `tools/measure-refresh/refresh_judge.py` の `parse_cycles` で読める | 例（ログを取り込み、Python の 2 つの正規表現と同じ並びを Rust の試験で確かめる。加えて、測りの道具の試験 `measure_refresh_test.py` に新しい行の見本を 1 本足す） | `backend/tests/tool_metrics_test.rs`、`tools/measure-refresh/measure_refresh_test.py` |
+
+**既存のテストで変わるもの**：
+
+| テスト | 変わるか | 理由 |
+| --- | --- | --- |
+| `backend/tests/poller_test.rs`（130 本。道具の呼び出しを数える `completed_goals_do_not_increase_tool_calls_between_cycles`・`terminal_goal_skips_aux_reads_and_keeps_pending_items_without_new_events`・`awaiting_merge_goal_is_read_on_every_cycle`・`status_transition_to_completed_reads_auxiliary_data_again`・`aborted_goals_do_not_increase_tool_calls_between_cycles`（`:1330-1500`）を含む） | 変えない | 要求を登録しないので毎周期が全部読み。mock は既定で `notificationCount` を出さないので、差分読みは今と同じく毎回読む。`:1437-1462` の筋書き（同じ件数のまま通知の中身を書き換える）は takt では起きないが、既定の mock では今のまま通る |
+| `poller_test.rs:3272-3451`（E24・E27 など、要求のある周期を数える） | 変えない | プロジェクトの無い設定なので、段は関係しない。時間切れが無いので待ちも同じ |
+| `cycle_log_reports_duration_projects_and_per_tool_call_counts`（`poller_test.rs:1279`） | 変えない | 欄を足す位置が `tools` の前で、試験は `contains` で読む |
+| `backend/src/poller_rebuild_tests.rs`・`poller_write_gate_tests.rs` | 変えない（E36 を足す） | 要求なし |
+| `backend/tests/http_read_test.rs` の `read_snapshot` の呼び出し（`:62`・`:100`・`:105`・`:117-118` など） | 変えない（E38 を足す） | `read_snapshot` は全部読みとして残す |
+| `backend/tests/mock_mcp_server.mjs`・`mock_mcp_http_server.mjs` | 足す | `listNotificationCount` と、呼び出しの始めと終わりの記録（E38）。既定の応答は変えない |
+| `tools/measure-refresh`・`tools/prod-check` の試験 | 変えない（E42 の見本を 1 本足す） | 正規表現は足す欄の位置を読まない |
+| `specs/quint/refresh-demand/` | 変えない | モデルは変えない（README の対応の注記だけ） |
+
+#### 8. 測り直しと合格の見込み
+
+**手順**（`tools/measure-refresh`。手順の正本は「負荷の合格線」）：この PR を本番へ展開した後、`python3 tools/measure-refresh/measure_refresh.py run --out <場所>/raw.jsonl`（区間 10 分 × 3 区間 × 2 回）と `report` を、前回と同じ本番の設定（5 プロジェクト、`intervalSeconds` 90、`minReadIntervalMs` なし）で流す。道具は変えなくてよい（周期の行の読み方は E42 で守る）。前回と比べるために、次も記録に書く。
+
+- 区間 1（要求なし）で `fast_projects=0`（毎周期が全部読みで、今と同じ読み方）であること。
+- 区間 2・3 の周期の数を種類ごとに（`full_projects` と `fast_projects` の行の数）。L1 は今のとおり全部の周期の開始の間隔で判定する（全部読みの周期は 90 秒に 1 回なので、区間 2 の 300 本に対して 7 本前後）。
+- 道具ごとの内訳（周期の行の `tools=`）を、速い段と全部読みに分けた p50。`stall_wait_ms > 0` の周期の数。
+- 接続の終わりの理由（`WatchState の接続が終わりました。` の行の `reason`）を区間ごとに数える。区間の終わりより前に閉じた要求の接続があれば、その理由を書く（前回の回 1・区間 3 の 3 本の切り分けの続き）。
+
+**合格の見込み**（区間 2 の本番の記録から。1 周期の道具ごとの内訳は `data/backend-launchd.err.log` の周期の行から集計した。回数と合計の所要は p50）
+
+| 道具 | 回数（今） | 合計の所要（回 1・回 2、ミリ秒） | 1 回の最大の p50（ミリ秒） | 速い段 | 全部読み（この PR の後） |
+| --- | --- | --- | --- | --- | --- |
+| `takt_list_tasks` | 11 | 10,017・16,191 | 1,602・2,690 | 11 | 11 |
+| `takt_list_goals` | 15 | 3,103・4,214 | 284・412 | 0 | 15 |
+| `takt_get_goal` | 21 | 984・1,402 | 88・147 | 0 | 3 前後（差分読み） |
+| `takt_list_goal_questions` | 20 | 127・153 | 48・56 | 20 | 20 |
+| `takt_list_standalone_inquiries` | 5 | 461・821 | 148・253 | 5 | 5 |
+| `takt_list_goal_registration_proposals` | 5 | 454・808 | 178・353 | 5 | 5 |
+| 合わせて | 77 | 15,146・23,589 | — | **41**（−47%） | 59 前後 |
+
+- **呼び出し**：速い段は 1 周期 41 回（今の 77 回の 53%）。合計の所要は 11.1 秒・18.0 秒（今の 73%・76%）。全部読みは 90 秒に 1 回。
+- **1 周期の所要（L1）**：周期はいちばん遅いプロジェクトの直列の道のりで決まり、速い段ではそれは `takt_list_tasks` のページの連なり（1 回の最大の p50 が 1.6 秒・2.7 秒。2 ページなら 2 回分）。並べても縮むのは残りの 0.2〜0.5 秒。速い段の周期は p50 で 2〜4 秒、と見る。**L1（p50 ≤ 1.5 秒、p95 ≤ 3 秒、300 本以上）は外れる見込み**。
+- **takt-mcp の CPU（L3）**：区間 2 の CPU から区間 1 の CPU を引いて周期の数で割ると、今の 1 周期は takt-mcp の CPU で 3.8 秒・4.5 秒・4.2 秒（回 1 の区間 2、回 2 の区間 2・3）。速い段は、回数の比（53%）なら 2.0〜2.4 秒、所要の比（73%）なら 2.8〜3.3 秒。takt-mcp は node の 1 本なので、休まず回る周期は 1 周期あたりの CPU 秒より短くならず、CPU は 1 コアに近づく。区間 1 の 11% を除いた 39% に収めるには、周期が 5〜9 秒以上要る。**L3（takt-mcp 50% 以下）も外れる見込み**。L1 と L3 を同時に満たすには、速い段の 1 周期が takt-mcp の CPU で 0.6 秒以下（今の 1/6 前後）であることが要る。
+- **L2**：周期は 1 つなので、区間 2 と 3 の差は今と同じく小さい見込み（前回の回 1 は区間 3 の途中で要求が無くなって比べられなかった）。
+- **L4**：takt-mcp の詰まりの間に画面の読みが 503・60 秒になったのが外れの主因で、4 の待ちで詰まりの間に poller が叩く回数は減るが、詰まりそのもの（要求の無い区間でも起きる）は残る。外れる見込みのまま。
+- **測り直しで決め手になる数**：区間 2 の速い段の周期の開始の間隔の p50（1.5 秒との差）と、takt-mcp の CPU（50% との差）。どちらも外れたら、決め 1 のとおり takt-mcp 側の変更（軽い「変化の有無」の道具、または `takt_list_tasks` の軽い版）を別の issue にし、受け入れ条件 4 の読み方を元帥経由でオーナーに仰ぐ（下の「中将の判断が要る点」の 2 つ目）。
+
+**中将の判断が要る点の 2 つ目**（見込みから）：この PR を入れても L1・L3 が外れる見込みが高い。(a) この PR を入れて測り、外れたら takt-mcp 側の issue を立てる（決め 1 の順。この設計の前提）か、(b) takt-mcp 側の issue を今立てて並べて進めるか。あわせて、takt-dash の中で取れる案として「backend が `.takt/tasks.yaml` の更新時刻を見て、変わっていない周期は `takt_list_tasks` を省く」がある（backend は run の `meta.json` をすでに保存場所から読んでいる。ただしゴールとの統合の状態（`goalIntegration`）は git から決まるので更新時刻では分からない、SSH 越しのプロジェクトでは使えない）。決め 1 の範囲の外なので、この設計には入れていない。
+
+#### 9. 大きさ
+
+5 のまま。変えるファイルは本番が `poller.rs`・`poller_stop.rs`・`mcp/tools/mod.rs`・`mcp/tools/notifications.rs`・`mcp/tools/goal.rs`・`mcp/tools/sets.rs`・`mcp/http.rs`・`model.rs` の 8、試験が `poller_tiers_test.rs`（新規）・`http_read_test.rs`・`tool_metrics_test.rs`・`poller_write_gate_tests.rs`・mock 2 本・`measure_refresh_test.py` の 7 で、15 前後。#362（18 ファイル・+1147）とほぼ同じ幅。Quint はこの設計の PR で入れた。
 
 ### PR 3：画面のレートの選択と、レートに従う取得（大きさ 8）
 
@@ -461,6 +647,8 @@ BFF
 
 ### 外れたときにすること
 
+**2026-11-29 の実測で外れた**（[#40 の記録](https://github.com/j5ik2o/takt-dash/issues/40#issuecomment-7249561447)）。細部は「変える場所」の「読みを減らす PR」の節にあり、そこで次の 1〜3 の前提を 2 つ直した（2 の鍵は一覧の更新時刻ではなく `notificationCount`。3 の効きは小さい）。
+
 既定の 1 秒は変えない（受け入れ条件 1。決め 1）。PR 3 の前に「読みを減らす PR」（大きさ 5。「変える場所」の節）を入れ、L1〜L4 を満たすまで PR 3 をマージしない。PR 1b は戻さない（決め 6）。中身は道具ごとの内訳からの次の 1〜3（決め 1 で採った）：
 
 1. 要求がある間に速く読むのは、変わりやすく画面の 1 秒に効く読みだけにする：`takt_list_tasks`（実行中の行）と判断待ちの 3 つ（`takt_list_goal_questions`・`takt_list_standalone_inquiries`・`takt_list_goal_registration_proposals`）。`takt_list_goals`・`takt_get_goal`（1 周期 36 回）は `intervalSeconds` のまま。
@@ -507,10 +695,10 @@ BFF
 3. **データ更新でページ全体を再取得しない**：SSE の受信で `router.refresh()` を呼ばない。ポーリングは対象の BFF だけを読む。
 4. **要求のある接続は、その間隔に 1 回までしか送らない**：初期状態の後は、前の送信の完了から `applied` が過ぎるまで送らない。変化は合流させ、最後の状態を送る。
 5. **要求の無い接続は今のまま**：変化をすぐ送り、変化が無くても 15 秒で再送する。`applied` は 0。
-6. **poller は生きている要求の最小値で読む**：D16 の式。期限切れ・解放済み・置き換え済みの要求は入れない。要求が変わったら、残りの待ちを計算し直す。
+6. **poller は生きている要求の最小値で読む**：D16 の式。期限切れ・解放済み・置き換え済みの要求は入れない。要求が変わったら、残りの待ちを計算し直す。要求の最小値で読むのは速い段で、ゴールの一覧と通知は `intervalSeconds` ごと（画面からの書き込みの後は次の周期）に読む。takt-mcp の時間切れのあった周期の後は、終わりから `min(intervalSeconds, 5 秒 × 2^(n−1))` 待つ（読みを減らす PR。Quint `poller-tiers`）。
 7. **要求は残らない**：接続の終わり・置き換え・寿命切れで外れる。寿命切れでは送信タスクも閉じる。古い guard の解放は新しい要求を消さない。画面の最新の試行は断られない。
 8. **`applied` は予定した送信間隔**：要求のある接続が送る `applied` は、その送信で予定した `max(要求, 今の下限)`。実際の間隔はこれに組み立てと送信の時間が足される。下限を変えたら、次の送信から新しい値。0 は要求なし。寿命の切れた要求で `applied` を付けて送らない。
-9. **1 秒の遅れの約束**：SSE の画面の遅れは「poller の周期の間隔＋送信の間隔（`applied` 以下）＋組み立て・送信・描画」。LAN で 1〜2 秒を目標にし（合格線ではない）、e2e は 3 秒以内で確かめる（E16）。本番で合格線を置くのは、このうち周期の間隔だけ（「負荷の合格線」の L1。p50 1.5 秒なら、送信の間隔の平均 0.5 秒を足しておよそ 2 秒）。周期の間隔 N が `2 × max(選んだ間隔, applied)` 以上になったら、画面が「読み取りに N 秒かかっています」と知らせる（D6）。ポーリングの画面は「選んだ間隔＋取得時間」。読み取りに 1 秒より長くかかれば、その分だけ遅れる（今の本番は p50 9.4 秒）。
+9. **1 秒の遅れの約束**：SSE の画面の遅れは「poller の周期の間隔＋送信の間隔（`applied` 以下）＋組み立て・送信・描画」。LAN で 1〜2 秒を目標にし（合格線ではない）、e2e は 3 秒以内で確かめる（E16）。本番で合格線を置くのは、このうち周期の間隔だけ（「負荷の合格線」の L1。p50 1.5 秒なら、送信の間隔の平均 0.5 秒を足しておよそ 2 秒）。周期の間隔 N が `2 × max(選んだ間隔, applied)` 以上になったら、画面が「読み取りに N 秒かかっています」と知らせる（D6）。ポーリングの画面は「選んだ間隔＋取得時間」。読み取りに 1 秒より長くかかれば、その分だけ遅れる（今の本番は p50 9.4 秒）。ゴールの一覧（ゴールの画面、プロジェクトの画面のゴールの行、概要のゴールの欄）と判断待ちのマージ待ちは、この約束に入らない（`intervalSeconds` ごと。読みを減らす PR）。
 10. **取得は重ならず、失敗したら間隔を空ける**：D11。
 11. **失敗しても内容を消さない**：直前の内容を残して通知を出し、次の成功で戻す（#309）。初回で内容が無ければ D13。
 12. **見えていないタブは取得しない**：D9。
@@ -536,9 +724,9 @@ BFF
 | E13 | レートの選択が再読み込み後も残る | e2e | `e2e/tests/issue-40-refresh-rate.spec.ts` | 3 |
 | E14 | 全ページで、状態の変更が再読み込みなしで現れる（同じ document の印） | e2e | 同、既存の flow | 2a・2b・3 |
 | E15 | 入力値とスクロール位置が状態の更新の後も残る | e2e | 同 | 2b |
-| E16 | 1 秒のとき、SSE の画面の変更が 3 秒以内に現れる | e2e | 同 | 3 |
+| E16 | 1 秒のとき、SSE の画面の変更が 3 秒以内に現れる（変化はタスクか質問で起こす。ゴールの状態の変化は遅い段なので使わない） | e2e | 同 | 3 |
 | E17 | 5 秒にすると、ポーリングの要求の間隔が 5 秒になる（要求の時刻を数える） | e2e | 同 | 3 |
-| E18 | e2e の backend の既定 30 秒のまま、画面の 1 秒の要求で 3 秒以内に変化が出る | e2e | `e2e/tests/issue-40-default-interval.spec.ts`（新規、PR 4 だけで足す） | 4 |
+| E18 | e2e の backend の既定 30 秒のまま、画面の 1 秒の要求で 3 秒以内に変化が出る（変化はタスクか質問で起こす） | e2e | `e2e/tests/issue-40-default-interval.spec.ts`（新規、PR 4 だけで足す） | 4 |
 | E19 | hidden では取得せず、visible ですぐ取得する。`usePageVisible` のサーバー描画は `true`（SSR で `document` を読まない） | 例（`visibilityState` を差し替え、`renderToStaticMarkup`） | `test/components/page-visibility.test.ts` | 3 |
 | E20 | 通知：`applied` > 選択で「backend の下限」、要求したのに 0 で「対応していない」。初回の RSC の状態では出さない | 例 | `test/components/live-sidebar.test.ts` | 3 |
 | E32 | 読み取りの遅さ（`readLag`）：N はプロジェクトごとの `lastReadAt` が進んだ間隔（受けた時刻どうしの差）の最大。`connected` が false のプロジェクトは数えない。`N ≥ 2 × max(選択, applied)` で出し、下回る間隔を 1 回受けたら消す。進まない間も経過で N が増える。全体の `readAt` だけが進んでも N は変わらない。`applied` が 0 か最初の受信の前は出さない。ストリームを開き直すと起点を捨て、開き直しの後の最初の受信では出さない（hidden の時間を N に入れない） | 例（受けた時刻を注入） | `test/state/refresh-rate.test.ts`、`test/components/live-sidebar.test.ts` | 3 |
@@ -619,7 +807,7 @@ PBT は既存の frontend と同じく、シード固定の PRNG で操作列を
 
 ## e2e の既定を 30 秒にする（PR 4）
 
-- 判断の基準：**画面が要求を出していない間（ページを開く前、SSE が切れている間）に、poller の読み取りで起きる変化を待つ spec は 1 秒が要る**。ページを開いて待つ spec は、画面の 1 秒の要求で poller が 1 秒になるので 30 秒の既定でよい。
+- 判断の基準：**画面が要求を出していない間（ページを開く前、SSE が切れている間）に、poller の読み取りで起きる変化を待つ spec は 1 秒が要る**。ページを開いて待つ spec は、画面の 1 秒の要求で poller が 1 秒になるので 30 秒の既定でよい。ただし、ゴールの状態の変化（ゴールの一覧・マージ待ち）を待つ spec は、読みを減らす PR の後は `intervalSeconds` ごとにしか読まないので、ページを開いていても 1 秒が要る（`fastPollIsolatedStack`）。
 - 手順：PR 4 の受け入れの先頭で、既定 30 秒の `make e2e` を全部流す。落ちた spec を、機能の誤り（画面の要求で poller が速くならない）か、要求の無い間の読み取りに頼る spec かに分け、後者だけを `fastPollIsolatedStack` へ移し、理由をコメントに書く。
 - 静的に読んだ予想（実測が正）：
 
@@ -649,11 +837,11 @@ PBT は既存の frontend と同じく、シード固定の PRNG で操作列を
 | 古い画面の JavaScript（`refresh_ms` を付けない） | 要求なしで今のまま |
 | レートを 1→10→1 と素早く変える | そのたびに次の試行で開き直し、古い接続は Next と backend で置き換わる。断られるのは古い試行だけ（D8） |
 | 同じ origin の複数タブ | `storage` で同じ値にそろう。backend は画面ごとに要求を持ち、最小値で読む。読み取りの回数はタブの数に比例しない（L2） |
-| Next が gRPC を読まない（Next のプロセスやイベントループが止まる、h2 の窓が埋まる） | 列 1 件と h2 の窓が埋まってから寿命（1 秒の要求で 15 秒）で切れ、送信タスクが閉じ、画面は再接続する（D7） |
+| Next が gRPC を読まない（Next のプロセスやイベントループが止まる、h2 の窓が埋まる） | 列 1 件と h2 の窓が埋まってから寿命（1 秒の要求で 15 秒）で切れ、送信タスクが閉じ、画面は再接続する（D7 の 1。ログは `reason=expired_send_queue`） |
 | 画面と Next の間だけが遅い・半開き | Next の中継が読み続けるので backend の寿命は切れない。画面が生きていれば 40 秒の見張りで開き直し、新しい試行が古い要求を置き換える（D7・D8） |
 | Next の読みが毎回 4 秒遅れる | 寿命 15 秒の中なので要求は残り、送信は遅れたまま続く（E29） |
 | 初期の組み立てが遅い | 要求は初期送信の後に登録するので寿命は切れない（D7） |
-| 定期の組み立てが寿命より長い | 期限を過ぎた要求は poller が数えず、組み立ての後に送らずに閉じ、画面は再接続する（D7、E22） |
+| 定期の組み立てが寿命より長い | 期限を過ぎた要求は poller が数えず、組み立ての後に送らずに閉じ、画面は再接続する（D7 の 2、E22。ログは `reason=expired_after_assembly`） |
 | タブを閉じる・VPN が切れる | 閉じれば `sender.closed()` で外れる。届かない半開きは D7 の「寿命で捕まえられないもの」 |
 | 取得がレートより遅い・失敗が続く | D11 |
 | 読み取りの 1 周期が要求の間隔より長い（今の本番） | poller は休まずに続けて回る。鮮度は周期の所要で決まる（L1）。画面は「読み取りに N 秒かかっています」を出す（D6、決め 2）。合格線を外れたら読みを減らす PR（決め 1） |
@@ -663,14 +851,14 @@ PBT は既存の frontend と同じく、シード固定の PRNG で操作列を
 
 ## 影響
 
-- **上流（takt、takt-mcp）**：変えない。takt の読み取りは、画面が開いて見えている間だけ増える。画面が無いとき・すべて hidden のときは `intervalSeconds`（既定 30 秒、本番は 90 秒）。
+- **上流（takt、takt-mcp）**：変えない。takt の読み取りは、画面が開いて見えている間だけ増える。画面が無いとき・すべて hidden のときは `intervalSeconds`（既定 30 秒、本番は 90 秒）。読みを減らす PR の通知の差分読みは、takt の通知が追記だけであること（`appendGoalNotification`）と、`takt_list_goals` が `notificationCount` を返すことに頼る。takt がどちらかを変えたら、件数の無い応答は毎回読むので壊れないが、件数を残したまま通知を書き換えるようになると取りこぼす。
 - **保存データ**：なし。
 - **公開 API**：先頭の表のとおり。CLI は変えない。
 - **守りの仕組み**：先頭の表のとおり。
 - **LAN・VPN（`0.0.0.0:3000`）**：待ち受け・ポート・認証・接続元の制限を変えない。
 - **負荷**：
   - `router.refresh()` をやめるので、SSE の受信ごとのページ全体の RSC 再取得（layout の `GetOverview` を含む）が無くなる。
-  - poller は、どれかの画面が 1 秒を求めている間、全プロジェクトを 1 秒（または下限）で読む。周期が 1 秒より長ければ休まずに回る。読み取りの回数はタブの数によらず 1 つ。
+  - poller は、どれかの画面が 1 秒を求めている間、全プロジェクトの速い段（タスク・判断待ち・run・登録案）を 1 秒（または下限）で読み、ゴールの一覧と通知は `intervalSeconds` ごとに読む（読みを減らす PR）。周期が 1 秒より長ければ休まずに回る。takt-mcp の時間切れの後は待つ。読み取りの回数はタブの数によらず 1 つ。
   - タブの数だけ増えるもの（見えているタブ N 枚）：要求のある WatchState の組み立て（各タブに毎秒 1 回、ストアから）と SSE の送信、ポーリングの画面の BFF の要求（アクティビティは毎秒 `GetActivity` の 7 日分の集計、run 詳細は毎秒 `GetRunDetail` の組み立て）。N は端末ごとの見えているタブの数で、hidden は 0。
   - #130 の実測は、その経路が入る PR の受け入れに入れる。
     - PR 1b：「負荷の合格線」の L1〜L4（数値の合格線）と L5（記録）。外れてもマージしてよく、止めるのは PR 3（決め 6）。
@@ -815,7 +1003,7 @@ Runtime
 | `register` の置き換え・`CLOSE_SUPERSEDED` | `acquire` が古い `Entry.superseded` に通知 → 古い送信タスクの `guard.superseded()` の分岐、または組み立ての後の `is_superseded()` | |
 | `isStale`・`Rejected` | `acquire` の `Err(Stale)` → handler が `Err(Status::aborted)` を返す（`rx` を捨てる）。Next の `screen-streams.ts` の `admit` の `undefined` → 204 | 断る時点は Next が受け付け、backend が初期送信の後。規則は同じなので 1 つで代表した |
 | `expire` | 送信タスクの `sleep_until(guard.deadline())` の分岐 → `return`（guard の `Drop`） | |
-| `pollerRead`・`lastReadAt` | `run_until_stopped` の 1 周期（`read_cycle_once_at`） | 読み取りにかかる時間は 0 として扱う |
+| `pollerRead`・`lastReadAt` | `run_until_stopped` の 1 周期（`read_cycle_once_at`）の開始。読みを減らす PR の後は、速い段か全部読みのどちらか | 読み取りにかかる時間は 0 として扱う。段の選び方・所要・時間切れの後の待ちは `specs/quint/poller-tiers/` が受け持つ |
 | `capturedInterval` | 変異 `noRewake` だけが使う（前回の `CycleReport.interval` で待つ） | 本番は `subscribe().changed()` で計算し直す |
 | `lastDemandChangeAt` | `RefreshDemand` の `watch` の通知 | |
 | `clients`・`connect`・`Client.attempt` | `StateStreamProvider` の effect、`screenId`（`useRef`）と `nextAttempt`（D8）、`openStateStream` | |
@@ -835,6 +1023,7 @@ Runtime
   - 要求なしの接続、変化の合流、`DashboardState` の中身、組み立ての失敗、停止の合図（E12・P3・既存の `watch_state_test.rs`）。
   - **組み立てと送信にかかる時間のうち、モデルにないもの**：組み立ての時間は任意の長さで入れた（`beginSend` と `deliver` の間の `tick`）。送信は「すぐ終わる」か「`stall` で永久に詰まる」かの 2 つだけで、遅れて終わる送信は遅れて起きる `beginSend`・`deliver` で近似した。送信の待ちの間に寿命が切れる経路は `stall` の後の `expire` で表した。送信の待ちが途中で解ける場合の順序（解けるのと期限が同時）は見ていない。
   - poller の読み取りにかかる時間（0 として扱う）。今の本番の 1 周期（p50 9.4 秒）が鮮度をどう縛るかは、このモデルでは見えない。設計の「負荷の合格線」の L1 で本番を測る。
+  - 読みを減らす PR の 2 段の読みと、takt-mcp の時間切れの後の待ち。待ちの間は `pollerNotLate` が本番を表さない（本番は前の周期の終わりから待つ）。この 2 つは `specs/quint/poller-tiers/` の `noFastWhenFullDue`・`goalsNotOverRead`・`backoffRespected`・`notLate` が受け持つ。
   - 期限切れの登録を `effective` が数えてしまう誤りは、変異を置いていない。poller が速すぎることは、この仕様の安全性（遅すぎない・嘘を送らない）の違反ではないため。P2 で確かめる。
   - 置き換えの通知を組み立て中に受けられないこと。モデルは置き換えの時点で古い接続を閉じる（実装は組み立ての後に閉じる）。どちらも古い接続は置き換えの後に送らない。
   - 画面と Next の間の半開き。Next の中継が読み続けるので backend の寿命は切れない（D7）。この経路は `state-stream-relay` と `state-stream-watchdog` の範囲。
@@ -871,11 +1060,11 @@ Quint を書いて分かったことを、ほかの節へ戻した：
 | 1b | backend の `RefreshDemand`・`watch_state`（古い試行は handler の `Err(ABORTED)`）・組み立てを差し替える口・poller・時計・config、BFF の `refresh_ms` の転送、#130 の実測（展開の後。L1〜L5） | 5 | 画面はまだ `refresh_ms` を付けないので、すべての接続が要求なしで今と同じ。新しい経路は E10〜E12・E21〜E29 と BFF のテストで確かめる。選択の UI が無いので、嘘になる表示は無い。**合格線を外れてもマージしてよい**（決め 6） |
 | 2a | アクティビティと run 詳細の要素単位の更新、2 つの Route Handler、`ActivityContent` の型、既存テストの描き方、flow-9 | 5 | `router.refresh()` は残る。Live の部品は初期値しか props から読まないので、再取得されても表示は二重にならない（読みは 2b まで重なる。影響の「負荷」の 2a）。アクティビティと run 詳細はタスク詳細などと同じ固定 1 秒のポーリング |
 | 2b | `router.refresh()` の廃止、`LiveProjects`、`ProjectsContent` の型、残りの既存テスト | 3 | プロジェクトは SSE の状態で動く。アクティビティと run 詳細は 2a のポーリングで動き続ける。受け入れ条件 3 を満たす |
-| 読みを減らす PR | poller の 2 段の読み（速い段は `takt_list_tasks` と判断待ちの 3 つ）、`takt_get_goal` の差分読み、プロジェクト内の並列。D6 の通知文・受け入れ条件 2 の言い方・Quint の 2 段の読みを合わせる（3 回目の読みの I）。**#130 の合格線を外れたときだけ** | 5 | 画面はまだ要求を出さない（PR 3 の前）ので、本番では読みの段が変わるだけ。ゴールの一覧が遅い段になることの言い方は、この PR の設計で中将の判断を受けてから入れる。入れた後に L1〜L5 を測り直す |
+| 読みを減らす PR | poller の 2 段の読み（速い段は `takt_list_tasks` と判断待ちの 3 つと run。ゴールの一覧と通知は全部読みで `intervalSeconds` ごと、書き込みの後は次の周期）、`takt_get_goal` の差分読み（一覧の `notificationCount` で）、HTTP の読みのプロジェクト内の並列（接続先ごとの上限は今の同時数）、takt-mcp の時間切れの後の待ち、`gh` の確かめを全部読みに限る。Quint `poller-tiers`。**#130 の合格線を外れたので入れる**（2026-11-29） | 5 | 画面はまだ要求を出さない（PR 3 の前）ので、本番の画面からは要求が無く、毎周期が全部読みで今と同じ段になる。変わるのは、通知の差分読み・プロジェクト内の並列・時間切れの後の待ちの 3 つで、どれも表示する値を変えない（通知は件数が同じなら同じ中身。前提は「影響」の上流）。ゴールの一覧が遅い段になることの画面の言い方は PR 3 で入れる（中将の判断を受けてから）。入れた後に L1〜L5 を測り直す |
 | 3 | レートの選択・保存・復元、hidden の停止、試行番号（D8）、`applied` の通知と「読み取りに N 秒かかっています」（決め 2）、ポーリングのレート、requirements、e2e の新しい spec | 8 | PR 1b の backend が要求に従うので、SSE の画面も選んだレートで動く。e2e の backend は 1 秒のまま。受け入れ条件 1・2・4 を満たす。**#130 の合格線を満たすまでマージしない** |
 | 4 | e2e の既定 30 秒、`StartStackOptions.intervalSeconds`、実測で決めた spec の切り替え、E18（新しい spec ファイル） | 2 | e2e だけ。受け入れ条件 4 を、本番と同じ既定の backend で確かめる |
 
-- 順序は 1a → 1b →（#130 の実測）→ 2a → 2b →（合格線を外れたら、読みを減らす PR）→ 3 → 4。2a・2b は 1a・1b に依存しない（並べてもよい）が、2a は 2b より先（2b を先に入れると、アクティビティと run 詳細が `router.refresh()` を失って止まる）。3 は 1a・1b・2a・2b に依存する（`applied` の型、`LiveActivity`・`LiveRunDetail`、`router.refresh()` の廃止）。
+- 順序は 1a → 1b →（#130 の実測）→ 2a → 2b →（合格線を外れたら、読みを減らす PR）→ 3 → 4。実測は外れたので、読みを減らす PR を入れる。読みを減らす PR は 2a・2b に依存しない（poller と mcp の中だけ）ので、2a・2b と並べてよい。2a・2b は 1a・1b に依存しない（並べてもよい）が、2a は 2b より先（2b を先に入れると、アクティビティと run 詳細が `router.refresh()` を失って止まる）。3 は 1a・1b・2a・2b に依存する（`applied` の型、`LiveActivity`・`LiveRunDetail`、`router.refresh()` の廃止）。
 - 1 つの PR にまとめると 30（読みを減らす PR を入れない場合も 25）になるので、まとめない。
 - **大きさの見直し（3 回目の読みと決めを入れた後）**：合わせて 30 = 1a 2 + 1b 5 + 2a 5 + 2b 3 + 読みを減らす PR 5 + 3 8 + 4 2。
   - 1a：`frontend/cli` の 2 行と `client.ts` の import の 1 語が増えるだけで、ファイルは 9 から 11 になる（proto・生成物・`assembly.rs`・試験 3・`client.ts`・`restore-state.ts`・その試験、と `frontend/cli` の 2）。#361（1）より大きく #362（5）よりずっと小さいので 2 のまま。
@@ -891,7 +1080,7 @@ Quint を書いて分かったことを、ほかの節へ戻した：
 2. **周期が間隔より長いときの知らせ**：画面に「読み取りに N 秒かかっています」を小さく出す。PR 3 の範囲。→ D6 の「画面の通知」の 3 つ目、PR 3、E32、不変条件 9。
 3. **run 詳細の 2 本のポーリング**：今は 1 本にしない。#80 の設計と重なるので #80 の書き直しで扱う。L4 で測る。→ D15、「負荷の合格線」の L4。
 4. **全状態を送る大きさ**：PR 1b の測りに L5（1 接続あたり毎秒のバイト数）として足す。合格線は置かず、値を記録する。→ 「負荷の合格線」の L5。
-5. **画面と Next の間の半開きで残る要求**：既知の制限として受け入れる（TTL は backend の列が詰まったときだけ効く）。→ D7 の「寿命で捕まえられないもの」。
+5. **画面と Next の間の半開きで残る要求**：既知の制限として受け入れる（TTL は backend の送信が期限までに終わらないとき、つまり列の詰まりか組み立ての超過だけで効く）。→ D7 の「寿命で捕まえられないもの」。
 6. **合格線で止める PR**：PR 3（1 秒を利用者に出す所）。PR 1b は測るだけで、外れてもマージしてよい（画面の選択はまだ無いので、機能が嘘をつかない）。外れたら PR 3 の前に 1 の PR を入れる。→ PR 1b の受け入れ、PR 3 のマージの条件、分け方の表。
 
 大きさは 1 の PR を入れた 30 を見込みとする（先頭の「大きさ」と分け方の節）。
@@ -921,7 +1110,7 @@ Quint を書いて分かったことを、ほかの節へ戻した：
 | F | 新しい `last-loaded-caches.ts` は要らない | PR 2a（既存の `last-loaded.ts` に並べる） |
 | G | 2a の間は `router.refresh()` の RSC の読み直しと 1 秒のポーリングが重なる | PR 2a の冒頭、影響の「負荷」の 2a（分けて数え、2b の後に消えたことを確かめる）、分け方の表の 2a |
 | H | 中将の決めが設計に入っていない | 下の「中将の決め」の表のとおり全部入れた。分け方の表に「読みを減らす PR」の行、合わせて 30、PR 3 の大きさの見直し |
-| I | ゴールを遅い段で読むと、D6 の通知文と受け入れ条件 2 が嘘になり、Quint の `pollerRead` が 2 段を表さない | 「変える場所」の「読みを減らす PR」の「この PR の設計で合わせるもの」（通知文・受け入れ条件 2 の言い方・Quint の 2 段の読み） |
+| I | ゴールを遅い段で読むと、D6 の通知文と受け入れ条件 2 が嘘になり、Quint の `pollerRead` が 2 段を表さない | 「変える場所」の「読みを減らす PR」の 5（嘘になるもの 11 件と合わせ方。D6・D12・不変条件 6・9・影響の「負荷」・E16・E18・PR 4 の判断の基準へ戻した）と 6（Quint `poller-tiers`）。受け入れ条件 2 の言い方と、常に知らせるかは中将の判断待ち |
 | J | 区間が各 1 回で、時間の違いと区別できない | 「負荷の合格線」の「順序」（区間を交互に 2 回以上、どの回でも満たすことを合格に。比べるのは同じ回の中） |
 | K | L1 の周期 300 本に届かないとき判定できない | L1（届かなければ不合格） |
 | L | L1 は周期の間隔だけで、画面の鮮度ではない | L1 を「周期の間隔」と言い直した（合格線の数値は決め 1 のまま）。理由の欄と不変条件 9 に、鮮度＝周期の間隔＋送信の間隔＋組み立て・送信・描画と書いた |
@@ -959,7 +1148,7 @@ Quint を書いて分かったことを、ほかの節へ戻した：
 | # | 指摘の要点 | 直したところ |
 | --- | --- | --- |
 | 6 | 時計を `Instant` に一本化し、poller の待ちも注入 | D17、PR 1b の `poller_stop.rs`、E24 |
-| 7 | 「30 秒 < 40 秒で古い要求が先に外れる」は半開きでは偽 | D7（寿命が効くのは列が詰まったときだけ、40 秒との関係の言い直し）、壊しうる入力（「Next が gRPC を読まない」と「画面と Next の間だけが遅い・半開き」を分けた） |
+| 7 | 「30 秒 < 40 秒で古い要求が先に外れる」は半開きでは偽 | D7（寿命が効くのは送信が期限までに終わらないときだけ（列の詰まりか組み立ての超過。#483 で言い方をそろえた）、40 秒との関係の言い直し）、壊しうる入力（「Next が gRPC を読まない」と「画面と Next の間だけが遅い・半開き」を分けた） |
 | 8 | run 詳細の `serverName` を 1 つに | PR 2a（`LiveRunDetail` が Context から引き、ローダーの `loadServerState()` と prop を消す） |
 | 9 | `requirements.md:66` の書き換え | D12（2.7 の行を書き換え、第 5 章は注記だけ。行番号も直した） |
 | 10 | PR 4 の受け入れの先頭に既定 30 秒の `make e2e`、E18 の置き場所 | PR 4、「e2e の既定を 30 秒にする」、E18（新しい spec ファイル） |
