@@ -2,7 +2,7 @@
 
 backend の poller（`backend/src/poller.rs` の `read_cycle_once_at`、`backend/src/poller_stop.rs` の `run_until_stopped`）が、画面の要求がある間はゴールの一覧と通知を `intervalSeconds` に 1 回だけ読み（それ以外の周期は速い段）、書き込みの後とゴールに属すタスクが変わった周期は全部読み、通知は件数が変わったときだけ読み、takt-mcp の時間切れの後は待ちを空けることを Quint で確かめた記録です。設計は `docs/design/issue-40.md` の「読みを減らす PR」の節です。
 
-仕様とコードは機械的にはつながっていません。実装の挙動は、設計の「読みを減らす PR」の「テストの観点」にある `backend/tests/poller_test.rs`、`backend/tests/poller_tiers_test.rs`、`backend/tests/http_read_test.rs`（予定）が確かめます。登録簿・送信の間隔・寿命は `specs/quint/refresh-demand/` の範囲で、この仕様は要求を「有る・無い」だけで表します。
+仕様とコードは機械的にはつながっていません。実装の挙動は、設計の「読みを減らす PR」の「テストの観点」にある `backend/tests/poller_test.rs`、`backend/tests/poller_tiers_test.rs`（予定）が確かめます。登録簿・送信の間隔・寿命は `specs/quint/refresh-demand/` の範囲で、この仕様は要求を「有る・無い」だけで表します。
 
 ## ファイル
 
@@ -81,6 +81,8 @@ quint run pollerTiers.qnt --main=fixed --invariant=safety --max-steps=100 --max-
 詰まりの後の待ちの最初の値は、本番の 5 秒を縮めると 2 になりますが、2 では上限に届くのが 4 回目の詰まりで、`witnessCappedWait` が 100 ステップで 0.5% を切りました。3 にすると 3 回目で上限に届きます。式は同じなので 3 にしました。
 
 ### 変異
+
+リポジトリの根から流します（上の `cd specs/quint/poller-tiers` の後なら、先に `cd ../../..` で戻ります）。
 
 ```sh
 specs/quint/poller-tiers/mutants.sh           # 下の表の 9 組と原本の safety
