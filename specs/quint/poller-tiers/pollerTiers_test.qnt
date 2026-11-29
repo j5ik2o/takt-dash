@@ -5,32 +5,35 @@
 // 変異の別名は m で始める（pollerTiers.qnt のモジュール名と重ねない）。
 module pollerTiers_test {
   import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = true, WRITE_FORCES_FULL = true, COUNT_DIFF = true,
-    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true)
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true, UPGRADE_ON_GOAL_TASK = true)
     as after from "./pollerTiers"
   import pollerTiers(TWO_TIERS = false, SLOW_DEADLINE = true, WRITE_FORCES_FULL = true, COUNT_DIFF = true,
-    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true)
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true, UPGRADE_ON_GOAL_TASK = true)
     as mOneTier from "./pollerTiers"
   import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = false, WRITE_FORCES_FULL = true, COUNT_DIFF = true,
-    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true)
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true, UPGRADE_ON_GOAL_TASK = true)
     as mNoSlowDeadline from "./pollerTiers"
   import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = true, WRITE_FORCES_FULL = false, COUNT_DIFF = true,
-    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true)
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true, UPGRADE_ON_GOAL_TASK = true)
     as mNoWriteForce from "./pollerTiers"
   import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = true, WRITE_FORCES_FULL = true, COUNT_DIFF = false,
-    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true)
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true, UPGRADE_ON_GOAL_TASK = true)
     as mStatusSkip from "./pollerTiers"
   import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = true, WRITE_FORCES_FULL = true, COUNT_DIFF = true,
-    RECORD_ONLY_ON_SUCCESS = false, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true)
+    RECORD_ONLY_ON_SUCCESS = false, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true, UPGRADE_ON_GOAL_TASK = true)
     as mRecordOnFailure from "./pollerTiers"
   import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = true, WRITE_FORCES_FULL = true, COUNT_DIFF = true,
-    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = false, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true)
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = false, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true, UPGRADE_ON_GOAL_TASK = true)
     as mNoBackoff from "./pollerTiers"
   import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = true, WRITE_FORCES_FULL = true, COUNT_DIFF = true,
-    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = false, BACKOFF_SURVIVES_WAKE = true)
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = false, BACKOFF_SURVIVES_WAKE = true, UPGRADE_ON_GOAL_TASK = true)
     as mUncappedBackoff from "./pollerTiers"
   import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = true, WRITE_FORCES_FULL = true, COUNT_DIFF = true,
-    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = false)
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = false, UPGRADE_ON_GOAL_TASK = true)
     as mWakeCutsBackoff from "./pollerTiers"
+  import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = true, WRITE_FORCES_FULL = true, COUNT_DIFF = true,
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true,
+    UPGRADE_ON_GOAL_TASK = false) as mNoUpgrade from "./pollerTiers"
 
   // 前提の数値：詰まりの後の待ちは 3・6・10・10 秒（上限は intervalSeconds）。
   run stallWaitSequenceTest =
@@ -252,4 +255,48 @@ module pollerTiers_test {
       .then(mNoSlowDeadline::finish(false))
       .then(10.reps(_ => mNoSlowDeadline::begin.then(mNoSlowDeadline::tick(1)).then(mNoSlowDeadline::finish(false))))
       .expect(mNoSlowDeadline::s.lastFullStart == 0 and not(mNoSlowDeadline::noFastWhenFullDue))
+
+  // 速い段で、ゴールに属すタスクの変化（仕上げのタスクの終わりなど）を読んだら、同じ周期でゴールも読んで
+  // 採用する（全部読みに上げる）。期限はその周期の開始から数え直す。
+  run goalTaskChangeUpgradesTheFastReadTest =
+    after::init
+      .then(after::demandChange)
+      .then(after::begin)
+      .then(after::tick(1))
+      .then(after::finish(false))
+      .then(after::taskChange)
+      .then(after::begin)
+      .expect(after::s.kind == after::Fast and after::s.seenTaskChange)
+      .then(after::tick(1))
+      .then(after::finish(false))
+      .expect(after::s.lastFullStart == 1 and after::fired.upgraded == 1 and after::safety)
+
+  // 変化を読んだ周期が詰まりで終わったら、変化は読まれていないまま残り、次の周期でまた上げる。
+  run stalledReadKeepsTheGoalTaskChangeTest =
+    after::init
+      .then(after::demandChange)
+      .then(after::begin)
+      .then(after::tick(1))
+      .then(after::finish(false))
+      .then(after::taskChange)
+      .then(after::begin)
+      .then(after::tick(5))
+      .then(after::finishStalled)
+      .expect(after::s.taktTaskChanged)
+      .then(after::tick(5))
+      .then(after::begin)
+      .expect(after::s.seenTaskChange and after::safety)
+
+  // 変異：上げないと、古いゴールと新しいタスクを混ぜて採用する。
+  run noUpgradeMixesTheSnapshotTest =
+    mNoUpgrade::init
+      .then(mNoUpgrade::demandChange)
+      .then(mNoUpgrade::begin)
+      .then(mNoUpgrade::tick(1))
+      .then(mNoUpgrade::finish(false))
+      .then(mNoUpgrade::taskChange)
+      .then(mNoUpgrade::begin)
+      .then(mNoUpgrade::tick(1))
+      .then(mNoUpgrade::finish(false))
+      .expect(not(mNoUpgrade::noMixedSnapshot))
 }

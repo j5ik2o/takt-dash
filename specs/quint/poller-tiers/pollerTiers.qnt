@@ -16,6 +16,8 @@
 // - STALL_BACKOFF: 時間切れのあった周期の後は、その周期の終わりから待つ
 // - BACKOFF_CAPPED: その待ちは intervalSeconds を超えない
 // - BACKOFF_SURVIVES_WAKE: 要求の変化で poller が起きても、詰まりの後の待ちを縮めない
+// - UPGRADE_ON_GOAL_TASK: 速い段で読んだタスクのうち、ゴールに属すタスクが前回から変わっていたら、
+//   同じ周期でゴールと通知も読む（全部読みに上げる。古いゴールと新しいタスクを混ぜて採用しない）
 module pollerTiers {
   const TWO_TIERS: bool
   const SLOW_DEADLINE: bool
@@ -25,6 +27,7 @@ module pollerTiers {
   const STALL_BACKOFF: bool
   const BACKOFF_CAPPED: bool
   const BACKOFF_SURVIVES_WAKE: bool
+  const UPGRADE_ON_GOAL_TASK: bool
 
   // 1 目盛り = 1 秒（本番の数を縮めた値。README の「モデルの範囲」）。
   pure val CONFIG = 10       // intervalSeconds（遅い段の間隔）
@@ -34,6 +37,7 @@ module pollerTiers {
   pure val MAX_TIME = 80
   pure val MAX_WRITES = 3
   pure val MAX_NOTIFS = 3
+  pure val MAX_TASK_CHANGES = 3
   pure val MAX_STALLS = 5
   pure val NONE = -1
   pure val TICKS = Set(1, 2, 5)
@@ -60,18 +64,21 @@ module pollerTiers {
     listedNotifs: int,        // 読み中の全部読みが一覧で見た通知の件数（notificationCount）
     readCount: int,           // 通知を読めたと記録した件数（NONE：記録なし）
     shownNotifs: int,         // backend が持つ通知の件数
+    taktTaskChanged: bool,    // 採用した snapshot の後に、takt でゴールに属すタスクが変わった
+    seenTaskChange: bool,     // 読み中の周期がその変化を読んだ
     // 記録（不変条件のため。本番には無い）
     fastWhileDue: bool,       // 全部読みが要るのに速い段を始めた
     fullWhileNotDue: bool,    // 全部読みが要らないのに全部読みを始めた
     startedInBackoff: bool,   // 詰まりの後の待ちの間に周期を始めた
     missedNotifs: bool,       // 通知を読めなかったわけでもないのに、一覧の件数に届かないまま全部読みを終えた
+    mixedAdopted: bool,       // ゴールに属すタスクの変化を読んだのに、ゴールを読まずに採用した
   }
 
   type Fired = {
     begin: int, finishFast: int, finishFull: int, finishStalled: int, discardByWrite: int,
     demandOn: int, demandOff: int, write: int, notify: int, tick: int,
     fastCycles: int, fullByDeadline: int, fullByWrite: int, notifSkipped: int, notifReadFailed: int,
-    notifReread: int, waitedAfterStall: int, cappedWait: int,
+    notifReread: int, waitedAfterStall: int, cappedWait: int, taskChange: int, upgraded: int,
   }
 
   var s: State
@@ -107,15 +114,15 @@ module pollerTiers {
     begin: 0, finishFast: 0, finishFull: 0, finishStalled: 0, discardByWrite: 0,
     demandOn: 0, demandOff: 0, write: 0, notify: 0, tick: 0,
     fastCycles: 0, fullByDeadline: 0, fullByWrite: 0, notifSkipped: 0, notifReadFailed: 0,
-    notifReread: 0, waitedAfterStall: 0, cappedWait: 0,
+    notifReread: 0, waitedAfterStall: 0, cappedWait: 0, taskChange: 0, upgraded: 0,
   }
 
   action init = all {
     s' = {
       now: 0, demand: false, demandChangedAt: 0, phase: Idle, kind: Full, cycleStart: 0, lastStart: -CONFIG, lastEnd: 0,
       stallCount: 0, backoffUntil: 0, lastFullStart: NONE, fullWriteSeq: 0, writeSeq: 0, startWriteSeq: 0,
-      taktNotifs: 0, listedNotifs: 0, readCount: NONE, shownNotifs: 0,
-      fastWhileDue: false, fullWhileNotDue: false, startedInBackoff: false, missedNotifs: false,
+      taktNotifs: 0, listedNotifs: 0, readCount: NONE, shownNotifs: 0, taktTaskChanged: false, seenTaskChange: false,
+      fastWhileDue: false, fullWhileNotDue: false, startedInBackoff: false, missedNotifs: false, mixedAdopted: false,
     },
     fired' = emptyFired,
   }
@@ -134,6 +141,8 @@ module pollerTiers {
         lastStart: s.now,
         startWriteSeq: s.writeSeq,
         listedNotifs: s.taktNotifs,
+        seenTaskChange: s.taktTaskChanged,
+        taktTaskChanged: false,
         fastWhileDue: s.fastWhileDue or (not(full) and dueFull),
         fullWhileNotDue: s.fullWhileNotDue or (full and not(dueFull)),
         startedInBackoff: s.startedInBackoff or s.now < s.backoffUntil,
@@ -157,7 +166,8 @@ module pollerTiers {
   // 読み中に書き込みがあれば、結果を捨てる（read_result_is_stale）。
   action finish(notifFails: bool): bool = {
     val stale = s.writeSeq != s.startWriteSeq
-    val isFull = s.kind == Full
+    val upgrade = s.kind == Fast and s.seenTaskChange and UPGRADE_ON_GOAL_TASK
+    val isFull = s.kind == Full or upgrade
     val skip = if (COUNT_DIFF) s.readCount == s.listedNotifs else s.readCount != NONE
     val read = isFull and not(stale) and not(skip)
     val ok = read and not(notifFails)
@@ -179,6 +189,9 @@ module pollerTiers {
         readCount: if (stale) s.readCount else recorded,
         shownNotifs: if (stale) s.shownNotifs else shown,
         missedNotifs: s.missedNotifs or (isFull and not(stale) and not(read and notifFails) and shown < s.listedNotifs),
+        taktTaskChanged: s.taktTaskChanged or (stale and s.seenTaskChange),
+        seenTaskChange: false,
+        mixedAdopted: s.mixedAdopted or (not(stale) and not(isFull) and s.seenTaskChange),
       },
       fired' = { ...fired,
         finishFast: fired.finishFast + (if (isFull) 0 else 1),
@@ -187,6 +200,7 @@ module pollerTiers {
         notifSkipped: fired.notifSkipped + (if (isFull and not(stale) and skip) 1 else 0),
         notifReadFailed: fired.notifReadFailed + (if (read and notifFails) 1 else 0),
         notifReread: fired.notifReread + (if (ok and s.readCount != NONE) 1 else 0),
+        upgraded: fired.upgraded + (if (upgrade and not(stale)) 1 else 0),
       },
     }
   }
@@ -202,6 +216,8 @@ module pollerTiers {
         lastEnd: s.now,
         stallCount: n,
         backoffUntil: s.now + stallWait(n),
+        taktTaskChanged: s.taktTaskChanged or s.seenTaskChange,
+        seenTaskChange: false,
       },
       fired' = { ...fired, finishStalled: fired.finishStalled + 1 },
     }
@@ -234,6 +250,13 @@ module pollerTiers {
     fired' = { ...fired, notify: fired.notify + 1 },
   }
 
+  // takt でゴールに属すタスクが変わる（追加・削除・状態の変化。仕上げのタスクの終わりを含む）。
+  action taskChange: bool = all {
+    fired.taskChange < MAX_TASK_CHANGES,
+    s' = { ...s, taktTaskChanged: true },
+    fired' = { ...fired, taskChange: fired.taskChange + 1 },
+  }
+
   // 時計を進める。待ちの間は poller の期限を越えない（sleep_until）。読み中はいくらでも進む（所要は任意）。
   action tick(d: int): bool = {
     val target = if (s.phase == Idle) min2(s.now + d, pollerDue(s)) else s.now + d
@@ -255,6 +278,7 @@ module pollerTiers {
       demandChange,
       write,
       notify,
+      taskChange,
       tick(d),
     }
   }
@@ -279,7 +303,12 @@ module pollerTiers {
   val notLate: bool =
     s.phase == Idle implies s.now <= max2(max2(s.lastStart + eff(s), s.backoffUntil), s.demandChangedAt)
 
+  // 6. ゴールに属すタスクの変化を読んだ周期は、ゴールも読んでから採用する（古いゴールの状態と新しいタスクから
+  //    「人のマージ待ちになりました」などを作らない）。
+  val noMixedSnapshot: bool = not(s.mixedAdopted)
+
   val safety: bool = all {
+    noMixedSnapshot,
     noFastWhenFullDue,
     goalsNotOverRead,
     notificationsCurrent,
@@ -298,6 +327,8 @@ module pollerTiers {
   val firedWrite: bool = fired.write > 0
   val firedNotify: bool = fired.notify > 0
   val firedTick: bool = fired.tick > 0
+  val firedTaskChange: bool = fired.taskChange > 0
+  val witnessUpgraded: bool = fired.upgraded > 0
   val witnessFastCycles: bool = fired.fastCycles >= 3
   val witnessFullByDeadline: bool = fired.fullByDeadline > 0
   val witnessFullByWrite: bool = fired.fullByWrite > 0
@@ -311,53 +342,60 @@ module pollerTiers {
 
 module fixed {
   import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = true, WRITE_FORCES_FULL = true, COUNT_DIFF = true,
-    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true).*
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true, UPGRADE_ON_GOAL_TASK = true).*
 }
 
 // 毎周期全部読む（今の読み方）。
 module oneTier {
   import pollerTiers(TWO_TIERS = false, SLOW_DEADLINE = true, WRITE_FORCES_FULL = true, COUNT_DIFF = true,
-    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true).*
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true, UPGRADE_ON_GOAL_TASK = true).*
 }
 
 // 要求がある間は、ずっと速い段だけを読む（ゴールの一覧が古いまま）。
 module noSlowDeadline {
   import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = false, WRITE_FORCES_FULL = true, COUNT_DIFF = true,
-    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true).*
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true, UPGRADE_ON_GOAL_TASK = true).*
 }
 
 // 書き込みの後も速い段のまま（承認したゴールが intervalSeconds の間「マージ待ち」に残る）。
 module noWriteForce {
   import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = true, WRITE_FORCES_FULL = false, COUNT_DIFF = true,
-    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true).*
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true, UPGRADE_ON_GOAL_TASK = true).*
 }
 
 // 通知を、件数ではなく「一度読めたか」で省く（ゴールの状態が変わらないと新しい通知を読まない）。
 module statusSkip {
   import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = true, WRITE_FORCES_FULL = true, COUNT_DIFF = false,
-    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true).*
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true, UPGRADE_ON_GOAL_TASK = true).*
 }
 
 // 通知の読みに失敗しても件数を記録する（次から読まない）。
 module recordOnFailure {
   import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = true, WRITE_FORCES_FULL = true, COUNT_DIFF = true,
-    RECORD_ONLY_ON_SUCCESS = false, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true).*
+    RECORD_ONLY_ON_SUCCESS = false, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true, UPGRADE_ON_GOAL_TASK = true).*
 }
 
 // 詰まりの後も、休まず次の周期を始める（今の run_until_stopped）。
 module noBackoff {
   import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = true, WRITE_FORCES_FULL = true, COUNT_DIFF = true,
-    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = false, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true).*
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = false, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true, UPGRADE_ON_GOAL_TASK = true).*
 }
 
 // 詰まりの後の待ちに上限が無い（intervalSeconds を超えて待つ）。
 module uncappedBackoff {
   import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = true, WRITE_FORCES_FULL = true, COUNT_DIFF = true,
-    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = false, BACKOFF_SURVIVES_WAKE = true).*
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = false, BACKOFF_SURVIVES_WAKE = true, UPGRADE_ON_GOAL_TASK = true).*
 }
 
 // 要求の変化で起きると、詰まりの後の待ちを捨てる（画面の開き直しが詰まった takt-mcp をまた叩く）。
 module wakeCutsBackoff {
   import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = true, WRITE_FORCES_FULL = true, COUNT_DIFF = true,
-    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = false).*
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = false, UPGRADE_ON_GOAL_TASK = true).*
+}
+
+// ゴールに属すタスクが変わっても速い段のまま採用する（古いゴールと新しいタスクが混ざる）。
+module noUpgrade {
+  import pollerTiers(TWO_TIERS = true, SLOW_DEADLINE = true, WRITE_FORCES_FULL = true, COUNT_DIFF = true,
+    RECORD_ONLY_ON_SUCCESS = true, STALL_BACKOFF = true, BACKOFF_CAPPED = true, BACKOFF_SURVIVES_WAKE = true,
+    UPGRADE_ON_GOAL_TASK = false).*
 }

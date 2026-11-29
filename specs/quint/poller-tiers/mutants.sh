@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # pollerTiers.qnt の不変条件が恒真でないことを確かめる（設計 docs/design/issue-40.md の「読みを減らす PR」の Quint の (a)）。
-# 変異のモジュール（8 の定数のうち 1 つだけを false にしたもの）ごとに、違反が出るはずの不変条件を渡して
+# 変異のモジュール（9 の定数のうち 1 つだけを false にしたもの）ごとに、違反が出るはずの不変条件を渡して
 # quint run を流し、どれも違反が出ることを確かめる。対照として、原本（fixed）の safety は違反なし。
-# --matrix を付けると、変異 8 × 不変条件 5 の 40 回を流し、違反した組が下の表と過不足なく一致することも確かめる。
+# --matrix を付けると、変異 9 × 不変条件 6 の 54 回を流し、違反した組が下の表と過不足なく一致することも確かめる。
 # リポジトリの根から実行する: specs/quint/poller-tiers/mutants.sh [--matrix]
 # 手数・サンプル数・seed は STEPS・SAMPLES・SEED で変えられる（既定は README の値）。
 set -euo pipefail
@@ -29,6 +29,7 @@ work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
 
 invariants=(
+  noMixedSnapshot
   noFastWhenFullDue
   goalsNotOverRead
   notificationsCurrent
@@ -46,6 +47,7 @@ mutants=(
   "noBackoff|backoffRespected"
   "uncappedBackoff|notLate"
   "wakeCutsBackoff|backoffRespected"
+  "noUpgrade|noMixedSnapshot"
 )
 
 # 1 回流して violation・none・error のどれかを出す。
