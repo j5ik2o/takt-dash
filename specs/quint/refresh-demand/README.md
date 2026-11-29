@@ -42,6 +42,7 @@ backend の `RefreshDemand`（予定：`backend/src/refresh.rs`）が、画面�
 - 送信の詰まり（`stall`）は戻りません。遅れて終わる送信は、遅れて起きる `beginSend`・`deliver` で表します（送信は急ぎの遷移ではない）。
 - 変化の合流（間隔の中で何度変化が来ても最後の状態を 1 回だけ送る）、`DashboardState` の中身、組み立ての失敗、停止の合図、poller の読み取りにかかる時間は含めていません。設計の P3（送信スケジュールの PBT）と `watch_state_test.rs`、設計の「負荷の合格線」が受け持ちます。
 - 接続を使い切ると（6 本）`connect` が止まり、時刻は 200 秒で止まります。
+- `pollerRead` は poller の 1 周期の開始を表します。#40 の「読みを減らす PR」の後、本番の周期は速い段か全部読みのどちらかになり、takt-mcp の時間切れの後は前の周期の終わりから待ちます。段の選び方・読みの所要・時間切れの後の待ちはこの仕様に入れず、`specs/quint/poller-tiers/` が受け持ちます。待ちの間は `pollerNotLate` が本番を表しません（`poller-tiers` の `backoffRespected` と `neverLaterThanToday` が代わります）。
 
 ## 条件
 
