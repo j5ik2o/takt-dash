@@ -841,8 +841,9 @@ async fn initial_session_establishment_rechecks_auxiliary_budget_before_send() {
 
   use takt_dash_backend::mcp::{AuxBudget, CallError, ToolCaller};
   let directory = tempfile::tempdir().unwrap();
-  let state = write_state(directory.path(), json!({"standaloneInquiries":[]}));
-  let server = HttpMockServer::start(&state, Some("slow-initialize:300"));
+  let release = directory.path().join("release-initialize");
+  let state = write_state(directory.path(), json!({"standaloneInquiries":[], "initializeReleaseFile":release}));
+  let server = HttpMockServer::start(&state, Some("hold-initialize"));
   let mut handle = HttpReadHandle::with_session(HttpSession::new(server.connection()), Duration::from_secs(5));
   let budget = Arc::new(AuxBudget::new());
   handle.set_budget(Some(budget.clone()));
@@ -852,8 +853,11 @@ async fn initial_session_establishment_rechecks_auxiliary_budget_before_send() {
     server.wait_for_live_sessions(1).await;
     assert!(server.recorded_calls().is_empty());
     budget.mark_timed_out();
+    std::fs::write(&release, "").unwrap();
   };
   let (result, ()) = tokio::join!(handle.call_tool(name, json!({"cwd":directory.path()})), exhaust_during_initialize);
+  // notifications/initialized reached the server, so establishment itself succeeded.
+  assert!(server.session_events().iter().any(|event| event.starts_with("reuse ")));
   assert!(server.recorded_calls().is_empty(), "an exhausted auxiliary reached the server");
   assert!(matches!(result, Err(CallError::Transport(TransportError::NotSent(_)))));
 }

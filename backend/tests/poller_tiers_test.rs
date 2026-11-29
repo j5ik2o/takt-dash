@@ -1427,6 +1427,7 @@ async fn forced_promotion_keeps_answers_read_for_standalone_and_known_goal() {
   let trace = fixture.cwd.join("answers.timeline");
   state["timeline"] = json!(trace);
   state["delayMs"] = json!({PROPOSALS:3000});
+  state["holdPage"] = json!({"name":TASKS,"offset":0});
   state["standaloneInquiries"][0]["status"] = json!("answered");
   state["goalQuestions"]["g1"][0]["status"] = json!("answered");
   fixture.save(&state);
@@ -1436,9 +1437,11 @@ async fn forced_promotion_keeps_answers_read_for_standalone_and_known_goal() {
       [INQUIRIES, QUESTIONS].iter().all(|name| trace.iter().any(|e| e["phase"] == "end" && e["name"] == *name))
     })
     .await;
-    assert_eq!(count(&timeline(&trace), TASKS), 0);
     state["tasks"][0]["status"] = json!("completed");
     fixture.sync_tasks(&state);
+    wait_for(|| timeline(&trace).iter().any(|e| e["name"] == TASKS && e["phase"] == "start")).await;
+    state.as_object_mut().unwrap().remove("holdPage");
+    fixture.save(&state);
   };
   let (report, ()) = tokio::join!(fixture.read(&mut poller, 1), change_after_answers);
   assert_eq!((report.projects_read, report.tool_timeouts), (1, 1));

@@ -24,7 +24,7 @@
 //   --calls <path>         受け取った tools/call を {"name","arguments"} の JSONL で追記する
 //   --session-log <path>   セッションの採番・再利用・破棄のたびに "new" / "reuse" / "close" を追記する
 //   --require-auth <token> 期待する Authorization の値（未指定なら "Bearer test-token"）
-import { appendFileSync, readFileSync, renameSync, writeFileSync } from "node:fs";
+import { appendFileSync, existsSync, readFileSync, renameSync, writeFileSync } from "node:fs";
 import { createServer } from "node:http";
 import { isAbsolute } from "node:path";
 
@@ -47,6 +47,21 @@ const port = Number(option("--port") ?? 0);
 const expectedAuthorization = option("--require-auth") ?? "Bearer test-token";
 
 const PAGE_SIZE = 50;
+
+// テストの書き込みを待つ。期限に達した場合は成功の応答を返さず、待ち合わせの失敗にする。
+const holdResponse = (response, released, answer) => {
+  const deadline = Date.now() + 10_000;
+  const timer = setInterval(() => {
+    if (released()) {
+      clearInterval(timer);
+      answer();
+    } else if (Date.now() >= deadline) {
+      clearInterval(timer);
+      response.writeHead(504).end();
+    }
+  }, 5);
+  response.once("close", () => clearInterval(timer));
+};
 
 const loadState = () => {
   if (!statePath) {
@@ -505,7 +520,7 @@ const server = createServer((request, response) => {
         }, delay);
         return;
       }
-      jsonBody(
+      const answer = () => jsonBody(
         response,
         200,
         {
@@ -519,6 +534,12 @@ const server = createServer((request, response) => {
         },
         { "mcp-session-id": sessionId },
       );
+      if (behavior === "hold-initialize") {
+        const releaseFile = loadState().initializeReleaseFile;
+        holdResponse(response, () => existsSync(releaseFile), answer);
+      } else {
+        answer();
+      }
       return;
     }
     const sessionId = request.headers["mcp-session-id"];
@@ -600,17 +621,7 @@ const server = createServer((request, response) => {
       const answer = () => jsonBody(response, 200, { jsonrpc: "2.0", id: message.id, result: handleToolCall(name, args) });
       if (all.holdPage?.name === name && all.holdPage.offset === (args.offset ?? 0)) {
         // Release this response only after the test publishes its concurrent write.
-        const deadline = Date.now() + 10_000;
-        const timer = setInterval(() => {
-          if (!loadState().holdPage) {
-            clearInterval(timer);
-            answer();
-          } else if (Date.now() >= deadline) {
-            clearInterval(timer);
-            response.writeHead(504).end();
-          }
-        }, 5);
-        response.once("close", () => clearInterval(timer));
+        holdResponse(response, () => !loadState().holdPage, answer);
       } else {
         setTimeout(answer, delayMs);
       }
