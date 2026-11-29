@@ -422,7 +422,7 @@ BFF
 - 理由：takt がゴールを変える道は、どれも `GoalStore`（本番の dist `infra/goals/store.js`。`.takt/goals/<id>/goal.json` を `writePrivateFile`（一時ファイル＋rename）で書き、`update` は中身が同じでも書く）を通り、tasks.yaml を変えない。人のマージ待ちと完了への移り、一時停止・再開・中断、通知の追記、ゴールの質問の追加と回答、新しいゴールがこれに当たる。新しいゴールはディレクトリが増えるので、前の全部読みの後にできたゴールの質問も、その周期で判断待ちに出る（中5）。
 - takt-dash が使うゴールの欄（`parse_goal`、`mcp/tools/goal.rs:142-163`。状態・実行状態・目的・PR の番号と URL・統合ブランチ・一時停止の理由、通知の件数）は、どれも goal.json から来る。`takt_list_goals` が gh と git から足す PR の開閉の状態（`goalPullRequestState`、`operations.ts:72-76`）は takt-dash が読まない。だから鍵が同じ間、前回のゴールを使っても古い値は出ない。
 - 記録は、全部読み（上げた周期を含む）の前と後で鍵が同じときだけ、採用した snapshot と一緒に持つ（`TerminalReads.goals_key`。10 の規則 6 と同じ置き場所）。速い段は前の記録を持ち越す。
-- 中身は比べない（stat が変われば上げる）。ただし**落ち着き**（記録を取った時刻が mtime・ctime から 2 秒以上）は、粗い刻みのファイルシステムで同じ刻みの上書きを見落とさないための守りとして残す（takt は goal.json を一時ファイル＋rename で書くので、takt の書き込みは inode で必ず分かる。守るのはエディタなどの上書き）。落ち着く前に取った記録は、そのゴールの goal.json の中身も持ち、次の周期で stat が同じなら中身を比べ、同じなら上げ直さずに記録を今の鍵に替える（2 回目の敵対的な読みの軽3。f8b67b7〜410592b の版は、goal.json を書くたびに上げた周期の次の周期でもう一度上げた）。持つ中身は落ち着く前のゴールだけ（ふつうは書いたばかりの 1 つ）。goal.json は本番の 5 プロジェクトで 9〜46 個・合わせて 2〜4 MB あり、毎周期読むと重い。takt に goal.json を一定の間隔で書き直す道は無い（`setInterval` を使うのは UI と、tasks.yaml を読むだけの `goalAbortMonitor.ts`）ので、上げるのは出来事のときだけ。
+- 中身は比べない（stat が変われば上げる）。ただし**落ち着き**（記録を取った時刻が mtime・ctime から 2 秒以上）は、粗い刻みのファイルシステムで同じ刻みの上書きを見落とさないための守りとして残す（takt は goal.json を一時ファイル＋rename で書くので、takt の書き込みは inode で必ず分かる。守るのはエディタなどの上書き）。落ち着く前に取った記録は、そのゴールの goal.json の中身も持ち、次の周期で stat が同じなら中身を比べ、同じなら上げ直さずに記録を今の鍵に替える（2 回目の敵対的な読みの軽3。f8b67b7〜410592b の版は、goal.json を書くたびに上げた周期の次の周期でもう一度上げた）。持つ中身は落ち着く前のゴールだけ（ふつうは書いたばかりの 1 つ）。その中身は読みの前に（fd を fstat して同じ fd から）取り、読みの後の stat の鍵と中身が前と同じときだけ記録する（読む間の上書きを古い答えに結びつけない。10 の規則 5 と同じ）。通知の読み（2）が道具エラー・時間切れで縮退した周期は、goal.json の鍵を記録しない（次の速い段でまた上げて読み直す。通知の件数の記録と同じく、読めたときだけ記録する）。goal.json は本番の 5 プロジェクトで 9〜46 個・合わせて 2〜4 MB あり、毎周期読むと重い。takt に goal.json を一定の間隔で書き直す道は無い（`setInterval` を使うのは UI と、tasks.yaml を読むだけの `goalAbortMonitor.ts`）ので、上げるのは出来事のときだけ。
 - 費用：上げた周期は全部読みと同じ呼び出し（ゴールの一覧と通知）。期限の起点（`full_reads`）は、`takt_list_tasks` を読んだ全部読みのときだけ進める（10 の規則 1。上げた周期が tasks.yaml を省いたら進めない）。`gh` の確かめと自動終了は、上げた周期でも走る（実際に読んだ種類が `Full`）。ただし `gh` の確かめは下の「`gh` の確かめを間引く」で絞る。
 - 対象は 10 の規則 2 と同じ（HTTP の読みで、ローカルの写しが合うプロジェクト）。鍵を使えないプロジェクト（stdio など）は、上の決め方の 6 で毎周期全部読みになるので、速い段は無い。
 - Quint の `goalsFresh`（変異 `noGoalsKey` が違反する）。
@@ -513,26 +513,26 @@ BFF
 
 **410592b の版からの直し**（2 回目の敵対的な読みの中3）：`noMixedSnapshot` は「ゴールに属すタスクの変化を読んだ周期でゴールを読まない」を判断と同じ印（`seenTaskChange`）で見ていたので、式の形から必ず成り立った。world にゴールに属すタスクの版（`goalTaskVer`、`taskChange` で進む）を足し、view に「見せているタスクが含む版」（`shownGoalTaskVer`）と「見せているゴールを読んだ周期の始めの版」（`goalsBasisVer`）を足して、前者が後者より新しい snapshot を採用しない、という比べにした。判断は今のとおり記録の印（`taktTaskChanged`）を見るので、時間切れや書き込みで捨てた周期の後に印を戻すこと（1 の「上げた周期が時間切れで終わった…次の周期の速い段で同じ変化をまた見て上げる」。E58 の道）が、この不変条件の受け持ちになる。変異 `stallDropsTaskChange`（時間切れの周期の後に印を戻さない）は違反する。`staleDropsTaskChange`（書き込みで捨てた周期の後に戻さない）は、どの不変条件にも違反しない。捨てた周期は書き込みの後なので、次の周期は決め方の 5 で全部読み（ゴールを読む）になるから。だから捨てた周期の後に印を戻すのは、書き込みの規則が受け持つ二重の守り。
 
-**確かめたこと（quint 0.32.0、2026-11-29）**：`quint typecheck` は 2 ファイルともエラーなし、`quint test` は 32 件すべて成功、`fixed` の `safety` は 100 ステップ・10,000 サンプル（`--seed=0x40`）と、seed を固定しない 50,000 サンプル × 2 回で反例なし（手元で約 13〜17 秒・15 秒。ほかの負荷のある機械）。`bash scripts/quint-check-specs.sh`（CI の `quint` ジョブと同じ）は、1 回目に poller-tiers の `quint run` の出力が途中で切れて（反例ではなく、統計の行が無い）失敗し、2 回目は全仕様で終了コード 0、同じ形の単体の実行 5 回もすべて成功した。
+**確かめたこと（quint 0.32.0、2026-11-29）**：`quint typecheck` は 2 ファイルともエラーなし、`quint test` は 36 件すべて成功、`fixed` の `safety` は 100 ステップ・10,000 サンプル（`--seed=0x40`）と、seed を固定しない 50,000 サンプル × 2 回で反例なし（手元で約 13〜17 秒・15 秒。ほかの負荷のある機械）。`bash scripts/quint-check-specs.sh`（CI の `quint` ジョブと同じ）は、1 回目に poller-tiers の `quint run` の出力が途中で切れて（反例ではなく、統計の行が無い）失敗し、2 回目は全仕様で終了コード 0、同じ形の単体の実行 5 回もすべて成功した。
 
-- (a) 不変条件が恒真でない：18 の変異に 10 の不変条件を 1 つずつ渡した（`mutants.sh --matrix`、180 回、100 ステップ・10,000 サンプル・seed 0x40）。違反した組は次の表と過不足なく一致し、表に無い違反は無かった（手元で約 31 分、終了コード 0）。どの不変条件も少なくとも 1 つの変異で違反し、`staleDropsTaskChange` を除くどの変異もちょうど 1 つの不変条件に違反する。`staleDropsTaskChange` はどの不変条件にも違反しない（上の直しの理由。表の期待も「なし」）。原本の `safety` は違反なし。
+- (a) 不変条件が恒真でない：20 の変異に 10 の不変条件を 1 つずつ渡した（`mutants.sh --matrix`、200 回、100 ステップ・10,000 サンプル・seed 0x40）。違反した組は次の表と過不足なく一致し、表に無い違反は無かった（手元で約 43 分（ほかの負荷のある機械）、終了コード 0）。どの不変条件も少なくとも 1 つの変異で違反し、`staleDropsTaskChange` を除くどの変異もちょうど 1 つの不変条件に違反する。`staleDropsTaskChange` はどの不変条件にも違反しない（上の直しの理由。表の期待も「なし」）。原本の `safety` は違反なし。
 
   | 不変条件 | 違反を返す変異（壊したもの） |
   | --- | --- |
   | `tasksFresh`：採用したタスクは、周期の始めの tasks.yaml の中身と同じ | `noSettle`（落ち着く前の stat の鍵も信じる。粗い刻みで同じ stat のまま中身が変わる）、`recordAtEnd`（読みの前後を比べず、読みの後の鍵と中身を記録する） |
-  | `goalsFresh`：採用したゴールは、周期の始めの goal.json の中身と同じ | `noGoalsKey`（goal.json の鍵で上げない。f8b67b7 の版の振る舞い） |
+  | `goalsFresh`：採用したゴールは、周期の始めの goal.json の中身と同じ | `noGoalsKey`（goal.json の鍵で上げない。f8b67b7 の版の振る舞い）、`noGoalsSettle`（落ち着く前の記録でも stat だけを信じる。粗い刻みの同じ inode の上書きを見落とす） |
   | `noMixedSnapshot`：見せているタスクが含むゴールに属すタスクの変化は、見せているゴールを読んだ時より新しくない（world と view の版の比べ） | `noUpgrade`（上げない）、`stallDropsTaskChange`（時間切れの周期の後に印を戻さない） |
   | `notificationsCurrent`：ゴールを読んだ周期は、一覧の件数の通知を持つ | `statusSkip`（件数でなく「一度読めたか」で省く）、`recordOnFailure`（失敗でも件数を記録する） |
   | `outsideBounded`：鍵に出ない外の欄の変化から `intervalSeconds` 以上たってから、`takt_list_tasks` を読まない周期を始めない | `noSlowDeadline`（期限なし）、`skipInFull`（全部読みでも省く）、`upgradeResetsDeadline`（tasks を省いて上げた周期でも期限の起点を進める） |
   | `writeReflected`：画面からの書き込みの後に始めた周期は、その効き目を見せてから採用する | `noWriteForce`（書き込みの後も速い段） |
   | `backoffRespected`：時間切れの周期の後、`min(前の終わり + 3, 前の開始 + intervalSeconds)` より前に次の周期を始めない | `noBackoff`（今の `run_until_stopped`）、`wakeCutsBackoff`（要求の変化で待ちを捨てる） |
   | `neverLaterThanToday`：待ちの間の時刻は、前の開始 + 実効間隔・前の終わり（要求があって詰まった後は前の終わり + `intervalSeconds`）・要求が最後に変わった時刻のいちばん遅いものを越えない | `noStartCap`（要求なしでも前の終わりから待つ。f8b67b7 の版の式。中4）、`uncappedBackoff`（待ちに上限なし） |
-  | `goalsNotOverRead`：要求がある間、理由（期限・書き込み・goal.json の変化とその落ち着き・初回）の無いゴールの読みをしない | `oneTier`（毎周期全部読む。今の読み方） |
+  | `goalsNotOverRead`：要求がある間、理由（期限・書き込み・goal.json の変化・初回・鍵の記録が無い）の無いゴールの読みをしない（落ち着く前の記録でも、中身が同じなら上げ直さない） | `oneTier`（毎周期全部読む。今の読み方）、`goalsReupgrade`（落ち着く前の記録では必ず上げる。410592b の版の振る舞い。CodeRabbit の指摘） |
   | `tasksNotOverRead`：要求がある間、tasks.yaml の中身が見せているものと同じなら、速い段で `takt_list_tasks` を読まない | `noContentCompare`（stat だけの鍵。試作の 1 回目の形。重1 の空の claim のたびに読む） |
 
-  32 件のテストのうち 17 件は、変異が違反に至る筋書き（`noSettleMissesSameGrainRewriteTest`・`noGoalsKeyShowsStaleGoalsTest`・`upgradeResetsDeadlineHidesOutsideChangeTest`・`stallDropsTaskChangeMixesTheSnapshotTest` など）、1 件は変異 `staleDropsTaskChange` が書き込みの規則で守られる筋書き、14 件は案の筋書き（時間切れの周期の後もゴールに属すタスクの変化で上げる、要求の無い周期は全部読み、期限まで省いて期限で読む、空の claim を中身で省く、落ち着く前の鍵を信じない、読み中の書き込みは記録しない、goal.json の変化で上げる、外の欄は期限の全部読みで見せる、書き込みの後は全部読み、タスクの変化で上げる、通知は上げた周期に読み失敗は読み直す、詰まりの後は要求の変化でも待つ、要求なしの待ちは前の開始 + `intervalSeconds` で頭打ち）。
+  36 件のテストのうち 19 件は、変異が違反に至る筋書き（`goalsReupgradeOverReadsTest`・`noGoalsSettleMissesSameGrainGoalWriteTest`・`noSettleMissesSameGrainRewriteTest`・`noGoalsKeyShowsStaleGoalsTest`・`upgradeResetsDeadlineHidesOutsideChangeTest`・`stallDropsTaskChangeMixesTheSnapshotTest` など）、1 件は変異 `staleDropsTaskChange` が書き込みの規則で守られる筋書き、16 件は案の筋書き（時間切れの周期の後もゴールに属すタスクの変化で上げる、落ち着く前の goal.json の記録は中身で比べて上げ直さない、同じ刻みの上書きでは上げる、要求の無い周期は全部読み、期限まで省いて期限で読む、空の claim を中身で省く、落ち着く前の鍵を信じない、読み中の書き込みは記録しない、goal.json の変化で上げる、外の欄は期限の全部読みで見せる、書き込みの後は全部読み、タスクの変化で上げる、通知は上げた周期に読み失敗は読み直す、詰まりの後は要求の変化でも待つ、要求なしの待ちは前の開始 + `intervalSeconds` で頭打ち）。
   - 恒真でないことの読み方：`tasksFresh`・`goalsFresh`・`outsideBounded`・`writeReflected` は world の版と view の版の比べで、判断は記録した鍵・期限の起点・書き込みの通し番号を見る。鍵と中身の関係（書き込みが stat を変えること、粗い刻みでは変えないことがあること）は world の遷移が持つので、判断が正しいことは式の形からは出ない。`backoffRespected`・`neverLaterThanToday` は待ちの式（指数の待ち・上限・頭打ち）と別の、弱い・強い境の式で書いた。`goalsNotOverRead`・`tasksNotOverRead` は負荷の性質で、判断と近い条件になる（とくに `tasksNotOverRead` は、記録した中身と見せているタスクが同じことに頼る）。
-- (b) 各 action が少なくとも 1 回起きる：`--witnesses` で 30 の到達条件を数えた（100 ステップ・10,000 サンプル・seed 0x40）。13 の遷移はどれも 83% 以上の跡で起き、意味のある到達（速い段 3 回以上 83.1%、stat で省く 98.5%、中身で省く 28.5%、同じ中身の書き直し 85.8%、同じ刻みの上書き 64.4%、goal.json で上げる 49.4%、タスクの変化で上げる 2.9%、期限による全部読み 86.0%、書き込みによる全部読み 39.3%、書き込みで捨てる 49.9%、通知を省く 82.1%、通知の読みの失敗 76.4%、読み直し 33.5%、詰まりの後に待った 75.9%、待ちが上限で止まる 2.7%、読み中の変化で記録しない 37.2%、外の欄を見せる 100%）もすべて 1% を超えた。どの跡も 101 状態まで伸びた。world を変える遷移は、それぞれ 4 回までにした（上限が無いと手数を食い、待ちが上限に届く跡が薄くなる）。
+- (b) 各 action が少なくとも 1 回起きる：`--witnesses` で 31 の到達条件を数えた（100 ステップ・10,000 サンプル・seed 0x40、`noMixedSnapshot` と goal.json の落ち着きを直した後の版）。13 の遷移はどれも 77% 以上の跡で起き、意味のある到達（速い段 3 回以上 84.0%、stat で省く 98.4%、中身で省く 28.5%、同じ中身の書き直し 85.6%、同じ刻みの tasks.yaml の上書き 65.1%、同じ刻みの goal.json の上書き 85.7%、goal.json で上げる 62.8%、タスクの変化で上げる 3.6%、期限による全部読み 86.3%、書き込みによる全部読み 39.2%、書き込みで捨てる 49.6%、通知を省く 92.2%、通知の読みの失敗 76.3%、読み直し 35.1%、詰まりの後に待った 74.7%、待ちが上限で止まる 2.6%、読み中の変化で記録しない 37.1%、外の欄を見せる 100%）もすべて 1% を超えた。どの跡も 101 状態まで伸びた。world を変える遷移は、それぞれ 4 回までにした（上限が無いと手数を食い、待ちが上限に届く跡が薄くなる）。
 - (c) 本番との対応：
 
   | Quint | 本番（予定） |
@@ -551,7 +551,7 @@ BFF
   | `stallCount`・`stallWait`・`pollerDue` | `Poller.stall_count`、`next_cycle_at`（4 の 2。要求なしは前の開始 + `intervalSeconds` で頭打ち） |
   | `demandChange`（`stallCount` を残す） | `demand_changes.changed()` で期限を計算し直す分岐 |
   | `tasksWrite(changes, sameGrain)`・`taskChange`・`goalTaskVer` | takt の `TaskStore.update`（空の claim は `changes = false`）。`sameGrain` は粗い刻みのファイルシステムの上書き。`goalTaskVer` はゴールに属すタスクの版（`shownGoalTaskVer`・`goalsBasisVer` と比べる） |
-  | `goalWrite`・`notify` | takt の `GoalStore.update`（`completeGoal`・`checkGoalCompletion` など）、`appendGoalNotification`（追記だけ） |
+  | `goalWrite(sameGrain)`・`notify`、`recGoalsContent` | takt の `GoalStore.update`（`completeGoal`・`checkGoalCompletion` など）、`appendGoalNotification`（追記だけ）。`sameGrain` は粗い刻みの同じ inode への上書き（takt はしない）。`recGoalsContent` は落ち着く前の記録が持つ goal.json の中身（1 の「goal.json の鍵」） |
   | `outsideChange` | tasks.yaml の外の欄（`currentStep` など）の変化 |
   | `write`・`writeEffect` | 画面からの書き込み（判断待ちの回答・マージの承認など）と、その takt での効き目 |
   | `shown*`・`staleTasksAdopted` ほかの記録、`fired` | 対応なし（不変条件と witness のための記録） |
@@ -773,7 +773,7 @@ BFF
 | E52 | 省いた周期の実行中のタスクの `current_step` は、その周期の run の `meta.json` の `currentStep` | 例（保存場所の run を用意する。`poller_rebuild_tests.rs:235` の形） |
 | E53 | 鍵は採用した snapshot と一緒にだけ進む：読み中の書き込みで捨てた周期（`read_result_is_stale`）と記録に失敗した周期の後は、次の周期で呼ぶ。`reset_project_baseline` の後も呼ぶ | 例（`poller_write_gate_tests.rs` の止め方） |
 | E54 | 周期の行の `tasks_skipped`・`content_skipped`・`goals_upgraded`・`forced_tasks`・`local_mismatch` が `tool_timeouts` の後・`tools` の前にあり、`CYCLE_RE` と `parse_cycles` で読める | E42 に足す |
-| E55 | goal.json の鍵：速い段の周期の前に goal.json を書く（中身を変えて rename）と、その周期をはじめから全部読みにし（`takt_list_goals` と通知を呼ぶ）、採用したゴールは新しい。tasks.yaml が同じなら `takt_list_tasks` は省いたまま。新しいゴールのディレクトリができたときも上げ、そのゴールの質問をその周期で読む（中5）。上げた周期で偽の `gh` が呼ばれ、自動終了の依頼も走る。上げた周期は `full_reads` を進めない（tasks.yaml を省いたとき）。goal.json が変わらない周期は上げない。記録が落ち着く前（書き込みから 2 秒未満に取った）なら、次の周期も上げる | 例 |
+| E55 | goal.json の鍵：速い段の周期の前に goal.json を書く（中身を変えて rename）と、その周期をはじめから全部読みにし（`takt_list_goals` と通知を呼ぶ）、採用したゴールは新しい。tasks.yaml が同じなら `takt_list_tasks` は省いたまま。新しいゴールのディレクトリができたときも上げ、そのゴールの質問をその周期で読む（中5）。上げた周期で偽の `gh` が呼ばれ、自動終了の依頼も走る。上げた周期は `full_reads` を進めない（tasks.yaml を省いたとき）。goal.json が変わらない周期は上げない。記録が落ち着く前（書き込みから 2 秒未満に取った）でも、次の周期に goal.json の中身が同じなら上げ直さない（記録を今の鍵に替える）。同じ inode への上書きで stat が変わらず中身だけ違えば上げる（`File::set_modified` で mtime を戻して作る）。上げた周期で通知の読みが縮退したら、次の速い段でまた上げる | 例 |
 | E56 | workflow の覚え：実行中の run が 1 本ある間、速い段では `takt_get_workflow` を呼ばない（前の周期の覚え）。全部読みでは呼ぶ | 例（mock の呼び出しの記録） |
 | E57 | 停止：詰まりの後の待ち（4 の 2）の間に停止の合図が来たら、待ちの明けを待たずに抜ける。並べた流れ（`tokio::join!`）の途中で停止したとき、許可（`Semaphore`）が全部返る（敵対的な読みの軽4） | 例（`poller_stop.rs` の `stop_deadline_tests` の形、`start_paused`） |
 | E58 | 上げた周期の `takt_list_goals` が失敗・時間切れになったとき、プロジェクトは失敗になり、次の速い段で同じ変化（ゴールに属すタスクの変化、goal.json の鍵の変化）を見てまた上げる（軽4） | 例 |

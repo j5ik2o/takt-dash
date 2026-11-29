@@ -2,7 +2,7 @@
 # pollerTiers.qnt の不変条件が恒真でないことを確かめる（設計 docs/design/issue-40.md の「読みを減らす PR」の Quint の (a)）。
 # 変異のモジュール（MUTANT で 1 つだけ壊したもの）ごとに、違反が出るはずの不変条件を渡して
 # quint run を流し、どれも違反が出ることを確かめる。対照として、原本（fixed）の safety は違反なし。
-# --matrix を付けると、変異 18 × 不変条件 10 の 180 回を流し、違反した組が下の表と過不足なく一致することも確かめる。
+# --matrix を付けると、変異 20 × 不変条件 10 の 200 回を流し、違反した組が下の表と過不足なく一致することも確かめる。
 # リポジトリの根から実行する: specs/quint/poller-tiers/mutants.sh [--matrix]
 # 手数・サンプル数・seed は STEPS・SAMPLES・SEED で変えられる（既定は README の値）。
 set -euo pipefail
@@ -62,6 +62,8 @@ mutants=(
   "stallDropsTaskChange|noMixedSnapshot"
   # 書き込みで捨てた周期の後は書き込みで全部読みになる（規則 5）ので、どの不変条件にも違反しない（期待は空）。
   "staleDropsTaskChange|"
+  "noGoalsSettle|goalsFresh"
+  "goalsReupgrade|goalsNotOverRead"
 )
 
 # 1 回流して violation・none・error のどれかを出す。

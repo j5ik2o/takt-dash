@@ -79,6 +79,7 @@ module pollerTiers {
     // ---- keys（記録した鍵） ----
     recTasks: bool, recTasksStat: int, recTasksContent: int, recTasksSettled: bool,
     recGoals: bool, recGoalsStat: int, recGoalsSettled: bool,
+    recGoalsContent: int,     // 記録した goal.json の中身（落ち着く前の記録は、次の周期に中身で比べる）
     // ---- 記録（不変条件のため。本番には無い） ----
     staleTasksAdopted: bool,  // 周期の始めの tasks.yaml の中身と違うタスクを採用した
     staleGoalsAdopted: bool,  // 周期の始めの goal.json の中身と違うゴールを採用した
@@ -95,7 +96,7 @@ module pollerTiers {
   type Fired = {
     begin: int, finishFast: int, finishFull: int, finishStalled: int, discardByWrite: int,
     demandOn: int, demandOff: int, write: int, notify: int, goalWrite: int, tasksWrite: int,
-    sameContentRewrite: int, sameGrainRewrite: int, outsideChange: int, taskChange: int, tick: int,
+    sameContentRewrite: int, sameGrainRewrite: int, sameGrainGoalWrite: int, outsideChange: int, taskChange: int, tick: int,
     fastCycles: int, statSkip: int, contentSkip: int, goalsUpgrade: int, taskUpgrade: int,
     fullByDeadline: int, fullByWrite: int, notifSkipped: int, notifReadFailed: int, notifReread: int,
     waitedAfterStall: int, cappedWait: int, recordDropped: int, outsideShown: int,
@@ -136,7 +137,7 @@ module pollerTiers {
   val emptyFired: Fired = {
     begin: 0, finishFast: 0, finishFull: 0, finishStalled: 0, discardByWrite: 0,
     demandOn: 0, demandOff: 0, write: 0, notify: 0, goalWrite: 0, tasksWrite: 0,
-    sameContentRewrite: 0, sameGrainRewrite: 0, outsideChange: 0, taskChange: 0, tick: 0,
+    sameContentRewrite: 0, sameGrainRewrite: 0, sameGrainGoalWrite: 0, outsideChange: 0, taskChange: 0, tick: 0,
     fastCycles: 0, statSkip: 0, contentSkip: 0, goalsUpgrade: 0, taskUpgrade: 0,
     fullByDeadline: 0, fullByWrite: 0, notifSkipped: 0, notifReadFailed: 0, notifReread: 0,
     waitedAfterStall: 0, cappedWait: 0, recordDropped: 0, outsideShown: 0,
@@ -155,7 +156,7 @@ module pollerTiers {
       shownGoalTaskVer: 0, goalsBasisVer: 0,
       lastGoalsReadStart: NONE, outsideUnshownSince: NONE, goalsChangedSinceRead: false,
       recTasks: false, recTasksStat: 0, recTasksContent: 0, recTasksSettled: false,
-      recGoals: false, recGoalsStat: 0, recGoalsSettled: false,
+      recGoals: false, recGoalsStat: 0, recGoalsSettled: false, recGoalsContent: 0,
       staleTasksAdopted: false, staleGoalsAdopted: false, mixedAdopted: false, missedNotifs: false,
       outsideOverdue: false, writeMissed: false, hammered: false, lateStart: false,
       quietGoalsRead: false, quietTasksRead: false,
@@ -167,7 +168,13 @@ module pollerTiers {
   action begin: bool = {
     val full = choosesFull(s)
     // goal.json の鍵：落ち着いた記録と今の stat が同じでなければ、速い段を全部読みに上げる。
-    val goalsSame = s.recGoals and s.recGoalsSettled and s.recGoalsStat == s.goalsStat
+    // 落ち着いた記録は stat だけで、落ち着く前の記録は stat と中身で比べる（変異 noGoalsSettle は落ち着く前も
+    // stat だけを信じる。変異 goalsReupgrade は落ち着く前の記録では必ず上げる。410592b の版の振る舞い）。
+    val goalsStatSame = s.recGoals and s.recGoalsStat == s.goalsStat
+    val goalsSame =
+      if (not(on("noGoalsSettle"))) goalsStatSame
+      else if (not(on("goalsReupgrade"))) goalsStatSame and s.recGoalsSettled
+      else goalsStatSame and (s.recGoalsSettled or s.recGoalsContent == s.goalsVer)
     val upgradeGoals = not(full) and on("noGoalsKey") and not(goalsSame)
     // tasks.yaml の鍵：stat が落ち着いた記録と同じか、中身が記録と同じなら省く。省くのは速い段だけ。
     val statSame = s.recTasks and (s.recTasksSettled or not(on("noSettle"))) and s.recTasksStat == s.tasksStat
@@ -177,8 +184,7 @@ module pollerTiers {
     val readsGoals = full or upgradeGoals
     val goalsNeeded =
       s.lastFullStart == NONE or not(s.demand) or s.now >= s.lastFullStart + CONFIG or s.writeSeq != s.fullWriteSeq
-        or s.goalsChangedSinceRead or s.lastGoalsReadStart == NONE
-        or s.lastGoalsReadStart - s.goalsWriteAt < SETTLE
+        or s.goalsChangedSinceRead or s.lastGoalsReadStart == NONE or not(s.recGoals)
     all {
       s.phase == Idle,
       s.now >= pollerDue(s),
@@ -245,7 +251,7 @@ module pollerTiers {
     // 鍵の記録：読みの前と後の中身が同じときだけ、後の stat と、読んだ中身を記録する（変異 recordAtEnd は
     // 前後を比べず、読みの後の stat と中身を記録する）。中身が同じで stat だけ違うとき（空の claim）は記録する。
     val tasksStable = s.tasksVer == s.sTasksVer
-    val goalsStable = s.goalsStat == s.sGoalsStat
+    val goalsStable = s.goalsStat == s.sGoalsStat and s.goalsVer == s.sGoalsVer
     val recTasks = if (not(readsTasks)) s.recTasks else (tasksStable or not(on("recordAtEnd")))
     val recTasksStat =
       if (not(readsTasks)) (if (s.contentSkip) s.sTasksStat else s.recTasksStat) else s.tasksStat
@@ -276,7 +282,7 @@ module pollerTiers {
         shownGoalTaskVer: if (stale) s.shownGoalTaskVer else shownGoalTask,
         goalsBasisVer: if (stale) s.goalsBasisVer else goalsBasis,
         lastGoalsReadStart: if (not(stale) and readsGoals) s.cycleStart else s.lastGoalsReadStart,
-        goalsChangedSinceRead: if (not(stale) and readsGoals) s.goalsStat != s.sGoalsStat else s.goalsChangedSinceRead,
+        goalsChangedSinceRead: if (not(stale) and readsGoals) not(goalsStable) else s.goalsChangedSinceRead,
         outsideUnshownSince:
           if (stale or not(readsTasks)) s.outsideUnshownSince
           else if (s.outsideVer == s.sOutsideVer) NONE
@@ -285,9 +291,12 @@ module pollerTiers {
         recTasksStat: if (stale) s.recTasksStat else recTasksStat,
         recTasksContent: if (stale) s.recTasksContent else recTasksContent,
         recTasksSettled: if (stale) s.recTasksSettled else recTasksSettled,
-        recGoals: if (stale or not(readsGoals)) s.recGoals else goalsStable,
+        // 通知の読みが縮退した周期は goal.json の鍵を記録しない（次の速い段でまた上げて読み直す）。
+        recGoals: if (stale or not(readsGoals)) s.recGoals else goalsStable and not(readNotifs and notifFails),
         recGoalsStat: if (stale or not(readsGoals)) s.recGoalsStat else s.sGoalsStat,
-        recGoalsSettled: if (stale or not(readsGoals)) s.recGoalsSettled else s.sGoalsSettled,
+        // ゴールを読まずに採用した速い段は、記録の落ち着きを周期の始めの時刻で決め直す（記録と中身が同じだった）。
+        recGoalsSettled: if (stale) s.recGoalsSettled else if (readsGoals) s.sGoalsSettled else s.recGoalsSettled or s.sGoalsSettled,
+        recGoalsContent: if (stale or not(readsGoals)) s.recGoalsContent else s.sGoalsVer,
         // 捨てた周期は、読んだゴールに属すタスクの変化を記録に戻す（次の速い段でまた上げる。変異 staleDropsTaskChange は戻さない）。
         taktTaskChanged: s.taktTaskChanged or (stale and s.seenTaskChange and on("staleDropsTaskChange")),
         seenTaskChange: false,
@@ -361,10 +370,14 @@ module pollerTiers {
   }
 
   // takt がゴールの状態だけを変える（completeGoal・checkGoalCompletion など。tasks.yaml は変えない）。
-  action goalWrite: bool = all {
+  // sameGrain：粗い刻みのファイルシステムで、前の書き込みから刻みの中に同じ inode へ上書きする（stat が変わらない。
+  // takt は rename で書くので起きないが、エディタなどの上書きを表す）。
+  action goalWrite(sameGrain: bool): bool = all {
     fired.goalWrite < MAX_WORLD,
-    s' = { ...s, goalsVer: s.goalsVer + 1, goalsStat: s.goalsStat + 1, goalsWriteAt: s.now, goalsChangedSinceRead: true },
-    fired' = { ...fired, goalWrite: fired.goalWrite + 1 },
+    not(sameGrain) or s.now - s.goalsWriteAt < GRAIN,
+    s' = { ...s, goalsVer: s.goalsVer + 1, goalsStat: s.goalsStat + (if (sameGrain) 0 else 1),
+      goalsWriteAt: if (sameGrain) s.goalsWriteAt else s.now, goalsChangedSinceRead: true },
+    fired' = { ...fired, goalWrite: fired.goalWrite + 1, sameGrainGoalWrite: fired.sameGrainGoalWrite + (if (sameGrain) 1 else 0) },
   }
 
   // takt が tasks.yaml を書く。changes：中身が変わる（false は空の claim の書き直し）。sameGrain：粗い刻みの
@@ -428,7 +441,7 @@ module pollerTiers {
       demandChange,
       write,
       notify,
-      goalWrite,
+      goalWrite(sameGrain),
       tasksWrite(changes, sameGrain),
       outsideChange,
       taskChange,
@@ -464,7 +477,8 @@ module pollerTiers {
   //    前の終わり + intervalSeconds）、要求が最後に変わった時刻のいちばん遅いものを越えない。
   val neverLaterThanToday: bool = not(s.lateStart)
 
-  // 9. 要求がある間、ゴールを読む理由（期限・書き込み・goal.json の変化とその落ち着き・初回）が無いのにゴールを読まない。
+  // 9. 要求がある間、ゴールを読む理由（期限・書き込み・goal.json の変化・初回・鍵の記録が無い）が無いのにゴールを読まない（落ち着く前の
+  //    記録でも、中身が同じなら上げ直さない）。
   val goalsNotOverRead: bool = not(s.quietGoalsRead)
 
   // 10. 要求がある間、tasks.yaml の中身が見せているものと同じなら、速い段で takt_list_tasks を読まない（空の claim）。
@@ -495,6 +509,7 @@ module pollerTiers {
   val witnessContentSkip: bool = fired.contentSkip > 0
   val witnessSameContentRewrite: bool = fired.sameContentRewrite > 0
   val witnessSameGrainRewrite: bool = fired.sameGrainRewrite > 0
+  val witnessSameGrainGoalWrite: bool = fired.sameGrainGoalWrite > 0
   val witnessGoalsUpgrade: bool = fired.goalsUpgrade > 0
   val witnessTaskUpgrade: bool = fired.taskUpgrade > 0
   val witnessFullByDeadline: bool = fired.fullByDeadline > 0
@@ -528,3 +543,5 @@ module skipInFull { import pollerTiers(MUTANT = "skipInFull").* }
 module upgradeResetsDeadline { import pollerTiers(MUTANT = "upgradeResetsDeadline").* }
 module stallDropsTaskChange { import pollerTiers(MUTANT = "stallDropsTaskChange").* }
 module staleDropsTaskChange { import pollerTiers(MUTANT = "staleDropsTaskChange").* }
+module noGoalsSettle { import pollerTiers(MUTANT = "noGoalsSettle").* }
+module goalsReupgrade { import pollerTiers(MUTANT = "goalsReupgrade").* }

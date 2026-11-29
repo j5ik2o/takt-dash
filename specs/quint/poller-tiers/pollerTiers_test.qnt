@@ -23,6 +23,8 @@ module pollerTiers_test {
   import pollerTiers(MUTANT = "upgradeResetsDeadline") as mUpgradeResetsDeadline from "./pollerTiers"
   import pollerTiers(MUTANT = "stallDropsTaskChange") as mStallDropsTaskChange from "./pollerTiers"
   import pollerTiers(MUTANT = "staleDropsTaskChange") as mStaleDropsTaskChange from "./pollerTiers"
+  import pollerTiers(MUTANT = "noGoalsSettle") as mNoGoalsSettle from "./pollerTiers"
+  import pollerTiers(MUTANT = "goalsReupgrade") as mGoalsReupgrade from "./pollerTiers"
 
   // 前提の数値：詰まりの後の待ちは 3・6・10・10 秒（上限は intervalSeconds）。
   run stallWaitSequenceTest =
@@ -153,7 +155,7 @@ module pollerTiers_test {
       .then(after::begin)
       .then(after::tick(1))
       .then(after::finish(false))
-      .then(after::goalWrite)
+      .then(after::goalWrite(false))
       .then(after::begin)
       .expect(after::s.goalsUpgrade and after::s.skipTasks)
       .then(after::tick(1))
@@ -167,7 +169,7 @@ module pollerTiers_test {
       .then(mNoGoalsKey::begin)
       .then(mNoGoalsKey::tick(1))
       .then(mNoGoalsKey::finish(false))
-      .then(mNoGoalsKey::goalWrite)
+      .then(mNoGoalsKey::goalWrite(false))
       .then(mNoGoalsKey::begin)
       .then(mNoGoalsKey::tick(1))
       .then(mNoGoalsKey::finish(false))
@@ -219,7 +221,7 @@ module pollerTiers_test {
       .then(mUpgradeResetsDeadline::finish(false))
       .then(mUpgradeResetsDeadline::outsideChange)
       .then(4.reps(_ => mUpgradeResetsDeadline::begin.then(mUpgradeResetsDeadline::tick(1)).then(mUpgradeResetsDeadline::finish(false))))
-      .then(mUpgradeResetsDeadline::goalWrite)
+      .then(mUpgradeResetsDeadline::goalWrite(false))
       .then(mUpgradeResetsDeadline::begin.then(mUpgradeResetsDeadline::tick(1)).then(mUpgradeResetsDeadline::finish(false)))
       .expect(mUpgradeResetsDeadline::s.lastFullStart == 5)
       .then(6.reps(_ => mUpgradeResetsDeadline::begin.then(mUpgradeResetsDeadline::tick(1)).then(mUpgradeResetsDeadline::finish(false))))
@@ -466,4 +468,73 @@ module pollerTiers_test {
       .then(mStaleDropsTaskChange::tick(1))
       .then(mStaleDropsTaskChange::finish(false))
       .expect(mStaleDropsTaskChange::noMixedSnapshot)
+
+  // goal.json を書いた直後に上げた周期の記録は落ち着く前だが、次の速い段は中身が同じなので上げ直さない（軽3）。
+  run unsettledGoalsRecordIsComparedByContentTest =
+    after::init
+      .then(after::demandChange)
+      .then(after::begin)
+      .then(after::tick(1))
+      .then(after::finish(false))
+      .then(after::goalWrite(false))
+      .then(after::begin)
+      .expect(after::s.goalsUpgrade)
+      .then(after::tick(1))
+      .then(after::finish(false))
+      .expect(after::s.recGoals and not(after::s.recGoalsSettled))
+      .then(after::begin)
+      .expect(not(after::s.goalsUpgrade) and after::s.kind == after::Fast)
+      .then(after::tick(1))
+      .then(after::finish(false))
+      .expect(after::fired.goalsUpgrade == 1 and after::safety)
+
+  // 落ち着く前の記録で必ず上げる版（410592b の版）は、変わっていないゴールを読み直す。
+  run goalsReupgradeOverReadsTest =
+    mGoalsReupgrade::init
+      .then(mGoalsReupgrade::demandChange)
+      .then(mGoalsReupgrade::begin)
+      .then(mGoalsReupgrade::tick(1))
+      .then(mGoalsReupgrade::finish(false))
+      .then(mGoalsReupgrade::goalWrite(false))
+      .then(mGoalsReupgrade::begin)
+      .then(mGoalsReupgrade::tick(1))
+      .then(mGoalsReupgrade::finish(false))
+      .then(mGoalsReupgrade::begin)
+      .expect(mGoalsReupgrade::s.goalsUpgrade and not(mGoalsReupgrade::goalsNotOverRead))
+
+  // 落ち着く前の記録でも stat だけを信じる版は、同じ刻みの上書きを見落として古いゴールを見せる。
+  run noGoalsSettleMissesSameGrainGoalWriteTest =
+    mNoGoalsSettle::init
+      .then(mNoGoalsSettle::demandChange)
+      .then(mNoGoalsSettle::begin)
+      .then(mNoGoalsSettle::tick(1))
+      .then(mNoGoalsSettle::finish(false))
+      .then(mNoGoalsSettle::goalWrite(false))
+      .then(mNoGoalsSettle::begin)
+      .then(mNoGoalsSettle::tick(1))
+      .then(mNoGoalsSettle::finish(false))
+      .then(mNoGoalsSettle::goalWrite(true))
+      .then(mNoGoalsSettle::begin)
+      .expect(not(mNoGoalsSettle::s.goalsUpgrade))
+      .then(mNoGoalsSettle::tick(1))
+      .then(mNoGoalsSettle::finish(false))
+      .expect(not(mNoGoalsSettle::goalsFresh))
+
+  // 設計の案は、同じ刻みの上書きの後は中身が違うので上げる。
+  run sameGrainGoalWriteUpgradesTest =
+    after::init
+      .then(after::demandChange)
+      .then(after::begin)
+      .then(after::tick(1))
+      .then(after::finish(false))
+      .then(after::goalWrite(false))
+      .then(after::begin)
+      .then(after::tick(1))
+      .then(after::finish(false))
+      .then(after::goalWrite(true))
+      .then(after::begin)
+      .expect(after::s.goalsUpgrade)
+      .then(after::tick(1))
+      .then(after::finish(false))
+      .expect(after::s.shownGoals == after::s.goalsVer and after::safety)
 }
