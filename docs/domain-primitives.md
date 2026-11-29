@@ -56,23 +56,27 @@ issue #3（値オブジェクトにドメインプリミティブを徹底する
 
 backend の値オブジェクトは `backend/src/domain.rs` にまとめ、生成方法を `TryFrom` に統一しました。無検査の公開コンストラクタは置かず、保持値の参照は `as_str()` / `get()` だけにしています。テキスト型は共通の `validate_text`（`backend/src/domain.rs:38-46`）で、空を size、空白のみと ASCII 制御文字を lexical content として拒否します。
 
+下の表の「定義」の行番号は、2026-11-29 の main（3c6b1c0）の時点のものです（この表だけ。上の「## backend」の表と、表の後の段落の行番号は直していません）。
+
 | 値 | 型名 | 定義 | 検証内容 | 主な変更ファイル |
 |----|------|------|----------|------------------|
-| サーバー ID | `ServerId` | `backend/src/domain.rs:78`（`text_value!` は `:48-76`） | 空 → `DomainError::Size`。空白のみ・ASCII 制御文字 → `DomainError::Lexical` | `config.rs`、`grpc/mod.rs`、`model.rs`、`store.rs`、`activity.rs` |
-| プロジェクト名 | `ProjectName` | `backend/src/domain.rs:79` | 同上 | `config.rs`、`grpc/mod.rs`、`model.rs`、`store.rs`、`conversation.rs` |
-| ゴール ID | `GoalId` / `Option<GoalId>` | `backend/src/domain.rs:80` | 同上。`None` はゴールに属さない値を表す | `model.rs`、`events.rs`、`store.rs`、`mcp/tools/goal.rs`、`mcp/tools/goal_registration.rs`、`mcp/tools/mod.rs`、`mcp/tools/sets.rs`、`mcp/tools/summary_cache.rs`、`grpc/mod.rs` |
-| タスク名 | `TaskName` | `backend/src/domain.rs:81` | 同上 | `model.rs`、`events.rs`、`mcp/tools/goal.rs`、`mcp/tools/mod.rs`、`mcp/tools/sets.rs`、`grpc/mod.rs` |
-| inquiry ID | `InquiryId` / `Option<InquiryId>` | `backend/src/domain.rs:82` | 同上。`PendingDecision` では問い合わせ以外を `None` にする | `model.rs`、`store.rs`、`mcp/tools/goal.rs`、`mcp/tools/mod.rs`、`mcp/tools/sets.rs`、`grpc/mod.rs` |
-| run slug | `RunSlug` / `Option<RunSlug>` | `backend/src/domain.rs:86-105` | 上記に加え、`/`・`\`・`.`・`..` を `DomainError::Syntax` で拒否 | `model.rs`、`store.rs`、`events.rs`、`activity.rs`、`mcp/tools/goal.rs`、`mcp/tools/mod.rs`、`mcp/tools/run.rs`、`mcp/tools/sets.rs`、`grpc/mod.rs` |
-| プルリクエスト番号 | `PullRequestNumber` | `backend/src/domain.rs:115-133` | `TryFrom<i64>`。0 以下を `DomainError::Size` で拒否 | `model.rs`、`mcp/tools/goal.rs`、`mcp/tools/mod.rs`、`mcp/tools/sets.rs`、`grpc/mod.rs` |
-| 承認待ちの revision | `RegistrationRevision` | `backend/src/domain.rs:143-161` | `TryFrom<i32>`。0 以下を `DomainError::Size` で拒否 | `model.rs`、`store.rs`、`mcp/tools/goal_registration.rs`、`mcp/tools/sets.rs`、`grpc/mod.rs` |
-| 閾値（滞留・無音） | `StaleMinutes` / `SilentMinutes` | `backend/src/domain.rs:169-202` | `TryFrom<u32>`。`i32::MAX` 超を `DomainError::Size` で拒否。`get()` は範囲保証済みの `i32` 射影で、切り詰めの `as i32` を持たない | `config.rs`、`store.rs`、`grpc/mod.rs`、テスト fixture |
-| タスクの件数 | `TaskCount` | `backend/src/domain.rs:206-224` | `TryFrom<i64>`。0 未満と `i32::MAX` 超を `DomainError::Size` で拒否 | `activity.rs`、`grpc/mod.rs` |
-| 日次集計の日付 | `DailyDate` | `backend/src/domain.rs:234-281` | size（10文字）→ lexical content（数字と `-`）→ syntax（`YYYY-MM-DD`）→ semantics（`NaiveDate` で実在日）の順。`From<NaiveDate>` は失敗しない | `activity.rs`、`grpc/mod.rs` |
-| until | `MergeUntil` | `backend/src/domain.rs:285-314` | 空 → size、ASCII 小文字以外 → lexical content、`prepare` / `merge` 以外 → syntax | `mcp/tools/mod.rs`、`mcp/tools/sets.rs`、`grpc/mod.rs` |
-| run の状態 | `RunStatus` | `backend/src/model.rs:151-170` | `TryFrom<&str>` は `running` / `completed` / `aborted` / `failed` だけを受け、未知は `DomainError::Semantics` | `model.rs`、`mcp/tools/run.rs`、テスト fixture |
-| run のレポートの名前（issue #70 で追加） | `ReportFilename` | `backend/src/domain.rs:113-157` | size（1024 バイト以下）→ lexical content（`validate_text`）→ syntax（絶対パス・`\`・空の区切り・`.`・`..` を拒否）→ semantics（`.md` で終わる）。`reports/` の下に収まることは読み取り時に実パスで確かめる（`backend/src/run_log.rs` の `read_report`）。画面側は `toReportFilename`（`frontend/web/src/state/domain-primitives.ts:113`）が同じ順で検証する | `grpc/mod.rs`、`run_log.rs`、`run_progress.rs`、`app/api/runs/[slug]/content/route.ts` |
-| run への指示書の ID（issue #70 で追加） | `InstructionId` | `backend/src/domain.rs:159-194` | `TryFrom<i32>` / `TryFrom<i64>`。0 以下と `i32` の範囲外を `DomainError::Size` で拒否。画面側は `toInstructionId`（`frontend/web/src/state/domain-primitives.ts:132`） | `grpc/mod.rs`、`run_log.rs`、`app/api/runs/[slug]/content/route.ts` |
+| サーバー ID | `ServerId` | `backend/src/domain.rs:108`（`text_value!` は `:48-76`） | 空 → `DomainError::Size`。空白のみ・ASCII 制御文字 → `DomainError::Lexical` | `config.rs`、`grpc/mod.rs`、`model.rs`、`store.rs`、`activity.rs` |
+| プロジェクト名 | `ProjectName` | `backend/src/domain.rs:109` | 同上 | `config.rs`、`grpc/mod.rs`、`model.rs`、`store.rs`、`conversation.rs` |
+| ゴール ID | `GoalId` / `Option<GoalId>` | `backend/src/domain.rs:110` | 同上。`None` はゴールに属さない値を表す | `model.rs`、`events.rs`、`store.rs`、`mcp/tools/goal.rs`、`mcp/tools/goal_registration.rs`、`mcp/tools/mod.rs`、`mcp/tools/notifications.rs`、`mcp/tools/previous.rs`、`mcp/tools/sets.rs`、`mcp/tools/summary_cache.rs`、`grpc/mod.rs` |
+| タスク名 | `TaskName` | `backend/src/domain.rs:111` | 同上 | `model.rs`、`events.rs`、`mcp/tools/goal.rs`、`mcp/tools/mod.rs`、`mcp/tools/sets.rs`、`grpc/mod.rs` |
+| inquiry ID | `InquiryId` / `Option<InquiryId>` | `backend/src/domain.rs:112` | 同上。`PendingDecision` では問い合わせ以外を `None` にする | `model.rs`、`store.rs`、`mcp/tools/goal.rs`、`mcp/tools/mod.rs`、`mcp/tools/sets.rs`、`grpc/mod.rs` |
+| run slug | `RunSlug` / `Option<RunSlug>` | `backend/src/domain.rs:117-142` | 上記に加え、`/`・`\`・`.`・`..` を `DomainError::Syntax` で拒否 | `model.rs`、`store.rs`、`events.rs`、`activity.rs`、`mcp/tools/goal.rs`、`mcp/tools/mod.rs`、`mcp/tools/previous.rs`、`mcp/tools/run.rs`、`mcp/tools/sets.rs`、`grpc/mod.rs` |
+| プルリクエスト番号 | `PullRequestNumber` | `backend/src/domain.rs:229-253` | `TryFrom<i64>`。0 以下を `DomainError::Size` で拒否 | `model.rs`、`mcp/tools/goal.rs`、`mcp/tools/mod.rs`、`mcp/tools/sets.rs`、`grpc/mod.rs` |
+| 承認待ちの revision | `RegistrationRevision` | `backend/src/domain.rs:309-333` | `TryFrom<i32>`。0 以下を `DomainError::Size` で拒否 | `model.rs`、`store.rs`、`mcp/tools/goal_registration.rs`、`mcp/tools/sets.rs`、`grpc/mod.rs` |
+| 閾値（滞留・無音） | `StaleMinutes` / `SilentMinutes` | `backend/src/domain.rs:335-368` | `TryFrom<u32>`。`i32::MAX` 超を `DomainError::Size` で拒否。`get()` は範囲保証済みの `i32` 射影で、切り詰めの `as i32` を持たない | `config.rs`、`store.rs`、`grpc/mod.rs`、テスト fixture |
+| タスクの件数 | `TaskCount` | `backend/src/domain.rs:372-396` | `TryFrom<i64>`。0 未満と `i32::MAX` 超を `DomainError::Size` で拒否 | `activity.rs`、`grpc/mod.rs` |
+| 日次集計の日付 | `DailyDate` | `backend/src/domain.rs:438-485` | size（10文字）→ lexical content（数字と `-`）→ syntax（`YYYY-MM-DD`）→ semantics（`NaiveDate` で実在日）の順。`From<NaiveDate>` は失敗しない | `activity.rs`、`grpc/mod.rs` |
+| until | `MergeUntil` | `backend/src/domain.rs:489-524` | 空 → size、ASCII 小文字以外 → lexical content、`prepare` / `merge` 以外 → syntax | `mcp/tools/mod.rs`、`mcp/tools/sets.rs`、`grpc/mod.rs` |
+| run の状態 | `RunStatus` | `backend/src/model.rs:346-365` | `TryFrom<&str>` は `running` / `completed` / `aborted` / `failed` だけを受け、未知は `DomainError::Semantics` | `model.rs`、`mcp/tools/run.rs`、テスト fixture |
+| run のレポートの名前（issue #70 で追加） | `ReportFilename` | `backend/src/domain.rs:149-188` | size（1024 バイト以下）→ lexical content（`validate_text`）→ syntax（絶対パス・`\`・空の区切り・`.`・`..` を拒否）→ semantics（`.md` で終わる）。`reports/` の下に収まることは読み取り時に実パスで確かめる（`backend/src/run_log.rs` の `read_report`）。画面側は `toReportFilename`（`frontend/web/src/state/domain-primitives.ts:120`）が同じ順で検証する | `grpc/mod.rs`、`run_log.rs`、`run_progress.rs`、`app/api/runs/[slug]/content/route.ts` |
+| run への指示書の ID（issue #70 で追加） | `InstructionId` | `backend/src/domain.rs:192-225` | `TryFrom<i32>` / `TryFrom<i64>`。0 以下と `i32` の範囲外を `DomainError::Size` で拒否。画面側は `toInstructionId`（`frontend/web/src/state/domain-primitives.ts:139`） | `grpc/mod.rs`、`run_log.rs`、`app/api/runs/[slug]/content/route.ts` |
+
+この表に無いもの（第2段より後に `backend/src/domain.rs` へ足した型）：`IdempotencyKey`（`:82-106`、#305）、`ConversationId`（`:113`、#363）、`PullRequestState`（`:260-305`）、`ScreenReadLanes`（`:400-434`）。検証の内容は、それぞれの定義の doc コメントにあります。
 
 件数の飽和について: `task_status_counts`（`backend/src/grpc/mod.rs:198`）は状態ごとの件数を `TaskCount` に通し、proto の `int32` に収まらない件数だけ `i32::MAX` へ飽和させます。`completed_tasks_since`（`backend/src/activity.rs:211`）は SQL の `COUNT(*)` を `TaskCount::try_from` で復元し、失敗を `rusqlite::Error::FromSqlConversionFailure` に写します。
 
