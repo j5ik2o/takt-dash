@@ -235,28 +235,38 @@ def run_segment(args, pids, urls, round_no, segment):
     t0 = time.monotonic()
     cpu = {name: {"start": ps_time(pid)} for name, pid in pids.items()}
     screens = [secrets.token_hex(16) for _ in range(STREAMS_PER_SEGMENT[segment])]
-    streams = [subprocess.Popen(stream_command(args.base_url, s, seconds), stdout=subprocess.PIPE, text=True)
-               for s in screens]
-    l4 = {key: [] for key in urls}
-    readers = []
-    for tick in range(seconds // args.l4_interval):
-        sleep_until(t0 + tick * args.l4_interval)
-        for key, url in urls.items():
-            reader = threading.Thread(target=lambda k=key, u=url: l4[k].append(read_once(u)))
-            reader.start()
-            readers.append(reader)
-    sleep_until(t0 + seconds)
-    for name, pid in pids.items():
-        cpu[name]["end"] = ps_time(pid)
-    end = now_iso()
-    for reader in readers:
-        reader.join()
-    stream_records = []
-    for screen, proc in zip(screens, streams):
-        out, _ = proc.communicate(timeout=60)
-        text = out.strip()
-        stream_records.append({"screen": screen, "exit": proc.returncode,
-                               "size_download": int(text) if text.isdigit() else None})
+    streams = []
+    try:
+        for screen in screens:
+            streams.append(subprocess.Popen(stream_command(args.base_url, screen, seconds),
+                                            stdout=subprocess.PIPE, text=True))
+        l4 = {key: [] for key in urls}
+        readers = []
+        for tick in range(seconds // args.l4_interval):
+            sleep_until(t0 + tick * args.l4_interval)
+            for key, url in urls.items():
+                reader = threading.Thread(target=lambda k=key, u=url: l4[k].append(read_once(u)), daemon=True)
+                reader.start()
+                readers.append(reader)
+        sleep_until(t0 + seconds)
+        for name, pid in pids.items():
+            cpu[name]["end"] = ps_time(pid)
+        end = now_iso()
+        for reader in readers:
+            reader.join()
+        stream_records = []
+        for screen, proc in zip(screens, streams):
+            out, _ = proc.communicate(timeout=60)
+            text = out.strip()
+            stream_records.append({"screen": screen, "exit": proc.returncode,
+                                   "size_download": int(text) if text.isdigit() else None})
+    finally:
+        # 途中で止まっても（例外・Ctrl-C）、本番への 1 秒の要求の接続を残さない。
+        for proc in streams:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+                proc.stdout.close()
     for samples in l4.values():
         samples.sort(key=lambda sample: sample["at"])
     return {"type": "segment", "round": round_no, "segment": segment, "start": start, "end": end,
@@ -270,7 +280,7 @@ def plan_lines(args, config_path, config, log_path):
     ports = mcp_ports(config)
     mcp_port = args.mcp_port or (ports[0] if len(ports) == 1 else None)
     lines.append("PID: backend %s / takt-mcp %s" % (
-        shlex.join(lsof_command(listen_port(config))),
+        shlex.join(lsof_command(args.backend_port or listen_port(config))),
         shlex.join(lsof_command(mcp_port)) if mcp_port else "（--mcp-port が要る: %s）" % ports))
     if args.project and args.task and args.run_slug:
         target = {"project": args.project, "task": args.task, "run_slug": args.run_slug}
@@ -368,8 +378,9 @@ def main(argv=None):
     args = parse_args(sys.argv[1:] if argv is None else argv)
     try:
         return cmd_run(args) if args.command == "run" else cmd_report(args)
-    except MeasureError as error:
-        print("measure-refresh: %s" % error, file=sys.stderr)
+    except (MeasureError, OSError, ValueError, KeyError) as error:
+        # 読めない入力（ファイルが無い・JSON が壊れている・項目が無い）は 2。1 は不合格だけ。
+        print("measure-refresh: %s: %s" % (type(error).__name__, error), file=sys.stderr)
         return 2
 
 

@@ -21,6 +21,9 @@
   9. run --dry-run は何も実行せず、設定の headers（秘密）を出さない。
   10. L4 の候補は tasks.yaml を project-status と同じ読み方（下げない並びも）で読む。
   11. run の区間は、L4 の読みが遅れても次の読みを決まった時刻に始め、CPU の終わりを区間の終わりの時刻に読む。
+      区間が途中で失敗しても、要求の接続を残さない。
+  12. report は読めない入力（ファイルが無い・JSON が壊れている・書き先が無い）で終了コード 2。
+  13. run --dry-run は --backend-port を出す lsof に使う。
 
 本物の本番のログ・設定は読まない。すべて一時ディレクトリと固定の例で完結する。
 """
@@ -32,7 +35,7 @@ import sys
 import tempfile
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from fractions import Fraction
 from pathlib import Path
 
@@ -446,6 +449,56 @@ class Run(unittest.TestCase):
         self.assertLess(ps_end, 2.4)
         self.assertEqual([len(v) for v in record["l4"].values()], [2, 2])
 
+    def test_streams_are_killed_when_the_segment_fails(self):
+        # 区間の終わりの ps が失敗しても、要求の接続（ここでは sleep）を残さない。
+        started = []
+        real_popen = subprocess.Popen
+
+        def popen(argv, **kwargs):
+            proc = real_popen(["sleep", "30"], **kwargs)
+            started.append(proc)
+            return proc
+
+        calls = []
+
+        def ps(pid):
+            calls.append(pid)
+            if len(calls) > 1:
+                raise tool.MeasureError("ps が読めない")
+            return "0:00.00"
+
+        saved = (subprocess.Popen, tool.ps_time)
+        subprocess.Popen, tool.ps_time = popen, ps
+        try:
+            args = tool.parse_args(["run", "--segment-seconds", "1", "--l4-interval", "1"])
+            with self.assertRaises(tool.MeasureError):
+                tool.run_segment(args, {"backend": 1}, {}, 1, 3)
+        finally:
+            subprocess.Popen, tool.ps_time = saved
+        self.assertEqual(len(started), 3)
+        self.assertTrue(all(proc.poll() is not None for proc in started))
+
+    def test_report_with_unreadable_input_exits_2(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            broken = os.path.join(tmp, "broken.jsonl")
+            with open(broken, "w") as f:
+                f.write("{not json\n")
+            raw = os.path.join(tmp, "raw.jsonl")
+            log = os.path.join(tmp, "backend.log")
+            with open(raw, "w") as f:
+                f.write(json.dumps(meta()) + "\n")
+            with open(log, "w") as f:
+                f.write("")
+            cases = [
+                ["report", "--raw", os.path.join(tmp, "missing.jsonl"), "--log", log],
+                ["report", "--raw", broken, "--log", log],
+                ["report", "--raw", raw, "--log", os.path.join(tmp, "missing.log")],
+                ["report", "--raw", raw, "--log", log, "--json", os.path.join(tmp, "no", "dir", "r.json")],
+            ]
+            for argv in cases:
+                with redirect_stdout(io.StringIO()), redirect_stderr(io.StringIO()):
+                    self.assertEqual(tool.main(argv), 2, argv)
+
     def test_dry_run_executes_nothing_and_hides_headers(self):
         token = "".join(["sec", "ret-", "token-", "for-", "test"])
         with tempfile.TemporaryDirectory() as tmp:
@@ -468,11 +521,15 @@ class Run(unittest.TestCase):
             saved = (subprocess.run, subprocess.Popen)
             subprocess.run, subprocess.Popen = refuse, refuse
             buffer = io.StringIO()
+            overridden = io.StringIO()
             try:
                 with redirect_stdout(buffer):
                     code = tool.main(["run", "--dry-run", "--config", config_path, "--segment-seconds", "20"])
+                with redirect_stdout(overridden):
+                    tool.main(["run", "--dry-run", "--config", config_path, "--backend-port", "50099"])
             finally:
                 subprocess.run, subprocess.Popen = saved
+        self.assertIn("lsof -nP -iTCP:50099 -sTCP:LISTEN -t", overridden.getvalue())
         text = buffer.getvalue()
         self.assertEqual(code, 0)
         self.assertNotIn(token, text)
