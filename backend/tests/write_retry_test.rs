@@ -14,7 +14,7 @@ use takt_dash_backend::{
   config::{load_config, McpServer},
   domain::{GoalId, InquiryId, RegistrationRevision},
   mcp::{client_config, Lane},
-  model::{InquiryEntry, InquiryKind, InquiryRecipient, ProjectSnapshot, RegistrationProposalEntry},
+  model::{InquiryEntry, InquiryKind, ProjectSnapshot, RegistrationProposalEntry},
   takt_dash::v1::{AnswerInquiryRequest, ApproveGoalMergeRequest, ApproveGoalRegistrationRequest},
 };
 use tokio::time::Duration;
@@ -38,7 +38,6 @@ fn harness_with(state: Value) -> GrpcHarness {
         inquiry_id: InquiryId::try_from(INQUIRY_ID).expect("テストの inquiry ID は有効です"),
         goal_id:    Some(GoalId::try_from(GOAL_ID).expect("テストのゴール ID は有効です")),
         kind:       InquiryKind::Question,
-        recipient:  InquiryRecipient::Human,
         body:       "続けてよいですか".to_owned().into(),
         options:    vec![],
         answered:   false,
