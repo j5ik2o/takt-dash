@@ -24,6 +24,9 @@
       区間が途中で失敗しても、要求の接続を残さない。
   12. report は読めない入力（ファイルが無い・JSON が壊れている・書き先が無い）で終了コード 2。
   13. run --dry-run は --backend-port を出す lsof に使う。
+  14. run は要求の接続ごとに、curl が終わった時刻を終了コード・size_download と一緒に記録する（#483）。
+  15. report は接続ごとの終わりの時刻・区間の始めからの秒数・終了コード・size_download を、外れた回と
+      区間の欠けた回でも出す。終わりの時刻の無い記録も読める（#483）。
 
 本物の本番のログ・設定は読まない。すべて一時ディレクトリと固定の例で完結する。
 """
@@ -385,6 +388,63 @@ class Overall(unittest.TestCase):
                 self.assertFalse(json.load(f)["pass"])
 
 
+class Connections(unittest.TestCase):
+    SCREEN = "ab" * 16
+
+    def report(self, segs, lines):
+        with tempfile.TemporaryDirectory() as tmp:
+            raw = os.path.join(tmp, "raw.jsonl")
+            log = os.path.join(tmp, "backend.log")
+            out_json = os.path.join(tmp, "report.json")
+            with open(raw, "w") as f:
+                for record in [meta()] + segs:
+                    f.write(json.dumps(record) + "\n")
+            with open(log, "w") as f:
+                f.write("\n".join(lines) + "\n")
+            buffer = io.StringIO()
+            with redirect_stdout(buffer):
+                tool.main(["report", "--raw", raw, "--log", log, "--json", out_json])
+            with open(out_json) as f:
+                return buffer.getvalue(), json.load(f)
+
+    def closed_stream(self, segment_record, after_us):
+        end = mr.from_us(mr.to_us(segment_record["start"]) + after_us)
+        return {"screen": self.SCREEN, "end": end, "exit": 0, "size_download": 193700}
+
+    def connection_line(self, text):
+        found = [line for line in text.splitlines() if self.SCREEN in line]
+        self.assertEqual(len(found), 1, "閉じた接続の行が 1 本:\n%s" % text)
+        return found[0]
+
+    def test_report_shows_each_connection_of_a_failed_round(self):
+        segs, lines = passing_round(1, T0)
+        closed = self.closed_stream(segs[2], 16_200_000)
+        segs[2]["streams"][1] = closed
+        text, result = self.report(segs, lines)
+        line = self.connection_line(text)
+        for part in ("区間 3", closed["end"], "区間の始めから 16.200 秒", "curl の終了コード 0", "193700 B"):
+            self.assertIn(part, line)
+        self.assertEqual(result["rounds"][0]["connections"]["3"]["streams"][1], closed)
+        self.assertEqual(len(result["rounds"][0]["connections"]["2"]["streams"]), 1)
+
+    def test_report_shows_connections_of_a_round_with_a_missing_segment(self):
+        segs, lines = passing_round(1, T0)
+        closed = self.closed_stream(segs[2], 2_000_000)
+        segs[2]["streams"][1] = closed
+        text, result = self.report([segs[0], segs[2]], lines)
+        self.assertIn(closed["end"], self.connection_line(text))
+        self.assertEqual(result["rounds"][0]["connections"]["3"]["streams"][1], closed)
+
+    def test_report_reads_a_record_without_end_times(self):
+        segs, lines = passing_round(1, T0)
+        segs[2]["streams"][1] = {"screen": self.SCREEN, "exit": 0, "size_download": 193700}
+        text, result = self.report(segs, lines)
+        line = self.connection_line(text)
+        for part in ("終わり —", "curl の終了コード 0", "193700 B"):
+            self.assertIn(part, line)
+        self.assertIsNone(result["rounds"][0]["connections"]["3"]["streams"][1]["end"])
+
+
 class Run(unittest.TestCase):
     def write_tasks(self, tmp, name, text):
         cwd = os.path.join(tmp, name)
@@ -477,6 +537,32 @@ class Run(unittest.TestCase):
             subprocess.Popen, tool.ps_time = saved
         self.assertEqual(len(started), 3)
         self.assertTrue(all(proc.poll() is not None for proc in started))
+
+    def test_each_stream_records_when_its_curl_ended(self):
+        # 区間の途中で閉じた接続は、curl が終わった時刻を残す。区間の後にまとめて読んだ時刻でも、
+        # 前の接続を待ち終えた時刻でもない。
+        plans = iter([("2.2", "28", "6000"), ("0.3", "0", "193700"), ("2.2", "28", "6001")])
+        real_popen = subprocess.Popen
+
+        def popen(argv, **kwargs):
+            seconds, code, size = next(plans)
+            return real_popen(["sh", "-c", 'sleep "$1"; echo "$3"; exit "$2"', "sh", seconds, code, size], **kwargs)
+
+        saved = (subprocess.Popen, tool.ps_time)
+        subprocess.Popen, tool.ps_time = popen, lambda pid: "0:00.00"
+        try:
+            args = tool.parse_args(["run", "--segment-seconds", "2", "--l4-interval", "2"])
+            record = tool.run_segment(args, {"backend": 1}, {}, 1, 3)
+        finally:
+            subprocess.Popen, tool.ps_time = saved
+        streams = record["streams"]
+        self.assertEqual([(s["exit"], s["size_download"]) for s in streams], [(28, 6000), (0, 193700), (28, 6001)])
+        self.assertTrue(all(s.get("end") for s in streams), "接続ごとの終わりの時刻がある: %s" % streams)
+        after = [(mr.to_us(s["end"]) - mr.to_us(record["start"])) / SECOND for s in streams]
+        self.assertGreaterEqual(after[1], 0.3)
+        self.assertLess(after[1], 1.5)
+        for held in (after[0], after[2]):
+            self.assertGreaterEqual(held, 2.2)
 
     def test_report_with_unreadable_input_exits_2(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -225,6 +225,12 @@ def sleep_until(deadline):
         time.sleep(min(left, 1.0))
 
 
+def stamp_end(proc, ends, index):
+    """curl が終わるのを待ち、終わった時刻を ends[index] に置く。"""
+    proc.wait()
+    ends[index] = now_iso()
+
+
 def run_segment(args, pids, urls, round_no, segment):
     """1 区間を回す。L4 の読みは決まった時刻に別のスレッドで始め、前の読みの遅れで後ろへずらさない。
 
@@ -236,10 +242,17 @@ def run_segment(args, pids, urls, round_no, segment):
     cpu = {name: {"start": ps_time(pid)} for name, pid in pids.items()}
     screens = [secrets.token_hex(16) for _ in range(STREAMS_PER_SEGMENT[segment])]
     streams = []
+    ends = [None] * len(screens)
+    watchers = []
     try:
-        for screen in screens:
-            streams.append(subprocess.Popen(stream_command(args.base_url, screen, seconds),
-                                            stdout=subprocess.PIPE, text=True))
+        for index, screen in enumerate(screens):
+            proc = subprocess.Popen(stream_command(args.base_url, screen, seconds),
+                                    stdout=subprocess.PIPE, text=True)
+            streams.append(proc)
+            # 区間の途中で閉じた接続の時刻を残すので、区間の終わりを待たずに接続ごとに待つ。
+            watcher = threading.Thread(target=stamp_end, args=(proc, ends, index), daemon=True)
+            watcher.start()
+            watchers.append(watcher)
         l4 = {key: [] for key in urls}
         readers = []
         for tick in range(seconds // args.l4_interval):
@@ -255,10 +268,11 @@ def run_segment(args, pids, urls, round_no, segment):
         for reader in readers:
             reader.join()
         stream_records = []
-        for screen, proc in zip(screens, streams):
+        for index, (screen, proc) in enumerate(zip(screens, streams)):
             out, _ = proc.communicate(timeout=60)
+            watchers[index].join()
             text = out.strip()
-            stream_records.append({"screen": screen, "exit": proc.returncode,
+            stream_records.append({"screen": screen, "end": ends[index], "exit": proc.returncode,
                                    "size_download": int(text) if text.isdigit() else None})
     finally:
         # 途中で止まっても（例外・Ctrl-C）、本番への 1 秒の要求の接続を残さない。

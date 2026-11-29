@@ -5,9 +5,11 @@
 // クライアント切断で gRPC ストリームを閉じることを観測する。
 import test from "node:test";
 import assert from "node:assert/strict";
+import { status } from "@grpc/grpc-js";
 import { NextRequest } from "next/server";
 import { createDashboardState, NOW } from "../support/fixtures.ts";
 import { startTaktDashServer } from "../support/grpc-server.ts";
+import { assertOneWatchLine, captureWatchLog, watchLogField } from "../support/watch-log.ts";
 import { closeBackendClient, getBackendClient } from "../../src/grpc/client.ts";
 import { GET, HEAD } from "../../app/api/state/route.ts";
 import { DashboardState } from "../../src/proto/taktdash.ts";
@@ -539,4 +541,131 @@ test("要求ありでも、同じ画面のもっと新しい試行が開いて�
     await server.shutdown();
   }
   assert.equal(calls.filter((call) => call === "WatchState").length, 1, "断った試行は backend を購読しない");
+});
+
+// ===== 終わりの理由の行（#483） =====
+
+const readUntilDone = async (reader: ReadableStreamDefaultReader<Uint8Array>): Promise<void> => {
+  let next = await readWithin(reader, 2_000);
+  while (next !== "timeout" && !next.done) {
+    next = await readWithin(reader, 2_000);
+  }
+  assert.notEqual(next, "timeout", "接続は終わる");
+};
+
+// 行が、要求の URL の画面と番号を持つことも確かめる。backend の行と突き合わせるのに使う。
+const assertTicketLine = (lines: string[], reason: string, screen: string, attempt: number): string => {
+  const line = assertOneWatchLine(lines, reason);
+  assert.equal(watchLogField(line, "screen"), screen, line);
+  assert.equal(watchLogField(line, "attempt"), String(attempt), line);
+  return line;
+};
+
+test("backend がストリームを終えたら、画面と番号の付いた upstream_end の行を 1 本出す", async (t) => {
+  const log = captureWatchLog();
+  t.after(log.restore);
+  const server = await startTaktDashServer({ watch: [createDashboardState()] });
+  const screen = freshScreen(SCREEN_A);
+  try {
+    await withServerEnv(server.address, async () => {
+      const response = await GET(new NextRequest(stateUrl(screen, 7)));
+      await readUntilDone(response.body!.getReader());
+    });
+  } finally {
+    await server.shutdown();
+  }
+  assertTicketLine(log.lines, "upstream_end", screen, 7);
+});
+
+test("backend がエラーで終えたら、状態の番号の付いた upstream_error の行を 1 本出す", async (t) => {
+  const log = captureWatchLog();
+  t.after(log.restore);
+  const server = await startTaktDashServer({
+    watch: [createDashboardState()],
+    watchError: { code: status.UNAVAILABLE, details: "backend が閉じました" },
+  });
+  const screen = freshScreen(SCREEN_A);
+  try {
+    await withServerEnv(server.address, async () => {
+      const response = await GET(new NextRequest(stateUrl(screen, 2)));
+      await readUntilDone(response.body!.getReader());
+    });
+  } finally {
+    await server.shutdown();
+  }
+  const line = assertTicketLine(log.lines, "upstream_error", screen, 2);
+  assert.equal(watchLogField(line, "code"), String(status.UNAVAILABLE), line);
+});
+
+for (const [how, leave] of [
+  ["要求の abort", async (controller: AbortController) => controller.abort()],
+  [
+    "本文の cancel",
+    async (_controller: AbortController, reader: ReadableStreamDefaultReader<Uint8Array>) => reader.cancel(),
+  ],
+] as const) {
+  test(`受け手が去ったら（${how}）、client_gone の行を 1 本出す`, async (t) => {
+    const log = captureWatchLog();
+    t.after(log.restore);
+    const server = await startTaktDashServer({ watch: [createDashboardState()], holdWatchOpen: true });
+    const screen = freshScreen(SCREEN_A);
+    try {
+      await withServerEnv(server.address, async () => {
+        const controller = new AbortController();
+        const response = await GET(new NextRequest(stateUrl(screen, 4), { signal: controller.signal }));
+        const reader = response.body!.getReader();
+        assert.equal((await reader.read()).done, false);
+        assert.deepEqual(log.lines, [], "開いている間は行を出さない");
+        await leave(controller, reader);
+        // 後始末の cancel が先に終わらせると、この去り方の行の出し忘れが隠れるので、先に確かめる。
+        try {
+          assertTicketLine(log.lines, "client_gone", screen, 4);
+        } finally {
+          // 落ちても接続を残さない。残すと、後のテストの取り込みに行が混ざる。
+          await reader.cancel();
+        }
+      });
+    } finally {
+      await server.shutdown();
+    }
+    assertTicketLine(log.lines, "client_gone", screen, 4);
+  });
+}
+
+test("同じ画面の新しい試行が届いたら、古い接続の番号で superseded の行を 1 本出す", async (t) => {
+  const log = captureWatchLog();
+  t.after(log.restore);
+  const server = await startTaktDashServer({ watch: [createDashboardState()], holdWatchOpen: true });
+  const screen = freshScreen(SCREEN_A);
+  try {
+    await withServerEnv(server.address, async () => {
+      const older = await GET(new NextRequest(stateUrl(screen, 1)));
+      const olderReader = older.body!.getReader();
+      assert.equal((await olderReader.read()).done, false);
+      const newer = await GET(new NextRequest(stateUrl(screen, 2)));
+      const newerReader = newer.body!.getReader();
+      assert.equal((await newerReader.read()).done, false);
+      assertTicketLine(log.lines, "superseded", screen, 1);
+      await newerReader.cancel();
+    });
+  } finally {
+    await server.shutdown();
+  }
+});
+
+test("識別子の無い接続が終わるときも、理由の行を 1 本出す", async (t) => {
+  const log = captureWatchLog();
+  t.after(log.restore);
+  const server = await startTaktDashServer({ watch: [createDashboardState()], holdWatchOpen: true });
+  try {
+    await withServerEnv(server.address, async () => {
+      const response = await GET(new NextRequest("http://localhost/api/state"));
+      const reader = response.body!.getReader();
+      assert.equal((await reader.read()).done, false);
+      await reader.cancel();
+    });
+  } finally {
+    await server.shutdown();
+  }
+  assertOneWatchLine(log.lines, "client_gone");
 });

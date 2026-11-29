@@ -4,6 +4,7 @@
 
 mod common;
 mod grpc_harness;
+mod watch_state_end_log;
 
 use std::{
   path::Path,

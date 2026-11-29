@@ -23,7 +23,8 @@ python3 tools/measure-refresh/measure_refresh.py report --raw target/measure-ref
 ## 生の記録（JSONL）
 
 - 1 行目は `meta`（PID、ポート、L4 の対象と選びの読み、URL、区間の長さ、buildInfo）。設定の `headers` は書かない。
-- 区間ごとに `segment`（回、区間、始めと終わりの時刻、`ps -o time=` の始めと終わり、L4 の各読みの `http_code`・`time_total`、要求の接続ごとの `screen`・`size_download`・curl の終了コード）。
+- 区間ごとに `segment`（回、区間、始めと終わりの時刻、`ps -o time=` の始めと終わり、L4 の各読みの `http_code`・`time_total`、要求の接続ごとの `screen`・終わりの時刻 `end`（curl が終わった時刻）・`size_download`・curl の終了コード）。
+- `report` は接続ごとの `screen`・終わりの時刻（区間の始めからの秒数も）・curl の終了コード・`size_download` を、外れた回や区間の欠けた回でも出す（合否には入れない）。`end` の無い古い記録は `—`。
 
 ## 設計が数で決めていないところの決め
 

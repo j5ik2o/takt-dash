@@ -3,8 +3,11 @@
 #![allow(dead_code)]
 
 use std::{
+  cell::RefCell,
+  io::Write,
   path::{Path, PathBuf},
   process::{Child, Command, Stdio},
+  sync::{Arc, Mutex, Once},
   time::{Duration, Instant},
 };
 
@@ -662,4 +665,77 @@ pub fn thresholds() -> Thresholds {
     connection_failure_count:       3,
     connection_delay_seconds:       120,
   }
+}
+
+#[derive(Clone, Default)]
+pub struct CapturedLogs(Arc<Mutex<Vec<u8>>>);
+
+impl CapturedLogs {
+  pub fn contents(&self) -> String {
+    let bytes = self.0.lock().expect("ログのバッファを取得できます").clone();
+    String::from_utf8(bytes).expect("ログは UTF-8 です")
+  }
+}
+
+thread_local! {
+  /// このスレッドで動くテストのログの取り込み先。取り込み中のテストが無ければ None です。
+  static CURRENT_LOGS: RefCell<Option<CapturedLogs>> = const { RefCell::new(None) };
+}
+
+/// グローバルな購読者の書き込み先。書き込んだスレッドの取り込み先へ振り分け、取り込み中の
+/// テストが無いスレッドのログは捨てる。
+struct ThreadLocalWriter;
+
+impl Write for ThreadLocalWriter {
+  fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
+    CURRENT_LOGS.with(|current| {
+      if let Some(logs) = current.borrow().as_ref() {
+        logs.0.lock().expect("ログのバッファを取得できます").extend_from_slice(buffer);
+      }
+    });
+    Ok(buffer.len())
+  }
+
+  fn flush(&mut self) -> std::io::Result<()> {
+    Ok(())
+  }
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for ThreadLocalWriter {
+  type Writer = ThreadLocalWriter;
+
+  fn make_writer(&'a self) -> Self::Writer {
+    ThreadLocalWriter
+  }
+}
+
+/// drop したときに、このスレッドのログの取り込みを止める。
+pub struct CaptureGuard;
+
+impl Drop for CaptureGuard {
+  fn drop(&mut self) {
+    CURRENT_LOGS.with(|current| current.borrow_mut().take());
+  }
+}
+
+/// このスレッドのログを取り込む。
+///
+/// tracing は callsite ごとの関心を全スレッドで共有してキャッシュする。テストごとに
+/// `set_default` で購読者を差し替えると、購読者を持たない別のテストのスレッドが先に周期ログの
+/// callsite を登録したときに「関心なし」がキャッシュされ、ログが届かなくなる。そのため購読者は
+/// テストバイナリで1回だけグローバルに入れ、書き込み先をスレッドごとに振り分ける。
+/// `#[tokio::test]` は current_thread で動くため、テストの中で起こしたタスクのログはテストの
+/// スレッドで出る（`spawn_blocking` の中のログは取り込まない）。
+pub fn capture_logs() -> (CapturedLogs, CaptureGuard) {
+  static INITIALIZE: Once = Once::new();
+  INITIALIZE.call_once(|| {
+    tracing_subscriber::fmt()
+      .with_max_level(tracing::Level::INFO)
+      .with_ansi(false)
+      .with_writer(ThreadLocalWriter)
+      .init();
+  });
+  let logs = CapturedLogs::default();
+  CURRENT_LOGS.with(|current| *current.borrow_mut() = Some(logs.clone()));
+  (logs, CaptureGuard)
 }

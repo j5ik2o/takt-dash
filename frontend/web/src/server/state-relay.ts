@@ -1,4 +1,5 @@
 import type { DashboardState } from "../proto/taktdash";
+import type { StreamTicket } from "../state/stream-ticket";
 import type { Admission } from "./screen-streams";
 
 // backend の WatchState を、画面へ送る ReadableStream に中継する（issue #385）。
@@ -26,6 +27,8 @@ export type RelayStateStreamOptions = {
    * 登録しない。`close` は同じ画面の新しい接続が届いたときに呼ばれる。
    */
   admit?: (close: () => void) => Admission | undefined;
+  /** 終わりの理由の行へ出す画面の識別子と試行番号。識別子の無い接続では省略する。 */
+  ticket?: StreamTicket;
   encode: (state: DashboardState) => Uint8Array;
   /** backend から状態を受けるたびに呼ぶ。 */
   onState?: () => void;
@@ -47,7 +50,9 @@ class StateRelay {
 
   constructor(private readonly options: RelayStateStreamOptions) {}
 
-  readonly abort = (): void => this.finish({ cancelStream: true });
+  readonly abort = (): void => this.finish({ cancelStream: true, reason: "client_gone" });
+
+  readonly supersede = (): void => this.finish({ cancelStream: true, reason: "superseded" });
 
   start(controller: ReadableStreamDefaultController<Uint8Array>): void {
     this.controller = controller;
@@ -62,14 +67,14 @@ class StateRelay {
       opened = this.options.openStream();
     } catch (error) {
       // 登録と abort の聞き手を残さずに、例外を呼び出し元へ返す。
-      this.abort();
+      this.finish({ cancelStream: true });
       throw error;
     }
     this.stream = opened;
     opened.on("data", (state: DashboardState) => this.offer(state));
-    opened.on("error", this.abort);
+    opened.on("error", (error: unknown) => this.finish({ cancelStream: true, reason: "upstream_error", error }));
     // backend が終えたストリームは閉じ直さない。
-    opened.on("end", () => this.finish({ cancelStream: false }));
+    opened.on("end", () => this.finish({ cancelStream: false, reason: "upstream_end" }));
   }
 
   pull(): void {
@@ -99,15 +104,34 @@ class StateRelay {
     try {
       this.controller?.enqueue(this.options.encode(state));
     } catch {
-      this.abort();
+      this.finish({ cancelStream: true, reason: "send_failed" });
     }
   }
 
-  private finish({ cancelStream }: { cancelStream: boolean }): void {
+  private finish({
+    cancelStream,
+    reason,
+    error,
+  }: {
+    cancelStream: boolean;
+    reason?: "upstream_end" | "upstream_error" | "client_gone" | "superseded" | "send_failed";
+    error?: unknown;
+  }): void {
     if (this.finished) {
       return;
     }
     this.finished = true;
+    if (reason !== undefined) {
+      const ticket = this.options.ticket;
+      const screen = ticket?.screen ?? "";
+      const attempt = ticket?.attempt ?? 0;
+      const code =
+        reason === "upstream_error" && typeof error === "object" && error !== null && "code" in error
+          ? (error as { code: unknown }).code
+          : undefined;
+      const codePart = typeof code === "number" || typeof code === "string" ? ` code=${code}` : "";
+      console.info(`[taktDash][watch] reason=${reason} screen=${screen} attempt=${attempt}${codePart}`);
+    }
     this.pending = undefined;
     this.admission?.release();
     this.options.signal.removeEventListener("abort", this.abort);
@@ -127,7 +151,7 @@ class StateRelay {
 export function relayStateStream(options: RelayStateStreamOptions): ReadableStream<Uint8Array> | undefined {
   const relay = new StateRelay(options);
   if (options.admit !== undefined) {
-    relay.admission = options.admit(relay.abort);
+    relay.admission = options.admit(relay.supersede);
     if (relay.admission === undefined) {
       return undefined;
     }
