@@ -800,12 +800,16 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
           },
           | Wake::Send => {},
         }
-        let assembled = {
-          let store = store.clone();
-          let activity = activity.clone();
-          let now = (clock)();
-          let assembler = assembler.clone();
-          blocking(move || assemble_state_for(&store, &activity, now, assembler.as_ref())).await
+        let assembled = tokio::select! {
+          assembled = async {
+            let store = store.clone();
+            let activity = activity.clone();
+            let now = (clock)();
+            let assembler = assembler.clone();
+            blocking(move || assemble_state_for(&store, &activity, now, assembler.as_ref())).await
+          } => assembled,
+          _ = sender.closed() => return,
+          _ = shutdown.changed() => return,
         };
         // 組み立ての後に寿命と置き換えを確かめる（設計 D7）。切れていれば送らずに終わる。
         if guard.is_superseded() || tokio::time::Instant::now() >= guard.deadline() {
