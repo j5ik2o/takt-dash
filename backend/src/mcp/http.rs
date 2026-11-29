@@ -493,6 +493,11 @@ impl HttpReadHandle {
     // 要求が 404 を受けて共有セッションを手放していると、ここで作り直します。その失敗も
     // 「送る前の失敗」として返します。
     let session = self.ensure_session().await.map_err(not_sent)?;
+    // セッションの確立を待つ間に別の枝が時間切れになっていたら、送りません。
+    // 確かめは、call_once で実際に送る直前ごとに行います。
+    if self.aux_budget_exhausted() {
+      return Err(TransportError::NotSent(super::client::AUX_BUDGET_NOT_SENT.to_owned()));
+    }
     let mut failure = match self.call_once(name, &arguments, &session).await {
       | Ok(incoming) => return unwrap_result(incoming),
       | Err(error) => error,

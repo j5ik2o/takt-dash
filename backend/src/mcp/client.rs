@@ -110,6 +110,37 @@ impl Default for AuxBudget {
   }
 }
 
+/// 補助の読みの予算を、道具のまとまりへ出し入れする入れ物。
+///
+/// 段つき読み（`read_snapshot_scoped`）の間だけ予算を入れ、終わり（成功・誤り・
+/// 取り消し）で必ず取り除きます。入れ物自体は道具のまとまりと一緒に残るため、
+/// 取り除く側は借用を持たずに済み、読みの未来が取り消しで落ちても掃除が走ります。
+pub struct AuxBudgetSlot {
+  budget: std::sync::Mutex<Option<std::sync::Arc<AuxBudget>>>,
+}
+
+impl AuxBudgetSlot {
+  pub fn new() -> Self {
+    AuxBudgetSlot { budget: std::sync::Mutex::new(None) }
+  }
+
+  /// 予算を出し入れする。`None` で取り除きます。
+  pub fn set(&self, budget: Option<std::sync::Arc<AuxBudget>>) {
+    *self.budget.lock().expect("補助の読みの予算のロックが壊れています") = budget;
+  }
+
+  /// 今入っている予算を返す。
+  pub fn get(&self) -> Option<std::sync::Arc<AuxBudget>> {
+    self.budget.lock().expect("補助の読みの予算のロックが壊れています").clone()
+  }
+}
+
+impl Default for AuxBudgetSlot {
+  fn default() -> Self {
+    Self::new()
+  }
+}
+
 /// 予算で送らなかった補助の読みを表す `NotSent` の文。道具のまとまりが
 /// 「送らなかった」ことを見分けるために使います。
 pub const AUX_BUDGET_NOT_SENT: &str = "補助の読みの予算が尽きたため送りませんでした";

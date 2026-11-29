@@ -117,8 +117,8 @@ struct ToolSetCore<'a> {
   cwd:       PathBuf,
   metrics:   ToolCallMetrics,
   workflows: HashMap<String, Option<Vec<String>>>,
-  /// 補助の読みの予算。段つき読みの間だけ持ちます。
-  shared:    Option<std::sync::Arc<super::client::AuxBudget>>,
+  /// 補助の読みの予算の入れ物。段つき読みの間だけ予算が入ります。
+  shared:    std::sync::Arc<super::client::AuxBudgetSlot>,
 }
 
 /// ページ形式の一覧を全件集めるための上限。無限追従を避けます。
@@ -129,7 +129,13 @@ const SPECIFICATION_NOTATIONS: [&str; 3] = ["gherkin", "quint", "alloy"];
 
 impl<'a> ToolSetCore<'a> {
   pub fn new(client: &'a mut dyn ToolCaller, cwd: PathBuf) -> Self {
-    ToolSetCore { client, cwd, metrics: ToolCallMetrics::default(), workflows: HashMap::new(), shared: None }
+    ToolSetCore {
+      client,
+      cwd,
+      metrics: ToolCallMetrics::default(),
+      workflows: HashMap::new(),
+      shared: std::sync::Arc::new(super::client::AuxBudgetSlot::new()),
+    }
   }
 
   /// この道具のまとまりが記録した呼び出しの集計を取り出す。
@@ -213,7 +219,7 @@ impl<'a> ToolSetCore<'a> {
     let arguments = self.arguments(extra);
     self.client.set_aux(!core);
     if !core {
-      if let Some(shared) = &self.shared {
+      if let Some(shared) = self.shared.get() {
         if shared.timed_out() {
           shared.record_skip();
           return Err(ToolError::Skipped);
@@ -225,7 +231,7 @@ impl<'a> ToolSetCore<'a> {
     let started = Instant::now();
     let result = self.client.call_tool(name, arguments).await;
     if !core {
-      if let Some(shared) = &self.shared {
+      if let Some(shared) = self.shared.get() {
         // 許可を待つ間に予算が立った呼び出しは、送っていないので数えません。
         if shared.timed_out()
           && matches!(&result, Err(super::client::CallError::Transport(super::client::TransportError::NotSent(message))) if message == super::client::AUX_BUDGET_NOT_SENT)
@@ -238,7 +244,7 @@ impl<'a> ToolSetCore<'a> {
     let outcome = call_outcome(&result);
     self.metrics.record(name, started.elapsed(), outcome);
     if !core && outcome == super::metrics::ToolCallOutcome::TimedOut {
-      if let Some(shared) = &self.shared {
+      if let Some(shared) = self.shared.get() {
         shared.mark_timed_out();
       }
     }
@@ -406,6 +412,9 @@ impl<'a> ToolSetCore<'a> {
   /// 保存場所の対応表に無い run（[`RunReadFailure::NotListed`]）と、対応表を読めない run
   /// （[`RunReadFailure::Unreadable`]。SSH 越しに扱うリモートのサーバーのプロジェクトなど）は、
   /// takt-mcp の takt_get_run から作ります。保存場所で読めた run には takt_get_run を呼びません。
+  /// 保存場所にデータが残っていない run（[`RunReadFailure::Missing`]。掃除済みの worktree では
+  /// 普通にあります）は takt_get_run を呼ばず、前回値を使います。takt_get_run の失敗で
+  /// プロジェクト全体の snapshot を止めることもありません。
   ///
   /// どちらからも読めなかった run
   /// と、ステップ位置の補完が縮退できる失敗（道具エラー・タイムアウト） になった run だけ、前回
@@ -428,7 +437,7 @@ impl<'a> ToolSetCore<'a> {
       running.push(run_slug.clone());
       let (mut run, workflow) = match read_run(handle, run_slug.clone()).await {
         | Ok(view) => (view.run_entry(&run_slug, task), view.workflow),
-        | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Missing | RunReadFailure::Unreadable(_))) => {
+        | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
           match self.read_remote_run(&run_slug).await {
             | Ok(remote) => (remote.run_entry(task), remote.workflow),
             | Err(error) if matches!(error, ToolError::Parse(_)) || degrades_to_previous(&error) => {
