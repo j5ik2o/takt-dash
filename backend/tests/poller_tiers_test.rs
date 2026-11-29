@@ -1113,8 +1113,6 @@ async fn assert_finish_needs_current_pr(k: u64, gh_state: &str, new_pr: bool) {
   let probes_after = probes.lines().count();
   if k == 30 {
     assert!(probes_after > probes_before, "the new probe must actually have run");
-  } else if k == 1 && !new_pr {
-    assert_eq!(probes_after, probes_before, "the unchanged PR must be throttled");
   }
   let requests = count(&timeline(&manager), "takt_finish_goal");
   poller.shutdown().await;
@@ -1343,6 +1341,10 @@ async fn review_488_no_demand_timeout_has_no_extra_stall_wait() {
 async fn assert_run_error_precedes_proposal_error(full: bool) {
   let mut state = running();
   let fixture = Fixture::new(&state);
+  // Exercise a remote run absent from the local index (NotListed).
+  let mut local_tasks = state["tasks"].clone();
+  local_tasks[0].as_object_mut().unwrap().remove("runSlug");
+  replace(&fixture.tasks(), yaml(&local_tasks));
   let mut poller = fixture.poller(false);
   fixture.cycle(&mut poller, 0).await;
   if full {
@@ -1366,4 +1368,249 @@ async fn review_488_full_read_prioritizes_run_error() {
 #[tokio::test]
 async fn review_488_fast_read_prioritizes_run_error() {
   assert_run_error_precedes_proposal_error(false).await;
+}
+
+#[tokio::test]
+async fn unchanged_active_pr_is_not_probed_again_inside_interval() {
+  let fixture = Fixture::new(&waiting_goal_state());
+  // Force a full goal read while leaving the PR and goal unchanged.
+  fs::rename(fixture.tasks(), fixture.cwd.join("tasks-aside.yaml")).unwrap();
+  let mut poller = fixture.poller(true).with_gh_program(fake_gh(&fixture, "OPEN"));
+  let probes = || fs::read_to_string(fixture.cwd.join("gh.calls")).unwrap().lines().count();
+  fixture.cycle(&mut poller, 0).await;
+  let before = probes();
+  assert_eq!(before, 1);
+  assert_eq!(count(&fixture.cycle(&mut poller, 1).await, GOALS), 1);
+  assert_eq!(probes(), before);
+}
+
+#[tokio::test]
+async fn missing_local_run_preserves_previous_run_and_adopts_other_tasks() {
+  let fixture = run_fixture();
+  let mut poller = fixture.poller(false);
+  fixture.cycle(&mut poller, 0).await;
+  let runs = fixture.snapshot().runs;
+  assert_eq!(runs.len(), 1);
+  fs::rename(fixture.cwd.join(".takt/runs/r1"), fixture.cwd.join("removed-run")).unwrap();
+  let mut state = running();
+  state["tasks"].as_array_mut().unwrap().push(json!({"name":"second","status":"pending"}));
+  state["httpStatus"] = json!({"takt_get_run":502});
+  fixture.sync_tasks(&state);
+  let calls = fixture.cycle(&mut poller, 1).await;
+  assert_eq!(count(&calls, "takt_get_run"), 0);
+  let snapshot = fixture.snapshot();
+  assert_eq!(snapshot.runs, runs);
+  assert!(snapshot.tasks.iter().any(|task| task.name.as_str() == "second"));
+}
+
+#[tokio::test]
+async fn forced_promotion_keeps_answers_read_for_standalone_and_known_goal() {
+  let mut state = state();
+  state["tasks"][0] = finish_task("running");
+  state["goalQuestions"] = json!({"g1":[question()]});
+  let mut standalone = question();
+  standalone["id"] = json!("standalone");
+  state["standaloneInquiries"] = json!([standalone]);
+  let fixture = Fixture::new(&state);
+  let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(3));
+  let mut poller =
+    fixture.poller(true).with_read_permits(fixture.server.url(), permits).with_read_timeout(Duration::from_millis(600));
+  fixture.cycle(&mut poller, 0).await;
+  let answers = || {
+    let snapshot = fixture.snapshot();
+    let mut answers: Vec<_> =
+      snapshot.inquiries.iter().map(|q| (q.inquiry_id.as_str().to_owned(), q.answered)).collect();
+    answers.sort();
+    answers
+  };
+  assert_eq!(answers(), [("q1".to_owned(), false), ("standalone".to_owned(), false)]);
+  let trace = fixture.cwd.join("answers.timeline");
+  state["timeline"] = json!(trace);
+  state["delayMs"] = json!({PROPOSALS:3000});
+  state["standaloneInquiries"][0]["status"] = json!("answered");
+  state["goalQuestions"]["g1"][0]["status"] = json!("answered");
+  fixture.save(&state);
+  let change_after_answers = async {
+    wait_for(|| {
+      let trace = timeline(&trace);
+      [INQUIRIES, QUESTIONS].iter().all(|name| trace.iter().any(|e| e["phase"] == "end" && e["name"] == *name))
+    })
+    .await;
+    assert_eq!(count(&timeline(&trace), TASKS), 0);
+    state["tasks"][0]["status"] = json!("completed");
+    fixture.sync_tasks(&state);
+  };
+  let (report, ()) = tokio::join!(fixture.read(&mut poller, 1), change_after_answers);
+  assert_eq!((report.projects_read, report.tool_timeouts), (1, 1));
+  let starts: Vec<_> = timeline(&trace).into_iter().filter(|e| e["phase"] == "start").collect();
+  assert_eq!((count(&starts, TASKS), count(&starts, GOALS)), (1, 1));
+  assert_eq!(answers(), [("q1".to_owned(), true), ("standalone".to_owned(), true)]);
+}
+
+#[tokio::test]
+async fn one_permit_sends_malformed_core_tasks_before_slow_auxiliaries() {
+  let mut state = state();
+  state["tasks"][0]["status"] = json!("invalid-task-status");
+  state["delayMs"] = json!({INQUIRIES:2000,NOTICES:2000,PROPOSALS:2000});
+  let fixture = Fixture::new(&state);
+  let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+  let mut poller = fixture
+    .poller(false)
+    .with_read_permits(fixture.server.url(), permits)
+    .with_read_timeout(Duration::from_millis(300));
+  // Every scheduling order must let the central error end the cycle.
+  for k in 0..16 {
+    let before = fixture.server.recorded_calls().len();
+    let report = fixture.read(&mut poller, k).await;
+    let calls = fixture.server.recorded_calls().split_off(before);
+    assert_eq!((report.projects_failed, count(&calls, TASKS)), (1, 1));
+    assert_eq!(report.tool_timeouts, 0, "an auxiliary deadline delayed the task error: {calls:?}");
+  }
+}
+
+#[tokio::test]
+async fn closed_pr_is_visible_only_after_the_cycle_is_adopted() {
+  use takt_dash_backend::{domain::PullRequestState, model::PendingDecisionFilter};
+  let mut state = waiting_goal_state();
+  let mut second = state["goals"][0].clone();
+  second["id"] = json!("g2");
+  second["pullRequest"] = json!({"number":13,"url":"https://example.test/pr/13"});
+  state["goals"].as_array_mut().unwrap().push(second);
+  let fixture = Fixture::new(&state);
+  let gh = fake_gh(&fixture, "OPEN");
+  let mut poller = fixture.poller(false).with_gh_program(gh.clone());
+  fixture.cycle(&mut poller, 0).await;
+  let goal = fixture.snapshot().goals.iter().find(|g| g.goal_id.as_str() == "g1").unwrap().goal_id.clone();
+  let pr = || fixture.store.termination("project", &goal).unwrap().pull_request;
+  assert_eq!(pr(), Some(PullRequestState::Open));
+  let pending = || {
+    fixture
+      .store
+      .pending_decisions(chrono::Utc::now(), PendingDecisionFilter::AwaitingMerge)
+      .iter()
+      .any(|decision| decision.goal_id.as_deref() == Some(goal.as_str()))
+  };
+  assert!(pending());
+  let last_read_at = fixture.store.slot("project").unwrap().last_read_at;
+  // The second probe holds the adoption boundary open after the first has returned CLOSED.
+  fs::write(
+    gh,
+    r#"#!/bin/bash
+set -euo pipefail
+if [[ "$3" == 13 ]]; then
+  touch second-probe
+  for ((i=0; i<500; i++)); do
+    [[ -f release-probe ]] && break
+    sleep 0.01
+  done
+  [[ -f release-probe ]]
+fi
+echo '{"state":"CLOSED"}'
+"#,
+  )
+  .unwrap();
+  let observe = async {
+    wait_for(|| fixture.cwd.join("second-probe").exists()).await;
+    let observed = (fixture.store.slot("project").unwrap().last_read_at, pr(), pending());
+    fs::write(fixture.cwd.join("release-probe"), "").unwrap();
+    observed
+  };
+  let (_, during) = tokio::join!(fixture.cycle(&mut poller, 30), observe);
+  assert_eq!(pr(), Some(PullRequestState::Closed));
+  assert!(!pending());
+  assert_eq!(during, (last_read_at, Some(PullRequestState::Open), true));
+}
+
+fn workflow_progress(fixture: &Fixture) -> (Option<i32>, Option<i32>) {
+  let run = &fixture.snapshot().runs[0];
+  (run.current_step_number, run.total_steps)
+}
+
+#[tokio::test]
+async fn repeated_promotions_refresh_expired_workflow() {
+  let fixture = run_fixture();
+  let mut state = running();
+  let mut poller = fixture.poller(true);
+  fixture.cycle(&mut poller, 0).await;
+  assert_eq!(workflow_progress(&fixture), (Some(1), Some(2)));
+  state["workflows"]["development-core"] = json!(["prepare", "plan", "implement"]);
+  state["tasks"].as_array_mut().unwrap().push(json!({"name":"member","goalId":"g1","status":"pending"}));
+  for (k, status) in [(12u32, "pending"), (23, "failed"), (34, "pending")] {
+    fixture.demand.touch(fixture.guard.as_ref().unwrap(), SECOND, fixture.base + SECOND * k).unwrap();
+    state["tasks"][1]["status"] = json!(status);
+    fixture.sync_tasks(&state);
+    let calls = fixture.cycle(&mut poller, k.into()).await;
+    assert_eq!((count(&calls, TASKS), count(&calls, GOALS)), (1, 1));
+    assert_eq!(count(&calls, "takt_get_workflow"), usize::from(k >= 30), "cycle {k}");
+  }
+  assert_eq!(workflow_progress(&fixture), (Some(2), Some(3)));
+}
+
+#[tokio::test]
+async fn failed_fast_cycle_preserves_unexpired_workflow() {
+  let fixture = run_fixture();
+  let mut state = running();
+  let mut poller = fixture.poller(false);
+  fixture.cycle(&mut poller, 0).await;
+  assert_eq!(workflow_progress(&fixture), (Some(1), Some(2)));
+  state["httpStatus"] = json!({TASKS:502});
+  fixture.save(&state);
+  assert_eq!(fixture.read(&mut poller, 1).await.projects_failed, 1);
+  state.as_object_mut().unwrap().remove("httpStatus");
+  state["workflows"]["development-core"] = json!(["prepare", "plan", "implement"]);
+  fixture.save(&state);
+  let calls = fixture.cycle(&mut poller, 2).await;
+  assert_eq!(count(&calls, GOALS), 0);
+  assert_eq!(count(&calls, "takt_get_workflow"), 0);
+  assert_eq!(workflow_progress(&fixture), (Some(1), Some(2)));
+}
+
+#[tokio::test]
+async fn new_merge_wait_starts_after_forced_task_response() {
+  let mut state = state();
+  state["goals"][0]["status"] = json!("awaiting_merge");
+  state["tasks"][0] = finish_task("running");
+  let fixture = Fixture::new(&state);
+  let mut poller = fixture.poller(true).with_read_timeout(Duration::from_millis(500));
+  fixture.cycle(&mut poller, 0).await;
+  assert!(fixture.snapshot().goals[0].awaiting_merge_at.is_none());
+  state["delayMs"] = json!({QUESTIONS:2500});
+  state["holdPage"] = json!({"name":TASKS,"offset":0});
+  fixture.save(&state);
+  let before = fixture.server.recorded_calls().len();
+  let complete_during_forced_read = async {
+    wait_for(|| count(&fixture.server.recorded_calls()[before..], TASKS) == 1).await;
+    state["tasks"][0]["status"] = json!("completed");
+    state.as_object_mut().unwrap().remove("holdPage");
+    let released_at = chrono::Utc::now();
+    fixture.sync_tasks(&state);
+    released_at
+  };
+  let (report, released_at) = tokio::join!(fixture.read(&mut poller, 1), complete_during_forced_read);
+  assert_eq!((report.projects_read, report.tool_timeouts), (1, 1));
+  let observed = fixture.snapshot().goals[0].awaiting_merge_at.unwrap();
+  assert!(
+    observed.timestamp_millis() >= released_at.timestamp_millis(),
+    "observed {observed}, response released at {released_at}"
+  );
+}
+
+#[tokio::test]
+async fn completed_goal_drops_observation_only_merge_time() {
+  let mut state = state();
+  state["goals"][0]["status"] = json!("awaiting_merge");
+  state["listNotificationCount"] = json!(true);
+  let fixture = Fixture::new(&state);
+  let mut poller = fixture.poller(true);
+  fixture.cycle(&mut poller, 0).await;
+  assert!(fixture.snapshot().goals[0].awaiting_merge_at.is_some());
+  assert!(fixture.snapshot().notifications.is_empty());
+  state["goals"][0]["status"] = json!("completed");
+  replace(&goal_file(&fixture.cwd, "g1"), state["goals"][0].to_string());
+  fixture.save(&state);
+  let calls = fixture.cycle(&mut poller, 1).await;
+  assert_eq!((count(&calls, GOALS), count(&calls, NOTICES)), (1, 0));
+  let snapshot = fixture.snapshot();
+  assert_eq!(snapshot.goals[0].status, GoalStatus::Completed);
+  assert!(snapshot.goals[0].awaiting_merge_at.is_none());
 }

@@ -834,3 +834,26 @@ async fn remote_run_after_scoped_error_reaches_server() {
 async fn remote_run_after_scoped_cancel_reaches_server() {
   check_remote_reads_after_scoped_exit(ScopedExit::Cancel).await;
 }
+
+#[tokio::test]
+async fn initial_session_establishment_rechecks_auxiliary_budget_before_send() {
+  use std::{sync::Arc, time::Duration};
+
+  use takt_dash_backend::mcp::{AuxBudget, CallError, ToolCaller};
+  let directory = tempfile::tempdir().unwrap();
+  let state = write_state(directory.path(), json!({"standaloneInquiries":[]}));
+  let server = HttpMockServer::start(&state, Some("slow-initialize:300"));
+  let mut handle = HttpReadHandle::with_session(HttpSession::new(server.connection()), Duration::from_secs(5));
+  let budget = Arc::new(AuxBudget::new());
+  handle.set_budget(Some(budget.clone()));
+  handle.set_aux(true);
+  let name = "takt_list_standalone_inquiries";
+  let exhaust_during_initialize = async {
+    server.wait_for_live_sessions(1).await;
+    assert!(server.recorded_calls().is_empty());
+    budget.mark_timed_out();
+  };
+  let (result, ()) = tokio::join!(handle.call_tool(name, json!({"cwd":directory.path()})), exhaust_during_initialize);
+  assert!(server.recorded_calls().is_empty(), "an exhausted auxiliary reached the server");
+  assert!(matches!(result, Err(CallError::Transport(TransportError::NotSent(_)))));
+}
