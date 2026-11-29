@@ -668,3 +668,62 @@ async fn dropping_a_session_during_an_establishment_longer_than_the_close_wait_c
     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
   }
 }
+
+// 中C: the inquiry times out while the proposal branch renews its session after a 404.
+#[tokio::test]
+async fn review_488_reconnect_rechecks_auxiliary_budget_before_retry() {
+  use std::{sync::Arc, time::Duration};
+
+  use takt_dash_backend::mcp::{tools::read_keys::default_file_key, AuxBudget, ReadScope, ReadToolSet, ScopedOptions};
+  let directory = tempfile::tempdir().unwrap();
+  let proposals = "takt_list_goal_registration_proposals";
+  let inquiries = "takt_list_standalone_inquiries";
+  let state = write_state(
+    directory.path(),
+    json!({"goals":[],"tasks":[],"delayMs":{inquiries:2500},"httpStatus":{proposals:404}}),
+  );
+  let cwd = project_dir(directory.path());
+  let server = HttpMockServer::start(&state, Some("slow-initialize:600"));
+  let session = HttpSession::new(server.connection());
+  let mut root = HttpReadHandle::with_session(session.clone(), Duration::from_secs(5));
+  root.connect().await.unwrap();
+  let budget = Arc::new(AuxBudget::new());
+  let permits = Arc::new(tokio::sync::Semaphore::new(4));
+  root.set_permits(Some(permits.clone()));
+  root.set_budget(Some(budget.clone()));
+  // Only the inquiry has a short deadline. The renewal itself has time to finish.
+  let mut inquiry = HttpReadHandle::with_session(session, Duration::from_millis(700));
+  inquiry.set_permits(Some(permits));
+  inquiry.set_budget(Some(budget.clone()));
+  let mut notices = root.fork();
+  let mut proposal = root.fork();
+  let mut core = ReadToolSet::new(&mut root, cwd.clone());
+  let mut branches = [
+    ReadToolSet::new(&mut inquiry, cwd.clone()),
+    ReadToolSet::new(&mut notices, cwd.clone()),
+    ReadToolSet::new(&mut proposal, cwd.clone()),
+  ];
+  let options = ScopedOptions {
+    scope:      ReadScope::Full,
+    use_keys:   false,
+    tasks_skip: false,
+    key_settle: Duration::ZERO,
+    file_key:   default_file_key,
+    workflows:  Default::default(),
+    budget:     budget.clone(),
+  };
+  let logs = run_logs(&cwd);
+  let renewing = async {
+    server.wait_for_live_sessions(2).await;
+    assert!(!budget.timed_out());
+    assert!(server.recorded_calls().iter().any(|c| c["name"] == inquiries));
+  };
+  let (read, ()) = tokio::join!(core.read_snapshot_scoped(None, &logs, &mut branches, options), renewing);
+  assert!(budget.timed_out());
+  assert_eq!(
+    server.recorded_calls().iter().filter(|c| c["name"] == proposals).count(),
+    1,
+    "only the original request that received 404 may reach the server"
+  );
+  assert!(read.is_ok(), "{read:?}");
+}

@@ -1066,3 +1066,299 @@ async fn e55_gh_probes_only_changed_or_newly_waiting_goal() {
   numbers.sort_unstable();
   assert_eq!(numbers, ["2", "3"]);
 }
+
+fn waiting_goal_state() -> Value {
+  let mut state = state();
+  state["goals"][0]["status"] = json!("awaiting_merge");
+  state["goals"][0]["pullRequest"] = json!({"number":12,"url":"https://example.test/pr/12"});
+  state
+}
+
+fn finish_task(status: &str) -> Value {
+  json!({"name":"finish","goalId":"g1","mergeTask":true,"status":status})
+}
+
+async fn assert_finish_needs_current_pr(k: u64, gh_state: &str, new_pr: bool) {
+  let mut state = waiting_goal_state();
+  let fixture = Fixture::new(&state);
+  let manager = fixture.cwd.join("manager.calls");
+  fixture.config_edit(|cfg| {
+    cfg["autoTerminateClosedGoals"] = json!(true);
+    cfg["mcpServers"]["manager"] = json!({
+      "command":"node", "args":[common::mock_script(),"--state",fixture.state_path,"--calls",manager],
+      "env":{}, "manager":true
+    });
+  });
+  // Without a usable local copy every cycle reads the goal, even inside the gh interval.
+  fs::remove_file(fixture.tasks()).unwrap();
+  let mut poller = fixture.poller(true).with_gh_program(fake_gh(&fixture, "CLOSED"));
+  fixture.cycle(&mut poller, 0).await;
+  let goal = &fixture.snapshot().goals[0].goal_id;
+  assert_eq!(
+    fixture.store.termination("project", goal).unwrap().pull_request,
+    Some(takt_dash_backend::domain::PullRequestState::Closed)
+  );
+  assert_eq!(count(&timeline(&manager), "takt_finish_goal"), 0);
+
+  state["goals"][0]["executionStatus"] = json!("aborted");
+  if new_pr {
+    state["goals"][0]["pullRequest"] = json!({"number":13,"url":"https://example.test/pr/13"});
+  }
+  fake_gh(&fixture, gh_state);
+  fixture.save(&state);
+  assert_eq!(count(&fixture.cycle(&mut poller, k).await, GOALS), 1);
+  let probes = fs::read_to_string(fixture.cwd.join("gh.calls")).unwrap();
+  if k == 30 {
+    assert!(probes.lines().count() >= 2, "the new probe must actually have run");
+  }
+  let requests = count(&timeline(&manager), "takt_finish_goal");
+  poller.shutdown().await;
+  assert_eq!(requests, 0, "previous CLOSED cannot authorize termination: {probes}");
+}
+
+// 重A
+#[tokio::test]
+async fn review_488_unknown_pr_does_not_finish_goal() {
+  assert_finish_needs_current_pr(30, "UNKNOWN", false).await;
+}
+#[tokio::test]
+async fn review_488_throttled_pr_does_not_finish_goal() {
+  assert_finish_needs_current_pr(1, "OPEN", false).await;
+}
+#[tokio::test]
+async fn review_488_replacement_pr_does_not_inherit_closed_state() {
+  assert_finish_needs_current_pr(1, "OPEN", true).await;
+}
+
+// 重B
+#[tokio::test]
+async fn review_488_forced_tasks_cannot_publish_a_mixed_goal() {
+  let mut state = waiting_goal_state();
+  state["goals"][0].as_object_mut().unwrap().remove("pullRequest");
+  state["tasks"][0] = finish_task("running");
+  let fixture = Fixture::new(&state);
+  let mut poller = fixture.poller(true).with_read_timeout(Duration::from_millis(350));
+  fixture.cycle(&mut poller, 0).await;
+  state["delayMs"] = json!({QUESTIONS:1500});
+  fixture.save(&state);
+  let before = fixture.server.recorded_calls().len();
+  let change_after_skip = async {
+    wait_for(|| count(&fixture.server.recorded_calls()[before..], QUESTIONS) == 1).await;
+    assert_eq!(count(&fixture.server.recorded_calls()[before..], TASKS), 0);
+    state["tasks"][0]["status"] = json!("completed");
+    state["goals"][0]["status"] = json!("completed");
+    replace(&goal_file(&fixture.cwd, "g1"), state["goals"][0].to_string());
+    fixture.sync_tasks(&state);
+  };
+  let (report, ()) = tokio::join!(fixture.read(&mut poller, 1), change_after_skip);
+  assert!(report.tool_timeouts > 0);
+  assert_eq!(count(&fixture.server.recorded_calls()[before..], TASKS), 1);
+  let snapshot = fixture.snapshot();
+  let expected = if report.projects_read == 1 {
+    (TaskStatus::Completed, GoalStatus::Completed)
+  } else {
+    (TaskStatus::Running, GoalStatus::AwaitingMerge)
+  };
+  assert_eq!((snapshot.tasks[0].status, snapshot.goals[0].status), expected);
+}
+
+// 重C
+#[tokio::test]
+async fn review_488_goal_overwritten_after_listing_is_read_again() {
+  use std::os::unix::fs::MetadataExt;
+  let mut state = state();
+  state["holdPage"] = json!({"name":TASKS,"offset":0});
+  let fixture = Fixture::new(&state);
+  let mut poller = fixture
+    .poller(true)
+    .with_key_settle(Duration::from_secs(100 * 365 * 86400))
+    .with_file_key(|m| (m.dev(), m.ino(), m.len(), 0, 0));
+  let write_after_goals = async {
+    wait_for(|| count(&fixture.server.recorded_calls(), TASKS) == 1).await;
+    state["goals"][0]["executionStatus"] = json!("paused");
+    let path = goal_file(&fixture.cwd, "g1");
+    let bytes = state["goals"][0].to_string();
+    assert_eq!(bytes.len(), fs::read(&path).unwrap().len());
+    fs::write(path, bytes).unwrap(); // same inode and stat on the simulated coarse clock
+    state.as_object_mut().unwrap().remove("holdPage");
+    fixture.save(&state);
+  };
+  tokio::join!(fixture.read(&mut poller, 0), write_after_goals);
+  fixture.cycle(&mut poller, 1).await;
+  assert_eq!(fixture.snapshot().goals[0].execution_status, takt_dash_backend::model::ExecutionStatus::Paused);
+}
+
+// 重D
+#[tokio::test]
+async fn review_488_core_parse_failure_finishes_before_auxiliary_timeout() {
+  let mut state = state();
+  state["tasks"][0]["status"] = json!("invalid-task-status");
+  state["delayMs"] = json!({INQUIRIES:2000,TASKS:50});
+  let mut fixture = Fixture::new(&state);
+  fixture.guard.take();
+  fixture.config_edit(|cfg| cfg["intervalSeconds"] = json!(1));
+  let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(2));
+  let mut poller = fixture
+    .poller(false)
+    .with_read_permits(fixture.server.url(), permits)
+    .with_read_timeout(Duration::from_millis(500));
+  let report = fixture.read(&mut poller, 0).await;
+  assert_eq!(report.projects_failed, 1);
+  assert_eq!(report.interval, SECOND);
+  assert_eq!(count(&fixture.server.recorded_calls(), TASKS), 1);
+  assert_eq!(report.tool_timeouts, 0, "the malformed task list must end the read before any auxiliary deadline");
+}
+
+// 中A
+#[tokio::test]
+async fn review_488_discarded_cycle_preserves_pr_state_and_probe_time() {
+  use takt_dash_backend::domain::PullRequestState;
+  let mut state = waiting_goal_state();
+  let fixture = Fixture::new(&state);
+  let mut poller = fixture.poller(false).with_gh_program(fake_gh(&fixture, "OPEN"));
+  fixture.cycle(&mut poller, 0).await;
+  let goal = fixture.snapshot().goals[0].goal_id.clone();
+  let pr = || fixture.store.termination("project", &goal).unwrap().pull_request;
+  assert_eq!(pr(), Some(PullRequestState::Open));
+  let db = rusqlite::Connection::open(&fixture.db).unwrap();
+  db.execute_batch("CREATE TRIGGER reject_events BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'test'); END;")
+    .unwrap();
+  state["tasks"][0]["status"] = json!("failed");
+  fixture.sync_tasks(&state);
+  fake_gh(&fixture, "CLOSED");
+  assert!(poller.read_cycle_once_on(chrono::Utc::now(), fixture.base + SECOND * 30).await.is_err());
+  assert_eq!(fixture.snapshot().tasks[0].status, TaskStatus::Pending);
+  let after_discard = pr();
+  let probes = || fs::read_to_string(fixture.cwd.join("gh.calls")).unwrap().lines().count();
+  let before_retry = probes();
+  db.execute_batch("DROP TRIGGER reject_events").unwrap();
+  fake_gh(&fixture, "OPEN");
+  fixture.cycle(&mut poller, 31).await;
+  assert_eq!(
+    (after_discard, probes() - before_retry, pr()),
+    (Some(PullRequestState::Open), 1, Some(PullRequestState::Open))
+  );
+}
+
+// 中B
+#[tokio::test]
+async fn review_488_return_to_human_merge_wait_rechecks_pr() {
+  let mut state = waiting_goal_state();
+  let fixture = Fixture::new(&state);
+  let mut poller = fixture.poller(false).with_gh_program(fake_gh(&fixture, "OPEN"));
+  fixture.cycle(&mut poller, 0).await;
+  state["tasks"][0] = finish_task("running");
+  fixture.sync_tasks(&state);
+  fixture.cycle(&mut poller, 1).await;
+  assert!(fixture.snapshot().goals[0].awaiting_merge_at.is_none());
+  let path = fixture.cwd.join("gh.calls");
+  let probes = || fs::read_to_string(&path).unwrap().lines().count();
+  assert_eq!(probes(), 1);
+  state["tasks"][0]["status"] = json!("completed");
+  fixture.sync_tasks(&state);
+  fake_gh(&fixture, "CLOSED");
+  assert_eq!(count(&fixture.cycle(&mut poller, 2).await, GOALS), 1);
+  assert!(fixture.snapshot().goals[0].awaiting_merge_at.is_some());
+  assert_eq!(probes(), 2);
+}
+
+// 中D
+#[tokio::test]
+async fn review_488_skipped_workflow_preserves_progress_across_promotions() {
+  let fixture = run_fixture();
+  let mut state = running();
+  let mut poller = fixture.poller(true).with_read_timeout(Duration::from_millis(200));
+  let progress = || {
+    let run = &fixture.snapshot().runs[0];
+    (run.current_step_number, run.total_steps)
+  };
+  fixture.cycle(&mut poller, 0).await;
+  assert_eq!(progress(), (Some(1), Some(2)));
+  fixture.write(); // ordinary full read with an empty workflow cache
+  state["delayMs"] = json!({INQUIRIES:800});
+  fixture.save(&state);
+  let calls = fixture.cycle(&mut poller, 1).await;
+  assert_eq!(count(&calls, "takt_get_workflow"), 0);
+  let mut positions = vec![progress()];
+  state.as_object_mut().unwrap().remove("delayMs");
+  // Three task-driven promotions straddle the original 30-second full-read deadline.
+  // Each promotion reads tasks and can advance the next full read.
+  state["tasks"].as_array_mut().unwrap().push(json!({"name":"member","goalId":"g1","status":"pending"}));
+  for (k, status) in [(12u32, "pending"), (23, "failed"), (34, "pending")] {
+    fixture.demand.touch(fixture.guard.as_ref().unwrap(), SECOND, fixture.base + SECOND * k).unwrap();
+    state["tasks"][1]["status"] = json!(status);
+    fixture.sync_tasks(&state);
+    let calls = fixture.cycle(&mut poller, k.into()).await;
+    assert_eq!((count(&calls, TASKS), count(&calls, GOALS)), (1, 1));
+    positions.push(progress());
+  }
+  // After a quiet interval the ordinary full read refreshes the workflow.
+  assert_eq!(count(&fixture.cycle(&mut poller, 64).await, "takt_get_workflow"), 1);
+  assert_eq!(progress(), (Some(1), Some(2)));
+  assert_eq!(positions, vec![(Some(1), Some(2)); 4]);
+}
+
+// 軽B
+#[tokio::test]
+async fn review_488_unchanged_notice_count_preserves_merge_notification_time() {
+  let mut state = state();
+  state["goals"][0]["status"] = json!("awaiting_merge");
+  state["tasks"][0] = finish_task("running");
+  let mut notification = notice("n1");
+  notification["kind"] = json!("awaiting_merge");
+  state["notifications"] = json!({"g1":[notification]});
+  state["listNotificationCount"] = json!(true);
+  let fixture = Fixture::new(&state);
+  let mut poller = fixture.poller(false);
+  fixture.cycle(&mut poller, 0).await;
+  let old = fixture.snapshot();
+  assert!(old.goals[0].awaiting_merge_at.is_none());
+  let recorded = old.notifications[0].recorded_at;
+  state["tasks"] = json!([]);
+  fixture.sync_tasks(&state);
+  fixture.cycle(&mut poller, 1).await;
+  assert_eq!(fixture.snapshot().goals[0].awaiting_merge_at, Some(recorded));
+}
+
+// 軽C
+#[tokio::test]
+async fn review_488_no_demand_timeout_has_no_extra_stall_wait() {
+  let mut state = state();
+  state["delayMs"] = json!({QUESTIONS:800});
+  let mut fixture = Fixture::new(&state);
+  fixture.guard.take();
+  let mut poller = fixture.poller(true).with_read_timeout(Duration::from_millis(200));
+  let (logs, _guard) = common::capture_logs();
+  let report = poller.read_cycle_once_on(chrono::Utc::now(), Instant::now()).await.unwrap();
+  assert_eq!(report.tool_timeouts, 1);
+  assert_eq!(report.interval, SECOND * 30);
+  assert_cycle_counter(&logs, "stall_wait_ms", 0);
+}
+
+async fn assert_run_error_precedes_proposal_error(full: bool) {
+  let mut state = running();
+  let fixture = Fixture::new(&state);
+  let mut poller = fixture.poller(false);
+  fixture.cycle(&mut poller, 0).await;
+  if full {
+    fixture.write();
+  }
+  state["httpStatus"] = json!({"takt_get_run":502, PROPOSALS:503});
+  fixture.save(&state);
+  let (logs, _guard) = common::capture_logs();
+  assert_eq!(fixture.read(&mut poller, 1).await.projects_failed, 1);
+  let text = logs.contents();
+  let failure = text.lines().find(|line| line.contains("プロジェクトの読み取りに失敗しました")).unwrap();
+  assert!(failure.contains("502 Bad Gateway"), "the run failure takes precedence: {failure}");
+}
+
+// 軽A: the serial reader reports run transport failures before registration proposals.
+#[tokio::test]
+async fn review_488_full_read_prioritizes_run_error() {
+  assert_run_error_precedes_proposal_error(true).await;
+}
+
+#[tokio::test]
+async fn review_488_fast_read_prioritizes_run_error() {
+  assert_run_error_precedes_proposal_error(false).await;
+}

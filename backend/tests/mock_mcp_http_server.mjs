@@ -577,6 +577,10 @@ const server = createServer((request, response) => {
       // 状態の delayMs（mock_mcp_server.mjs と同じ形式）で、道具ごとに応答を遅らせる。
       const all = loadState();
       const state = all.byCwd?.[cwd] ?? all;
+      if (state.httpStatus?.[name] !== undefined) {
+        response.writeHead(state.httpStatus[name]).end();
+        return;
+      }
       let delayMs = state.delayMs?.[name] ?? 0;
       if (state.delayFirstMs?.[name] !== undefined) {
         const key = JSON.stringify([cwd, name]);
