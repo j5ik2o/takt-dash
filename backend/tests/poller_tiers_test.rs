@@ -115,12 +115,14 @@ async fn e36_discard_full_read_after_concurrent_write() {
   let mut poller = fixture.poller(false);
   fixture.cycle(&mut poller, 0).await;
   fixture.write();
-  state["delayMs"] = json!({GOALS:100});
+  state["holdPage"] = json!({"name":GOALS,"offset":0});
   fixture.save(&state);
   let stale = fixture.read(&mut poller, 1);
   let write = async {
     wait_for(|| count(&fixture.server.recorded_calls(), GOALS) == 2).await;
     fixture.write();
+    state.as_object_mut().unwrap().remove("holdPage");
+    fixture.save(&state);
   };
   let (report, ()) = tokio::join!(stale, write);
   assert_eq!(report.projects_read, 0);
@@ -345,18 +347,20 @@ async fn e48_key_spans_all_pages() {
   for changed in [true, false] {
     let mut state = state();
     state["tasks"] = json!((0..51).map(|i| json!({"name":format!("t{i}"),"status":"pending"})).collect::<Vec<_>>());
-    state["delayMs"] = json!({TASKS:100});
+    state["holdPage"] = json!({"name":TASKS,"offset":50});
     let fixture = Fixture::new(&state);
     let mut poller = fixture.poller(true);
     let write = async {
       wait_for(|| count(&fixture.server.recorded_calls(), TASKS) == 2).await;
       if changed {
-        state["tasks"][0]["name"] = json!("new");
+        state["tasks"][50]["name"] = json!("new");
       }
+      state.as_object_mut().unwrap().remove("holdPage");
       fixture.sync_tasks(&state);
     };
     let (calls, ()) = tokio::join!(fixture.cycle(&mut poller, 0), write);
     assert_eq!(count(&calls, TASKS), 2);
+    assert_eq!(fixture.snapshot().tasks[50].name.as_str(), if changed { "new" } else { "t50" });
     assert_eq!(count(&fixture.cycle(&mut poller, 1).await, TASKS), if changed { 2 } else { 0 });
   }
 }
@@ -753,7 +757,7 @@ async fn e43_goal_task_membership_promotes_and_resets_deadline() {
 
   // Publish a new goal while the fast task read is in flight. The preflight
   // goal-directory check has already passed against the old set of IDs.
-  state["delayMs"] = json!({TASKS:200});
+  state["holdPage"] = json!({"name":TASKS,"offset":0});
   state["tasks"].as_array_mut().unwrap().push(json!({"name":"new-member","status":"pending","goalId":"g2"}));
   fixture.sync_tasks(&state);
   let before = count(&fixture.server.recorded_calls(), TASKS);
@@ -764,6 +768,7 @@ async fn e43_goal_task_membership_promotes_and_resets_deadline() {
     replace(&path, "{}");
     state["goals"].as_array_mut().unwrap().push(goal("g2"));
     state["goalQuestions"] = json!({"g2":[question()]});
+    state.as_object_mut().unwrap().remove("holdPage");
     fixture.save(&state);
   };
   let (calls, ()) = tokio::join!(fixture.cycle(&mut poller, 33), publish_goal);
@@ -779,12 +784,14 @@ async fn e53_stale_cycle_and_rebuilt_project_read_tasks_again() {
   let fixture = Fixture::new(&state);
   let mut poller = fixture.poller(true);
   fixture.cycle(&mut poller, 0).await;
-  state["delayMs"] = json!({TASKS:100});
+  state["holdPage"] = json!({"name":TASKS,"offset":0});
   state["tasks"][0]["name"] = json!("changed");
   fixture.sync_tasks(&state);
   let during = async {
     wait_for(|| count(&fixture.server.recorded_calls(), TASKS) == 2).await;
     fixture.write();
+    state.as_object_mut().unwrap().remove("holdPage");
+    fixture.save(&state);
   };
   let (report, ()) = tokio::join!(fixture.read(&mut poller, 1), during);
   assert_eq!(report.projects_read, 0);

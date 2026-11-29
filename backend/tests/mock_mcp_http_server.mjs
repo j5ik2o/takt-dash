@@ -582,9 +582,23 @@ const server = createServer((request, response) => {
         trace("start");
         response.once("close", () => trace("end"));
       }
-      setTimeout(() => {
-        jsonBody(response, 200, { jsonrpc: "2.0", id: message.id, result: handleToolCall(name, args) });
-      }, delayMs);
+      const answer = () => jsonBody(response, 200, { jsonrpc: "2.0", id: message.id, result: handleToolCall(name, args) });
+      if (all.holdPage?.name === name && all.holdPage.offset === (args.offset ?? 0)) {
+        // Release this response only after the test publishes its concurrent write.
+        const deadline = Date.now() + 10_000;
+        const timer = setInterval(() => {
+          if (!loadState().holdPage) {
+            clearInterval(timer);
+            answer();
+          } else if (Date.now() >= deadline) {
+            clearInterval(timer);
+            response.writeHead(504).end();
+          }
+        }, 5);
+        response.once("close", () => clearInterval(timer));
+      } else {
+        setTimeout(answer, delayMs);
+      }
       return;
     }
     if (message.id !== undefined) {
