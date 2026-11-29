@@ -14,12 +14,12 @@ backend の poller（`backend/src/poller.rs` の `read_cycle_once_at`、`backend
 | ファイル | 内容 |
 | --- | --- |
 | `pollerTiers.qnt` | 1 プロジェクトの poller と takt の状態機械、10 の安全不変条件（`safety`）、13 の遷移の発火と 17 の意味のある到達の記録（witness） |
-| `pollerTiers_test.qnt` | 設計の案と変異の筋書きをたどる 29 件のテスト |
+| `pollerTiers_test.qnt` | 設計の案と変異の筋書きをたどる 32 件のテスト |
 | `mutants.sh` | 変異を流し直す道具（下の「変異」）。CI には載せず、仕様を直したときに手元で流す |
 
-状態は 3 つに分けます。不変条件は world と view を比べます（判断の式が使う keys とは別の変数で書きます）。
+状態は 3 つに分けます。10 の不変条件のうち 6 つ（`tasksFresh`・`goalsFresh`・`noMixedSnapshot`・`notificationsCurrent`・`outsideBounded`・`writeReflected`）は world と view を比べます（判断の式が使う keys とは別の変数で書きます）。2 つ（`backoffRespected`・`neverLaterThanToday`）は待ちの式と別に書いた時刻の境、2 つ（`goalsNotOverRead`・`tasksNotOverRead`）は負荷の性質で、判断と近い条件です。
 
-- world（takt の実の状態）：tasks.yaml の中身と stat、goal.json の中身と stat（通知の追記を含む）、鍵に出ない tasks.yaml の外の欄（`currentStep` など）、画面からの書き込みの効き目、通知の件数。
+- world（takt の実の状態）：tasks.yaml の中身と stat、ゴールに属すタスクの版、goal.json の中身と stat（通知の追記を含む）、鍵に出ない tasks.yaml の外の欄（`currentStep` など）、画面からの書き込みの効き目、通知の件数。
 - view（backend が見せている状態）：採用した snapshot の各版。
 - keys（判断に使う記録）：記録した tasks.yaml の stat の鍵・落ち着いたか・中身、goal.json の鍵、期限の起点（`takt_list_tasks` を読んだ全部読みの開始）、書き込みの通し番号、詰まりの数。
 
@@ -44,6 +44,8 @@ backend の poller（`backend/src/poller.rs` の `read_cycle_once_at`、`backend
 | `recordAtEnd` | 読みの前後を比べず、読みの後の鍵と中身を記録する |
 | `skipInFull` | 全部読みでも省く |
 | `upgradeResetsDeadline` | tasks を省いて上げた周期でも期限の起点を進める |
+| `stallDropsTaskChange` | 時間切れの周期の後に、読んだゴールに属すタスクの変化の印を戻さない |
+| `staleDropsTaskChange` | 書き込みで捨てた周期の後に、読んだゴールに属すタスクの変化の印を戻さない（書き込みの規則で守られ、違反しない） |
 
 ## モデルの範囲と前提
 
@@ -61,7 +63,7 @@ backend の poller（`backend/src/poller.rs` の `read_cycle_once_at`、`backend
 
 - `tasksFresh`：採用したタスクは、周期の始めの tasks.yaml の中身と同じ。
 - `goalsFresh`：採用したゴールは、周期の始めの goal.json の中身と同じ。
-- `noMixedSnapshot`：ゴールに属すタスクの変化を読んだ周期は、ゴールも読んでから採用する。
+- `noMixedSnapshot`：見せているタスクが含むゴールに属すタスクの版は、見せているゴールを読んだ周期の始めの版より新しくない（時間切れの周期の後も、次の周期で上げる）。
 - `notificationsCurrent`：通知の読みに失敗した周期を除き、ゴールを読んだ周期は、一覧が示した件数の通知を持つ。
 - `outsideBounded`：鍵に出ない外の欄の変化から `intervalSeconds` 以上たってから、`takt_list_tasks` を読まない周期を始めない。
 - `writeReflected`：画面からの書き込みの後に始めた周期は、その効き目を見せてから採用する。
@@ -89,8 +91,8 @@ quint run pollerTiers.qnt --main=fixed --invariant=safety --max-steps=100 --max-
 ```
 
 - `quint typecheck`：2 ファイルともエラーなし。
-- `quint test`：29 件すべて成功。
-- `fixed` の `safety`：10,000 サンプル・100 ステップ（`--seed=0x40`）で反例なし（「Trace length statistics」は max=101・min=101。手元で約 13〜17 秒）。CI は seed を固定しないので、seed を固定しない 50,000 サンプル × 2 回（seed 0x519f5eeff066b8ee・0x2294bba1482b5b10）も流し、反例なし（各約 15 秒）。
+- `quint test`：32 件すべて成功。
+- `fixed` の `safety`：10,000 サンプル・100 ステップ（`--seed=0x40`）で反例なし（「Trace length statistics」は max=101・min=101。手元で約 13〜17 秒）。CI は seed を固定しないので、seed を固定しない 50,000 サンプル × 2 回（seed 0x519f5eeff066b8ee・0x2294bba1482b5b10）も流し、反例なし（各約 15 秒）。`noMixedSnapshot` を直した後も、seed を固定しない 50,000 サンプル × 2 回（seed 0x48be6179a245636・0xef7e07c025f56bd）で反例なし。
 - `--witnesses` に 30 の到達条件を渡すと、すべて 1% を超えて到達しました（いちばん薄いのは `witnessCappedWait` 2.67%、次が `witnessTaskUpgrade` 2.87%、`witnessContentSkip` 28.46%）。
 
 ### 変異
@@ -98,13 +100,13 @@ quint run pollerTiers.qnt --main=fixed --invariant=safety --max-steps=100 --max-
 リポジトリの根から流します（上の `cd specs/quint/poller-tiers` の後なら、先に `cd ../../..` で戻ります）。
 
 ```sh
-specs/quint/poller-tiers/mutants.sh           # 下の表の 16 組と原本の safety
-specs/quint/poller-tiers/mutants.sh --matrix  # 変異 16 × 不変条件 10 の 160 回。表に無い違反が出ても失敗する
+specs/quint/poller-tiers/mutants.sh           # 下の表の 17 組と原本の safety
+specs/quint/poller-tiers/mutants.sh --matrix  # 変異 18 × 不変条件 10 の 180 回。表に無い違反が出ても失敗する
 ```
 
 既定は `--max-steps=100 --max-samples=10000 --seed=0x40`（`STEPS`・`SAMPLES`・`SEED` で変えられます）。
 
-`--matrix` の結果：違反した組は次の表と過不足なく一致し、表に無い違反はありませんでした。10 の不変条件は、どれも少なくとも 1 つの変異で違反し、16 の変異は、どれもちょうど 1 つの不変条件に違反します。原本の `safety` は違反なし。手元で約 29 分（ほかの負荷のある機械）、終了コード 0。
+`--matrix` の結果（2026-11-29、180 回、手元で約 31 分、終了コード 0）：違反した組は次の表と過不足なく一致し、表に無い違反はありませんでした。10 の不変条件は、どれも少なくとも 1 つの変異で違反し、`staleDropsTaskChange` を除く 17 の変異は、どれもちょうど 1 つの不変条件に違反します。`staleDropsTaskChange` はどれにも違反しません（書き込みで捨てた周期の後は、決め方の 5 で全部読みになるため）。原本の `safety` は違反なし。手元で約 29 分（ほかの負荷のある機械）、終了コード 0。
 
 | モジュール | 違反する不変条件 |
 | --- | --- |
@@ -124,12 +126,14 @@ specs/quint/poller-tiers/mutants.sh --matrix  # 変異 16 × 不変条件 10 の
 | `recordAtEnd` | `tasksFresh` |
 | `skipInFull` | `outsideBounded` |
 | `upgradeResetsDeadline` | `outsideBounded` |
+| `stallDropsTaskChange` | `noMixedSnapshot` |
+| `staleDropsTaskChange` | （なし。書き込みで捨てた周期の後は、決め方の 5 で全部読みになる） |
 
-`pollerTiers_test.qnt` の 29 件のうち 16 件は、変異が違反に至る筋書きです（名前が `Test` で終わり、`m` の別名を使うもの）。
+`pollerTiers_test.qnt` の 32 件のうち 17 件は、変異が違反に至る筋書き、1 件は `staleDropsTaskChange` が書き込みの規則で守られる筋書きです（`m` の別名を使うもの）。
 
 ### 4 つの確かめ
 
-- (a) 不変条件が恒真でない：上の「変異」。不変条件は world と view の比べで、判断の式と同じ式ではありません。f8b67b7 の版は、6 つのうち 5 つが式の形から必ず成り立ったので作り直しました（設計の Quint の節）。
+- (a) 不変条件が恒真でない：上の「変異」。world と view を比べる 6 つは判断の式と別の変数で書きました。f8b67b7 の版は 6 つのうち 5 つが式の形から必ず成り立ったので作り直し、410592b の版の `noMixedSnapshot` も判断と同じ印を見ていたので、ゴールに属すタスクの版の比べに直しました（設計の Quint の節）。
 - (b) 各 action が少なくとも 1 回起きる：上の witness。
 - (c) 状態・action と本番のコードの対応：設計の「読みを減らす PR」の Quint の対応表。
 - (d) 検査の大きさと、それで見られないもの：上の「モデルの範囲と前提」と、設計の同じ節の一覧。「反例が見つからなかった」のは上の大きさでサンプルした跡の中だけで、「成り立つ」とは言えません。

@@ -21,6 +21,8 @@ module pollerTiers_test {
   import pollerTiers(MUTANT = "recordAtEnd") as mRecordAtEnd from "./pollerTiers"
   import pollerTiers(MUTANT = "skipInFull") as mSkipInFull from "./pollerTiers"
   import pollerTiers(MUTANT = "upgradeResetsDeadline") as mUpgradeResetsDeadline from "./pollerTiers"
+  import pollerTiers(MUTANT = "stallDropsTaskChange") as mStallDropsTaskChange from "./pollerTiers"
+  import pollerTiers(MUTANT = "staleDropsTaskChange") as mStaleDropsTaskChange from "./pollerTiers"
 
   // 前提の数値：詰まりの後の待ちは 3・6・10・10 秒（上限は intervalSeconds）。
   run stallWaitSequenceTest =
@@ -408,4 +410,60 @@ module pollerTiers_test {
       .then(mUncappedBackoff::tick(5))
       .then(mUncappedBackoff::tick(2))
       .expect(not(mUncappedBackoff::neverLaterThanToday))
+
+  // 時間切れで終わった周期が読んだゴールに属すタスクの変化は記録に戻り、次の速い段でまた上げる（E58）。
+  run stalledCycleKeepsTheGoalTaskChangeTest =
+    after::init
+      .then(after::demandChange)
+      .then(after::begin)
+      .then(after::tick(1))
+      .then(after::finish(false))
+      .then(after::taskChange)
+      .then(after::begin)
+      .expect(after::s.seenTaskChange)
+      .then(after::tick(5))
+      .then(after::finishStalled)
+      .expect(after::s.taktTaskChanged)
+      .then(after::tick(5))
+      .then(after::begin)
+      .expect(after::s.seenTaskChange)
+      .then(after::tick(1))
+      .then(after::finish(false))
+      .expect(after::fired.taskUpgrade == 1 and after::safety)
+
+  // 戻さない版は、時間切れの後の速い段でゴールを読まずに新しいタスクを見せる。
+  run stallDropsTaskChangeMixesTheSnapshotTest =
+    mStallDropsTaskChange::init
+      .then(mStallDropsTaskChange::demandChange)
+      .then(mStallDropsTaskChange::begin)
+      .then(mStallDropsTaskChange::tick(1))
+      .then(mStallDropsTaskChange::finish(false))
+      .then(mStallDropsTaskChange::taskChange)
+      .then(mStallDropsTaskChange::begin)
+      .then(mStallDropsTaskChange::tick(5))
+      .then(mStallDropsTaskChange::finishStalled)
+      .then(mStallDropsTaskChange::tick(5))
+      .then(mStallDropsTaskChange::begin)
+      .then(mStallDropsTaskChange::tick(1))
+      .then(mStallDropsTaskChange::finish(false))
+      .expect(not(mStallDropsTaskChange::noMixedSnapshot))
+
+  // 書き込みで捨てた周期の後は、書き込みで全部読みになる（規則 5）ので、記録を落とす版でも混ざらない。
+  run staleDropsTaskChangeIsCoveredByTheWriteRuleTest =
+    mStaleDropsTaskChange::init
+      .then(mStaleDropsTaskChange::demandChange)
+      .then(mStaleDropsTaskChange::begin)
+      .then(mStaleDropsTaskChange::tick(1))
+      .then(mStaleDropsTaskChange::finish(false))
+      .then(mStaleDropsTaskChange::taskChange)
+      .then(mStaleDropsTaskChange::begin)
+      .then(mStaleDropsTaskChange::write)
+      .then(mStaleDropsTaskChange::tick(1))
+      .then(mStaleDropsTaskChange::finish(false))
+      .expect(not(mStaleDropsTaskChange::s.taktTaskChanged))
+      .then(mStaleDropsTaskChange::begin)
+      .expect(mStaleDropsTaskChange::s.kind == mStaleDropsTaskChange::Full)
+      .then(mStaleDropsTaskChange::tick(1))
+      .then(mStaleDropsTaskChange::finish(false))
+      .expect(mStaleDropsTaskChange::noMixedSnapshot)
 }

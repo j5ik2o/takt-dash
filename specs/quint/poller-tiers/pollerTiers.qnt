@@ -62,13 +62,16 @@ module pollerTiers {
     writeEffect: int,         // 画面からの書き込みの効き目の版（ゴールを読めば得る）
     lastWriteAt: int,
     taktNotifs: int,          // ゴールの通知の件数（追記だけ）
-    taktTaskChanged: bool,    // 最後に tasks を読んだ周期の後に、ゴールに属すタスクが変わった
+    taktTaskChanged: bool,    // 記録（keys）：最後に tasks を読んだ周期の後に、ゴールに属すタスクが変わった
+    goalTaskVer: int,         // world：ゴールに属すタスクの版（taskChange で進む）
     // ---- 周期の始めに写した world ----
     sTasksVer: int, sTasksStat: int, sTasksSettled: bool,
     sGoalsVer: int, sGoalsStat: int, sGoalsSettled: bool,
-    sOutsideVer: int, sWriteEffect: int, listedNotifs: int, seenTaskChange: bool,
+    sOutsideVer: int, sWriteEffect: int, listedNotifs: int, seenTaskChange: bool, sGoalTaskVer: int,
     // ---- view（採用した snapshot） ----
     shownTasks: int, shownGoals: int, shownOutside: int, shownWriteEffect: int, shownNotifs: int,
+    shownGoalTaskVer: int,    // 見せているタスクが含むゴールに属すタスクの版
+    goalsBasisVer: int,       // 見せているゴールを読んだ周期の始めの、ゴールに属すタスクの版
     readCount: int,           // 通知を読めたと記録した件数（NONE：記録なし）
     lastGoalsReadStart: int,  // ゴールを読んで採用した最後の周期の開始
     outsideUnshownSince: int, // 見せていない外の欄の変化のうち、いちばん早いものの時刻（NONE：無い）
@@ -79,7 +82,7 @@ module pollerTiers {
     // ---- 記録（不変条件のため。本番には無い） ----
     staleTasksAdopted: bool,  // 周期の始めの tasks.yaml の中身と違うタスクを採用した
     staleGoalsAdopted: bool,  // 周期の始めの goal.json の中身と違うゴールを採用した
-    mixedAdopted: bool,       // ゴールに属すタスクの変化を読んだのに、ゴールを読まずに採用した
+    mixedAdopted: bool,       // 見せているタスクが、見せているゴールを読んだ時より新しいゴールに属すタスクの変化を含む
     missedNotifs: bool,
     outsideOverdue: bool,     // 外の欄の変化から intervalSeconds 以上たってから、tasks を読まない周期を始めた
     writeMissed: bool,        // 書き込みの後に始めた周期が、書き込みの効き目を見せずに採用された
@@ -145,10 +148,11 @@ module pollerTiers {
       contentSkip: false, cycleStart: 0, lastStart: -CONFIG, lastEnd: 0, lastStalled: false, stallCount: 0,
       lastFullStart: NONE, fullWriteSeq: 0, writeSeq: 0, startWriteSeq: 0,
       tasksVer: 0, tasksStat: 0, tasksWriteAt: -CONFIG, goalsVer: 0, goalsStat: 0, goalsWriteAt: -CONFIG,
-      outsideVer: 0, writeEffect: 0, lastWriteAt: NONE, taktNotifs: 0, taktTaskChanged: false,
+      outsideVer: 0, writeEffect: 0, lastWriteAt: NONE, taktNotifs: 0, taktTaskChanged: false, goalTaskVer: 0,
       sTasksVer: 0, sTasksStat: 0, sTasksSettled: true, sGoalsVer: 0, sGoalsStat: 0, sGoalsSettled: true,
-      sOutsideVer: 0, sWriteEffect: 0, listedNotifs: 0, seenTaskChange: false,
+      sOutsideVer: 0, sWriteEffect: 0, listedNotifs: 0, seenTaskChange: false, sGoalTaskVer: 0,
       shownTasks: NONE, shownGoals: NONE, shownOutside: NONE, shownWriteEffect: NONE, shownNotifs: 0, readCount: NONE,
+      shownGoalTaskVer: 0, goalsBasisVer: 0,
       lastGoalsReadStart: NONE, outsideUnshownSince: NONE, goalsChangedSinceRead: false,
       recTasks: false, recTasksStat: 0, recTasksContent: 0, recTasksSettled: false,
       recGoals: false, recGoalsStat: 0, recGoalsSettled: false,
@@ -189,7 +193,7 @@ module pollerTiers {
         startWriteSeq: s.writeSeq,
         sTasksVer: s.tasksVer, sTasksStat: s.tasksStat, sTasksSettled: settledAt(s.now, s.tasksWriteAt),
         sGoalsVer: s.goalsVer, sGoalsStat: s.goalsStat, sGoalsSettled: settledAt(s.now, s.goalsWriteAt),
-        sOutsideVer: s.outsideVer, sWriteEffect: s.writeEffect, listedNotifs: s.taktNotifs,
+        sOutsideVer: s.outsideVer, sWriteEffect: s.writeEffect, listedNotifs: s.taktNotifs, sGoalTaskVer: s.goalTaskVer,
         seenTaskChange: not(skip) and s.taktTaskChanged,
         taktTaskChanged: s.taktTaskChanged and skip,
         outsideOverdue: s.outsideOverdue
@@ -236,6 +240,8 @@ module pollerTiers {
     val shownGoals = if (readsGoals) s.sGoalsVer else s.shownGoals
     val shownOutside = if (readsTasks) s.sOutsideVer else s.shownOutside
     val shownWrite = if (readsGoals) s.sWriteEffect else s.shownWriteEffect
+    val shownGoalTask = if (readsTasks) s.sGoalTaskVer else s.shownGoalTaskVer
+    val goalsBasis = if (readsGoals) s.sGoalTaskVer else s.goalsBasisVer
     // 鍵の記録：読みの前と後の中身が同じときだけ、後の stat と、読んだ中身を記録する（変異 recordAtEnd は
     // 前後を比べず、読みの後の stat と中身を記録する）。中身が同じで stat だけ違うとき（空の claim）は記録する。
     val tasksStable = s.tasksVer == s.sTasksVer
@@ -267,6 +273,8 @@ module pollerTiers {
         shownGoals: if (stale) s.shownGoals else shownGoals,
         shownOutside: if (stale) s.shownOutside else shownOutside,
         shownWriteEffect: if (stale) s.shownWriteEffect else shownWrite,
+        shownGoalTaskVer: if (stale) s.shownGoalTaskVer else shownGoalTask,
+        goalsBasisVer: if (stale) s.goalsBasisVer else goalsBasis,
         lastGoalsReadStart: if (not(stale) and readsGoals) s.cycleStart else s.lastGoalsReadStart,
         goalsChangedSinceRead: if (not(stale) and readsGoals) s.goalsStat != s.sGoalsStat else s.goalsChangedSinceRead,
         outsideUnshownSince:
@@ -280,11 +288,12 @@ module pollerTiers {
         recGoals: if (stale or not(readsGoals)) s.recGoals else goalsStable,
         recGoalsStat: if (stale or not(readsGoals)) s.recGoalsStat else s.sGoalsStat,
         recGoalsSettled: if (stale or not(readsGoals)) s.recGoalsSettled else s.sGoalsSettled,
-        taktTaskChanged: s.taktTaskChanged or (stale and s.seenTaskChange),
+        // 捨てた周期は、読んだゴールに属すタスクの変化を記録に戻す（次の速い段でまた上げる。変異 staleDropsTaskChange は戻さない）。
+        taktTaskChanged: s.taktTaskChanged or (stale and s.seenTaskChange and on("staleDropsTaskChange")),
         seenTaskChange: false,
         staleTasksAdopted: s.staleTasksAdopted or (not(stale) and shownTasks != s.sTasksVer),
         staleGoalsAdopted: s.staleGoalsAdopted or (not(stale) and shownGoals != s.sGoalsVer),
-        mixedAdopted: s.mixedAdopted or (not(stale) and not(readsGoals) and s.seenTaskChange),
+        mixedAdopted: s.mixedAdopted or (not(stale) and shownGoalTask > goalsBasis),
         missedNotifs: s.missedNotifs or (readsGoals and not(stale) and not(readNotifs and notifFails) and shownNotifs < s.listedNotifs),
         writeMissed: s.writeMissed
           or (not(stale) and s.lastWriteAt != NONE and s.cycleStart >= s.lastWriteAt and shownWrite != s.sWriteEffect),
@@ -315,7 +324,8 @@ module pollerTiers {
         lastEnd: s.now,
         lastStalled: true,
         stallCount: n,
-        taktTaskChanged: s.taktTaskChanged or s.seenTaskChange,
+        // 時間切れの周期も、読んだゴールに属すタスクの変化を記録に戻す（変異 stallDropsTaskChange は戻さない）。
+        taktTaskChanged: s.taktTaskChanged or (s.seenTaskChange and on("stallDropsTaskChange")),
         seenTaskChange: false,
       },
       fired' = { ...fired, finishStalled: fired.finishStalled + 1 },
@@ -387,7 +397,8 @@ module pollerTiers {
   // takt でゴールに属すタスクが変わる（tasks.yaml の中身が変わる。仕上げのタスクの終わりを含む）。
   action taskChange: bool = all {
     fired.taskChange < MAX_WORLD,
-    s' = { ...s, tasksVer: s.tasksVer + 1, tasksStat: s.tasksStat + 1, tasksWriteAt: s.now, taktTaskChanged: true },
+    s' = { ...s, tasksVer: s.tasksVer + 1, tasksStat: s.tasksStat + 1, tasksWriteAt: s.now, taktTaskChanged: true,
+      goalTaskVer: s.goalTaskVer + 1 },
     fired' = { ...fired, taskChange: fired.taskChange + 1 },
   }
 
@@ -433,7 +444,8 @@ module pollerTiers {
   // 2. 採用したゴールは、周期の始めの goal.json の中身と同じ（ゴールだけの変化も同じ周期で見せる）。
   val goalsFresh: bool = not(s.staleGoalsAdopted)
 
-  // 3. ゴールに属すタスクの変化を読んだ周期は、ゴールも読んでから採用する。
+  // 3. 見せているタスクが含むゴールに属すタスクの変化は、見せているゴールを読んだ時より新しくない（古いゴールと
+  //    新しいタスクを混ぜて採用しない。時間切れや書き込みで捨てた周期の後も、次の周期で上げる）。
   val noMixedSnapshot: bool = not(s.mixedAdopted)
 
   // 4. 通知の読みに失敗した周期を除き、ゴールを読んだ周期は、一覧が示した件数の通知を持つ。
@@ -514,3 +526,5 @@ module noContentCompare { import pollerTiers(MUTANT = "noContentCompare").* }
 module recordAtEnd { import pollerTiers(MUTANT = "recordAtEnd").* }
 module skipInFull { import pollerTiers(MUTANT = "skipInFull").* }
 module upgradeResetsDeadline { import pollerTiers(MUTANT = "upgradeResetsDeadline").* }
+module stallDropsTaskChange { import pollerTiers(MUTANT = "stallDropsTaskChange").* }
+module staleDropsTaskChange { import pollerTiers(MUTANT = "staleDropsTaskChange").* }
