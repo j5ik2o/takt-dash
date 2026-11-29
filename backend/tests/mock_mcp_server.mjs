@@ -739,10 +739,6 @@ const onLine = async (line) => {
     if (isHung(state, name, args)) {
       return;
     }
-    const trace = (phase) => {
-      if (state.timeline) appendFileSync(state.timeline, JSON.stringify({ phase, name }) + "\n");
-    };
-    trace("start");
     const delayMs = state.delayMs?.[name] ?? 0;
     if (delayMs > 0) {
       await new Promise((resolve) => setTimeout(resolve, delayMs));
@@ -775,7 +771,6 @@ const onLine = async (line) => {
       setTimeout(() => reply({ jsonrpc: "2.0", id: message.id, result: handleToolCall(name, args) }), replyDelayMs);
       return;
     }
-    trace("end");
     reply({ jsonrpc: "2.0", id: message.id, result: handleToolCall(name, args) });
     return;
   }

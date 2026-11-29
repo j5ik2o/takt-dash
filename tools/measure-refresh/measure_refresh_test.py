@@ -134,6 +134,19 @@ class ParseCycles(unittest.TestCase):
         self.assertEqual(c["start_us"], c["end_us"] - 7_824_000)
         self.assertTrue(c["tools"].startswith("takt_get_goal(calls=21"))
 
+    def test_e42_tier_counters_preserve_the_tools_suffix(self):
+        prefix, marker, tools = REAL_CYCLE_LINE.partition("\x1b[3mtools\x1b[0m\x1b[2m=\x1b[0m")
+        self.assertTrue(marker)
+        line = (
+            prefix + "full_projects=5 fast_projects=0 upgraded_projects=0 tool_skipped=0 stall_wait_ms=0 "
+            "tasks_skipped=0 content_skipped=0 goals_upgraded=0 forced_tasks=0 local_mismatch=0 "
+            + marker + tools
+        )
+        cycle, = mr.parse_cycles(line)
+        self.assertEqual(cycle["cycle_ms"], 7824)
+        self.assertEqual(cycle["tool_calls"], 77)
+        self.assertEqual(cycle["tools"], tools)
+
     def test_line_without_cycle_ms_and_other_lines_are_skipped(self):
         text = "\n".join([
             DEBUG_CYCLE_LINE,

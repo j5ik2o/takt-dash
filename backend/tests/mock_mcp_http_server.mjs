@@ -36,6 +36,7 @@ const option = (name) => {
 
 const behavior = option("--behavior") ?? "ok";
 let initializeHung = false;
+const delayedFirstCalls = new Set();
 // drop-connection-once で、最初の tools/call だけ応答を返さずに接続を切ったかどうか。
 let connectionDropped = false;
 const statePath = option("--state");
@@ -576,7 +577,14 @@ const server = createServer((request, response) => {
       // 状態の delayMs（mock_mcp_server.mjs と同じ形式）で、道具ごとに応答を遅らせる。
       const all = loadState();
       const state = all.byCwd?.[cwd] ?? all;
-      const delayMs = state.delayMs?.[name] ?? 0;
+      let delayMs = state.delayMs?.[name] ?? 0;
+      if (state.delayFirstMs?.[name] !== undefined) {
+        const key = JSON.stringify([cwd, name]);
+        if (!delayedFirstCalls.has(key)) {
+          delayedFirstCalls.add(key);
+          delayMs = state.delayFirstMs[name];
+        }
+      }
       if (all.timeline) {
         const trace = (phase) => {
           const event = { phase, name, cwd, goalId: args.goalId, offset: args.offset ?? 0, ms: performance.now() };

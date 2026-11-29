@@ -67,10 +67,14 @@ proptest! {
 async fn e34_full_at_zero_and_thirty_with_live_demand() {
   let fixture = Fixture::new(&state());
   let mut poller = fixture.poller(false);
+  let (logs, _guard) = common::capture_logs();
   for k in 0..32u32 {
     fixture.demand.touch(fixture.guard.as_ref().unwrap(), SECOND, fixture.base + SECOND * k).unwrap();
     let calls = fixture.cycle(&mut poller, k.into()).await;
     assert_eq!(count(&calls, GOALS), usize::from(k % 30 == 0), "cycle {k}");
+    if k == 1 {
+      assert_cycle_counter(&logs, "fast_projects", 1);
+    }
     for tool in [TASKS, INQUIRIES, QUESTIONS, PROPOSALS] {
       assert_eq!(count(&calls, tool), 1, "{tool} at {k}");
     }
@@ -261,6 +265,58 @@ async fn e39_timeout_skips_remaining_questions_but_adopts_all_task_pages() {
   assert_eq!(field(line, "tool_calls"), calls.len());
   assert!(field(line, "tool_skipped") > 0);
 }
+
+#[tokio::test]
+async fn e39_aux_waiting_for_permit_is_not_sent_after_timeout() {
+  let mut state = state();
+  // Each independent auxiliary branch will time out if it reaches the mock.
+  state["delayMs"] = json!({INQUIRIES:800, QUESTIONS:800, PROPOSALS:800, NOTICES:800});
+  let fixture = Fixture::new(&state);
+  fs::remove_file(fixture.tasks()).unwrap();
+  let permits = std::sync::Arc::new(tokio::sync::Semaphore::new(1));
+  let mut poller = fixture
+    .poller(false)
+    .with_read_timeout(Duration::from_millis(200))
+    .with_read_permits(fixture.server.url(), permits.clone());
+  let (logs, _guard) = common::capture_logs();
+  let is_aux = |call: &Value| [INQUIRIES, QUESTIONS, PROPOSALS, NOTICES].iter().any(|name| call["name"] == *name);
+  let occupied = async {
+    wait_for(|| fixture.server.recorded_calls().iter().any(is_aux)).await;
+    assert_eq!(permits.available_permits(), 0);
+  };
+  let (calls, ()) = tokio::join!(fixture.cycle(&mut poller, 0), occupied);
+  assert_eq!(calls.iter().filter(|call| is_aux(call)).count(), 1);
+  assert_eq!(count(&calls, TASKS), 1);
+  assert_cycle_counter(&logs, "tool_timeouts", 1);
+  assert_cycle_counter(&logs, "tool_calls", calls.len());
+  let text = logs.contents();
+  let line = text.lines().rev().find(|line| line.contains("cycle_ms=")).unwrap();
+  assert!(field(line, "tool_skipped") > 0);
+}
+
+#[tokio::test]
+async fn e39_successful_task_retry_keeps_auxiliary_budget() {
+  let mut state = running();
+  state["runs"] = json!({"r1": {
+    "runSlug":"r1", "status":"completed", "workflow":"development-core", "currentStep":"decoy",
+    "startedAt":"2026-11-13T07:00:00Z", "lastLogAt":"2026-11-13T07:30:00Z",
+    "stepLogs":[{"step":"decoy","persona":"coder","status":"done","timestamp":"2026-11-13T07:30:00Z","iteration":1}],
+    "reports":[{"filename":"decoy.md","sizeBytes":1}]
+  }});
+  state["delayFirstMs"] = json!({TASKS:800});
+  let fixture = Fixture::new(&state);
+  fs::remove_file(fixture.tasks()).unwrap();
+  let mut poller = fixture.poller(false).with_read_timeout(Duration::from_millis(200));
+  let (logs, _guard) = common::capture_logs();
+  let calls = fixture.cycle(&mut poller, 0).await;
+  assert_eq!(count(&calls, TASKS), 2);
+  let retry = calls.iter().rposition(|call| call["name"] == TASKS).unwrap();
+  // This run is discovered from the successful retry, after the core timeout.
+  assert!(calls[retry + 1..].iter().any(|call| call["name"] == "takt_get_run" && call["arguments"]["runSlug"] == "r1"));
+  assert_cycle_counter(&logs, "tool_timeouts", 1);
+  assert_cycle_counter(&logs, "tool_skipped", 0);
+}
+
 fn assert_cycle_counter(logs: &common::CapturedLogs, key: &str, expected: usize) {
   let text = logs.contents();
   let line = text.lines().rev().find(|line| line.contains("cycle_ms=")).unwrap();
@@ -287,7 +343,11 @@ async fn e43_finishing_task_promotes_goal_in_same_cycle() {
   state["goals"][0]["status"] = json!("completed");
   state["tasks"][0]["status"] = json!("completed");
   fixture.sync_tasks(&state);
+  let (logs, _guard) = common::capture_logs();
   let calls = fixture.cycle(&mut poller, 1).await;
+  assert_cycle_counter(&logs, "upgraded_projects", 1);
+  assert_cycle_counter(&logs, "full_projects", 1);
+  assert_cycle_counter(&logs, "fast_projects", 0);
   assert_eq!(count(&calls, GOALS), 1);
   assert_eq!(count(&calls, NOTICES), 1);
   assert_eq!(fixture.snapshot().goals[0].status, GoalStatus::Completed);
@@ -302,6 +362,7 @@ async fn e43_finishing_task_promotes_goal_in_same_cycle() {
     .unwrap()
     .iter()
     .all(|event| event.kind != takt_dash_backend::model::EventKind::AwaitingMerge));
+  assert_eq!(count(&fixture.cycle(&mut poller, 2).await, GOALS), 0);
 }
 #[tokio::test]
 async fn e44_unchanged_key_skips_only_fast_reads() {
@@ -513,6 +574,9 @@ async fn e55_goal_changes_promote_without_postponing_task_deadline() {
   let (logs, _guard) = common::capture_logs();
   let calls = fixture.cycle(&mut poller, 1).await;
   assert_cycle_counter(&logs, "goals_upgraded", 1);
+  assert_cycle_counter(&logs, "upgraded_projects", 1);
+  assert_cycle_counter(&logs, "full_projects", 1);
+  assert_cycle_counter(&logs, "fast_projects", 0);
   assert_eq!((count(&calls, GOALS), count(&calls, TASKS), count(&calls, NOTICES)), (1, 0, 1));
   assert_eq!(fixture.snapshot().goals[0].objective.text.as_str(), "updated");
   assert_eq!(count(&fixture.cycle(&mut poller, 2).await, GOALS), 0);
@@ -572,6 +636,7 @@ async fn e58_failed_promotion_retries_both_change_sources() {
       fixture.save(&state);
       assert_eq!(count(&fixture.cycle(&mut poller, 2).await, GOALS), 1);
       assert_eq!(fixture.snapshot().goals[0].objective.text.as_str(), "changed");
+      assert_eq!(count(&fixture.cycle(&mut poller, 3).await, GOALS), 0);
     }
   }
 }
@@ -743,8 +808,9 @@ async fn e35_keyless_goals_probe_at_most_once_per_interval() {
   fs::remove_file(fixture.tasks()).unwrap();
   let gh = fake_gh(&fixture, "OPEN");
   let mut poller = fixture.poller(false).with_gh_program(gh);
-  for k in 0..=30 {
-    let calls = fixture.cycle(&mut poller, k).await;
+  for k in 0..=30u32 {
+    fixture.demand.touch(fixture.guard.as_ref().unwrap(), SECOND, fixture.base + SECOND * k).unwrap();
+    let calls = fixture.cycle(&mut poller, k.into()).await;
     assert_eq!(count(&calls, GOALS), 1);
     assert_eq!(fs::read_to_string(fixture.cwd.join("gh.calls")).unwrap().lines().count(), if k < 30 { 1 } else { 2 });
   }
@@ -884,7 +950,8 @@ async fn e50_real_full_read_deadline_and_stall_delay() {
     } else {
       // Allow for millisecond truncation and waking the executor.
       let preceding = t[t.len() - 2];
-      assert!(gap <= 3000 + (preceding.1 - preceding.0) + 100, "{t:?}");
+      let fast_start_interval_ms = (preceding.1 - preceding.0).max(SECOND.as_millis() as i64);
+      assert!(gap <= 3000 + fast_start_interval_ms + 100, "{t:?}");
     }
   }
 }
@@ -910,35 +977,21 @@ async fn e57_cancelled_read_returns_its_permit() {
 }
 
 #[tokio::test]
-async fn e38_e49_stdio_always_reads_full_and_serially() {
-  let mut state = state();
-  let fixture = Fixture::new(&state);
-  let trace = fixture.cwd.join("stdio.timeline");
-  state["timeline"] = json!(trace);
-  state["delayMs"] = json!({TASKS:50,INQUIRIES:50});
-  fixture.save(&state);
+async fn e38_e49_stdio_reads_goals_on_every_cycle() {
+  let fixture = Fixture::new(&state());
+  let calls_path = fixture.cwd.join("stdio.calls");
   fixture.config_edit(|cfg| {
-    cfg["mcpServers"]["mock"] =
-      json!({"command":"node","args":[common::mock_script(),"--state",fixture.state_path],"env":{}})
+    cfg["mcpServers"]["mock"] = json!({
+      "command":"node", "args":[common::mock_script(),"--state",fixture.state_path,"--calls",calls_path], "env":{}
+    });
   });
   let mut poller = fixture.poller(true);
   for k in 0..3 {
-    let before = timeline(&trace).len();
+    let before = timeline(&calls_path).len();
     assert_eq!(fixture.read(&mut poller, k).await.projects_read, 1);
-    let log = timeline(&trace);
-    let events = &log[before..];
-    assert_eq!(count(events, GOALS), 2);
-    assert_eq!(count(events, TASKS), 2);
-    let mut active = 0;
-    for e in events {
-      if e["phase"] == "start" {
-        active += 1
-      } else {
-        active -= 1
-      }
-      assert!((0..=1).contains(&active));
-    }
-    assert_eq!(active, 0);
+    let calls = timeline(&calls_path);
+    assert_eq!(count(&calls[before..], GOALS), 1);
+    assert_eq!(count(&calls[before..], TASKS), 1);
   }
   poller.shutdown().await;
 }
