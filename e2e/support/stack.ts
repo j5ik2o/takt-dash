@@ -75,15 +75,27 @@ const closeServer = (server: Server): Promise<void> =>
 // 実行時に空きポートを確保する。固定ポート（本番や並行タスクが使う）を避ける。
 // 待ち受けるホストごとに、すべてのソケットを開いたまま番号を読んでから閉じる。1つずつ閉じてから
 // 次を取ると、閉じたばかりの番号が次にも返り、同じ番号を2つのプロセスへ渡してしまう（#479）。
-const freePorts = async (hosts: readonly string[]): Promise<number[]> => {
-  const servers: Server[] = [];
+// ホストが違うと OS は同じ番号を返しうるため、取った番号と exclude に重なる番号は握ったまま取り直す。
+const freePorts = async (hosts: readonly string[], exclude: readonly number[] = []): Promise<number[]> => {
+  const held: Server[] = [];
+  const taken = new Set(exclude);
+  const ports: number[] = [];
   try {
     for (const host of hosts) {
-      servers.push(await listenOnFreePort(host));
+      for (;;) {
+        const server = await listenOnFreePort(host);
+        held.push(server);
+        const port = (server.address() as AddressInfo).port;
+        if (!taken.has(port)) {
+          taken.add(port);
+          ports.push(port);
+          break;
+        }
+      }
     }
-    return servers.map((server) => (server.address() as AddressInfo).port);
+    return ports;
   } finally {
-    await Promise.all(servers.map(closeServer));
+    await Promise.all(held.map(closeServer));
   }
 };
 
@@ -551,7 +563,7 @@ export async function startStack(options: StartStackOptions = {}): Promise<Stack
           throw error;
         }
         await stopGroup(child.pid);
-        [webPort] = await freePorts(["0.0.0.0"]);
+        [webPort] = await freePorts(["0.0.0.0"], [backendPort]);
         continue;
       }
       await waitForBackendReady(webUrl, 30_000, () => webExited);
