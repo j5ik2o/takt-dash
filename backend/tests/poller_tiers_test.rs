@@ -1100,6 +1100,8 @@ async fn assert_finish_needs_current_pr(k: u64, gh_state: &str, new_pr: bool) {
   );
   assert_eq!(count(&timeline(&manager), "takt_finish_goal"), 0);
 
+  let gh_calls = fixture.cwd.join("gh.calls");
+  let probes_before = fs::read_to_string(&gh_calls).unwrap().lines().count();
   state["goals"][0]["executionStatus"] = json!("aborted");
   if new_pr {
     state["goals"][0]["pullRequest"] = json!({"number":13,"url":"https://example.test/pr/13"});
@@ -1107,9 +1109,12 @@ async fn assert_finish_needs_current_pr(k: u64, gh_state: &str, new_pr: bool) {
   fake_gh(&fixture, gh_state);
   fixture.save(&state);
   assert_eq!(count(&fixture.cycle(&mut poller, k).await, GOALS), 1);
-  let probes = fs::read_to_string(fixture.cwd.join("gh.calls")).unwrap();
+  let probes = fs::read_to_string(gh_calls).unwrap();
+  let probes_after = probes.lines().count();
   if k == 30 {
-    assert!(probes.lines().count() >= 2, "the new probe must actually have run");
+    assert!(probes_after > probes_before, "the new probe must actually have run");
+  } else if k == 1 && !new_pr {
+    assert_eq!(probes_after, probes_before, "the unchanged PR must be throttled");
   }
   let requests = count(&timeline(&manager), "takt_finish_goal");
   poller.shutdown().await;

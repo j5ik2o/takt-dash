@@ -727,3 +727,110 @@ async fn review_488_reconnect_rechecks_auxiliary_budget_before_retry() {
   );
   assert!(read.is_ok(), "{read:?}");
 }
+
+enum ScopedExit {
+  Success,
+  Error,
+  Cancel,
+}
+
+async fn check_remote_reads_after_scoped_exit(exit: ScopedExit) {
+  use std::{sync::Arc, time::Duration};
+
+  use takt_dash_backend::{
+    domain::RunSlug,
+    mcp::{tools::read_keys::default_file_key, AuxBudget, ReadScope, ReadToolSet, ScopedOptions},
+  };
+
+  let directory = tempfile::tempdir().unwrap();
+  let mut state = json!({
+    "goals":[], "tasks":[],
+    "runs":{"r1":{"runSlug":"r1","status":"running","startedAt":"2026-11-13T09:00:00Z"}},
+    "holdPage":{"name":"takt_list_tasks","offset":0}, "delayMs":{"takt_list_standalone_inquiries":1500}
+  });
+  if matches!(exit, ScopedExit::Error) {
+    state["tasks"] = json!([{"name":"t1","status":"invalid-task-status"}]);
+  }
+  let path = write_state(directory.path(), state.clone());
+  let server = HttpMockServer::start(&path, None);
+  let cwd = project_dir(directory.path());
+  let session = HttpSession::new(server.connection());
+  let mut root = HttpReadHandle::with_session(session.clone(), Duration::from_secs(5));
+  let mut inquiry = HttpReadHandle::with_session(session, Duration::from_millis(200));
+  let mut notices = root.fork();
+  let mut proposals = root.fork();
+  let mut core = ReadToolSet::new(&mut root, cwd.clone());
+  let mut branches = [
+    ReadToolSet::new(&mut inquiry, cwd.clone()),
+    ReadToolSet::new(&mut notices, cwd.clone()),
+    ReadToolSet::new(&mut proposals, cwd.clone()),
+  ];
+  let budget = Arc::new(AuxBudget::new());
+  let options = ScopedOptions {
+    scope:      ReadScope::Full,
+    use_keys:   false,
+    tasks_skip: false,
+    key_settle: Duration::ZERO,
+    file_key:   default_file_key,
+    workflows:  Default::default(),
+    budget:     budget.clone(),
+  };
+  let logs = run_logs(&cwd);
+  {
+    let mut scoped = Box::pin(core.read_snapshot_scoped(None, &logs, &mut branches, options));
+    // Hold the core response until the inquiry branch exhausts this cycle's budget.
+    let depleted = async {
+      while !budget.timed_out() {
+        tokio::time::sleep(Duration::from_millis(5)).await;
+      }
+    };
+    tokio::select! {
+      result = &mut scoped => panic!("scoped read finished before the task list was released: {result:?}"),
+      () = depleted => {}
+    }
+    match exit {
+      | ScopedExit::Cancel => drop(scoped),
+      | ScopedExit::Success | ScopedExit::Error => {
+        state.as_object_mut().unwrap().remove("holdPage");
+        let next = directory.path().join("next.json");
+        std::fs::write(&next, state.to_string()).unwrap();
+        std::fs::rename(next, &path).unwrap();
+        let result = scoped.await;
+        assert!(
+          matches!((exit, &result), (ScopedExit::Success, Ok(_)) | (ScopedExit::Error, Err(ToolError::Parse(_)))),
+          "{result:?}"
+        );
+      },
+    }
+  }
+
+  let slug = RunSlug::try_from("r1").unwrap();
+  let mut results = Vec::new();
+  for tools in std::iter::once(&mut core).chain(&mut branches) {
+    results.push(tools.read_remote_run(&slug).await.map(|run| run.run_slug));
+  }
+  let sent = server
+    .recorded_calls()
+    .into_iter()
+    .filter(|c| c["name"] == "takt_get_run" && c["arguments"]["runSlug"] == "r1")
+    .count();
+  assert_eq!(sent, 4, "each reused tool set must send its run detail request: {results:?}");
+  for result in results {
+    assert_eq!(result.unwrap(), slug);
+  }
+}
+
+#[tokio::test]
+async fn remote_run_after_scoped_success_reaches_server() {
+  check_remote_reads_after_scoped_exit(ScopedExit::Success).await;
+}
+
+#[tokio::test]
+async fn remote_run_after_scoped_error_reaches_server() {
+  check_remote_reads_after_scoped_exit(ScopedExit::Error).await;
+}
+
+#[tokio::test]
+async fn remote_run_after_scoped_cancel_reaches_server() {
+  check_remote_reads_after_scoped_exit(ScopedExit::Cancel).await;
+}
