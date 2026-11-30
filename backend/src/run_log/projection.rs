@@ -195,7 +195,9 @@ fn project_known_fields_at(value: &mut Value, parent_key: Option<&str>) {
         if parent_key == Some("usage") {
           return USAGE_KEYS.contains(&key.as_str()) && is_safe_count(item);
         }
-        KNOWN_KEYS.contains(&key.as_str()) && known_field_type_ok(key, item)
+        // step の名前は未確認の主張のため、公開記録の JSON には残しません
+        // （承認設計101行）。
+        key != "step" && KNOWN_KEYS.contains(&key.as_str()) && known_field_type_ok(key, item)
       });
       let keys: Vec<String> = map.keys().cloned().collect();
       for key in keys {

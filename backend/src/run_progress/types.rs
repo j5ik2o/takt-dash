@@ -244,8 +244,11 @@ impl PublicRecord {
       kind,
       recorded_at,
       time_approximate: recorded_at.is_none(),
-      // 種類を特定できない記録では、未確認の step と反復回数を公開しません。
-      step: if is_unknown { None } else { record.get("step").and_then(Value::as_str).map(str::to_owned) },
+      // step の名前は、公開を許可した固定値でも検証済みの番号でもない
+      // 未確認の主張のため、公開しません（承認設計101行）。集計用の内部の
+      // step は元の記録側に保持します。種類を特定できない記録では反復
+      // 回数も公開しません。
+      step: None,
       iteration: if is_unknown {
         None
       } else {
@@ -266,15 +269,14 @@ impl PublicRecord {
   /// step_complete で、番号は上流の行番号 + 1 です。時刻は記録時刻として
   /// 解析できた値だけを入れます。
   pub fn remote_completion(row: &Value, index: u64) -> PublicRecord {
-    let step = row.get("step").and_then(Value::as_str).unwrap_or_default();
     let timestamp = row.get("timestamp").and_then(Value::as_str);
     let recorded_at =
       timestamp.and_then(|text| DateTime::parse_from_rfc3339(text).ok()).map(|time| time.with_timezone(&Utc));
     // 上流の persona は未確認の識別子のため、遠隔の公開記録には引き継ぎません。
+    // step の名前と status も未確認の主張のため、公開 JSON には入れません
+    // （承認設計101行）。step_complete は固定の完了分類としてだけ使います。
     let mut public = serde_json::json!({
       "type": "step_complete",
-      "step": public_text(step),
-      "status": public_text(row.get("status").and_then(Value::as_str).unwrap_or_default()),
     });
     // 反復回数は、型の合う値だけを入れます。null や行の位置からの代替値は
     // 作りません。公開 JSON と包みで同じ値を使うため、包みの i32 に収まる
@@ -296,7 +298,7 @@ impl PublicRecord {
       kind: "step_complete".to_owned(),
       recorded_at,
       time_approximate: recorded_at.is_none(),
-      step: (!step.is_empty()).then(|| public_text(step)),
+      step: None,
       iteration,
       json: public.to_string(),
       truncated: false,
