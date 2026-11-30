@@ -286,7 +286,7 @@ export function classifyWorkflow(graph: WorkflowGraph): WorkflowLayout {
     }
     const from = [...entries][0]!;
     const to = [...exits][0]!;
-    const key = `${from} ${to}`;
+    const key = `${from}\u0000${to}`;
     const existing = branchGroups.get(key);
     if (existing) {
       existing.stepIds.push(...component);

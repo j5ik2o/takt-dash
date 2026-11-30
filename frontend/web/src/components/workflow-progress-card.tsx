@@ -3,7 +3,8 @@
 // 入力は投影済みの CardProjection だけであり、順番と正式名、状態と回数は
 // 投影の説明文をそのまま読み順どおりに出す。色だけに情報を置かず、
 // 状態の記号と文字を区画ごとに併記する。接続線は主経路の辺がある場合だけ
-// 印を付けた要素として描き、線なしの縮退と照合できない表示では描かない。
+// 印を付けた要素として描き、線種は投影が確認した線種だけを付け、証拠が
+// ない辺には線種を付けない。線なしの縮退と照合できない表示では描かない。
 // 詳細リンクは、渡された符号化済みの href を再構成せずそのまま使う。
 // 区画列と長い名前は折り返し、画面幅や名前の長さで順序を変えたり
 // 横スクロールを作ったりしない。
@@ -49,7 +50,6 @@ const connectorRowStyle: CSSProperties = {
 const connectorStyle: CSSProperties = {
   flex: "1 1 0",
   minWidth: 0,
-  borderTop: "2px solid currentColor",
 };
 
 export function WorkflowProgressCard({
@@ -75,7 +75,11 @@ export function WorkflowProgressCard({
               data-workflow-edge={edge.ruleIndex}
               data-from={edge.from}
               data-to={edge.to}
-              style={connectorStyle}
+              style={
+                edge.lineStyle === undefined
+                  ? connectorStyle
+                  : { ...connectorStyle, borderTop: `2px ${edge.lineStyle} currentColor` }
+              }
             />
           ))}
         </div>
