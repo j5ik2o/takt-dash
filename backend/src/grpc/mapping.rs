@@ -7,7 +7,8 @@ use chrono::{DateTime, Utc};
 
 use crate::{
   conversation::ConversationSpeaker,
-  model::{self, ExecutionStatus, GoalStatus, InquiryKind, PendingDecisionType, RunStatus, StepLogEntry, TaskStatus},
+  model::{self, ExecutionStatus, GoalStatus, InquiryKind, PendingDecisionType, RunStatus, TaskStatus},
+  run_progress::PublicStepLog,
   takt_dash::v1,
 };
 
@@ -123,14 +124,15 @@ pub fn conversation_speaker(speaker: ConversationSpeaker) -> v1::ConversationSpe
 }
 
 /// ステップの記録を proto の StepLog へ変換する。名前と状態は公開射影を通します。
-pub fn step_log(entry: &StepLogEntry) -> v1::StepLog {
+pub fn step_log(entry: &PublicStepLog) -> v1::StepLog {
   v1::StepLog {
-    step_name: crate::run_log::public_text(&entry.step_name),
-    persona:   crate::run_log::public_text(&entry.persona),
-    status:    crate::run_log::public_text(&entry.status),
-    content:   entry.content.clone(),
-    timestamp: Some(timestamp(entry.timestamp)),
-    iteration: entry.iteration,
+    step_name: entry.step_name().to_owned(),
+    persona:   entry.persona().to_owned(),
+    status:    entry.status().to_owned(),
+    // ステップの本文は公開しません（公開形は本文を持ちません）。
+    content:   String::new(),
+    timestamp: Some(timestamp(entry.timestamp())),
+    iteration: entry.iteration(),
   }
 }
 

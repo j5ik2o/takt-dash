@@ -79,6 +79,65 @@ pub struct PublicRecord {
   truncated:        bool,
 }
 
+/// 詳細のステップ記録の公開形（issue #80 A1）。
+///
+/// 項目は全て非公開です。生成は共通射影の2つの入口（集計済みの完了記録と、
+/// 遠隔の解析済み項目）だけに限り、どちらも表示名・ペルソナ・状態へ共通の
+/// 公開射影を通します。読み取りはアクセサを通します。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicStepLog {
+  step_name: String,
+  persona:   String,
+  status:    String,
+  timestamp: DateTime<Utc>,
+  iteration: i32,
+}
+
+impl PublicStepLog {
+  /// 集計済みの完了記録から公開形を作る。
+  pub(super) fn from_completion(completion: &StepCompletion) -> Self {
+    Self {
+      step_name: public_text(&completion.step),
+      persona:   public_text(&completion.persona),
+      status:    public_text(&completion.status),
+      timestamp: completion.timestamp.unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
+      iteration: completion.iteration,
+    }
+  }
+
+  /// 遠隔の解析済み項目から公開形を作る。解析側で射影済みの値にも、同じ
+  /// 射影をもう一度通します（射影は冪等です）。
+  pub fn from_entry(entry: &StepLogEntry) -> Self {
+    Self {
+      step_name: public_text(&entry.step_name),
+      persona:   public_text(&entry.persona),
+      status:    public_text(&entry.status),
+      timestamp: entry.timestamp,
+      iteration: entry.iteration,
+    }
+  }
+
+  pub fn step_name(&self) -> &str {
+    &self.step_name
+  }
+
+  pub fn persona(&self) -> &str {
+    &self.persona
+  }
+
+  pub fn status(&self) -> &str {
+    &self.status
+  }
+
+  pub fn timestamp(&self) -> DateTime<Utc> {
+    self.timestamp
+  }
+
+  pub fn iteration(&self) -> i32 {
+    self.iteration
+  }
+}
+
 /// run 詳細の追記分（v1。記録の窓）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RunUpdatesV1 {
@@ -455,19 +514,8 @@ impl RunLogView {
   }
 
   /// run 詳細のステップの記録。takt_get_run の summary と同じく本文は持ちません。
-  pub fn step_logs(&self) -> Vec<StepLogEntry> {
-    self
-      .completions
-      .iter()
-      .map(|completion| StepLogEntry {
-        step_name: completion.step.clone(),
-        persona:   completion.persona.clone(),
-        status:    completion.status.clone(),
-        content:   String::new(),
-        timestamp: completion.timestamp.unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
-        iteration: completion.iteration,
-      })
-      .collect()
+  pub fn step_logs(&self) -> Vec<PublicStepLog> {
+    self.completions.iter().map(PublicStepLog::from_completion).collect()
   }
 
   /// `reports/` の下のレポートの一覧（名前と大きさ）。

@@ -60,7 +60,9 @@ mod types;
 pub(crate) use projects::worktrees_root;
 pub use projects::ProjectRunLogs;
 pub(crate) use types::{task_summary, varint_len};
-pub use types::{LogCursor, LogLine, PublicRecord, PublicSource, RunLogView, RunReadFailure, RunUpdates, RunUpdatesV1};
+pub use types::{
+  LogCursor, LogLine, PublicRecord, PublicSource, PublicStepLog, RunLogView, RunReadFailure, RunUpdates, RunUpdatesV1,
+};
 
 pub use crate::run_log_handles::{
   forget_run_updates_v1, read_instruction_body, read_report_content, read_run, read_run_instructions, read_run_updates,

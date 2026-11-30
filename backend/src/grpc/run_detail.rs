@@ -32,7 +32,9 @@ use crate::{
   mcp::{RemoteRun, ToolError, TransportError},
   model::{ReportEntry, TaskEntry},
   run_log::SessionActivity,
-  run_progress::{read_run, read_run_instructions, LogCursor, LogLine, RunLogView, RunReadFailure, RunUpdates},
+  run_progress::{
+    read_run, read_run_instructions, LogCursor, LogLine, PublicStepLog, RunLogView, RunReadFailure, RunUpdates,
+  },
   takt_dash::v1::{self, GetRunDetailResponse, RunReport},
 };
 
@@ -271,7 +273,7 @@ pub(super) async fn fill_from_takt_get_run(
   response.current_step_started_at = optional_timestamp(remote.current_step_started_at);
   response.current_step_execution_count = remote.current_step_execution_count;
   response.phase = remote.phase;
-  response.step_logs = remote.step_logs.iter().map(step_log).collect();
+  response.step_logs = remote.step_logs.iter().map(|entry| step_log(&PublicStepLog::from_entry(entry))).collect();
   response.log_tail = remote.log_tail();
   response.reports = run_reports(&remote.reports);
   response.instructions = remote.instructions.iter().map(run_instruction).collect();
