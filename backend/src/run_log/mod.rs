@@ -269,6 +269,9 @@ pub struct RunLogReader {
   /// phase1-execution の巡回で最後に選んだステップ。次はその次のステップから
   /// 再開します。
   phase1_last_step: Option<String>,
+  /// phase1-execution のステップごとに、最後に選んだファイル。導入済みの
+  /// ファイルだけが残るステップでは、このファイルの次から巡回します。
+  phase1_last_file: std::collections::HashMap<String, PathBuf>,
   /// このバッチで選んだ phase1-execution のファイル。記録と活動で分け合います。
   phase1_batch: Option<Vec<PathBuf>>,
   /// 活動の読みを始めた phase1-execution のファイル。初めてのファイルだけ
@@ -312,6 +315,7 @@ impl RunLogReader {
       phase1_started: false,
       phase1_introduced: std::collections::BTreeSet::new(),
       phase1_last_step: None,
+      phase1_last_file: std::collections::HashMap::new(),
       phase1_batch: None,
       phase1_activity_started: std::collections::BTreeSet::new(),
       batch_guard: None,

@@ -144,7 +144,22 @@ impl RunLogReader {
           let b_new = !self.phase1_introduced.contains(&b.0);
           b_new.cmp(&a_new).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0))
         });
-        if let Some((path, _, _)) = candidates.first() {
+        // 未導入のファイルがあればそれを優先します。導入済みのファイルだけが
+        // 残るステップでは、前回選んだファイルの次から巡回します。更新時刻の
+        // 新しいファイルが常に勝つと、古いファイルの追記が二度と読まれなく
+        // なります。
+        let picked_index = if candidates.iter().any(|candidate| !self.phase1_introduced.contains(&candidate.0)) {
+          0
+        } else {
+          match self.phase1_last_file.get(step) {
+            | Some(last) => candidates
+              .iter()
+              .position(|candidate| &candidate.0 == last)
+              .map_or(0, |index| (index + 1) % candidates.len()),
+            | None => 0,
+          }
+        };
+        if let Some((path, _, _)) = candidates.get(picked_index) {
           picked.push((*path).clone());
         }
       }
@@ -154,6 +169,7 @@ impl RunLogReader {
     }
     for path in &picked {
       self.phase1_introduced.insert(path.clone());
+      self.phase1_last_file.insert(phase1_step_key(path), path.clone());
     }
     picked
   }
