@@ -533,6 +533,12 @@ impl HttpReadHandle {
     // 再試行します。素の HTTP 404 は、要求が処理されていないことが分かる読み取りだけ
     // 未知セッションとして扱い、書き込みでは送り直しません（issue #80 A1）。
     if !failure.unknown_session() && !(self.retry_on_io_error && failure.bare_not_found()) {
+      if failure.bare_not_found() {
+        // 書き込みは送り直しませんが、サーバーが知らないセッションはここで
+        // 手放します。次の独立した操作が、新しいセッションを確立して始められる
+        // ようにするためです（この操作の中では作り直しません）。
+        self.session.inner.forget(&session);
+      }
       return Err(failure.into_transport());
     }
     // セッションが消えた（サーバー再起動など）。セッションを作り直して 1 回だけ再試行します。

@@ -21,14 +21,9 @@ const toBackendUnavailable = (error: grpc.ServiceError): BackendUnavailableError
   // backend が付けた失敗の分類（issue #80 A1）だけを取り出す。元の文面は取り込まない。
   const classified = error.metadata?.get("x-takt-dash-failure")?.[0];
   // 分類のメタデータが無い期限切れは、この BFF 自身の deadline に達したもの（共有の
-  // セッション再確立を待つ後続の要求など）であり、期限の分類として扱う。メタデータが
-  // ある場合はそちらを優先する（issue #80 A1）。
-  const failureClass =
-    typeof classified === "string"
-      ? classified
-      : error.code === grpc.status.DEADLINE_EXCEEDED
-        ? "upstream-slow"
-        : undefined;
+  // セッション再確立を待つ後続の要求など）であり、上流の遅れとは断定しない。
+  // 分類は、backend が明示したものだけを使う（issue #80 A1）。
+  const failureClass = typeof classified === "string" ? classified : undefined;
   return new BackendUnavailableError(
     error,
     hasResponseMetadata(error) ? "server" : "transport",

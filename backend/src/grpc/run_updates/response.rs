@@ -42,13 +42,17 @@ pub(in crate::grpc) fn client_timeout(metadata: &tonic::metadata::MetadataMap) -
     | Some((whole, fraction)) => (whole, fraction),
     | None => (number, ""),
   };
+  // 桁あふれする申告は、期限として扱わず None を返します（範囲外の Duration を
+  // 作ったり、計算で panic したりしないため）。
   let whole: u128 = whole.parse().ok()?;
   let fraction_nanos = if fraction.is_empty() {
     0
   } else {
-    fraction.parse::<u128>().ok()? * scale / 10u128.pow(u32::try_from(fraction.len()).ok()?)
+    let divisor = 10u128.checked_pow(u32::try_from(fraction.len()).ok()?)?;
+    fraction.parse::<u128>().ok()?.checked_mul(scale)? / divisor
   };
-  u64::try_from(whole * scale + fraction_nanos).ok().map(Duration::from_nanos)
+  let nanos = whole.checked_mul(scale)?.checked_add(fraction_nanos)?;
+  u64::try_from(nanos).ok().map(Duration::from_nanos)
 }
 
 /// 要求の続きの位置を検証する。世代と番号は両方を送るか両方を省き、どちらも負でない値です。
