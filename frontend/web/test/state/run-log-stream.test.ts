@@ -29,9 +29,10 @@ const updates = (overrides: Partial<RunUpdates> = {}): RunUpdates => ({
 
 const v1 = (fields: Record<string, unknown>) => restoreRunUpdates({ epoch: 7, recordVersion: 1, ...fields });
 
-function bodyRecord(sequence: number, content = "") {
+function windowRecord(sequence: number, source: "body" | "session", content = "") {
   const record = {
-    sequence, source: "body", filename: "run.jsonl", kind: "step_complete", step: "plan",
+    sequence, source, filename: source === "body" ? "run.jsonl" : "session.jsonl",
+    kind: source === "body" ? "step_complete" : "provider_event", step: "plan",
     redactedJson: JSON.stringify({ content }), wireSize: 0,
   };
   // wireSize 自身の桁とレコード間の区切り1バイトを含める。
@@ -40,6 +41,8 @@ function bodyRecord(sequence: number, content = "") {
   }
   return record;
 }
+
+const bodyRecord = (sequence: number, content = "") => windowRecord(sequence, "body", content);
 
 test("初期表示は log_tail の行で、続きの位置も活動の印もまだ持たない", () => {
   const view = initialRunLogView("2026-11-13T09:01:00Z step_complete plan\n2026-11-13T09:05:00Z step_start implement", false);
@@ -102,6 +105,63 @@ test("A1 空 reset は末尾0で確定し、非ゼロなら表示と省略注記
   assert.equal(retry.historyOmitted, true);
 });
 
+test("A1 末尾0でも oldest が1でない空 reset は確定しない", () => {
+  const base = applyRunUpdates(initialRunLogView("", false), v1({
+    reset: true, oldestSequence: 2, nextSequence: 2, historyOmitted: true, records: [bodyRecord(2)],
+  }));
+  const retry = applyRunUpdates(base, v1({ epoch: 8, reset: true, oldestSequence: 3, nextSequence: 0 }));
+  assert.equal(retry.cursor, undefined);
+  assert.deepEqual(retry.lines, base.lines);
+  assert.equal(retry.historyOmitted, true);
+
+  const confirmed = applyRunUpdates(retry, v1({ epoch: 8, reset: true, oldestSequence: 1 }));
+  assert.deepEqual(confirmed.lines, []);
+  assert.deepEqual(confirmed.cursor, { epoch: 8, sequence: 0 });
+  assert.equal(confirmed.historyOmitted, false);
+});
+
+test("A1 after が oldest−1 より前なら、番号が続く差分でも位置なし reset を待つ", () => {
+  const base = applyRunUpdates(initialRunLogView("", false), v1({
+    reset: true, oldestSequence: 1, nextSequence: 1, records: [bodyRecord(1)],
+  }));
+  const diff = { nextSequence: 3, historyOmitted: true, records: [bodyRecord(2), bodyRecord(3)] };
+  const adjacent = applyRunUpdates(base, v1({ ...diff, oldestSequence: 2 }));
+  assert.deepEqual(adjacent.cursor, { epoch: 7, sequence: 3 });
+  assert.deepEqual(adjacent.lines.slice(-2).map(line => line.sequence), [2, 3]);
+  assert.equal(adjacent.historyOmitted, true);
+
+  const retry = applyRunUpdates(base, v1({ ...diff, oldestSequence: 3 }));
+  assert.equal(retry.cursor, undefined);
+  assert.deepEqual(retry.lines, base.lines);
+  assert.equal(retry.historyOmitted, false);
+  const confirmed = applyRunUpdates(retry, v1({
+    reset: true, oldestSequence: 3, nextSequence: 3, historyOmitted: true, records: [bodyRecord(3)],
+  }));
+  assert.deepEqual(confirmed.lines.map(line => line.sequence), [3]);
+  assert.deepEqual(confirmed.cursor, { epoch: 7, sequence: 3 });
+  assert.equal(confirmed.historyOmitted, true);
+});
+
+test("A1 本体とセッションの混在する reset は全記録で200件までを確定し、本体の行を表示する", () => {
+  const sessions = Array.from({ length: 199 }, (_, i) => windowRecord(i + 2, "session"));
+  const records = [...sessions, bodyRecord(201)];
+  const page = { reset: true, oldestSequence: 2, historyOmitted: true, records, nextSequence: 201 };
+  const previous = applyRunUpdates(initialRunLogView("", false), v1({
+    reset: true, oldestSequence: 1, nextSequence: 1, records: [bodyRecord(1)],
+  }));
+  const base = applyRunUpdates(previous, v1(page));
+  assert.deepEqual(base.lines.map(line => line.sequence), [201]);
+  assert.deepEqual(base.cursor, { epoch: 7, sequence: 201 });
+  assert.equal(base.historyOmitted, true);
+
+  const retry = applyRunUpdates(base, v1({
+    ...page, epoch: 8, oldestSequence: 1, historyOmitted: false, records: [bodyRecord(1), ...records],
+  }));
+  assert.equal(retry.cursor, undefined);
+  assert.deepEqual(retry.lines, base.lines);
+  assert.equal(retry.historyOmitted, true);
+});
+
 test("A1 合法な差分を足すときも累積508 KiB以内の連続末尾と省略注記を保つ", () => {
   const budget = 508 * 1024;
   const records = Array.from({ length: 64 }, (_, i) => bodyRecord(i + 1, "x".repeat(16_000)));
@@ -126,24 +186,32 @@ test("A1 合法な差分を足すときも累積508 KiB以内の連続末尾と�
   assert.deepEqual(next.lines.map(line => line.sequence), second.map(record => record.sequence));
 });
 
-test("A1 v0 の位置への v1 差分は捨て、位置なし reset を受けて版・行・位置を確定する", () => {
-  const legacy = applyRunUpdates(initialRunLogView("", false), updates({
-    reset: true, lines: [{ sequence: 4, text: "legacy" }],
-  }));
-  assert.equal(legacy.recordVersion, 0);
-  assert.deepEqual(legacy.cursor, { epoch: 7, sequence: 4 });
-  const retry = applyRunUpdates(legacy, v1({ oldestSequence: 1, nextSequence: 5, records: [bodyRecord(5)] }));
-  assert.equal(retry.cursor, undefined);
-  assert.deepEqual(texts(retry), ["legacy"]);
-  assert.equal(runLog.runLogRequestVersion(retry), 1, "位置なしの要求で v1 の窓を取得する");
+for (const [label, fields] of [
+  ["差分", { oldestSequence: 1, nextSequence: 5, records: [bodyRecord(5)] }],
+  ["reset", { reset: true, oldestSequence: 5, nextSequence: 5, historyOmitted: true, records: [bodyRecord(5)] }],
+  ["末尾未確認応答", { tailUnconfirmed: true }],
+] as const) {
+  test(`A1 v0 の位置への v1 ${label}は捨て、位置なし reset を受けて版・行・位置を確定する`, () => {
+    const legacy = applyRunUpdates(initialRunLogView("", false), updates({
+      reset: true, lines: [{ sequence: 4, text: "legacy" }],
+    }));
+    assert.equal(legacy.recordVersion, 0);
+    assert.deepEqual(legacy.cursor, { epoch: 7, sequence: 4 });
+    const retry = applyRunUpdates(legacy, v1(fields));
+    assert.equal(retry.cursor, undefined);
+    assert.deepEqual(texts(retry), ["legacy"]);
+    assert.equal(retry.historyOmitted, legacy.historyOmitted);
+    assert.notEqual(retry.tailUnconfirmed, true);
+    assert.equal(runLog.runLogRequestVersion(retry), 1, "位置なしの要求で v1 の窓を取得する");
 
-  const confirmed = applyRunUpdates(retry, v1({
-    epoch: 8, reset: true, oldestSequence: 1, nextSequence: 1, records: [bodyRecord(1)],
-  }));
-  assert.equal(confirmed.recordVersion, 1);
-  assert.deepEqual(texts(confirmed), ["step_complete plan"]);
-  assert.deepEqual(confirmed.cursor, { epoch: 8, sequence: 1 });
-});
+    const confirmed = applyRunUpdates(retry, v1({
+      epoch: 8, reset: true, oldestSequence: 1, nextSequence: 1, records: [bodyRecord(1)],
+    }));
+    assert.equal(confirmed.recordVersion, 1);
+    assert.deepEqual(texts(confirmed), ["step_complete plan"]);
+    assert.deepEqual(confirmed.cursor, { epoch: 8, sequence: 1 });
+  });
+}
 
 test("保持する行は上限で止め、古い行から捨てる", () => {
   const many = Array.from({ length: MAX_RUN_LOG_LINES + 5 }, (_, index) => ({ sequence: index + 1, text: `line-${index + 1}` }));
