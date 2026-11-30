@@ -463,3 +463,48 @@ async fn a_broken_line_after_workflow_start_marks_the_adopted_epoch_as_incomplet
   assert!(window.reset && has_step(&window, "after-gap"));
   assert!(window.omitted, "a gap after workflow_start belongs to the adopted epoch");
 }
+
+#[test]
+fn directory_page_replay_obeys_the_input_commit_decision() {
+  use std::sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+  };
+
+  let (harness, files) = fixture();
+  let run = files.run_dir(SLUG);
+  let logs = run.join("logs");
+  for index in 0..130 {
+    let row = json!({"type":"step_start", "step":format!("fixture-{index}")});
+    std::fs::write(logs.join(format!("fixture-{index:03}-provider-events.jsonl")), format!("{row}\n")).unwrap();
+  }
+  let mut reader = RunLogReader::new(harness.project_dir().into(), harness.home().into());
+  let read_page = |reader: &mut RunLogReader| {
+    reader.read_session_records(&run).records.into_iter().map(|row| row.record["step"].clone()).collect::<Vec<_>>()
+  };
+
+  reader.begin_input_batch(None);
+  assert!(!read_page(&mut reader).is_empty());
+  assert!(reader.end_input_batch());
+
+  let alive = Arc::new(AtomicBool::new(true));
+  let mut proposed = reader.clone();
+  proposed.begin_input_batch(Some(alive.clone()));
+  let pending_page = read_page(&mut proposed);
+  assert!(!pending_page.is_empty());
+  alive.store(false, Ordering::SeqCst);
+  assert!(!proposed.end_input_batch(), "cancel before the commit decision");
+  drop(proposed);
+
+  alive.store(true, Ordering::SeqCst);
+  reader.begin_input_batch(Some(alive.clone()));
+  assert_eq!(read_page(&mut reader), pending_page);
+  assert!(reader.end_input_batch(), "the replay is adopted");
+  alive.store(false, Ordering::SeqCst);
+
+  reader.begin_input_batch(None);
+  let next_page = read_page(&mut reader);
+  assert!(!next_page.is_empty());
+  assert!(next_page.iter().all(|step| !pending_page.contains(step)));
+  assert!(reader.end_input_batch());
+}
