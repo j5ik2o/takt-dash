@@ -33,8 +33,11 @@ pub(super) struct RunProgress {
   initial_read:         InitialRead,
   /// 最初の `workflow_start` を読むまでは記録を数えない（takt と同じ）。
   active:               bool,
-  completions:          Vec<StepCompletion>,
-  starts:               Vec<StepStart>,
+  /// 完了の履歴。離脱時の複製（スナップショット）と共有し、書き換えのときだけ
+  /// 実体を複製します。空の差分の複製で履歴の実体まで複製しないためです。
+  completions:          std::sync::Arc<Vec<StepCompletion>>,
+  /// 開始の履歴。完了の履歴と同じ持ち方をします。
+  starts:               std::sync::Arc<Vec<StepStart>>,
   log_tail:             VecDeque<String>,
   /// 番号付きの行。`log_tail` と同じ箇所で足し、同じ箇所で初期化します。
   lines:                VecDeque<LogLine>,
@@ -62,8 +65,8 @@ impl RunProgress {
       reader: RunLogReader::with_initial_read(project_cwd, worktrees_root, initial_read),
       initial_read,
       active: false,
-      completions: Vec::new(),
-      starts: Vec::new(),
+      completions: std::sync::Arc::new(Vec::new()),
+      starts: std::sync::Arc::new(Vec::new()),
       log_tail: VecDeque::new(),
       lines: VecDeque::new(),
       epoch: fresh_epoch(),
@@ -127,7 +130,7 @@ impl RunProgress {
       current_step_execution_count,
       task_text: meta.task,
       body_log_bytes_read,
-      completions: self.completions.clone(),
+      completions: self.completions.as_ref().clone(),
       latest_log_update: self.reader.latest_log_update(&run_dir),
       reports: self
         .reader
@@ -171,8 +174,8 @@ impl RunProgress {
     };
     if tail && body_log.restarted {
       self.active = false;
-      self.completions.clear();
-      self.starts.clear();
+      std::sync::Arc::make_mut(&mut self.completions).clear();
+      std::sync::Arc::make_mut(&mut self.starts).clear();
       self.clear_log_lines();
     }
     // 付随・セッションの消費済みファイルが置き換わるか縮小していたら、世代を
@@ -463,14 +466,16 @@ impl RunProgress {
     match record.get("type").and_then(Value::as_str) {
       | Some("workflow_start") => {
         self.active = true;
-        self.completions.clear();
-        self.starts.clear();
+        std::sync::Arc::make_mut(&mut self.completions).clear();
+        std::sync::Arc::make_mut(&mut self.starts).clear();
       },
-      | Some("step_start") if self.active => self.starts.push(StepStart::from_record(record)),
+      | Some("step_start") if self.active => {
+        std::sync::Arc::make_mut(&mut self.starts).push(StepStart::from_record(record))
+      },
       | Some("step_complete") if self.active => {
         let mut completion = StepCompletion::from_record(record);
         completion.model = self.start_model(&completion.step, record.get("iteration").and_then(Value::as_i64));
-        self.completions.push(completion);
+        std::sync::Arc::make_mut(&mut self.completions).push(completion);
       },
       | _ => {},
     }
@@ -532,7 +537,7 @@ impl RunProgress {
     }
     let mut count = 0;
     let mut started_at = None;
-    for start in &self.starts {
+    for start in self.starts.iter() {
       let matches = start.step.as_deref() == Some(current_step)
         && start.workflow.as_deref().is_none_or(|start_workflow| Some(start_workflow) == workflow)
         && start.stack_depth.is_none_or(|depth| depth <= 1)

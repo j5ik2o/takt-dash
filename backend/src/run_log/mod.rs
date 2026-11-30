@@ -84,14 +84,29 @@ const DIR_PAGE_ENTRIES: usize = 64;
 /// 大きさの見積もりがこの範囲に収まるよう、読みの途中で止めます。
 const WORKING_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// 作業領域の見積もりがこの値に達したら読みを止めます。上限との差は、止める
-/// までに渡す最後の1行の分です。
-const WORKING_TRIP_BYTES: u64 = WORKING_MAX_BYTES - 128 * 1024;
+/// までに渡す最後の1行の分と、見積もりと実際のヒープの差の分です。
+const WORKING_TRIP_BYTES: u64 = WORKING_MAX_BYTES - 384 * 1024;
 
-/// 解釈済みの記録1件の大きさの見積もり。値そのものと、オブジェクトの項目の
-/// キーと値の分だけを数えます（文字列の中身や確保の余りは数えません）。
+/// 解釈済みの記録1件の大きさの見積もり。値そのものに加えて、オブジェクトの
+/// 項目表と文字列の中身の分まで数えます。項目表は BTreeMap で、葉ノード1件
+/// （11項目まで）が約640バイトを確保します。文字列の中身や項目表を数えなかった
+/// 見積もりは、短い行の記録で実際のヒープの5分の1ほどしかありませんでした。
 fn record_work_estimate(record: &Value) -> u64 {
-  let entries = record.as_object().map_or(0, |map| map.len()) as u64;
-  std::mem::size_of::<Value>() as u64 + entries * (std::mem::size_of::<String>() + std::mem::size_of::<Value>()) as u64
+  std::mem::size_of::<Value>() as u64 + value_heap_estimate(record)
+}
+
+fn value_heap_estimate(value: &Value) -> u64 {
+  match value {
+    | Value::String(text) => text.len() as u64,
+    | Value::Array(items) => {
+      items.len() as u64 * std::mem::size_of::<Value>() as u64 + items.iter().map(value_heap_estimate).sum::<u64>()
+    },
+    | Value::Object(map) => {
+      let nodes = (map.len() as u64).div_ceil(11);
+      nodes * 640 + map.iter().map(|(key, item)| key.len() as u64 + value_heap_estimate(item)).sum::<u64>()
+    },
+    | _ => 0,
+  }
 }
 
 /// 読み位置をまだ持たない本体ログを、どこから読み始めるか。

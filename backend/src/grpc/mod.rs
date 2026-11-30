@@ -229,7 +229,10 @@ impl TaktDashServiceImpl {
       shutdown,
       registry,
       clock,
-      run_logs: Mutex::new(RunLogHandles::with_initial_read(InitialRead::Tail(DETAIL_INITIAL_TAIL_BYTES))),
+      // 読み取り層は、末尾の範囲が行頭と重なるかを確かめるため、範囲の直前の
+      // 1バイトも読みます。詳細の初回の実読取が合計で末尾の大きさに収まるよう、
+      // 範囲は1バイト少なく渡します。
+      run_logs: Mutex::new(RunLogHandles::with_initial_read(InitialRead::Tail(DETAIL_INITIAL_TAIL_BYTES - 1))),
       write_ledger: WriteLedger::default(),
       run_detail_budget: RUN_DETAIL_BUDGET,
       refresh_demand,

@@ -378,7 +378,11 @@ fn read_session_file(
     return;
   };
   if first && state.offset == 0 && !state.discarding && state.partial.is_empty() && size > ACTIVITY_TAIL_BYTES {
-    let (start, discarding) = tail_start(&mut file, size, budget);
+    // 境界の探索の途中で最後の待ち手が離れたら、探索を打ち切ります。開始位置を
+    // 確定していない状態のまま返し、次の読みで探索からやり直します。
+    let Some((start, discarding)) = tail_start(&mut file, size, budget, &stop) else {
+      return;
+    };
     state.offset = start;
     state.discarding = discarding;
   }
@@ -404,14 +408,23 @@ fn read_session_file(
 
 /// 末尾64 KiBから読み始めるときの開始位置を返す。境界の直前にある改行まで最大
 /// 1 MiBさかのぼり、その改行の直後を返します。改行が無ければ、境界の位置と
-/// 読み捨ての印を返します。さかのぼりの読みも予算から差し引きます。
-fn tail_start(file: &mut File, size: u64, budget: &mut u64) -> (u64, bool) {
+/// 読み捨ての印を返します。さかのぼりの読みも予算から差し引きます。待ち手の
+/// 印が消えたら、チャンクの境界で探索を打ち切り、開始位置を返しません。
+fn tail_start(
+  file: &mut File,
+  size: u64,
+  budget: &mut u64,
+  stop: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+) -> Option<(u64, bool)> {
   let boundary = size - ACTIVITY_TAIL_BYTES;
   let from = boundary.saturating_sub(LINE_MAX_BYTES as u64);
   let mut last_newline: Option<u64> = None;
   let mut position = from;
   let mut chunk = vec![0u8; READ_CHUNK_BYTES];
   while position < boundary {
+    if stop.as_ref().is_some_and(|active| !active.load(std::sync::atomic::Ordering::SeqCst)) {
+      return None;
+    }
     if *budget == 0 {
       break;
     }
@@ -434,8 +447,8 @@ fn tail_start(file: &mut File, size: u64, budget: &mut u64) -> (u64, bool) {
     }
   }
   match last_newline {
-    | Some(newline) => (newline + 1, false),
-    | None => (boundary, true),
+    | Some(newline) => Some((newline + 1, false)),
+    | None => Some((boundary, true)),
   }
 }
 
