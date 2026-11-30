@@ -407,23 +407,75 @@ fn sensitive_flag_name(argument: &str) -> Option<(&str, bool)> {
   }
 }
 
+/// 判定が曖昧な値全体を差し替える固定の欠落（承認設計103行）。
+const OMITTED_TEXT: &str = "（省略）";
+
+/// 印の範囲の件数の上限。範囲の一覧と、整列のための複製が、作業領域の
+/// 上限を圧迫しない件数に抑えます（承認設計69・103行）。上限を超える値は
+/// 欠落として扱います。
+const MAX_MASK_RANGES: usize = 2048;
+
+/// 範囲の収集中の判定状態。曖昧な交差と、範囲の上限超過を記録します。
+#[derive(Default)]
+struct MaskScan {
+  ambiguous: bool,
+  exceeded:  bool,
+}
+
+impl MaskScan {
+  fn failed(&self) -> bool {
+    self.ambiguous || self.exceeded
+  }
+}
+
+/// 印の範囲を1件足す。上限を超える場合は、値全体を欠落にする印を立てます。
+fn push_range(ranges: &mut Vec<(usize, usize)>, scan: &mut MaskScan, span: (usize, usize)) {
+  if ranges.len() >= MAX_MASK_RANGES {
+    scan.exceeded = true;
+    return;
+  }
+  ranges.push(span);
+}
+
+/// 後段の引き金を、前の段で印になった範囲との関係で判定する。完全に
+/// 内包されていれば引き金は使わない（順次の置換では印に置き換わって
+/// 消えているため）。一部だけ交差する場合は、未被覆の部分だけで確定
+/// できないため、値全体を曖昧として欠落にします。
+fn trigger_usable(ranges: &[(usize, usize)], scan: &mut MaskScan, span: (usize, usize)) -> bool {
+  if ranges.iter().any(|&(start, end)| start <= span.0 && span.1 <= end) {
+    return false;
+  }
+  if ranges.iter().any(|&(start, end)| span.0 < end && start < span.1) {
+    scan.ambiguous = true;
+    return false;
+  }
+  true
+}
+
 /// 文字列の中の秘密の形を印へ置き換える。切り詰めはしません。
 ///
 /// 検出は全て原文の上で行い、範囲を集めて併合してから一度だけ書き換えます。
 /// 書き換えた文字列を次の検査へ渡す順次の置換はしません（承認設計103行）。
-/// ただし、前の段で印になった範囲の中にある名前や接頭辞は、後の段の
-/// 引き金にはしません。順次の置換では、その範囲は印に置き換わって
-/// 引き金自体が消えているためです。
+/// 判定が曖昧な値と、範囲の収集が作業領域の予算に収まらない値は、値全体を
+/// 固定の欠落にします。
 pub(crate) fn mask_text(text: &str) -> String {
+  mask_text_checked(text).unwrap_or_else(|| OMITTED_TEXT.to_owned())
+}
+
+fn mask_text_checked(text: &str) -> Option<String> {
   let mut ranges: Vec<(usize, usize)> = Vec::new();
-  pem_ranges(text, &mut ranges);
-  jwt_ranges(text, &mut ranges);
-  url_userinfo_ranges(text, &mut ranges);
-  bearer_ranges(text, &mut ranges);
-  known_token_ranges(text, &mut ranges);
-  flag_value_ranges(text, &mut ranges);
-  env_value_ranges(text, &mut ranges);
-  apply_mask_ranges(text, &ranges)
+  let mut scan = MaskScan::default();
+  pem_ranges(text, &mut ranges, &mut scan);
+  jwt_ranges(text, &mut ranges, &mut scan);
+  url_userinfo_ranges(text, &mut ranges, &mut scan);
+  bearer_ranges(text, &mut ranges, &mut scan);
+  known_token_ranges(text, &mut ranges, &mut scan);
+  flag_value_ranges(text, &mut ranges, &mut scan);
+  env_value_ranges(text, &mut ranges, &mut scan);
+  if scan.failed() {
+    return None;
+  }
+  Some(apply_mask_ranges(text, &ranges))
 }
 
 /// 集めた範囲を、重なりと隣接を併合してから印へ置き換える。
@@ -470,13 +522,8 @@ pub(crate) fn public_text(text: &str) -> String {
   }
 }
 
-/// 範囲が、すでに印になった範囲のどれかと重なるか。
-fn intersects(ranges: &[(usize, usize)], span: (usize, usize)) -> bool {
-  ranges.iter().any(|&(start, end)| span.0 < end && start < span.1)
-}
-
 /// PEM の秘密鍵ブロックの範囲。終わりの印が無いブロックは末尾までです。
-fn pem_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
+fn pem_ranges(text: &str, ranges: &mut Vec<(usize, usize)>, scan: &mut MaskScan) {
   let mut rest = text;
   let mut base = 0_usize;
   loop {
@@ -506,7 +553,10 @@ fn pem_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
       },
       | None => rest.len(),
     };
-    ranges.push((base + begin, base + end));
+    push_range(ranges, scan, (base + begin, base + end));
+    if scan.failed() {
+      return;
+    }
     base += end;
     rest = &rest[end..];
     if rest.is_empty() {
@@ -516,7 +566,7 @@ fn pem_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
 }
 
 /// JWT の形（`eyJ` で始まる3つの区切り）の範囲。
-fn jwt_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
+fn jwt_ranges(text: &str, ranges: &mut Vec<(usize, usize)>, scan: &mut MaskScan) {
   let mut rest = text;
   let mut base = 0_usize;
   while let Some(start) = rest.find("eyJ") {
@@ -541,8 +591,11 @@ fn jwt_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
       continue;
     }
     let span = (base + start, base + start + token_len);
-    if !intersects(ranges, span) {
-      ranges.push(span);
+    if trigger_usable(ranges, scan, span) {
+      push_range(ranges, scan, span);
+    }
+    if scan.failed() {
+      return;
     }
     base += start + token_len;
     rest = &rest[start + token_len..];
@@ -555,7 +608,7 @@ fn jwt_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
 /// 手前までを authority とみなしてホストを探し、見つからなければ区切りの先まで広げて
 /// 探し直します（パスワードの中に `;` や `@` を含む形に対応するため）。どちらでも
 /// ホストを特定できなければ、最後の `@` の手前をユーザー情報として置き換えます。
-fn url_userinfo_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
+fn url_userinfo_ranges(text: &str, ranges: &mut Vec<(usize, usize)>, scan: &mut MaskScan) {
   let mut rest = text;
   let mut base = 0_usize;
   while let Some(scheme_end) = rest.find("://") {
@@ -565,10 +618,13 @@ fn url_userinfo_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
       .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '/' | '?' | '#'))
       .unwrap_or(tail.len());
     let authority = &tail[..authority_len];
-    if !intersects(ranges, (base + scheme_end, base + authority_start)) {
+    if trigger_usable(ranges, scan, (base + scheme_end, base + authority_start)) {
       if let Some((start, end)) = authority_userinfo_span(authority) {
-        ranges.push((base + authority_start + start, base + authority_start + end));
+        push_range(ranges, scan, (base + authority_start + start, base + authority_start + end));
       }
+    }
+    if scan.failed() {
+      return;
     }
     base += authority_start + authority_len;
     rest = &tail[authority_len..];
@@ -671,7 +727,7 @@ fn masked_value_span(value_start: usize, len: usize, quoted: bool) -> (usize, us
 }
 
 /// `Bearer` の後に続く印の範囲。
-fn bearer_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
+fn bearer_ranges(text: &str, ranges: &mut Vec<(usize, usize)>, scan: &mut MaskScan) {
   let bytes = text.as_bytes();
   let mut search = 0_usize;
   while search + 6 <= bytes.len() {
@@ -694,15 +750,18 @@ fn bearer_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
       search = after;
       continue;
     }
-    if !intersects(ranges, (search, after)) {
-      ranges.push((token_start, token_start + token_len));
+    if trigger_usable(ranges, scan, (search, after)) {
+      push_range(ranges, scan, (token_start, token_start + token_len));
+    }
+    if scan.failed() {
+      return;
     }
     search = token_start + token_len;
   }
 }
 
 /// 既知の接頭辞を持つ印（API キーやアクセストークンの形）の範囲。
-fn known_token_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
+fn known_token_ranges(text: &str, ranges: &mut Vec<(usize, usize)>, scan: &mut MaskScan) {
   const PREFIXES: [&str; 10] =
     ["github_pat_", "ghp_", "gho_", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "sk-", "AKIA"];
   let mut rest = text;
@@ -739,8 +798,11 @@ fn known_token_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
       rest = &rest[token_start..];
       continue;
     }
-    if !intersects(ranges, (base + index, base + token_start)) {
-      ranges.push((base + index, base + token_start + token_len));
+    if trigger_usable(ranges, scan, (base + index, base + token_start)) {
+      push_range(ranges, scan, (base + index, base + token_start + token_len));
+    }
+    if scan.failed() {
+      return;
     }
     base += token_start + token_len;
     rest = &rest[token_start + token_len..];
@@ -748,7 +810,7 @@ fn known_token_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
 }
 
 /// `--名前=値` と `--名前 値` の値（名前が秘密を表すもの）の範囲。
-fn flag_value_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
+fn flag_value_ranges(text: &str, ranges: &mut Vec<(usize, usize)>, scan: &mut MaskScan) {
   let mut rest = text;
   let mut base = 0_usize;
   while let Some(index) = rest.find("--") {
@@ -769,8 +831,11 @@ fn flag_value_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
     if let Some(stripped) = tail.strip_prefix('=') {
       let (len, quoted) = value_extent(stripped);
       let value_start = base + value_at + 1;
-      if !intersects(ranges, (base + index, value_start)) {
-        ranges.push(masked_value_span(value_start, len, quoted));
+      if trigger_usable(ranges, scan, (base + index, value_start)) {
+        push_range(ranges, scan, masked_value_span(value_start, len, quoted));
+      }
+      if scan.failed() {
+        return;
       }
       base += value_at + 1 + len;
       rest = &stripped[len..];
@@ -785,8 +850,11 @@ fn flag_value_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
     let value = &tail[skipped..];
     let (len, quoted) = value_extent(value);
     let value_start = base + value_at + skipped;
-    if !intersects(ranges, (base + index, value_start)) {
-      ranges.push(masked_value_span(value_start, len, quoted));
+    if trigger_usable(ranges, scan, (base + index, value_start)) {
+      push_range(ranges, scan, masked_value_span(value_start, len, quoted));
+    }
+    if scan.failed() {
+      return;
     }
     base += value_at + skipped + len;
     rest = &value[len..];
@@ -797,7 +865,7 @@ fn flag_value_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
 }
 
 /// `名前=値` の値（名前が秘密を表すもの）の範囲。
-fn env_value_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
+fn env_value_ranges(text: &str, ranges: &mut Vec<(usize, usize)>, scan: &mut MaskScan) {
   let bytes = text.as_bytes();
   let mut search = 0_usize;
   while search < bytes.len() {
@@ -818,8 +886,11 @@ fn env_value_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
     }
     let value_start = end + 1;
     let (len, quoted) = value_extent(&text[value_start..]);
-    if !intersects(ranges, (search, value_start)) {
-      ranges.push(masked_value_span(value_start, len, quoted));
+    if trigger_usable(ranges, scan, (search, value_start)) {
+      push_range(ranges, scan, masked_value_span(value_start, len, quoted));
+    }
+    if scan.failed() {
+      return;
     }
     search = value_start + len;
     if quoted && len >= text[value_start..].len() {
