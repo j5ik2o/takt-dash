@@ -411,6 +411,9 @@ fn sensitive_flag_name(argument: &str) -> Option<(&str, bool)> {
 ///
 /// 検出は全て原文の上で行い、範囲を集めて併合してから一度だけ書き換えます。
 /// 書き換えた文字列を次の検査へ渡す順次の置換はしません（承認設計103行）。
+/// ただし、前の段で印になった範囲の中にある名前や接頭辞は、後の段の
+/// 引き金にはしません。順次の置換では、その範囲は印に置き換わって
+/// 引き金自体が消えているためです。
 pub(crate) fn mask_text(text: &str) -> String {
   let mut ranges: Vec<(usize, usize)> = Vec::new();
   pem_ranges(text, &mut ranges);
@@ -465,6 +468,11 @@ pub(crate) fn public_text(text: &str) -> String {
   } else {
     masked
   }
+}
+
+/// 範囲が、すでに印になった範囲のどれかと重なるか。
+fn intersects(ranges: &[(usize, usize)], span: (usize, usize)) -> bool {
+  ranges.iter().any(|&(start, end)| span.0 < end && start < span.1)
 }
 
 /// PEM の秘密鍵ブロックの範囲。終わりの印が無いブロックは末尾までです。
@@ -532,7 +540,10 @@ fn jwt_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
       rest = &rest[start + 3..];
       continue;
     }
-    ranges.push((base + start, base + start + token_len));
+    let span = (base + start, base + start + token_len);
+    if !intersects(ranges, span) {
+      ranges.push(span);
+    }
     base += start + token_len;
     rest = &rest[start + token_len..];
   }
@@ -554,8 +565,10 @@ fn url_userinfo_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
       .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '/' | '?' | '#'))
       .unwrap_or(tail.len());
     let authority = &tail[..authority_len];
-    if let Some((start, end)) = authority_userinfo_span(authority) {
-      ranges.push((base + authority_start + start, base + authority_start + end));
+    if !intersects(ranges, (base + scheme_end, base + authority_start)) {
+      if let Some((start, end)) = authority_userinfo_span(authority) {
+        ranges.push((base + authority_start + start, base + authority_start + end));
+      }
     }
     base += authority_start + authority_len;
     rest = &tail[authority_len..];
@@ -681,7 +694,9 @@ fn bearer_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
       search = after;
       continue;
     }
-    ranges.push((token_start, token_start + token_len));
+    if !intersects(ranges, (search, after)) {
+      ranges.push((token_start, token_start + token_len));
+    }
     search = token_start + token_len;
   }
 }
@@ -724,7 +739,9 @@ fn known_token_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
       rest = &rest[token_start..];
       continue;
     }
-    ranges.push((base + index, base + token_start + token_len));
+    if !intersects(ranges, (base + index, base + token_start)) {
+      ranges.push((base + index, base + token_start + token_len));
+    }
     base += token_start + token_len;
     rest = &rest[token_start + token_len..];
   }
@@ -752,7 +769,9 @@ fn flag_value_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
     if let Some(stripped) = tail.strip_prefix('=') {
       let (len, quoted) = value_extent(stripped);
       let value_start = base + value_at + 1;
-      ranges.push(masked_value_span(value_start, len, quoted));
+      if !intersects(ranges, (base + index, value_start)) {
+        ranges.push(masked_value_span(value_start, len, quoted));
+      }
       base += value_at + 1 + len;
       rest = &stripped[len..];
       continue;
@@ -766,7 +785,9 @@ fn flag_value_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
     let value = &tail[skipped..];
     let (len, quoted) = value_extent(value);
     let value_start = base + value_at + skipped;
-    ranges.push(masked_value_span(value_start, len, quoted));
+    if !intersects(ranges, (base + index, value_start)) {
+      ranges.push(masked_value_span(value_start, len, quoted));
+    }
     base += value_at + skipped + len;
     rest = &value[len..];
     if rest.is_empty() {
@@ -797,7 +818,9 @@ fn env_value_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
     }
     let value_start = end + 1;
     let (len, quoted) = value_extent(&text[value_start..]);
-    ranges.push(masked_value_span(value_start, len, quoted));
+    if !intersects(ranges, (search, value_start)) {
+      ranges.push(masked_value_span(value_start, len, quoted));
+    }
     search = value_start + len;
     if quoted && len >= text[value_start..].len() {
       break;
