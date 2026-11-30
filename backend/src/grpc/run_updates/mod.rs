@@ -371,11 +371,7 @@ impl TaktDashServiceImpl {
           return Ok(state.held_outcome());
         },
         | Err(_) => {
-          return Err(super::failure::classified_status(
-            tonic::Code::DeadlineExceeded,
-            "takt-mcp からの取得に時間がかかっています。",
-            super::failure::UPSTREAM_SLOW,
-          ));
+          return Err(super::run_detail::remote_timeout_status());
         },
       }
     };

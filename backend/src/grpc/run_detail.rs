@@ -37,26 +37,33 @@ use crate::{
   takt_dash::v1::{self, GetRunDetailResponse, RunReport},
 };
 
-/// `work` を総上限 `budget` の中で進める。上限に達したら DEADLINE_EXCEEDED を返す。
+/// `work` を受信時点で固定した絶対期限の中で進める。期限に達したら
+/// DEADLINE_EXCEEDED を返します。文面は固定の文だけとし、識別性のある値は
+/// 文面へ入れません（承認設計の固定診断）。
 ///
-/// tokio の `timeout` は内側の future を先に poll
-/// するので、上限ちょうどに終わった仕事は結果を返します。
+/// tokio の `timeout_at` は内側の future を先に poll
+/// するので、期限ちょうどに終わった仕事は結果を返します。
 pub(super) async fn within_budget<T>(
-  budget: Duration,
-  run_slug: &RunSlug,
+  deadline: tokio::time::Instant,
   work: impl Future<Output = Result<T, Status>>,
 ) -> Result<T, Status> {
-  match tokio::time::timeout(budget, work).await {
+  match tokio::time::timeout_at(deadline, work).await {
     | Ok(result) => result,
     | Err(_) => {
-      tracing::warn!(run_slug = %run_slug.as_str(), budget_ms = budget.as_millis() as u64, "run 詳細の読み取りが総上限に達しました。");
-      Err(Status::deadline_exceeded(format!(
-        "run {} の詳細を {} 秒以内に読めませんでした。takt-mcp の読み取りが遅れています。",
-        run_slug.as_str(),
-        budget.as_secs_f64()
-      )))
+      tracing::warn!("run 詳細の読み取りが総上限に達しました。");
+      Err(Status::deadline_exceeded("詳細の取得に時間がかかっています。"))
     },
   }
+}
+
+/// 遠隔の段で総期限へ達したときの固定分類（承認設計177行）。時間がかかって
+/// いる上流の失敗として、DEADLINE_EXCEEDED と分類名を返します。
+pub(super) fn remote_timeout_status() -> Status {
+  super::failure::classified_status(
+    tonic::Code::DeadlineExceeded,
+    "takt-mcp からの取得に時間がかかっています。",
+    super::failure::UPSTREAM_SLOW,
+  )
 }
 
 /// 回り道（takt_get_run）でも読めなかったときの状態。詳細・指示書・レポート本文・
@@ -78,13 +85,7 @@ pub(super) async fn within_budget<T>(
 /// しません。
 pub(super) fn remote_failure_status(_local: RunReadFailure, remote: &ToolError) -> Status {
   match remote {
-    | ToolError::Transport(TransportError::Timeout(_) | TransportError::NotSentTimeout(_)) => {
-      super::failure::classified_status(
-        tonic::Code::DeadlineExceeded,
-        "takt-mcp からの取得に時間がかかっています。",
-        super::failure::UPSTREAM_SLOW,
-      )
-    },
+    | ToolError::Transport(TransportError::Timeout(_) | TransportError::NotSentTimeout(_)) => remote_timeout_status(),
     | _ => super::failure::classified_status(
       tonic::Code::Unavailable,
       "takt-mcp から取得できませんでした。",
@@ -95,7 +96,11 @@ pub(super) fn remote_failure_status(_local: RunReadFailure, remote: &ToolError) 
 
 impl TaktDashServiceImpl {
   /// 状態ストアと run の保存場所（読めなければ takt_get_run）から GetRunDetail の応答を組み立てる。
-  pub(super) async fn read_run_detail(&self, run_slug: RunSlug) -> Result<GetRunDetailResponse, Status> {
+  pub(super) async fn read_run_detail(
+    &self,
+    run_slug: RunSlug,
+    deadline: tokio::time::Instant,
+  ) -> Result<GetRunDetailResponse, Status> {
     let target = self.resolve_run_target(&run_slug)?;
     let stored_run = target.view.runs.iter().find(|run| run.run_slug == run_slug.as_str()).cloned();
     // 完了した run は実行中一覧から消えるため、状態ストアのタスクからゴールとタスク名を補います。
@@ -108,6 +113,12 @@ impl TaktDashServiceImpl {
       .or_else(|| target.view.tasks.iter().find(|task| task.source_run_slug.as_deref() == Some(run_slug.as_str())))
       .cloned();
     let run_logs = self.run_log_handle(&target.resolved.project, &target.resolved.cwd)?;
+    // 同期の解決と取っ手の取得から戻った時点で残期限を確かめ、期限を過ぎて
+    // いれば仕事を始めません。ここまでの消費はローカルの段のため、分類は
+    // ローカルの期限切れのままです（issue #80 A1）。
+    if tokio::time::Instant::now() >= deadline {
+      return Err(Status::deadline_exceeded("詳細の取得に時間がかかっています。"));
+    }
     let read = read_run(&run_logs, run_slug.clone()).await;
     // 指示書も run の保存場所から読みます。保存場所を読めない run は takt_get_run から
     // 読む経路へ回るため、失敗はここで確定させず、保存場所から読めた場合にだけ返します。
@@ -172,15 +183,24 @@ impl TaktDashServiceImpl {
       // 読み取りの失敗を返します。
       | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
         let mut source = self.read_source(&target.resolved);
-        let last_log_at = fill_from_takt_get_run(
-          &mut response,
-          &mut source,
-          &target.resolved.cwd,
-          &run_slug,
-          stored_task.as_ref(),
-          failure,
+        // 遠隔の段にも同じ絶対期限を渡します。遠隔の段で総期限へ達したら、
+        // 固定分類の期限切れを返します（issue #80 A1）。
+        let last_log_at = match tokio::time::timeout_at(
+          deadline,
+          fill_from_takt_get_run(
+            &mut response,
+            &mut source,
+            &target.resolved.cwd,
+            &run_slug,
+            stored_task.as_ref(),
+            failure,
+          ),
         )
-        .await?;
+        .await
+        {
+          | Ok(result) => result?,
+          | Err(_) => return Err(remote_timeout_status()),
+        };
         response.log_silent = self.store.is_log_silent_at(last_log_at, self.now());
       },
       | Err(failure) => return Err(run_read_failure_status(failure)),
@@ -279,13 +299,17 @@ pub(super) async fn remote_run_updates(
   run_slug: &RunSlug,
   after: Option<LogCursor>,
   failure: RunReadFailure,
+  deadline: tokio::time::Instant,
 ) -> Result<RunUpdates, Status> {
-  let remote = match source.read_remote_run(cwd, run_slug).await {
-    | Ok(remote) => remote,
-    | Err(error) => {
+  // 遠隔の段にも、受信時点で固定した同じ絶対期限を渡します。遠隔の段で
+  // 総期限へ達したら、固定分類の期限切れを返します（issue #80 A1）。
+  let remote = match tokio::time::timeout_at(deadline, source.read_remote_run(cwd, run_slug)).await {
+    | Ok(Ok(remote)) => remote,
+    | Ok(Err(error)) => {
       tracing::warn!(run_slug = %run_slug.as_str(), local = failure.class(), error = error.class(), "run の追記分を保存場所からも takt_get_run からも読めませんでした。");
       return Err(remote_failure_status(failure, &error));
     },
+    | Err(_) => return Err(remote_timeout_status()),
   };
   Ok(run_updates_from_remote(&remote, after))
 }

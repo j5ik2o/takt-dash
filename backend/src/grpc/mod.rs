@@ -486,10 +486,14 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
     request: Request<GetRunDetailRequest>,
   ) -> Result<Response<GetRunDetailResponse>, Status> {
     let _timing = RpcTimingGuard::start("GetRunDetail", &self.activity);
+    // 受信時点を起点とする絶対期限。申告された期限と総上限の短い方で固定し、
+    // 同期の解決・ローカルの読み・遠隔の段が同じ残り時間を分け合います
+    // （issue #80 A1）。
+    let client_timeout = run_updates::client_timeout(request.metadata());
+    let deadline = tokio::time::Instant::now()
+      + client_timeout.map_or(self.run_detail_budget, |timeout| timeout.min(self.run_detail_budget));
     let run_slug = parse_run_slug(request.into_inner().run_slug)?;
-    run_detail::within_budget(self.run_detail_budget, &run_slug, self.read_run_detail(run_slug.clone()))
-      .await
-      .map(Response::new)
+    run_detail::within_budget(deadline, self.read_run_detail(run_slug.clone(), deadline)).await.map(Response::new)
   }
 
   async fn get_run_updates(
@@ -514,13 +518,19 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
     let target = self.resolve_run_target(&run_slug)?;
     // GetRunDetail と同じ取っ手を使い、本体ログを前回の読み位置の続きから読む。
     let run_logs = self.run_log_handle(&target.resolved.project, &target.resolved.cwd)?;
+    // 同期の解決と取っ手の取得から戻った時点で残期限を確かめ、期限を過ぎて
+    // いれば仕事を始めません。ここまでの消費はローカルの段のため、分類は
+    // ローカルの期限切れのままです（issue #80 A1）。
+    if tokio::time::Instant::now() >= deadline {
+      return Err(Status::deadline_exceeded("取得に時間がかかっています。"));
+    }
     // 受信時点の絶対期限を、解決・待ち・読み取りのすべてに適用します（issue #80 A1）。
     let work = async {
       if request.record_version == 1 {
         self.read_updates_v1(&target, &run_logs, run_slug.clone(), after, deadline).await
       } else {
         let mut source = self.read_source(&target.resolved);
-        read_updates_response(&run_logs, &mut source, &target.resolved.cwd, run_slug.clone(), after).await
+        read_updates_response(&run_logs, &mut source, &target.resolved.cwd, run_slug.clone(), after, deadline).await
       }
     };
     let response = match tokio::time::timeout_at(deadline, work).await {

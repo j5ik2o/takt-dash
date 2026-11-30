@@ -141,11 +141,7 @@ pub(super) async fn run_v1_job(job: V1Job) {
         // した輸送の失敗と同じく10秒の共有へ記録します。
         let mut state = state_slot.lock().unwrap_or_else(|error| error.into_inner());
         state.last_touched = (clock)();
-        let status = crate::grpc::failure::classified_status(
-          tonic::Code::DeadlineExceeded,
-          "takt-mcp からの取得に時間がかかっています。",
-          crate::grpc::failure::UPSTREAM_SLOW,
-        );
+        let status = crate::grpc::run_detail::remote_timeout_status();
         let shared = SharedStatus::capture(&status);
         state.last_failure = Some(((clock)(), shared.clone()));
         Err(shared)

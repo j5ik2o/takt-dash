@@ -84,6 +84,7 @@ pub(in crate::grpc) async fn read_updates_response(
   cwd: &std::path::Path,
   run_slug: RunSlug,
   after: Option<LogCursor>,
+  deadline: tokio::time::Instant,
 ) -> Result<GetRunUpdatesResponse, Status> {
   match read_run_updates(run_logs, run_slug.clone(), after).await {
     | Ok(updates) => Ok(run_updates_response(&run_slug, updates)),
@@ -91,7 +92,7 @@ pub(in crate::grpc) async fn read_updates_response(
       Ok(GetRunUpdatesResponse { run_slug: run_slug.as_str().to_owned(), logs_removed: true, ..Default::default() })
     },
     | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
-      let updates = remote_run_updates(source, cwd, &run_slug, after, failure).await?;
+      let updates = remote_run_updates(source, cwd, &run_slug, after, failure, deadline).await?;
       Ok(run_updates_response(&run_slug, updates))
     },
     | Err(failure) => Err(run_read_failure_status(failure)),
