@@ -1,0 +1,475 @@
+//! 遠隔 run の v1 の状態と、takt_get_run のページ応答の検証・取得（issue #80 A1）。
+//!
+//! 状態は確認済みの窓・総件数のヒント・未確認の印・確定した輸送の失敗を、
+//! 成功の共有とは別に持ちます。ページ応答は、要約の run・集合名・offset・
+//! 総件数・返却件数・各行の index・次ページの位置がすべて一致したときだけ
+//! 採用し、末尾の確認が取れたときだけ窓を確定します。
+
+use std::{
+  collections::HashMap,
+  sync::{Arc, Mutex},
+};
+
+use chrono::{DateTime, Utc};
+use prost::Message as _;
+use serde_json::{json, Value};
+use tonic::Status;
+
+use super::{
+  fetch::SharedStatus,
+  response::{activity_proto, fresh_v1_epoch, record_json_len, to_record},
+};
+use crate::{
+  domain::RunSlug,
+  grpc::{
+    mapping::optional_timestamp, resolve::ReadSource, run_detail::remote_failure_status, PUBLIC_PROJECTION_VERSION,
+  },
+  run_log::SessionActivity,
+  run_progress::{LogCursor, PublicRecord, RunReadFailure},
+  takt_dash::v1::{GetRunUpdatesResponse, RunLogRecord},
+};
+
+/// 確認済みの遠隔 v1 の窓。
+#[derive(Clone)]
+struct ConfirmedWindow {
+  epoch:           u64,
+  records:         Vec<RunLogRecord>,
+  oldest:          u64,
+  next:            u64,
+  omitted:         bool,
+  total:           u64,
+  last_row_json:   String,
+  last_success_at: DateTime<Utc>,
+}
+
+/// 遠隔 v1 の1回の取得結果。確認済みの窓か、未確認のまま保持する窓です。
+#[derive(Clone)]
+pub(super) struct V1Outcome {
+  epoch: u64,
+  records: Vec<RunLogRecord>,
+  oldest: u64,
+  next: u64,
+  omitted: bool,
+  pub(super) tail_unconfirmed: bool,
+  last_success_at: Option<DateTime<Utc>>,
+}
+
+impl V1Outcome {
+  pub(super) fn into_response(self, run_slug: &RunSlug, after: Option<LogCursor>) -> GetRunUpdatesResponse {
+    let continued =
+      !self.tail_unconfirmed && after.is_some_and(|cursor| cursor.epoch == self.epoch && cursor.sequence == self.next);
+    let (reset, records, oldest, next) = if continued {
+      let cursor = after.expect("続きの位置があります");
+      (false, Vec::new(), cursor.sequence + 1, cursor.sequence)
+    } else {
+      (true, self.records, self.oldest, self.next)
+    };
+    GetRunUpdatesResponse {
+      run_slug: run_slug.as_str().to_owned(),
+      epoch: i64::try_from(self.epoch).unwrap_or(i64::MAX),
+      reset,
+      lines: Vec::new(),
+      activity: Some(activity_proto(&SessionActivity::default())),
+      logs_removed: false,
+      records,
+      record_version: 1,
+      oldest_sequence: i64::try_from(oldest).unwrap_or(i64::MAX),
+      next_sequence: i64::try_from(next).unwrap_or(i64::MAX),
+      history_omitted: self.omitted,
+      public_projection_version: PUBLIC_PROJECTION_VERSION,
+      last_success_at: optional_timestamp(self.last_success_at),
+      tail_unconfirmed: self.tail_unconfirmed,
+    }
+  }
+}
+
+/// 遠隔 run の v1 状態の共有表。(プロジェクト, run) ごとにサービスが持ちます。
+/// 状態の置き場は標準の Mutex で、共有取得の完了時に、取得の表と同じ鍵のもとで
+/// 権利の確認・結果の採用・登録の終了を一括で行います。
+pub(in crate::grpc) type RemoteV1States = Arc<tokio::sync::Mutex<HashMap<(String, String), Arc<Mutex<RemoteV1State>>>>>;
+
+/// プロジェクトごとに保持する遠隔 run の v1 状態の上限。ローカルの v1 の枠と
+/// 入場の上限（[`TaktDashServiceImpl::admit_v1`]）に合わせた32件です。
+/// プロジェクトをまたぐ固定の全体上限は置きません。
+pub(super) const MAX_REMOTE_V1_STATES_PER_PROJECT: usize = 32;
+
+/// 遠隔 run の v1 の状態。(プロジェクト, run) ごとにサービスが持ちます。
+#[derive(Clone)]
+pub(in crate::grpc) struct RemoteV1State {
+  confirmed:                Option<ConfirmedWindow>,
+  hint_total:               Option<u64>,
+  unconfirmed:              bool,
+  pub(super) backoff_until: Option<DateTime<Utc>>,
+  backoff_step:             u32,
+  pub(super) last_outcome:  Option<(DateTime<Utc>, V1Outcome)>,
+  /// 最後に確定した輸送の失敗と、その時刻。確認済みの窓や成功時刻とは別に持ち、
+  /// 完了から10秒の間だけ、同じ窓を待つ全員で共有します。
+  pub(super) last_failure:  Option<(DateTime<Utc>, SharedStatus)>,
+  /// 最後に触れた時刻（サービスの時計）。保持の上限で捨てる候補の判定に使います。
+  pub(super) last_touched:  DateTime<Utc>,
+}
+
+impl RemoteV1State {
+  pub(super) fn new() -> Self {
+    RemoteV1State {
+      confirmed:     None,
+      hint_total:    None,
+      unconfirmed:   false,
+      backoff_until: None,
+      backoff_step:  0,
+      last_outcome:  None,
+      last_failure:  None,
+      last_touched:  DateTime::UNIX_EPOCH,
+    }
+  }
+
+  /// 容量の都合で新しい状態を作れないときに返す、安全な未確認の結果。
+  pub(super) fn capacity_outcome() -> V1Outcome {
+    V1Outcome {
+      epoch:            0,
+      records:          Vec::new(),
+      oldest:           1,
+      next:             0,
+      omitted:          false,
+      tail_unconfirmed: true,
+      last_success_at:  None,
+    }
+  }
+
+  pub(super) fn held_outcome(&self) -> V1Outcome {
+    match &self.confirmed {
+      | Some(window) => V1Outcome {
+        epoch:            window.epoch,
+        records:          window.records.clone(),
+        oldest:           window.oldest,
+        next:             window.next,
+        omitted:          window.omitted,
+        tail_unconfirmed: true,
+        last_success_at:  Some(window.last_success_at),
+      },
+      | None => V1Outcome {
+        epoch:            0,
+        records:          Vec::new(),
+        oldest:           1,
+        next:             0,
+        omitted:          false,
+        tail_unconfirmed: true,
+        last_success_at:  None,
+      },
+    }
+  }
+
+  pub(super) fn mark_unconfirmed(&mut self, now: DateTime<Utc>) -> V1Outcome {
+    self.unconfirmed = true;
+    let seconds = match self.backoff_step {
+      | 0 => 10,
+      | 1 => 20,
+      | 2 => 40,
+      | _ => 60,
+    };
+    self.backoff_step = self.backoff_step.saturating_add(1).min(3);
+    self.backoff_until = Some(now + chrono::Duration::seconds(seconds));
+    let outcome = self.held_outcome();
+    self.last_outcome = Some((now, outcome.clone()));
+    outcome
+  }
+
+  fn confirm(&mut self, window: ConfirmedWindow) -> V1Outcome {
+    let outcome = V1Outcome {
+      epoch:            window.epoch,
+      records:          window.records.clone(),
+      oldest:           window.oldest,
+      next:             window.next,
+      omitted:          window.omitted,
+      tail_unconfirmed: false,
+      last_success_at:  Some(window.last_success_at),
+    };
+    let done_at = window.last_success_at;
+    self.hint_total = Some(window.total);
+    self.confirmed = Some(window);
+    self.unconfirmed = false;
+    self.backoff_until = None;
+    self.backoff_step = 0;
+    self.last_outcome = Some((done_at, outcome.clone()));
+    outcome
+  }
+}
+
+/// takt_get_run のページ応答の検証結果。
+struct Page {
+  total: u64,
+  rows:  Vec<Value>,
+}
+
+/// ページ応答を検証する。要約の runSlug、集合名、offset、総件数、返却件数、各行の
+/// index の連続と範囲、次ページの位置がすべて一致したときだけ採用します。
+/// 総件数のヒントは、検証を通った応答からだけ更新します（run が一致するだけでは
+/// 採用しません）。末尾へ届いた応答と範囲外の応答は、nextOffset の明示の null
+/// だけで確定し、欠落とは区別します。範囲外を表す0件の応答（offset が総数を超え、
+/// nextOffset が明示の null）は正当な応答として総数だけを返し、呼び出し側が
+/// 未確認として保持します。
+fn validate_page(value: &Value, run_slug: &RunSlug, offset: u64, limit: u64, hint: &mut Option<u64>) -> Option<Page> {
+  let page = value.get("stepLogPage")?;
+  if value.get("runSlug").and_then(Value::as_str) != Some(run_slug.as_str()) {
+    return None;
+  }
+  if page.get("collection").and_then(Value::as_str) != Some("stepLogs") {
+    return None;
+  }
+  if page.get("offset").and_then(Value::as_u64) != Some(offset) {
+    return None;
+  }
+  let total = page.get("totalCount").and_then(Value::as_u64)?;
+  if total >= (1 << 53) {
+    return None;
+  }
+  let rows = value.get("stepLogs").and_then(Value::as_array)?.clone();
+  if page.get("returnedCount").and_then(Value::as_u64) != Some(rows.len() as u64) {
+    return None;
+  }
+  if rows.len() as u64 > limit {
+    return None;
+  }
+  for (position, row) in rows.iter().enumerate() {
+    let index = offset + position as u64;
+    if row.get("index").and_then(Value::as_u64) != Some(index) || index >= total {
+      return None;
+    }
+  }
+  let end = offset + rows.len() as u64;
+  let next_offset = page.get("nextOffset");
+  if end < total {
+    if next_offset.and_then(Value::as_u64) != Some(end) {
+      return None;
+    }
+  } else {
+    // 末尾へ届いた応答と範囲外の応答は、nextOffset の明示の null を末尾の印と
+    // します。欠落した応答では確定しません。
+    if !matches!(next_offset, Some(Value::Null)) {
+      return None;
+    }
+    if end > total && !rows.is_empty() {
+      return None;
+    }
+  }
+  // 検証を通った応答の総数だけをヒントとして採用します。
+  *hint = Some(total);
+  Some(Page { total, rows })
+}
+
+/// 遠隔の stepLogs の1行から公開記録を作る。番号は上流の行番号 + 1 です。
+fn remote_record(row: &Value, index: u64) -> RunLogRecord {
+  let step = row.get("step").and_then(Value::as_str).unwrap_or_default();
+  let timestamp = row.get("timestamp").and_then(Value::as_str);
+  let recorded_at =
+    timestamp.and_then(|text| DateTime::parse_from_rfc3339(text).ok()).map(|time| time.with_timezone(&Utc));
+  // 上流の persona は未確認の識別子のため、遠隔の公開記録には引き継ぎません。
+  let mut public = json!({
+    "type": "step_complete",
+    "step": crate::run_log::public_text(step),
+    "status": crate::run_log::public_text(row.get("status").and_then(Value::as_str).unwrap_or_default()),
+    // 型が合う値だけを固定キーへ入れます。数値でない反復回数は入れません。
+    "iteration": row.get("iteration").and_then(Value::as_i64).map(Value::from).unwrap_or(Value::Null),
+  });
+  if let Some(timestamp) = timestamp {
+    public["timestamp"] = Value::String(timestamp.to_owned());
+  }
+  crate::run_log::sanitize(&mut public);
+  to_record(&PublicRecord {
+    sequence: index + 1,
+    source: "remote".to_owned(),
+    filename: String::new(),
+    kind: "step_complete".to_owned(),
+    recorded_at,
+    time_approximate: recorded_at.is_none(),
+    step: (!step.is_empty()).then(|| crate::run_log::public_text(step)),
+    iteration: row
+      .get("iteration")
+      .and_then(Value::as_i64)
+      .and_then(|iteration| i32::try_from(iteration).ok())
+      .or_else(|| i32::try_from(index + 1).ok()),
+    json: public.to_string(),
+    truncated: false,
+  })
+}
+
+/// 窓のバイト予算（508 KiB）と件数（200）に収まる最大の連続した末尾を取り出す。
+/// バイトは protobuf と BFF の JSON の両方で判定します。
+fn trim_window(records: Vec<RunLogRecord>) -> (Vec<RunLogRecord>, bool) {
+  let mut kept: Vec<RunLogRecord> = Vec::new();
+  let mut json_bytes = 0usize;
+  let mut proto_bytes = 0usize;
+  let mut trimmed = false;
+  for record in records.into_iter().rev() {
+    let json_cost = record_json_len(&record) + 1;
+    let proto_len = record.encoded_len();
+    let proto_cost = proto_len + 1 + crate::run_progress::varint_len(proto_len as u64);
+    if kept.len() >= 200 || json_bytes + json_cost > 508 * 1024 - 1 || proto_bytes + proto_cost > 508 * 1024 {
+      trimmed = true;
+      break;
+    }
+    json_bytes += json_cost;
+    proto_bytes += proto_cost;
+    kept.push(record);
+  }
+  kept.reverse();
+  (kept, trimmed)
+}
+
+/// 状態の写しに対して末尾確認の取得を行い、更新後の状態と結果を返す。
+pub(super) async fn fetch_remote_v1(
+  mut state: RemoteV1State,
+  mut source: ReadSource,
+  cwd: std::path::PathBuf,
+  run_slug: RunSlug,
+  local_failure: RunReadFailure,
+  clock: crate::grpc::Clock,
+) -> (RemoteV1State, Result<V1Outcome, Status>) {
+  if state.unconfirmed && state.hint_total.is_some() {
+    let result = fetch_remote_v1_hint(&mut state, &mut source, &cwd, &run_slug, local_failure, &clock).await;
+    return (state, result);
+  }
+  // 全体確認: まず先頭ページを読み、末尾へ届かなければ末尾の1件だけを取り直します。
+  let mut hint = state.hint_total;
+  let first = match source.read_remote_run_page(&cwd, &run_slug, 0, 50).await {
+    | Ok(value) => value,
+    | Err(error) => return (state, Err(remote_failure_status(local_failure, &error))),
+  };
+  let Some(first) = validate_page(&first, &run_slug, 0, 50, &mut hint) else {
+    state.hint_total = hint.or(state.hint_total);
+    let outcome = state.mark_unconfirmed((clock)());
+    return (state, Ok(outcome));
+  };
+  state.hint_total = Some(first.total);
+  if first.total == 0 {
+    if !first.rows.is_empty() {
+      let outcome = state.mark_unconfirmed((clock)());
+      return (state, Ok(outcome));
+    }
+    let window = ConfirmedWindow {
+      epoch:           fresh_v1_epoch(),
+      records:         Vec::new(),
+      oldest:          1,
+      next:            0,
+      omitted:         false,
+      total:           0,
+      last_row_json:   String::new(),
+      last_success_at: (clock)(),
+    };
+    let outcome = state.confirm(window);
+    return (state, Ok(outcome));
+  }
+  let end = first.rows.len() as u64;
+  if end == first.total {
+    let records: Vec<RunLogRecord> =
+      first.rows.iter().enumerate().map(|(index, row)| remote_record(row, index as u64)).collect();
+    let last_row_json = first.rows.last().map(Value::to_string).unwrap_or_default();
+    let outcome = confirm_remote(&mut state, records, first.total, last_row_json, (clock)());
+    return (state, Ok(outcome));
+  }
+  if end > first.total {
+    let outcome = state.mark_unconfirmed((clock)());
+    return (state, Ok(outcome));
+  }
+  let mut hint2 = Some(first.total);
+  let second = match source.read_remote_run_page(&cwd, &run_slug, first.total - 1, 1).await {
+    | Ok(value) => value,
+    | Err(error) => return (state, Err(remote_failure_status(local_failure, &error))),
+  };
+  let Some(second) = validate_page(&second, &run_slug, first.total - 1, 1, &mut hint2) else {
+    state.hint_total = hint2.or(state.hint_total);
+    let outcome = state.mark_unconfirmed((clock)());
+    return (state, Ok(outcome));
+  };
+  if second.total != first.total || second.rows.len() != 1 {
+    state.hint_total = Some(second.total);
+    let outcome = state.mark_unconfirmed((clock)());
+    return (state, Ok(outcome));
+  }
+  let records = vec![remote_record(&second.rows[0], first.total - 1)];
+  let last_row_json = second.rows[0].to_string();
+  {
+    let outcome = confirm_remote(&mut state, records, first.total, last_row_json, (clock)());
+    (state, Ok(outcome))
+  }
+}
+
+/// 未確認の次の取得。ヒントの位置の1件だけで末尾を確かめます。
+async fn fetch_remote_v1_hint(
+  state: &mut RemoteV1State,
+  source: &mut ReadSource,
+  cwd: &std::path::Path,
+  run_slug: &RunSlug,
+  local_failure: RunReadFailure,
+  clock: &crate::grpc::Clock,
+) -> Result<V1Outcome, Status> {
+  let now = (clock)();
+  let hint = state.hint_total.expect("ヒントの総件数があります");
+  let offset = hint.saturating_sub(1);
+  let value = match source.read_remote_run_page(cwd, run_slug, offset, 1).await {
+    | Ok(value) => value,
+    | Err(error) => return Err(remote_failure_status(local_failure, &error)),
+  };
+  let mut seen_total = state.hint_total;
+  let page = validate_page(&value, run_slug, offset, 1, &mut seen_total);
+  state.hint_total = seen_total.or(state.hint_total);
+  let Some(page) = page else {
+    return Ok(state.mark_unconfirmed(now));
+  };
+  if page.total != hint {
+    return Ok(state.mark_unconfirmed(now));
+  }
+  if hint == 0 {
+    if !page.rows.is_empty() {
+      return Ok(state.mark_unconfirmed(now));
+    }
+    let window = ConfirmedWindow {
+      epoch:           fresh_v1_epoch(),
+      records:         Vec::new(),
+      oldest:          1,
+      next:            0,
+      omitted:         false,
+      total:           0,
+      last_row_json:   String::new(),
+      last_success_at: now,
+    };
+    return Ok(state.confirm(window));
+  }
+  if page.rows.len() != 1 {
+    return Ok(state.mark_unconfirmed(now));
+  }
+  let row_json = page.rows[0].to_string();
+  if let Some(confirmed) = &state.confirmed {
+    if confirmed.total == hint && confirmed.last_row_json == row_json {
+      let mut adopted = confirmed.clone();
+      adopted.last_success_at = now;
+      return Ok(state.confirm(adopted));
+    }
+  }
+  let records = vec![remote_record(&page.rows[0], hint - 1)];
+  Ok(confirm_remote(state, records, hint, row_json, now))
+}
+
+/// 確認できた窓を記録する。前回と同じ履歴なら世代を保ちます。
+fn confirm_remote(
+  state: &mut RemoteV1State,
+  records: Vec<RunLogRecord>,
+  total: u64,
+  last_row_json: String,
+  now: DateTime<Utc>,
+) -> V1Outcome {
+  let (records, trimmed) = trim_window(records);
+  let oldest = records.first().map_or(1, |record| u64::try_from(record.sequence).unwrap_or(1));
+  let next = records.last().map_or(0, |record| u64::try_from(record.sequence).unwrap_or(0));
+  let omitted = trimmed || oldest > 1;
+  let epoch = match &state.confirmed {
+    | Some(previous)
+      if previous.total == total && previous.last_row_json == last_row_json && previous.records == records =>
+    {
+      previous.epoch
+    },
+    | _ => fresh_v1_epoch(),
+  };
+  let window = ConfirmedWindow { epoch, records, oldest, next, omitted, total, last_row_json, last_success_at: now };
+  state.confirm(window)
+}
