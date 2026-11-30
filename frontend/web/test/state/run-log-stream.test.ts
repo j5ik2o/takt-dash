@@ -5,15 +5,16 @@
 // 続きの位置（世代と最後の通し番号）と活動の印は、届いた応答の値へ差し替える。
 import test from "node:test";
 import assert from "node:assert/strict";
-import {
+import type { RunLogView, RunUpdates } from "../../src/state/run-log-stream.ts";
+import * as runLog from "../../src/state/run-log-stream.ts";
+
+const {
   MAX_RUN_LOG_LINES,
   applyRunUpdates,
   initialRunLogView,
   restoreRunUpdates,
   runUpdatesUrl,
-  type RunLogView,
-  type RunUpdates,
-} from "../../src/state/run-log-stream.ts";
+} = runLog;
 
 const texts = (view: RunLogView): string[] => view.lines.map((line) => line.text);
 
@@ -25,6 +26,20 @@ const updates = (overrides: Partial<RunUpdates> = {}): RunUpdates => ({
   logsRemoved: false,
   ...overrides,
 });
+
+const v1 = (fields: Record<string, unknown>) => restoreRunUpdates({ epoch: 7, recordVersion: 1, ...fields });
+
+function bodyRecord(sequence: number, content = "") {
+  const record = {
+    sequence, source: "body", filename: "run.jsonl", kind: "step_complete", step: "plan",
+    redactedJson: JSON.stringify({ content }), wireSize: 0,
+  };
+  // wireSize 自身の桁とレコード間の区切り1バイトを含める。
+  while (record.wireSize !== Buffer.byteLength(JSON.stringify(record)) + 1) {
+    record.wireSize = Buffer.byteLength(JSON.stringify(record)) + 1;
+  }
+  return record;
+}
 
 test("初期表示は log_tail の行で、続きの位置も活動の印もまだ持たない", () => {
   const view = initialRunLogView("2026-11-13T09:01:00Z step_complete plan\n2026-11-13T09:05:00Z step_start implement", false);
@@ -67,6 +82,67 @@ test("行の無い reset の応答は行を空にする", () => {
   const base = applyRunUpdates(initialRunLogView("", false), updates({ reset: true, lines: [{ sequence: 5, text: "a" }] }));
   const next = applyRunUpdates(base, updates({ epoch: 9, reset: true, lines: [] }));
   assert.deepEqual(texts(next), [], "reset は行が無くても前の世代の行を残さない");
+});
+
+test("A1 空 reset は末尾0で確定し、非ゼロなら表示と省略注記を保って位置なしで取り直す", () => {
+  const base = applyRunUpdates(initialRunLogView("", false), v1({
+    reset: true, oldestSequence: 2, nextSequence: 2, historyOmitted: true, records: [bodyRecord(2)],
+  }));
+  assert.deepEqual(texts(base), ["step_complete plan"]);
+  assert.equal(base.historyOmitted, true);
+  const empty = { epoch: 8, reset: true, oldestSequence: 1, records: [] };
+  const valid = applyRunUpdates(base, v1({ ...empty, nextSequence: 0 }));
+  assert.deepEqual(texts(valid), []);
+  assert.deepEqual(valid.cursor, { epoch: 8, sequence: 0 });
+  assert.equal(valid.historyOmitted, false);
+
+  const retry = applyRunUpdates(base, v1({ ...empty, nextSequence: 4 }));
+  assert.equal(retry.cursor, undefined);
+  assert.deepEqual(texts(retry), texts(base));
+  assert.equal(retry.historyOmitted, true);
+});
+
+test("A1 合法な差分を足すときも累積508 KiB以内の連続末尾と省略注記を保つ", () => {
+  const budget = 508 * 1024;
+  const records = Array.from({ length: 64 }, (_, i) => bodyRecord(i + 1, "x".repeat(16_000)));
+  const first = records.slice(0, 32);
+  const second = records.slice(32);
+  const bytes = (page: typeof records) => page.reduce((sum, record) => sum + record.wireSize, 0);
+  assert.ok(records.every(record => record.wireSize <= 16 * 1024));
+  assert.ok(bytes(first) <= budget && bytes(second) <= budget);
+  assert.ok(bytes(second) + first[31].wireSize > budget, "33番の直前の1件を残すと上限を超える");
+  const base = applyRunUpdates(initialRunLogView("", false), v1({
+    reset: true, oldestSequence: 1, nextSequence: 32, records: first,
+  }));
+  assert.deepEqual(base.lines.map(line => line.sequence), first.map(record => record.sequence));
+  assert.deepEqual(base.cursor, { epoch: 7, sequence: 32 });
+  assert.equal(base.historyOmitted, false);
+
+  const next = applyRunUpdates(base, v1({
+    oldestSequence: 33, nextSequence: 64, historyOmitted: true, records: second,
+  }));
+  assert.deepEqual(next.cursor, { epoch: 7, sequence: 64 });
+  assert.equal(next.historyOmitted, true);
+  assert.deepEqual(next.lines.map(line => line.sequence), second.map(record => record.sequence));
+});
+
+test("A1 v0 の位置への v1 差分は捨て、位置なし reset を受けて版・行・位置を確定する", () => {
+  const legacy = applyRunUpdates(initialRunLogView("", false), updates({
+    reset: true, lines: [{ sequence: 4, text: "legacy" }],
+  }));
+  assert.equal(legacy.recordVersion, 0);
+  assert.deepEqual(legacy.cursor, { epoch: 7, sequence: 4 });
+  const retry = applyRunUpdates(legacy, v1({ oldestSequence: 1, nextSequence: 5, records: [bodyRecord(5)] }));
+  assert.equal(retry.cursor, undefined);
+  assert.deepEqual(texts(retry), ["legacy"]);
+  assert.equal(runLog.runLogRequestVersion(retry), 1, "位置なしの要求で v1 の窓を取得する");
+
+  const confirmed = applyRunUpdates(retry, v1({
+    epoch: 8, reset: true, oldestSequence: 1, nextSequence: 1, records: [bodyRecord(1)],
+  }));
+  assert.equal(confirmed.recordVersion, 1);
+  assert.deepEqual(texts(confirmed), ["step_complete plan"]);
+  assert.deepEqual(confirmed.cursor, { epoch: 8, sequence: 1 });
 });
 
 test("保持する行は上限で止め、古い行から捨てる", () => {
