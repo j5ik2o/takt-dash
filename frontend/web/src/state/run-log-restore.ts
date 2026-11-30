@@ -47,15 +47,33 @@ const toRecord = (value: unknown, what: string): Record<string, unknown> => {
  * v1 風の応答の記録の種類とステップも、未保証のため表示へ出しません。
  * 行数・位置・活動件数・版交渉の項目は保ちます。復元そのもの（restoreRunUpdates）は
  * 検証だけを行い、この縮退は取得側の境界で別に行います。
+ *
+ * 既知の v1 の応答については、窓のメタデータ（世代・reset・位置・取得成功時刻）も
+ * 保ちません。未保証の窓を確定すると、表示済みの行と鮮度まで新しい世代へ
+ * 置き換わってしまうためです。版交渉の項目だけを残し、状態の更新では世代の
+ * 不一致として扱わせ、確定済みの表示と鮮度を保ちます。
  */
 export function degradeUnguaranteedUpdates(updates: RunUpdates): RunUpdates {
-  return {
+  const degraded: RunUpdates = {
     ...updates,
     lines: updates.lines.map((line) => ({ ...line, text: "" })),
     // v1 風の応答でも、未保証の記録の種類（kind）とステップは描画しません。位置と
     // 大きさだけを残し、種類は表示側の固定の「記録」へ、ステップは省略へ落とします。
     records: updates.records?.map((record) => ({ ...record, json: "", kind: "", step: "" })),
     activity: { ...updates.activity, latestTool: undefined },
+  };
+  if (updates.recordVersion !== 1) {
+    return degraded;
+  }
+  return {
+    ...degraded,
+    epoch: 0,
+    reset: false,
+    records: [],
+    oldestSequence: 0,
+    nextSequence: 0,
+    lastSuccessAt: undefined,
+    tailUnconfirmed: false,
   };
 }
 
