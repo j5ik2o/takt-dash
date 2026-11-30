@@ -242,6 +242,11 @@ pub(super) struct V1Admission {
 /// 共有し、入場・lease がある run の窓を追い出しと整理から守ります。
 pub(super) type V1ProtectedSets = Arc<Mutex<HashMap<String, Arc<Mutex<HashSet<RunSlug>>>>>>;
 
+/// 入場の整理で lease が切れて外れた窓の鍵の集合。入場側が積み、遠隔の取得側が
+/// 受け取って、対応する遠隔の状態を入場と一体で退避させます。lease を更新した
+/// ことがない窓（取得の失敗の共有が残る窓）は積みません。
+pub(super) type V1RetiredKeys = Arc<Mutex<HashSet<(String, String)>>>;
+
 impl Drop for V1Admission {
   fn drop(&mut self) {
     if let Ok(mut leases) = self.leases.lock() {
@@ -311,12 +316,9 @@ impl V1Outcome {
 /// 権利の確認・結果の採用・登録の終了を一括で行います。
 pub(super) type RemoteV1States = Arc<tokio::sync::Mutex<HashMap<(String, String), Arc<Mutex<RemoteV1State>>>>>;
 
-/// 遠隔 run の v1 状態を保持する上限（(プロジェクト, run) の件数）。従来の v0 や
-/// 詳細の保持とは別に数えます。
-const MAX_REMOTE_V1_STATES: usize = 256;
-
 /// プロジェクトごとに保持する遠隔 run の v1 状態の上限。ローカルの v1 の枠と
 /// 入場の上限（[`TaktDashServiceImpl::admit_v1`]）に合わせた32件です。
+/// プロジェクトをまたぐ固定の全体上限は置きません。
 const MAX_REMOTE_V1_STATES_PER_PROJECT: usize = 32;
 
 /// 遠隔 run の v1 の状態。(プロジェクト, run) ごとにサービスが持ちます。
@@ -568,7 +570,25 @@ impl TaktDashServiceImpl {
     let key = (project.to_owned(), run_slug.as_str().to_owned());
     let now = self.now();
     let mut leases = self.v1_leases.lock().map_err(|_| Status::internal("v1 の入場記録を取得できませんでした。"))?;
-    leases.retain(|_, lease| lease.refs > 0 || lease.until.is_some_and(|until| until > now));
+    // 参照が無く lease が切れた窓を整理します。プロジェクトの枠が埋まっていて、
+    // 新しい窓の入場がこの整理で空いた枠を使う場合は、選ばれた期限切れの窓の
+    // 遠隔の状態も入場と一体で退避させるため、退避の鍵へ積みます。自分の窓の
+    // 再入場と、枠に空きがある入場では退避しません。lease を更新したことがない
+    // 窓は、取得の失敗の共有が残る間は状態を残すため積みません。
+    let project_before = leases.keys().filter(|(name, _)| name == project).count();
+    let mut retired: Vec<(String, String)> = Vec::new();
+    leases.retain(|candidate, lease| {
+      let keep = lease.refs > 0 || lease.until.is_some_and(|until| until > now);
+      if !keep && candidate.0 == project && candidate != &key && project_before >= 32 && lease.until.is_some() {
+        retired.push(candidate.clone());
+      }
+      keep
+    });
+    if !retired.is_empty() {
+      if let Ok(mut keys) = self.remote_v1_retired.lock() {
+        keys.extend(retired);
+      }
+    }
     if let Some(lease) = leases.get_mut(&key) {
       lease.refs += 1;
       self.rebuild_v1_protected(project, &leases);
@@ -659,14 +679,22 @@ impl TaktDashServiceImpl {
     let key = (target.resolved.project.as_str().to_owned(), run_slug.as_str().to_owned());
     let state = {
       let mut states = self.remote_v1.lock().await;
+      // 入場の整理で選ばれた期限切れの窓は、遠隔の状態もここで退避させます。
+      // 入場と一体の退避のため、状態の有無を判定する前に行います。
+      if let Ok(mut retired) = self.remote_v1_retired.lock() {
+        for candidate in retired.drain() {
+          states.remove(&candidate);
+        }
+      }
       if !states.contains_key(&key) {
-        // プロジェクト単位の32枠と遠隔全体の上限のどちらかへ新しい状態が入らない
-        // ときは、その時点の実行中の取得・参照・lease で判定し、保護されていない
-        // 最も古い状態を捨てます。捨てられる候補が無ければ、新しい状態を作らず
-        // 安全な容量応答を返します（保護済みの窓は追い出しません）。
+        // プロジェクト単位の32枠へ新しい状態が入らないときは、その時点の実行中の
+        // 取得・参照・lease で判定し、保護されていない最も古い状態を捨てます。
+        // 捨てられる候補が無ければ、新しい状態を作らず安全な容量応答を返します
+        // （保護済みの窓は追い出しません）。プロジェクトをまたぐ固定の全体上限は
+        // 置きません。空きのある別プロジェクトの入場を止めないためです。
         let project_full =
           states.keys().filter(|(project, _)| project == &key.0).count() >= MAX_REMOTE_V1_STATES_PER_PROJECT;
-        if project_full || states.len() >= MAX_REMOTE_V1_STATES {
+        if project_full {
           let victim = {
             let jobs = self.remote_v1_jobs.lock().unwrap_or_else(|error| error.into_inner());
             let leases = self.v1_leases.lock().unwrap_or_else(|error| error.into_inner());

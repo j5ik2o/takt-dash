@@ -167,6 +167,9 @@ pub struct TaktDashServiceImpl {
   v1_leases:         Arc<Mutex<std::collections::HashMap<(String, String), run_updates::V1Lease>>>,
   /// v1 の閲覧保護の集合（issue #80 A1）。プロジェクトごとに集計と共有します。
   v1_protected:      run_updates::V1ProtectedSets,
+  /// 入場の整理で lease が切れて外れた遠隔窓の鍵（issue #80 A1）。入場と一体で
+  /// 遠隔の状態も退避させるため、遠隔の取得側が受け取って状態を捨てます。
+  remote_v1_retired: run_updates::V1RetiredKeys,
 }
 
 /// 状態の組み立てで run の一覧を作る関数の型（設計の「組み立てを差し替える口」）。
@@ -233,6 +236,7 @@ impl TaktDashServiceImpl {
       remote_v1_jobs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
       v1_leases: Arc::new(Mutex::new(std::collections::HashMap::new())),
       v1_protected: Arc::new(Mutex::new(std::collections::HashMap::new())),
+      remote_v1_retired: Arc::new(Mutex::new(std::collections::HashSet::new())),
     }
   }
 
