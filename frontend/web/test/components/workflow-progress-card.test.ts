@@ -151,6 +151,39 @@ test("通常の4段階では現在名・段階・枝回数を本文に出し、�
   assertDetailLink(document);
 });
 
+function connectorBorderStyle(document: Document, from: string, to: string, ruleIndex: number): string {
+  const edge = document.querySelector(
+    `[data-workflow-edge="${ruleIndex}"][data-from="${from}"][data-to="${to}"]`,
+  );
+  assert.ok(edge, `${from} → ${to} の規則 ${ruleIndex} に対応する接続線が必要`);
+  assert.ok(document.defaultView);
+  return document.defaultView.getComputedStyle(edge).borderTopStyle;
+}
+
+test("通過を確認できた接続線は実線で描く", () => {
+  const document = render(projectCard(change, changeEvidence));
+  assert.equal(connectorBorderStyle(document, "start", "develop", 0), "solid");
+});
+
+test("履歴が完全で未通過を確認できた接続線は点線で描く", () => {
+  const document = render(projectCard(change, changeEvidence));
+  assert.equal(connectorBorderStyle(document, "gate", "finish", 1), "dotted");
+});
+
+test("履歴が不完全で通過の証拠がない接続線に線種を付けない", () => {
+  const transitions = changeEvidence.snapshot?.transitions;
+  assert.ok(transitions);
+  const document = render(projectCard(change, {
+    ...changeEvidence,
+    snapshot: {
+      ...changeEvidence.snapshot,
+      transitions: { ...transitions, complete: false },
+    },
+  }));
+  const style = connectorBorderStyle(document, "gate", "finish", 1);
+  assert.ok(style === "" || style === "none", `通過不明の辺に線種 ${style} が付いている`);
+});
+
 const longName = `prepare_change_${"unbroken_workflow_identifier_".repeat(13)}final`;
 
 test("長い現在名と読み上げの正式名を末尾まで保つ", () => {
