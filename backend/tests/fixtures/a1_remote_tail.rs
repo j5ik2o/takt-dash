@@ -612,3 +612,51 @@ async fn revalidated_hint_preserves_the_confirmed_window_and_starts_sharing_at_c
   assert_eq!((renewed.last_success_at.unwrap().seconds, calls() - before), (completed, 0));
   assert_eq!(shared, renewed);
 }
+
+#[tokio::test]
+async fn confirmed_long_tail_rechecks_its_terminal_index_and_keeps_the_same_window() {
+  let harness = seeded_remote_harness();
+  harness.rewrite_state(page_state(120, true));
+  let tick = Arc::new(AtomicI64::new(time("2026-11-30T09:00:00Z").timestamp()));
+  let server = clocked_tail_server(&harness, &tick).await;
+  let confirmed = poll(server.address).await.unwrap();
+  assert_tail(&confirmed, 119, true);
+  assert_eq!(positions(&harness), [(0, 50), (119, 1)]);
+
+  next_cycle(&tick).await;
+  let before = positions(&harness).len();
+  let renewed = poll(server.address).await.unwrap();
+  server.stop().await;
+  assert!(!renewed.tail_unconfirmed && renewed.records == confirmed.records);
+  assert_eq!(
+    (renewed.epoch, renewed.oldest, renewed.next, renewed.omitted),
+    (confirmed.epoch, confirmed.oldest, confirmed.next, confirmed.omitted)
+  );
+  assert!(renewed.last_success_at.unwrap().seconds > confirmed.last_success_at.unwrap().seconds);
+  assert_eq!(&positions(&harness)[before..], [(119, 50)], "begin at the confirmed terminal index");
+}
+
+#[tokio::test]
+async fn a_confirmed_short_tail_that_grew_uses_at_most_two_calls_in_the_next_group() {
+  let harness = seeded_remote_harness();
+  harness.rewrite_state(page_state(3, false));
+  let tick = Arc::new(AtomicI64::new(time("2026-11-30T09:00:00Z").timestamp()));
+  let server = clocked_tail_server(&harness, &tick).await;
+  let confirmed = poll(server.address).await.unwrap();
+  assert!(confirmed.reset && !confirmed.tail_unconfirmed && confirmed.records.len() == 3);
+  assert_eq!(positions(&harness), [(0, 50)]);
+
+  harness.rewrite_state(page_state(120, true));
+  next_cycle(&tick).await;
+  let before = positions(&harness).len();
+  let reset = poll_run(server.address, RUN, Some((confirmed.epoch, confirmed.next))).await.unwrap();
+  server.stop().await;
+  assert!(!reset.tail_unconfirmed);
+  assert_ne!(reset.epoch, confirmed.epoch);
+  assert_tail(&reset, 119, true);
+  assert_eq!(
+    &positions(&harness)[before..],
+    [(2, 50), (119, 1)],
+    "the previous terminal probe and the verified total determine the two calls"
+  );
+}
