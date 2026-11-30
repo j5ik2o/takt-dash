@@ -17,7 +17,7 @@ use super::{
 use crate::{
   domain::{InstructionId, ReportFilename, RunSlug},
   model::{ReportEntry, RunEntry, RunStatus, RunStepEntry, StepLogEntry, TaskEntry},
-  run_log::{Instruction, InstructionState, RunContent},
+  run_log::{public_text, Instruction, InstructionState, RunContent},
   run_progress::task_summary,
 };
 
@@ -130,8 +130,8 @@ pub(super) fn parse_remote_run(
   step_logs: Vec<StepLogEntry>,
 ) -> Result<RemoteRun, ToolError> {
   let run_slug = domain_value("run slug", RunSlug::try_from(string_field(value, "runSlug")?.as_str()))?;
-  let task_text = optional_string(value, "taskText").unwrap_or_default();
-  let summary = optional_string(value, "summary").unwrap_or_else(|| task_summary(&task_text));
+  let task_text = public_text(&optional_string(value, "taskText").unwrap_or_default());
+  let summary = public_text(&optional_string(value, "summary").unwrap_or_else(|| task_summary(&task_text)));
   let started_at = match parse_time(value.get("startedAt"))? {
     | Some(time) => Some(time),
     | None => parse_time(value.get("startTime"))?,
@@ -143,7 +143,7 @@ pub(super) fn parse_remote_run(
     task_text,
     workflow: optional_string(value, "workflow").filter(|workflow| !workflow.is_empty()),
     status: parse_run_status(value.get("status"))?,
-    current_step: optional_string(value, "currentStep"),
+    current_step: optional_string(value, "currentStep").map(|step| public_text(&step)),
     current_iteration: optional_i32(value, "currentIteration"),
     phase: optional_i32(value, "phase"),
     started_at,
@@ -181,8 +181,8 @@ pub(super) fn step_entries(value: &Value) -> Vec<RunStepEntry> {
       logs
         .iter()
         .map(|log| RunStepEntry {
-          step_name:  optional_string(log, "step").unwrap_or_default(),
-          model:      optional_string(log, "model").unwrap_or_default(),
+          step_name:  public_text(&optional_string(log, "step").unwrap_or_default()),
+          model:      public_text(&optional_string(log, "model").unwrap_or_default()),
           started_at: parse_time(log.get("startedAt"))
             .ok()
             .flatten()
@@ -204,10 +204,11 @@ pub(super) fn step_log_entries(value: &Value) -> Vec<StepLogEntry> {
       logs
         .iter()
         .map(|log| StepLogEntry {
-          step_name: optional_string(log, "step").unwrap_or_default(),
-          persona:   optional_string(log, "persona").unwrap_or_default(),
-          status:    optional_string(log, "status").unwrap_or_default(),
-          content:   optional_string(log, "content").unwrap_or_default(),
+          step_name: public_text(&optional_string(log, "step").unwrap_or_default()),
+          persona:   public_text(&optional_string(log, "persona").unwrap_or_default()),
+          status:    public_text(&optional_string(log, "status").unwrap_or_default()),
+          // 遠隔のステップ本文は公開しません（固定の公開要約として空を返します）。
+          content:   String::new(),
           timestamp: parse_time(log.get("timestamp")).ok().flatten().unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
           iteration: optional_i32(log, "iteration").unwrap_or_default(),
         })

@@ -5,13 +5,29 @@
 //! エラーと JSON-RPC のエラーの本文）だけは、利用者が次の操作を決める材料なので、改行を空白に
 //! して上限で切った「takt の理由」として文面に続けます。gRPC の状態コードは種類ごとに固定です。
 
-use tonic::Status;
+use tonic::{metadata::MetadataMap, Status};
 
 use super::write_ledger::WriteFailure;
 use crate::{
   config::ConfigError,
   mcp::{excerpt, ToolError, TransportError},
 };
+
+/// 失敗の分類を gRPC のメタデータで伝えるキー（issue #80 A1）。
+pub(super) const FAILURE_METADATA_KEY: &str = "x-takt-dash-failure";
+/// 上流（takt-mcp）から取得できなかった失敗の分類。
+pub(super) const UPSTREAM_FAILED: &str = "upstream-failed";
+/// 上流（takt-mcp）からの取得に時間がかかっている失敗の分類。
+pub(super) const UPSTREAM_SLOW: &str = "upstream-slow";
+
+/// 分類名を付けたステータスを作る。文面は固定の文だけです。
+pub(super) fn classified_status(code: tonic::Code, message: &str, class: &str) -> Status {
+  let mut metadata = MetadataMap::new();
+  if let Ok(value) = class.parse() {
+    metadata.insert(FAILURE_METADATA_KEY, value);
+  }
+  Status::with_metadata(code, message, metadata)
+}
 
 /// 画面へ出す「takt の理由」の文字数の上限。
 pub(super) const TAKT_REASON_MAX_CHARS: usize = 200;

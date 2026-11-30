@@ -17,12 +17,15 @@ export class BackendUnavailableError extends Error {
   readonly kind: BackendUnavailableKind;
   readonly failure: BackendFailure;
   readonly details: string;
+  /** backend が付けた失敗の分類（issue #80 A1。`upstream-failed` / `upstream-slow`）。 */
+  readonly failureClass: string | undefined;
 
   constructor(
     cause: unknown,
     kind: BackendUnavailableKind = "transport",
     details = "",
     failure: BackendFailure = "unreachable",
+    failureClass: string | undefined = undefined,
   ) {
     super(failure === "no-response" ? "backend が応答しません。" : "backend に接続できません。");
     this.name = "BackendUnavailableError";
@@ -30,6 +33,7 @@ export class BackendUnavailableError extends Error {
     this.kind = kind;
     this.failure = failure;
     this.details = details;
+    this.failureClass = failureClass;
   }
 }
 

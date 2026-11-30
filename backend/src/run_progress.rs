@@ -34,7 +34,8 @@ use crate::{
   domain::{InstructionId, ReportFilename, RunSlug},
   model::{ReportEntry, RunEntry, RunStatus, RunStepEntry, StepLogEntry, TaskEntry},
   run_log::{
-    self, ContentRead, InitialRead, Instruction, InstructionsRead, MetaRead, RunLocation, RunLogReader, SessionActivity,
+    self, public_text, ContentRead, InitialRead, Instruction, InstructionsRead, MetaRead, RunLocation, RunLogReader,
+    SessionActivity,
   },
 };
 
@@ -92,6 +93,43 @@ pub struct RunUpdates {
   pub activity: SessionActivity,
 }
 
+/// 公開射影済みの本体ログの記録（issue #80 A1 の v1 窓の1件）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicRecord {
+  pub sequence:         u64,
+  pub source:           String,
+  pub filename:         String,
+  pub kind:             String,
+  pub recorded_at:      Option<DateTime<Utc>>,
+  pub time_approximate: bool,
+  pub step:             Option<String>,
+  pub iteration:        Option<i32>,
+  /// 伏せ済みの記録の JSON 文字列。
+  pub json:             String,
+  pub truncated:        bool,
+}
+
+/// run 詳細の追記分（v1。記録の窓）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RunUpdatesV1 {
+  pub epoch:    u64,
+  pub reset:    bool,
+  pub records:  Vec<PublicRecord>,
+  pub oldest:   u64,
+  pub next:     u64,
+  pub omitted:  bool,
+  pub activity: SessionActivity,
+}
+
+/// v1 の窓と応答に収める記録の上限（件数）。
+const V1_WINDOW_RECORDS: usize = 200;
+/// v1 の窓に保持する記録の上限（件数）。窓より多く保持し、差分の判定に使います。
+const V1_KEPT_RECORDS: usize = 400;
+/// v1 の窓のバイト予算（512 KiB から応答枠 4 KiB を引いた 508 KiB）。
+const V1_WINDOW_BYTES: usize = 508 * 1024;
+/// 1件の記録の JSON の上限（16 KiB の枠から包みの分を引いた値）。
+const V1_RECORD_JSON_BYTES: usize = 16 * 1024 - 512;
+
 /// run を保存場所から読めなかった理由。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum RunReadFailure {
@@ -105,6 +143,19 @@ pub enum RunReadFailure {
   Rejected(String),
   #[error("run の meta.json が不正です: {0}")]
   InvalidMeta(String),
+}
+
+impl RunReadFailure {
+  /// 診断へ出してよい固定の分類名。理由の本文（パスや元の文）は含めません。
+  pub fn class(&self) -> &'static str {
+    match self {
+      | RunReadFailure::NotListed => "not_listed",
+      | RunReadFailure::Missing => "missing",
+      | RunReadFailure::Unreadable(_) => "unreadable",
+      | RunReadFailure::Rejected(_) => "rejected",
+      | RunReadFailure::InvalidMeta(_) => "invalid_meta",
+    }
+  }
 }
 
 /// 1回の読み取りで得た run の状態。
@@ -137,9 +188,9 @@ impl RunLogView {
       session_id: String::new(),
       task_name: task.name.clone(),
       goal_id: task.goal_id.clone(),
-      summary: self.task_text.as_deref().map(task_summary).unwrap_or_default(),
+      summary: self.task_text.as_deref().map(|text| public_text(&task_summary(text))).unwrap_or_default(),
       status: self.status,
-      current_step: self.current_step.clone(),
+      current_step: self.current_step.as_deref().map(public_text),
       current_step_number: None,
       total_steps: None,
       current_iteration: self.current_iteration,
@@ -150,8 +201,8 @@ impl RunLogView {
         .completions
         .iter()
         .map(|completion| RunStepEntry {
-          step_name:  completion.step.clone(),
-          model:      completion.model.clone().unwrap_or_default(),
+          step_name:  public_text(&completion.step),
+          model:      public_text(&completion.model.clone().unwrap_or_default()),
           started_at: completion.timestamp.unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
           ended_at:   None,
         })
@@ -259,6 +310,12 @@ struct RunProgress {
   /// 次に足す行の番号。
   next_sequence: u64,
   last_read:     u64,
+  /// v1 の窓の記録。行とは別の世代と番号で持ちます。
+  v1_records:    VecDeque<PublicRecord>,
+  v1_epoch:      u64,
+  v1_next:       u64,
+  /// v1 の記録を先頭から落としたか、読み飛ばしがあったか。
+  v1_omitted:    bool,
 }
 
 impl RunProgress {
@@ -274,6 +331,10 @@ impl RunProgress {
       epoch: fresh_epoch(),
       next_sequence: 1,
       last_read: 0,
+      v1_records: VecDeque::new(),
+      v1_epoch: fresh_epoch(),
+      v1_next: 1,
+      v1_omitted: false,
     }
   }
 
@@ -370,11 +431,129 @@ impl RunProgress {
     // 末尾から読み始めた場合は、範囲より前にある workflow_start を読めないため、ここから数える。
     if body_log.skipped_head {
       self.active = true;
+      self.v1_omitted = true;
     }
-    for record in &body_log.records {
+    if body_log.skipped > 0 {
+      self.v1_omitted = true;
+    }
+    for (record, filename) in body_log.records.iter().zip(body_log.record_files.iter()) {
       self.ingest(record);
+      self.push_v1_record(record, filename);
     }
     body_log.bytes_read
+  }
+
+  /// 本体ログの記録を v1 の窓の記録として足す。`ingest` の後に呼び、世代の初期化
+  /// （workflow_start）を受けた直後の記録から新しい世代に入ります。
+  fn push_v1_record(&mut self, record: &Value, filename: &str) {
+    let kind = record
+      .get("type")
+      .and_then(Value::as_str)
+      .or_else(|| record.get("event").and_then(|event| event.get("type")).and_then(Value::as_str))
+      .or_else(|| record.get("event_type").and_then(Value::as_str))
+      .or_else(|| record.get("kind").and_then(Value::as_str))
+      .unwrap_or("unknown")
+      .to_owned();
+    let recorded_at = record_time(record);
+    let mut json = serde_json::to_string(record).unwrap_or_else(|_| "{}".to_owned());
+    let mut truncated = false;
+    if json.len() > V1_RECORD_JSON_BYTES {
+      let mut note = serde_json::Map::new();
+      note.insert("type".to_owned(), Value::String(kind.clone()));
+      if let Some(timestamp) = record.get("timestamp").cloned() {
+        note.insert("timestamp".to_owned(), timestamp);
+      }
+      note.insert("note".to_owned(), Value::String("記録が大きいため省略しました".to_owned()));
+      json = Value::Object(note).to_string();
+      truncated = true;
+    }
+    let sequence = self.v1_next;
+    self.v1_next += 1;
+    self.v1_records.push_back(PublicRecord {
+      sequence,
+      source: "body".to_owned(),
+      filename: filename.to_owned(),
+      kind,
+      recorded_at,
+      time_approximate: recorded_at.is_none(),
+      step: record.get("step").and_then(Value::as_str).map(str::to_owned),
+      iteration: record.get("iteration").and_then(Value::as_i64).and_then(|iteration| i32::try_from(iteration).ok()),
+      json,
+      truncated,
+    });
+    while self.v1_records.len() > V1_KEPT_RECORDS {
+      self.v1_records.pop_front();
+      self.v1_omitted = true;
+    }
+  }
+
+  /// v1 の窓を読む。`after` が同じ世代の範囲内にあれば差分を、無ければ現在の窓全体を
+  /// reset として返します。窓は 508 KiB と 200 件の両方に収まる最大の連続した末尾です。
+  fn read_updates_v1(&mut self, run_slug: &RunSlug, after: Option<LogCursor>) -> Result<RunUpdatesV1, RunReadFailure> {
+    let run_dir = self.resolve(run_slug)?;
+    self.ingest_body_log(&run_dir);
+    let activity = self.reader.read_session_activity(&run_dir);
+    let wire = |record: &PublicRecord| {
+      record.json.len() + record.filename.len() + record.kind.len() + record.step.as_deref().map_or(0, str::len) + 64
+    };
+    let mut window: Vec<PublicRecord> = Vec::new();
+    let mut bytes = 0usize;
+    for record in self.v1_records.iter().rev() {
+      let size = wire(record);
+      if window.len() >= V1_WINDOW_RECORDS || bytes + size > V1_WINDOW_BYTES {
+        break;
+      }
+      bytes += size;
+      window.push(record.clone());
+    }
+    window.reverse();
+    let trimmed = window.len() < self.v1_records.len();
+    let latest = self.v1_next - 1;
+    let continued = after.filter(|cursor| {
+      cursor.epoch == self.v1_epoch
+        && cursor.sequence <= latest
+        && self
+          .v1_records
+          .front()
+          .is_none_or(|first| cursor.sequence + 1 >= first.sequence || cursor.sequence >= latest)
+    });
+    match continued {
+      | Some(cursor) => {
+        let diff: Vec<PublicRecord> =
+          self.v1_records.iter().filter(|record| record.sequence > cursor.sequence).cloned().collect();
+        let diff_bytes: usize = diff.iter().map(&wire).sum();
+        if diff.len() > V1_WINDOW_RECORDS || diff_bytes > V1_WINDOW_BYTES {
+          Ok(RunUpdatesV1 {
+            epoch: self.v1_epoch,
+            reset: true,
+            oldest: window.first().map_or(1, |record| record.sequence),
+            next: window.last().map_or(0, |record| record.sequence),
+            omitted: self.v1_omitted || trimmed,
+            records: window,
+            activity,
+          })
+        } else {
+          Ok(RunUpdatesV1 {
+            epoch: self.v1_epoch,
+            reset: false,
+            oldest: diff.first().map_or(cursor.sequence + 1, |record| record.sequence),
+            next: diff.last().map_or(cursor.sequence, |record| record.sequence),
+            omitted: false,
+            records: diff,
+            activity,
+          })
+        }
+      },
+      | None => Ok(RunUpdatesV1 {
+        epoch: self.v1_epoch,
+        reset: true,
+        oldest: window.first().map_or(1, |record| record.sequence),
+        next: window.last().map_or(0, |record| record.sequence),
+        omitted: self.v1_omitted || trimmed,
+        records: window,
+        activity,
+      }),
+    }
   }
 
   /// 本体ログの追記分を取り込み、`after` の続きの行とセッションログの活動の印を返す。
@@ -400,11 +579,16 @@ impl RunProgress {
     cursor.epoch == self.epoch && cursor.sequence <= latest && cursor.sequence + 1 >= oldest_kept
   }
 
-  /// ログの行を初期化する。番号付きの行も同時に捨て、世代を変える。
+  /// ログの行を初期化する。番号付きの行も同時に捨て、世代を変える。v1 の窓も同じ
+  /// タイミングで世代を変えます。
   fn clear_log_lines(&mut self) {
     self.log_tail.clear();
     self.lines.clear();
     self.epoch = fresh_epoch();
+    self.v1_records.clear();
+    self.v1_epoch = fresh_epoch();
+    self.v1_next = 1;
+    self.v1_omitted = false;
   }
 
   fn ingest(&mut self, record: &Value) {
@@ -600,6 +784,15 @@ impl ProjectRunLogs {
     self.with_progress(run_slug, |progress| progress.read_updates(run_slug, after))
   }
 
+  /// run の v1 の窓を読む。集計の取り出し方と追い出しは [`ProjectRunLogs::read`] と同じです。
+  pub fn read_updates_v1(
+    &mut self,
+    run_slug: &RunSlug,
+    after: Option<LogCursor>,
+  ) -> Result<RunUpdatesV1, RunReadFailure> {
+    self.with_progress(run_slug, |progress| progress.read_updates_v1(run_slug, after))
+  }
+
   /// run の集計を取り出すか作り、最後に読んだ順を記録して `read` を呼ぶ。呼んだ後に、保持する
   /// run の上限を超えた分を、最後に読んだのが古い順に捨てる。
   fn with_progress<T>(&mut self, run_slug: &RunSlug, read: impl FnOnce(&mut RunProgress) -> T) -> T {
@@ -714,6 +907,22 @@ pub async fn read_run_updates(
     let mut logs =
       handle.lock().map_err(|error| RunReadFailure::Unreadable(format!("集計を取得できません: {error}")))?;
     logs.read_updates(&run_slug, after)
+  })
+  .await
+  .map_err(|error| RunReadFailure::Unreadable(format!("読み取りのスレッドが終了しました: {error}")))?
+}
+
+/// 読み取り層を別スレッドで呼び、run の v1 の窓を読む。
+pub async fn read_run_updates_v1(
+  handle: &RunLogHandle,
+  run_slug: RunSlug,
+  after: Option<LogCursor>,
+) -> Result<RunUpdatesV1, RunReadFailure> {
+  let handle = handle.clone();
+  tokio::task::spawn_blocking(move || {
+    let mut logs =
+      handle.lock().map_err(|error| RunReadFailure::Unreadable(format!("集計を取得できません: {error}")))?;
+    logs.read_updates_v1(&run_slug, after)
   })
   .await
   .map_err(|error| RunReadFailure::Unreadable(format!("読み取りのスレッドが終了しました: {error}")))?

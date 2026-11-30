@@ -148,12 +148,21 @@ export function RunDetailContent({ detail, now, serverName }: RunDetailContentPr
           <p className="note">レポートはまだありません。</p>
         ) : (
           <ul className="reports">
-            {detail.reports.map((report) => (
-              <li key={report.filename}>
-                <p className="rname">
-                  {report.filename}（{report.sizeBytes} バイト）
-                </p>
-                <RunContentToggle runSlug={detail.runSlug} target={{ kind: "report", filename: report.filename }} />
+            {detail.reports.map((report, index) => (
+              <li key={`${report.filename}-${index}`}>
+                {report.filename === "" ? (
+                  <>
+                    <p className="rname">レポート（{report.sizeBytes} バイト）</p>
+                    <p className="note">一覧を確認できないため取得できません。</p>
+                  </>
+                ) : (
+                  <>
+                    <p className="rname">
+                      {report.filename}（{report.sizeBytes} バイト）
+                    </p>
+                    <RunContentToggle runSlug={detail.runSlug} target={{ kind: "report", filename: report.filename }} />
+                  </>
+                )}
               </li>
             ))}
           </ul>

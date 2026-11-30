@@ -5,12 +5,39 @@
 //! view report（レポート）か view instructions の instructionId 指定（指示書）から読みます。
 //! ローカルで読める run では takt-mcp を起動しません。
 
-use super::{resolve::ReadSource, ResolvedProject};
+use tonic::Status;
+
+use super::{reports::ReportRegistry, resolve::ReadSource, ResolvedProject};
 use crate::{
   domain::{InstructionId, ReportFilename, RunSlug},
   run_log::ContentRead,
   run_progress::{self, read_report_content, RunReadFailure},
 };
+
+/// 一覧で公開したレポート名を、本文を読むための元の相対名へ解決する。
+///
+/// 現在の一覧に載っている名前だけが解決できます。予約済みの別名の綴りで一覧に無い名前は、
+/// 期限切れ・衝突・他 run の別名なので、探さずに固定の不在を返します。一覧に無い通常の名前は
+/// 従来どおり保存場所の読み取りへ渡します。
+pub(super) fn resolve_report_name(
+  registry: &ReportRegistry,
+  resolved: &ResolvedProject,
+  run_slug: &RunSlug,
+  filename: ReportFilename,
+) -> Result<ReportFilename, Status> {
+  match registry.resolve(resolved.project.as_str(), run_slug.as_str(), filename.as_str()) {
+    | Some(original) => {
+      ReportFilename::try_from(original.as_str()).map_err(|_| Status::not_found("レポートが見つかりません。"))
+    },
+    | None if super::reports::is_reserved_alias(filename.as_str()) => {
+      Err(Status::not_found("レポートが見つかりません。"))
+    },
+    | None if registry.is_listed_original(resolved.project.as_str(), run_slug.as_str(), filename.as_str()) => {
+      Err(Status::not_found("レポートが見つかりません。"))
+    },
+    | None => Ok(filename),
+  }
+}
 
 /// run のレポート `filename` の本文を、先頭から `max_bytes` まで読む。
 ///
@@ -27,7 +54,7 @@ pub(super) async fn read_report_body(
       match source.read_remote_report(&resolved.cwd, run_slug, filename, max_bytes).await {
         | Ok(content) => Ok(ContentRead::Found(content)),
         | Err(error) => {
-          tracing::warn!(run_slug = %run_slug.as_str(), report = %filename.as_str(), local = %failure, error = %error, "レポート本文を保存場所からも takt_get_run からも読めませんでした。");
+          tracing::warn!(run_slug = %run_slug.as_str(), local = failure.class(), error = error.class(), "レポート本文を保存場所からも takt_get_run からも読めませんでした。");
           Err(failure)
         },
       }
@@ -51,7 +78,7 @@ pub(super) async fn read_instruction_body(
       match source.read_remote_instruction(&resolved.cwd, run_slug, instruction_id, max_bytes).await {
         | Ok(content) => Ok(ContentRead::Found(content)),
         | Err(error) => {
-          tracing::warn!(run_slug = %run_slug.as_str(), instruction_id = instruction_id.get(), local = %failure, error = %error, "指示書の本文を保存場所からも takt_get_run からも読めませんでした。");
+          tracing::warn!(run_slug = %run_slug.as_str(), instruction_id = instruction_id.get(), local = failure.class(), error = error.class(), "指示書の本文を保存場所からも takt_get_run からも読めませんでした。");
           Err(failure)
         },
       }

@@ -97,6 +97,19 @@ pub enum ToolError {
   Skipped,
 }
 
+impl ToolError {
+  /// 診断へ出してよい固定の分類名。応答の本文や輸送の理由は含めません。
+  pub fn class(&self) -> &'static str {
+    match self {
+      | ToolError::Transport(super::client::TransportError::Timeout(_)) => "transport_timeout",
+      | ToolError::Transport(_) => "transport",
+      | ToolError::Tool(_) => "tool",
+      | ToolError::Parse(_) => "parse",
+      | ToolError::Skipped => "skipped",
+    }
+  }
+}
+
 impl From<CallError> for ToolError {
   fn from(error: CallError) -> Self {
     match error {
@@ -441,7 +454,7 @@ impl<'a> ToolSetCore<'a> {
           match self.read_remote_run(&run_slug).await {
             | Ok(remote) => (remote.run_entry(task), remote.workflow),
             | Err(error) if matches!(error, ToolError::Parse(_)) || degrades_to_previous(&error) => {
-              tracing::warn!(run_slug = %run_slug.as_str(), local = %failure, error = %error, "run を保存場所からも takt_get_run からも読めませんでした。前回の値を使います。");
+              tracing::warn!(run_slug = %run_slug.as_str(), local = failure.class(), error = error.class(), "run を保存場所からも takt_get_run からも読めませんでした。前回の値を使います。");
               runs.extend(previous_run(prev, &run_slug));
               continue;
             },
@@ -449,7 +462,7 @@ impl<'a> ToolSetCore<'a> {
           }
         },
         | Err(failure) => {
-          tracing::warn!(run_slug = %run_slug.as_str(), error = %failure, "run を保存場所から読めませんでした。前回の値を使います。");
+          tracing::warn!(run_slug = %run_slug.as_str(), error = failure.class(), "run を保存場所から読めませんでした。前回の値を使います。");
           runs.extend(previous_run(prev, &run_slug));
           continue;
         },
@@ -461,7 +474,7 @@ impl<'a> ToolSetCore<'a> {
       match enriched {
         | Ok(()) => runs.push(run),
         | Err(error) if degrades_to_previous(&error) => {
-          tracing::warn!(run_slug = %run_slug.as_str(), error = %error, "run のステップ位置を補えませんでした。前回の値を使います。");
+          tracing::warn!(run_slug = %run_slug.as_str(), error = error.class(), "run のステップ位置を補えませんでした。前回の値を使います。");
           runs.extend(previous_run(prev, &run_slug));
         },
         | Err(error) => return Err(error),
@@ -490,6 +503,18 @@ impl<'a> ToolSetCore<'a> {
       next_offset = step_log_next_offset(&page);
     }
     parse_remote_run(&value, steps, step_logs)
+  }
+
+  /// takt_get_run の要約を、stepLogs のページ指定つきで1回だけ読む（issue #80 A1）。
+  ///
+  /// ページの検証は呼び出し側が行います。ここでは応答の JSON をそのまま返します。
+  pub async fn read_remote_run_page(
+    &mut self,
+    run_slug: &RunSlug,
+    offset: u64,
+    limit: u64,
+  ) -> Result<Value, ToolError> {
+    self.call_json("takt_get_run", json!({ "runSlug": run_slug.as_str(), "offset": offset, "limit": limit })).await
   }
 
   /// workflow の step 名一覧から、run の現在ステップの位置と全ステップ数を補う。

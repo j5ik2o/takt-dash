@@ -68,6 +68,16 @@ impl<'a> ReadToolSet<'a> {
     self.core.read_remote_run(run_slug).await
   }
 
+  /// takt_get_run の要約をページ指定つきで1回だけ読む（issue #80 A1、画面用）。
+  pub async fn read_remote_run_page(
+    &mut self,
+    run_slug: &RunSlug,
+    offset: u64,
+    limit: u64,
+  ) -> Result<Value, ToolError> {
+    self.core.read_remote_run_page(run_slug, offset, limit).await
+  }
+
   /// ゴール詳細の読み取り（画面用）。
   pub async fn read_goal_detail(&mut self, goal_id: &GoalId) -> Result<GoalDetail, ToolError> {
     self.core.read_goal_detail(goal_id).await

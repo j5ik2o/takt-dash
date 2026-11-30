@@ -122,12 +122,12 @@ pub fn conversation_speaker(speaker: ConversationSpeaker) -> v1::ConversationSpe
   }
 }
 
-/// ステップの記録を proto の StepLog へ変換する。
+/// ステップの記録を proto の StepLog へ変換する。名前と状態は公開射影を通します。
 pub fn step_log(entry: &StepLogEntry) -> v1::StepLog {
   v1::StepLog {
-    step_name: entry.step_name.clone(),
-    persona:   entry.persona.clone(),
-    status:    entry.status.clone(),
+    step_name: crate::run_log::public_text(&entry.step_name),
+    persona:   crate::run_log::public_text(&entry.persona),
+    status:    crate::run_log::public_text(&entry.status),
     content:   entry.content.clone(),
     timestamp: Some(timestamp(entry.timestamp)),
     iteration: entry.iteration,

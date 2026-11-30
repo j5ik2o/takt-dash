@@ -18,6 +18,7 @@ mod detached_read;
 mod failure;
 mod lanes;
 pub mod mapping;
+mod reports;
 mod resolve;
 mod run_content;
 mod run_detail;
@@ -100,6 +101,8 @@ const _: () = assert!(3 * READ_TIMEOUT.as_secs() <= RUN_DETAIL_BUDGET.as_secs())
 const DETAIL_INITIAL_TAIL_BYTES: u64 = 1024 * 1024;
 /// GetRunContent が返す本文の上限（1 MiB）。gRPC の既定の受信上限（4MB）を超える応答を作りません。
 const RUN_CONTENT_MAX_BYTES: u64 = 1024 * 1024;
+/// 公開射影の保証版（issue #80 A1）。この backend が返す詳細・追記分・一覧の run へ付けます。
+pub(crate) const PUBLIC_PROJECTION_VERSION: u32 = 1;
 
 /// unary ハンドラの処理時間と、その間に接続ロックを待った時間を記録する。
 ///
@@ -154,6 +157,12 @@ pub struct TaktDashServiceImpl {
   refresh_demand:    RefreshDemand,
   /// 状態の組み立てで run の一覧を作る関数。テストは止められる関数へ差し替えます。
   runs_assembler:    RunsAssembler,
+  /// レポート名の公開レジストリ（issue #80 A1）。サービスが生きている間だけ有効です。
+  report_registry:   Arc<reports::ReportRegistry>,
+  /// 遠隔 run の v1 窓の状態（issue #80 A1）。(プロジェクト, run) ごとに持ちます。
+  remote_v1:         run_updates::RemoteV1States,
+  /// v1 窓の入場記録（issue #80 A1）。(プロジェクト, run) ごとの lease と参照数です。
+  v1_leases:         Arc<Mutex<std::collections::HashMap<(String, String), run_updates::V1Lease>>>,
 }
 
 /// 状態の組み立てで run の一覧を作る関数の型（設計の「組み立てを差し替える口」）。
@@ -199,6 +208,8 @@ impl TaktDashServiceImpl {
   /// 現在時刻を返す関数を注入してサービスを作る。既定は実時計です。
   pub fn with_clock(deps: ServiceDeps, clock: Clock) -> Self {
     let ServiceDeps { store, activity, config_path, conversation, changes, shutdown, registry, refresh_demand } = deps;
+    let report_registry = Arc::new(reports::ReportRegistry::new());
+    let assembler_registry = report_registry.clone();
     TaktDashServiceImpl {
       store,
       activity,
@@ -212,7 +223,10 @@ impl TaktDashServiceImpl {
       write_ledger: WriteLedger::default(),
       run_detail_budget: RUN_DETAIL_BUDGET,
       refresh_demand,
-      runs_assembler: Arc::new(assemble_runs),
+      runs_assembler: Arc::new(move |views, store, now| assemble_runs(views, store, now, &assembler_registry)),
+      report_registry,
+      remote_v1: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+      v1_leases: Arc::new(Mutex::new(std::collections::HashMap::new())),
     }
   }
 
@@ -253,42 +267,48 @@ where
     .map_err(|error| Status::internal(format!("ブロッキング処理を完了できませんでした: {error}")))
 }
 
-fn assemble_runs(views: &[model::ProjectView], store: &StateStore, now: DateTime<Utc>) -> Vec<Run> {
+fn assemble_runs(
+  views: &[model::ProjectView],
+  store: &StateStore,
+  now: DateTime<Utc>,
+  report_registry: &reports::ReportRegistry,
+) -> Vec<Run> {
   let mut runs = Vec::new();
   for view in views {
     for run in &view.runs {
       runs.push(Run {
-        run_slug:                run.run_slug.clone(),
-        session_id:              run.session_id.clone(),
-        server_id:               view.server_id.clone(),
-        project:                 view.name.clone(),
-        goal_id:                 run.goal_id.as_ref().map(|goal_id| goal_id.as_str().to_owned()).unwrap_or_default(),
-        task_name:               run.task_name.as_str().to_owned(),
-        summary:                 run.summary.clone(),
-        started_at:              optional_timestamp(run.started_at),
-        steps:                   run
+        run_slug:                  run.run_slug.clone(),
+        session_id:                run.session_id.clone(),
+        server_id:                 view.server_id.clone(),
+        project:                   view.name.clone(),
+        goal_id:                   run.goal_id.as_ref().map(|goal_id| goal_id.as_str().to_owned()).unwrap_or_default(),
+        task_name:                 run.task_name.as_str().to_owned(),
+        summary:                   crate::run_log::public_text(&run.summary),
+        started_at:                optional_timestamp(run.started_at),
+        steps:                     run
           .steps
           .iter()
           .map(|step| v1::RunStep {
-            step_name:  step.step_name.clone(),
-            model:      step.model.clone(),
+            step_name:  crate::run_log::public_text(&step.step_name),
+            model:      crate::run_log::public_text(&step.model),
             started_at: Some(timestamp(step.started_at)),
             ended_at:   optional_timestamp(step.ended_at),
           })
           .collect(),
-        current_step_started_at: optional_timestamp(run.current_step_started_at),
-        current_step_name:       run.current_step.clone(),
-        last_log_at:             optional_timestamp(run.last_log_at),
-        reports:                 run
-          .reports
+        current_step_started_at:   optional_timestamp(run.current_step_started_at),
+        current_step_name:         run.current_step.as_deref().map(crate::run_log::public_text),
+        last_log_at:               optional_timestamp(run.last_log_at),
+        reports:                   report_registry
+          .publish_merging(&view.name, &run.run_slug, &run.reports)
           .iter()
           .map(|report| v1::ReportSummary { filename: report.filename.clone(), size_bytes: report.size_bytes })
           .collect(),
-        status:                  run_status(run.status) as i32,
-        log_silent:              store.is_log_silent(run, now),
-        current_step_number:     run.current_step_number,
-        total_steps:             run.total_steps,
-        current_iteration:       run.current_iteration,
+        status:                    run_status(run.status) as i32,
+        log_silent:                store.is_log_silent(run, now),
+        current_step_number:       run.current_step_number,
+        total_steps:               run.total_steps,
+        current_iteration:         run.current_iteration,
+        public_projection_version: PUBLIC_PROJECTION_VERSION,
       });
     }
   }
@@ -332,11 +352,16 @@ fn idempotency_key(key: &Option<String>) -> Result<Option<IdempotencyKey>, Statu
 }
 
 /// run の保存場所の読み取り失敗を gRPC のステータスへ変換する。
+///
+/// 文面は分類ごとの固定の文だけにし、理由の本文（保存場所のパスなど）は含めません
+/// （issue #80 A1）。
 fn run_read_failure_status(failure: RunReadFailure) -> Status {
   match failure {
-    | RunReadFailure::NotListed | RunReadFailure::Missing => Status::not_found(failure.to_string()),
-    | RunReadFailure::Unreadable(_) | RunReadFailure::Rejected(_) => Status::unavailable(failure.to_string()),
-    | RunReadFailure::InvalidMeta(_) => Status::internal(failure.to_string()),
+    | RunReadFailure::NotListed => Status::not_found("run は対応表にありません。"),
+    | RunReadFailure::Missing => Status::not_found("run の保存場所が残っていません。"),
+    | RunReadFailure::Unreadable(_) => Status::unavailable("run を読めませんでした。"),
+    | RunReadFailure::Rejected(_) => Status::unavailable("run の保存場所が許可された置き場の外にあります。"),
+    | RunReadFailure::InvalidMeta(_) => Status::internal("run の meta.json が不正です。"),
   }
 }
 
@@ -456,13 +481,28 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
   ) -> Result<Response<GetRunUpdatesResponse>, Status> {
     let _timing = RpcTimingGuard::start("GetRunUpdates", &self.activity);
     let request = request.into_inner();
+    // 記録の版は省略/0 が v0、明示の 1 だけが v1 です。それ以外は入力の誤りです。
+    if request.record_version > 1 {
+      return Err(Status::invalid_argument("record_version が不正です。"));
+    }
     let run_slug = parse_run_slug(request.run_slug)?;
     let after = parse_log_cursor(request.epoch, request.after_sequence)?;
     let target = self.resolve_run_target(&run_slug)?;
     // GetRunDetail と同じ取っ手を使い、本体ログを前回の読み位置の続きから読む。
     let run_logs = self.run_log_handle(&target.resolved.project, &target.resolved.cwd)?;
     let mut source = self.read_source(&target.resolved);
-    let response = read_updates_response(&run_logs, &mut source, &target.resolved.cwd, run_slug, after).await?;
+    // 詳細と同じ総上限（45 秒）を、解決・待ち・読み取りのすべてに適用します（issue #80 A1）。
+    let work = async {
+      if request.record_version == 1 {
+        self.read_updates_v1(&target, &run_logs, &mut source, run_slug.clone(), after).await
+      } else {
+        read_updates_response(&run_logs, &mut source, &target.resolved.cwd, run_slug.clone(), after).await
+      }
+    };
+    let response = match tokio::time::timeout(RUN_DETAIL_BUDGET, work).await {
+      | Ok(response) => response?,
+      | Err(_) => return Err(Status::deadline_exceeded("取得に時間がかかっています。")),
+    };
     Ok(Response::new(response))
   }
 
@@ -486,21 +526,29 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
     };
     let resolved = self.resolve_run_target(&run_slug)?.resolved;
     let mut source = self.read_source(&resolved);
+    // 一覧で公開した名前は元の相対名へ戻してから読みます。予約済みの綴りで一覧に無い名前は、
+    // 保存場所も takt-mcp も探さずに固定の不在を返します（issue #80 A1）。
+    let target = match target {
+      | ContentTarget::Report(filename) => {
+        ContentTarget::Report(run_content::resolve_report_name(&self.report_registry, &resolved, &run_slug, filename)?)
+      },
+      | target => target,
+    };
     let (read, missing) = match target {
       | ContentTarget::Report(filename) => (
         run_content::read_report_body(&mut source, &resolved, &run_slug, &filename, RUN_CONTENT_MAX_BYTES).await,
-        format!("run {} にレポート {} はありません。", run_slug.as_str(), filename.as_str()),
+        "レポートが見つかりません。".to_owned(),
       ),
       | ContentTarget::Instruction(instruction_id) => (
         run_content::read_instruction_body(&mut source, &resolved, &run_slug, instruction_id, RUN_CONTENT_MAX_BYTES)
           .await,
-        format!("run {} に指示書 #{} はありません。", run_slug.as_str(), instruction_id.get()),
+        "指示書が見つかりません。".to_owned(),
       ),
     };
     let content = match read.map_err(run_read_failure_status)? {
       | ContentRead::Found(content) => content,
       | ContentRead::Missing => return Err(Status::not_found(missing)),
-      | ContentRead::Unreadable(reason) => return Err(Status::unavailable(reason)),
+      | ContentRead::Unreadable(_) => return Err(Status::unavailable("本文を読めませんでした。")),
     };
     Ok(Response::new(GetRunContentResponse {
       run_slug:   run_slug.as_str().to_owned(),

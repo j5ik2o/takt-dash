@@ -23,7 +23,10 @@ const requestUpdates = async (
   cursor: RunLogCursor | undefined,
   signal: AbortSignal,
 ): Promise<RunUpdates> => {
-  const response = await fetch(runUpdatesUrl(runSlug, cursor), { cache: "no-store", signal });
+  // 新しい画面は記録の窓（v1）を要求する。旧 backend は版を返さないため v0 として扱う。
+  const base = runUpdatesUrl(runSlug, cursor);
+  const url = `${base}${base.includes("?") ? "&" : "?"}record_version=1`;
+  const response = await fetch(url, { cache: "no-store", signal });
   if (!response.ok) {
     throw new Error(`ログの追記分を取得できませんでした（${response.status}）。`);
   }
@@ -84,11 +87,32 @@ export function LiveRunLog({ runSlug, logTail, logsRemoved }: LiveRunLogProps): 
           ログの追記分を取得できません。前回取得したログを表示しています。
         </p>
       ) : null}
+      {view.tailUnconfirmed ? (
+        <p className="banner warn" role="alert">
+          末尾未確認です。最後に確認できた記録を表示しています。
+        </p>
+      ) : null}
+      {view.historyOmitted ? <p className="note">これより古い記録は省略しています。</p> : null}
       <ol className="log-tail" aria-label="ログの行">
-        {view.lines.map((line, index) => (
-          <li key={line.sequence ?? `initial-${index}`}>{line.text}</li>
-        ))}
+        {view.lines.map((line, index) =>
+          line.json === undefined ? (
+            <li key={line.sequence ?? `initial-${index}`}>{line.text}</li>
+          ) : (
+            <li key={line.sequence ?? `initial-${index}`}>
+              {line.recordedAt ? `${formatClock(line.recordedAt)} ` : ""}
+              {line.kind}
+              {line.step ? ` ${line.step}` : ""}
+              <details>
+                <summary>記録の詳細</summary>
+                <pre>{line.json}</pre>
+              </details>
+            </li>
+          ),
+        )}
       </ol>
+      {view.lastSuccessAt ? (
+        <p className="note">最後に取得できたのは {formatClock(view.lastSuccessAt)} です。</p>
+      ) : null}
       <p className="note">{activityText(view.activity)}</p>
     </>
   );

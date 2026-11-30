@@ -807,7 +807,11 @@ export interface Run {
     | number
     | undefined;
   /** 今のステップ名（current_step_number と同じ step 集合。不明なら省略） */
-  currentStepName?: string | undefined;
+  currentStepName?:
+    | string
+    | undefined;
+  /** 公開射影の保証版（issue #80 A1。1 が現行の保証） */
+  publicProjectionVersion: number;
 }
 
 /** 判断待ちの項目を表す。 */
@@ -1095,6 +1099,8 @@ export interface GetRunDetailResponse {
     | undefined;
   /** run の保存場所が残っていない（掃除済みの worktree など） */
   logsRemoved: boolean;
+  /** 公開射影の保証版（issue #80 A1。1 が現行の保証） */
+  publicProjectionVersion: number;
 }
 
 /** run のレポートまたは指示書の本文の取得を要求する。 */
@@ -1130,7 +1136,44 @@ export interface GetRunUpdatesRequest {
     | number
     | undefined;
   /** 前回までに受け取った最後の行の番号 */
-  afterSequence?: number | undefined;
+  afterSequence?:
+    | number
+    | undefined;
+  /** 記録の版（issue #80 A1。省略/0 は行、1 は RunLogRecord の窓） */
+  recordVersion: number;
+}
+
+/**
+ * 公開射影を通したログの記録1件（issue #80 A1 の record_version 1）。
+ * 本文は redacted_json だけに持ち、元の値や動的なキーは含めない。
+ */
+export interface RunLogRecord {
+  /** 入口（body / session / remote） */
+  source: string;
+  /** 入口の中での相対名（検証済みの表示名） */
+  filename: string;
+  /** 記録の種類 */
+  kind: string;
+  /** 記録の時刻（無い記録は読み取り時に補う） */
+  recordedAt:
+    | Date
+    | undefined;
+  /** 時刻が推定（ファイルの更新時刻で補った） */
+  timeApproximate: boolean;
+  /** ステップの表示名（検証済み） */
+  step: string;
+  /** 反復回数 */
+  iteration?:
+    | number
+    | undefined;
+  /** 窓の中の通し番号 */
+  sequence: number;
+  /** 公開射影済みの記録 JSON */
+  redactedJson: string;
+  /** 1件の上限で切り詰めた */
+  truncated: boolean;
+  /** この記録のエンコード済み大きさ（バイト） */
+  wireSize: number;
 }
 
 /** run 詳細のログの1行を表す。 */
@@ -1169,6 +1212,24 @@ export interface GetRunUpdatesResponse {
     | undefined;
   /** run の保存場所が残っていない */
   logsRemoved: boolean;
+  /** record_version 1 の窓の記録（古い順。issue #80 A1） */
+  records: RunLogRecord[];
+  /** 応答の記録の版（0 は旧来の行だけ） */
+  recordVersion: number;
+  /** 窓の先頭の記録の番号 */
+  oldestSequence: number;
+  /** 窓の末尾の記録の番号（続きの位置） */
+  nextSequence: number;
+  /** 窓より前に記録があり、途中を省いた */
+  historyOmitted: boolean;
+  /** 公開射影の保証版（1 が現行の保証） */
+  publicProjectionVersion: number;
+  /** 窓を最後に確認できた時刻 */
+  lastSuccessAt:
+    | Date
+    | undefined;
+  /** 末尾を確認できておらず、確認済みの窓を保持している */
+  tailUnconfirmed: boolean;
 }
 
 /** ゴール一覧の要求。 */
@@ -2690,6 +2751,7 @@ function createBaseRun(): Run {
     totalSteps: undefined,
     currentIteration: undefined,
     currentStepName: undefined,
+    publicProjectionVersion: 0,
   };
 }
 
@@ -2748,6 +2810,9 @@ export const Run: MessageFns<Run> = {
     }
     if (message.currentStepName !== undefined) {
       writer.uint32(146).string(message.currentStepName);
+    }
+    if (message.publicProjectionVersion !== 0) {
+      writer.uint32(152).uint32(message.publicProjectionVersion);
     }
     return writer;
   },
@@ -2909,6 +2974,14 @@ export const Run: MessageFns<Run> = {
             message.currentStepName = reader.string();
             continue;
           }
+          case 19: {
+            if (tag !== 152) {
+              break;
+            }
+
+            message.publicProjectionVersion = reader.uint32();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -2997,6 +3070,11 @@ export const Run: MessageFns<Run> = {
         : isSet(object.current_step_name)
         ? globalThis.String(object.current_step_name)
         : undefined,
+      publicProjectionVersion: isSet(object.publicProjectionVersion)
+        ? globalThis.Number(object.publicProjectionVersion)
+        : isSet(object.public_projection_version)
+        ? globalThis.Number(object.public_projection_version)
+        : 0,
     };
   },
 
@@ -3056,6 +3134,9 @@ export const Run: MessageFns<Run> = {
     if (message.currentStepName !== undefined) {
       obj.currentStepName = message.currentStepName;
     }
+    if (message.publicProjectionVersion !== 0) {
+      obj.publicProjectionVersion = Math.round(message.publicProjectionVersion);
+    }
     return obj;
   },
 
@@ -3082,6 +3163,7 @@ export const Run: MessageFns<Run> = {
     message.totalSteps = object.totalSteps ?? undefined;
     message.currentIteration = object.currentIteration ?? undefined;
     message.currentStepName = object.currentStepName ?? undefined;
+    message.publicProjectionVersion = object.publicProjectionVersion ?? 0;
     return message;
   },
 };
@@ -5116,6 +5198,7 @@ function createBaseGetRunDetailResponse(): GetRunDetailResponse {
     serverConnected: false,
     serverLastReadAt: undefined,
     logsRemoved: false,
+    publicProjectionVersion: 0,
   };
 }
 
@@ -5195,6 +5278,9 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
     }
     if (message.logsRemoved !== false) {
       writer.uint32(200).bool(message.logsRemoved);
+    }
+    if (message.publicProjectionVersion !== 0) {
+      writer.uint32(256).uint32(message.publicProjectionVersion);
     }
     return writer;
   },
@@ -5412,6 +5498,14 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
             message.logsRemoved = reader.bool();
             continue;
           }
+          case 32: {
+            if (tag !== 256) {
+              break;
+            }
+
+            message.publicProjectionVersion = reader.uint32();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -5527,6 +5621,11 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
         : isSet(object.logs_removed)
         ? globalThis.Boolean(object.logs_removed)
         : false,
+      publicProjectionVersion: isSet(object.publicProjectionVersion)
+        ? globalThis.Number(object.publicProjectionVersion)
+        : isSet(object.public_projection_version)
+        ? globalThis.Number(object.public_projection_version)
+        : 0,
     };
   },
 
@@ -5607,6 +5706,9 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
     if (message.logsRemoved !== false) {
       obj.logsRemoved = message.logsRemoved;
     }
+    if (message.publicProjectionVersion !== 0) {
+      obj.publicProjectionVersion = Math.round(message.publicProjectionVersion);
+    }
     return obj;
   },
 
@@ -5640,6 +5742,7 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
     message.serverConnected = object.serverConnected ?? false;
     message.serverLastReadAt = object.serverLastReadAt ?? undefined;
     message.logsRemoved = object.logsRemoved ?? false;
+    message.publicProjectionVersion = object.publicProjectionVersion ?? 0;
     return message;
   },
 };
@@ -5883,7 +5986,7 @@ export const GetRunContentResponse: MessageFns<GetRunContentResponse> = {
 };
 
 function createBaseGetRunUpdatesRequest(): GetRunUpdatesRequest {
-  return { runSlug: "", epoch: undefined, afterSequence: undefined };
+  return { runSlug: "", epoch: undefined, afterSequence: undefined, recordVersion: 0 };
 }
 
 export const GetRunUpdatesRequest: MessageFns<GetRunUpdatesRequest> = {
@@ -5896,6 +5999,9 @@ export const GetRunUpdatesRequest: MessageFns<GetRunUpdatesRequest> = {
     }
     if (message.afterSequence !== undefined) {
       writer.uint32(24).int64(message.afterSequence);
+    }
+    if (message.recordVersion !== 0) {
+      writer.uint32(32).uint32(message.recordVersion);
     }
     return writer;
   },
@@ -5937,6 +6043,14 @@ export const GetRunUpdatesRequest: MessageFns<GetRunUpdatesRequest> = {
             message.afterSequence = longToNumber(reader.int64());
             continue;
           }
+          case 4: {
+            if (tag !== 32) {
+              break;
+            }
+
+            message.recordVersion = reader.uint32();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -5962,6 +6076,11 @@ export const GetRunUpdatesRequest: MessageFns<GetRunUpdatesRequest> = {
         : isSet(object.after_sequence)
         ? globalThis.Number(object.after_sequence)
         : undefined,
+      recordVersion: isSet(object.recordVersion)
+        ? globalThis.Number(object.recordVersion)
+        : isSet(object.record_version)
+        ? globalThis.Number(object.record_version)
+        : 0,
     };
   },
 
@@ -5976,6 +6095,9 @@ export const GetRunUpdatesRequest: MessageFns<GetRunUpdatesRequest> = {
     if (message.afterSequence !== undefined) {
       obj.afterSequence = Math.round(message.afterSequence);
     }
+    if (message.recordVersion !== 0) {
+      obj.recordVersion = Math.round(message.recordVersion);
+    }
     return obj;
   },
 
@@ -5987,6 +6109,264 @@ export const GetRunUpdatesRequest: MessageFns<GetRunUpdatesRequest> = {
     message.runSlug = object.runSlug ?? "";
     message.epoch = object.epoch ?? undefined;
     message.afterSequence = object.afterSequence ?? undefined;
+    message.recordVersion = object.recordVersion ?? 0;
+    return message;
+  },
+};
+
+function createBaseRunLogRecord(): RunLogRecord {
+  return {
+    source: "",
+    filename: "",
+    kind: "",
+    recordedAt: undefined,
+    timeApproximate: false,
+    step: "",
+    iteration: undefined,
+    sequence: 0,
+    redactedJson: "",
+    truncated: false,
+    wireSize: 0,
+  };
+}
+
+export const RunLogRecord: MessageFns<RunLogRecord> = {
+  encode(message: RunLogRecord, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.source !== "") {
+      writer.uint32(10).string(message.source);
+    }
+    if (message.filename !== "") {
+      writer.uint32(18).string(message.filename);
+    }
+    if (message.kind !== "") {
+      writer.uint32(26).string(message.kind);
+    }
+    if (message.recordedAt !== undefined) {
+      Timestamp.encode(toTimestamp(message.recordedAt), writer.uint32(34).fork()).join();
+    }
+    if (message.timeApproximate !== false) {
+      writer.uint32(40).bool(message.timeApproximate);
+    }
+    if (message.step !== "") {
+      writer.uint32(50).string(message.step);
+    }
+    if (message.iteration !== undefined) {
+      writer.uint32(56).int32(message.iteration);
+    }
+    if (message.sequence !== 0) {
+      writer.uint32(64).int64(message.sequence);
+    }
+    if (message.redactedJson !== "") {
+      writer.uint32(74).string(message.redactedJson);
+    }
+    if (message.truncated !== false) {
+      writer.uint32(80).bool(message.truncated);
+    }
+    if (message.wireSize !== 0) {
+      writer.uint32(88).int64(message.wireSize);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): RunLogRecord {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseRunLogRecord();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.source = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.filename = reader.string();
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.kind = reader.string();
+            continue;
+          }
+          case 4: {
+            if (tag !== 34) {
+              break;
+            }
+
+            message.recordedAt = fromTimestamp(Timestamp.decode(reader, reader.uint32()));
+            continue;
+          }
+          case 5: {
+            if (tag !== 40) {
+              break;
+            }
+
+            message.timeApproximate = reader.bool();
+            continue;
+          }
+          case 6: {
+            if (tag !== 50) {
+              break;
+            }
+
+            message.step = reader.string();
+            continue;
+          }
+          case 7: {
+            if (tag !== 56) {
+              break;
+            }
+
+            message.iteration = reader.int32();
+            continue;
+          }
+          case 8: {
+            if (tag !== 64) {
+              break;
+            }
+
+            message.sequence = longToNumber(reader.int64());
+            continue;
+          }
+          case 9: {
+            if (tag !== 74) {
+              break;
+            }
+
+            message.redactedJson = reader.string();
+            continue;
+          }
+          case 10: {
+            if (tag !== 80) {
+              break;
+            }
+
+            message.truncated = reader.bool();
+            continue;
+          }
+          case 11: {
+            if (tag !== 88) {
+              break;
+            }
+
+            message.wireSize = longToNumber(reader.int64());
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): RunLogRecord {
+    return {
+      source: isSet(object.source) ? globalThis.String(object.source) : "",
+      filename: isSet(object.filename) ? globalThis.String(object.filename) : "",
+      kind: isSet(object.kind) ? globalThis.String(object.kind) : "",
+      recordedAt: isSet(object.recordedAt)
+        ? fromJsonTimestamp(object.recordedAt)
+        : isSet(object.recorded_at)
+        ? fromJsonTimestamp(object.recorded_at)
+        : undefined,
+      timeApproximate: isSet(object.timeApproximate)
+        ? globalThis.Boolean(object.timeApproximate)
+        : isSet(object.time_approximate)
+        ? globalThis.Boolean(object.time_approximate)
+        : false,
+      step: isSet(object.step) ? globalThis.String(object.step) : "",
+      iteration: isSet(object.iteration) ? globalThis.Number(object.iteration) : undefined,
+      sequence: isSet(object.sequence) ? globalThis.Number(object.sequence) : 0,
+      redactedJson: isSet(object.redactedJson)
+        ? globalThis.String(object.redactedJson)
+        : isSet(object.redacted_json)
+        ? globalThis.String(object.redacted_json)
+        : "",
+      truncated: isSet(object.truncated) ? globalThis.Boolean(object.truncated) : false,
+      wireSize: isSet(object.wireSize)
+        ? globalThis.Number(object.wireSize)
+        : isSet(object.wire_size)
+        ? globalThis.Number(object.wire_size)
+        : 0,
+    };
+  },
+
+  toJSON(message: RunLogRecord): unknown {
+    const obj: any = {};
+    if (message.source !== "") {
+      obj.source = message.source;
+    }
+    if (message.filename !== "") {
+      obj.filename = message.filename;
+    }
+    if (message.kind !== "") {
+      obj.kind = message.kind;
+    }
+    if (message.recordedAt !== undefined) {
+      obj.recordedAt = message.recordedAt.toISOString();
+    }
+    if (message.timeApproximate !== false) {
+      obj.timeApproximate = message.timeApproximate;
+    }
+    if (message.step !== "") {
+      obj.step = message.step;
+    }
+    if (message.iteration !== undefined) {
+      obj.iteration = Math.round(message.iteration);
+    }
+    if (message.sequence !== 0) {
+      obj.sequence = Math.round(message.sequence);
+    }
+    if (message.redactedJson !== "") {
+      obj.redactedJson = message.redactedJson;
+    }
+    if (message.truncated !== false) {
+      obj.truncated = message.truncated;
+    }
+    if (message.wireSize !== 0) {
+      obj.wireSize = Math.round(message.wireSize);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<RunLogRecord>, I>>(base?: I): RunLogRecord {
+    return RunLogRecord.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<RunLogRecord>, I>>(object: I): RunLogRecord {
+    const message = createBaseRunLogRecord();
+    message.source = object.source ?? "";
+    message.filename = object.filename ?? "";
+    message.kind = object.kind ?? "";
+    message.recordedAt = object.recordedAt ?? undefined;
+    message.timeApproximate = object.timeApproximate ?? false;
+    message.step = object.step ?? "";
+    message.iteration = object.iteration ?? undefined;
+    message.sequence = object.sequence ?? 0;
+    message.redactedJson = object.redactedJson ?? "";
+    message.truncated = object.truncated ?? false;
+    message.wireSize = object.wireSize ?? 0;
     return message;
   },
 };
@@ -6190,7 +6570,22 @@ export const RunSessionActivity: MessageFns<RunSessionActivity> = {
 };
 
 function createBaseGetRunUpdatesResponse(): GetRunUpdatesResponse {
-  return { runSlug: "", epoch: 0, reset: false, lines: [], activity: undefined, logsRemoved: false };
+  return {
+    runSlug: "",
+    epoch: 0,
+    reset: false,
+    lines: [],
+    activity: undefined,
+    logsRemoved: false,
+    records: [],
+    recordVersion: 0,
+    oldestSequence: 0,
+    nextSequence: 0,
+    historyOmitted: false,
+    publicProjectionVersion: 0,
+    lastSuccessAt: undefined,
+    tailUnconfirmed: false,
+  };
 }
 
 export const GetRunUpdatesResponse: MessageFns<GetRunUpdatesResponse> = {
@@ -6212,6 +6607,30 @@ export const GetRunUpdatesResponse: MessageFns<GetRunUpdatesResponse> = {
     }
     if (message.logsRemoved !== false) {
       writer.uint32(48).bool(message.logsRemoved);
+    }
+    for (const v of message.records) {
+      RunLogRecord.encode(v!, writer.uint32(58).fork()).join();
+    }
+    if (message.recordVersion !== 0) {
+      writer.uint32(64).uint32(message.recordVersion);
+    }
+    if (message.oldestSequence !== 0) {
+      writer.uint32(72).int64(message.oldestSequence);
+    }
+    if (message.nextSequence !== 0) {
+      writer.uint32(80).int64(message.nextSequence);
+    }
+    if (message.historyOmitted !== false) {
+      writer.uint32(88).bool(message.historyOmitted);
+    }
+    if (message.publicProjectionVersion !== 0) {
+      writer.uint32(96).uint32(message.publicProjectionVersion);
+    }
+    if (message.lastSuccessAt !== undefined) {
+      Timestamp.encode(toTimestamp(message.lastSuccessAt), writer.uint32(106).fork()).join();
+    }
+    if (message.tailUnconfirmed !== false) {
+      writer.uint32(112).bool(message.tailUnconfirmed);
     }
     return writer;
   },
@@ -6277,6 +6696,70 @@ export const GetRunUpdatesResponse: MessageFns<GetRunUpdatesResponse> = {
             message.logsRemoved = reader.bool();
             continue;
           }
+          case 7: {
+            if (tag !== 58) {
+              break;
+            }
+
+            message.records.push(RunLogRecord.decode(reader, reader.uint32()));
+            continue;
+          }
+          case 8: {
+            if (tag !== 64) {
+              break;
+            }
+
+            message.recordVersion = reader.uint32();
+            continue;
+          }
+          case 9: {
+            if (tag !== 72) {
+              break;
+            }
+
+            message.oldestSequence = longToNumber(reader.int64());
+            continue;
+          }
+          case 10: {
+            if (tag !== 80) {
+              break;
+            }
+
+            message.nextSequence = longToNumber(reader.int64());
+            continue;
+          }
+          case 11: {
+            if (tag !== 88) {
+              break;
+            }
+
+            message.historyOmitted = reader.bool();
+            continue;
+          }
+          case 12: {
+            if (tag !== 96) {
+              break;
+            }
+
+            message.publicProjectionVersion = reader.uint32();
+            continue;
+          }
+          case 13: {
+            if (tag !== 106) {
+              break;
+            }
+
+            message.lastSuccessAt = fromTimestamp(Timestamp.decode(reader, reader.uint32()));
+            continue;
+          }
+          case 14: {
+            if (tag !== 112) {
+              break;
+            }
+
+            message.tailUnconfirmed = reader.bool();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -6305,6 +6788,44 @@ export const GetRunUpdatesResponse: MessageFns<GetRunUpdatesResponse> = {
         : isSet(object.logs_removed)
         ? globalThis.Boolean(object.logs_removed)
         : false,
+      records: globalThis.Array.isArray(object?.records)
+        ? object.records.map((e: any) => RunLogRecord.fromJSON(e))
+        : [],
+      recordVersion: isSet(object.recordVersion)
+        ? globalThis.Number(object.recordVersion)
+        : isSet(object.record_version)
+        ? globalThis.Number(object.record_version)
+        : 0,
+      oldestSequence: isSet(object.oldestSequence)
+        ? globalThis.Number(object.oldestSequence)
+        : isSet(object.oldest_sequence)
+        ? globalThis.Number(object.oldest_sequence)
+        : 0,
+      nextSequence: isSet(object.nextSequence)
+        ? globalThis.Number(object.nextSequence)
+        : isSet(object.next_sequence)
+        ? globalThis.Number(object.next_sequence)
+        : 0,
+      historyOmitted: isSet(object.historyOmitted)
+        ? globalThis.Boolean(object.historyOmitted)
+        : isSet(object.history_omitted)
+        ? globalThis.Boolean(object.history_omitted)
+        : false,
+      publicProjectionVersion: isSet(object.publicProjectionVersion)
+        ? globalThis.Number(object.publicProjectionVersion)
+        : isSet(object.public_projection_version)
+        ? globalThis.Number(object.public_projection_version)
+        : 0,
+      lastSuccessAt: isSet(object.lastSuccessAt)
+        ? fromJsonTimestamp(object.lastSuccessAt)
+        : isSet(object.last_success_at)
+        ? fromJsonTimestamp(object.last_success_at)
+        : undefined,
+      tailUnconfirmed: isSet(object.tailUnconfirmed)
+        ? globalThis.Boolean(object.tailUnconfirmed)
+        : isSet(object.tail_unconfirmed)
+        ? globalThis.Boolean(object.tail_unconfirmed)
+        : false,
     };
   },
 
@@ -6328,6 +6849,30 @@ export const GetRunUpdatesResponse: MessageFns<GetRunUpdatesResponse> = {
     if (message.logsRemoved !== false) {
       obj.logsRemoved = message.logsRemoved;
     }
+    if (message.records?.length) {
+      obj.records = message.records.map((e) => RunLogRecord.toJSON(e));
+    }
+    if (message.recordVersion !== 0) {
+      obj.recordVersion = Math.round(message.recordVersion);
+    }
+    if (message.oldestSequence !== 0) {
+      obj.oldestSequence = Math.round(message.oldestSequence);
+    }
+    if (message.nextSequence !== 0) {
+      obj.nextSequence = Math.round(message.nextSequence);
+    }
+    if (message.historyOmitted !== false) {
+      obj.historyOmitted = message.historyOmitted;
+    }
+    if (message.publicProjectionVersion !== 0) {
+      obj.publicProjectionVersion = Math.round(message.publicProjectionVersion);
+    }
+    if (message.lastSuccessAt !== undefined) {
+      obj.lastSuccessAt = message.lastSuccessAt.toISOString();
+    }
+    if (message.tailUnconfirmed !== false) {
+      obj.tailUnconfirmed = message.tailUnconfirmed;
+    }
     return obj;
   },
 
@@ -6344,6 +6889,14 @@ export const GetRunUpdatesResponse: MessageFns<GetRunUpdatesResponse> = {
       ? RunSessionActivity.fromPartial(object.activity)
       : undefined;
     message.logsRemoved = object.logsRemoved ?? false;
+    message.records = object.records?.map((e) => RunLogRecord.fromPartial(e)) || [];
+    message.recordVersion = object.recordVersion ?? 0;
+    message.oldestSequence = object.oldestSequence ?? 0;
+    message.nextSequence = object.nextSequence ?? 0;
+    message.historyOmitted = object.historyOmitted ?? false;
+    message.publicProjectionVersion = object.publicProjectionVersion ?? 0;
+    message.lastSuccessAt = object.lastSuccessAt ?? undefined;
+    message.tailUnconfirmed = object.tailUnconfirmed ?? false;
     return message;
   },
 };

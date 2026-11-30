@@ -17,13 +17,17 @@ const hasResponseMetadata = (error: grpc.ServiceError): boolean => {
   return Object.keys(metadata.getMap()).length > 0;
 };
 
-const toBackendUnavailable = (error: grpc.ServiceError): BackendUnavailableError =>
-  new BackendUnavailableError(
+const toBackendUnavailable = (error: grpc.ServiceError): BackendUnavailableError => {
+  // backend が付けた失敗の分類（issue #80 A1）だけを取り出す。元の文面は取り込まない。
+  const classified = error.metadata?.get("x-takt-dash-failure")?.[0];
+  return new BackendUnavailableError(
     error,
     hasResponseMetadata(error) ? "server" : "transport",
     typeof error.details === "string" ? error.details : "",
     error.code === grpc.status.DEADLINE_EXCEEDED ? "no-response" : "unreachable",
+    typeof classified === "string" ? classified : undefined,
   );
+};
 
 export const unary = <Request, Response>(
   invoke: (

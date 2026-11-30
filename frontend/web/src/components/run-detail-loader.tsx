@@ -49,7 +49,11 @@ export async function RunDetailLoader({ params }: RunDetailLoaderProps): Promise
       </BackendUnavailableOver>
     );
   }
-  lastRunDetails.remember(slug, result.detail);
+  // 公開射影の保証が無い詳細は控えに残さない（issue #80 A1）。切断後の表示へ元の文面が
+  // 残らないようにするためです。
+  if (result.detail.publicProjectionVersion === 1) {
+    lastRunDetails.remember(slug, result.detail);
+  }
   let serverName: string | undefined;
   try {
     const loaded = await loadServerState();

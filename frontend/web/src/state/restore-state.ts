@@ -281,6 +281,8 @@ const toRun = (raw: unknown): DashboardRun => {
     totalSteps: asOptionalNumber(value.totalSteps),
     currentIteration: asOptionalNumber(value.currentIteration),
     currentStepName: asOptionalString(value.currentStepName),
+    // 控えに残っていた公開射影の保証版（issue #80 A1）。欠落（古い控え）は 0（保証なし）。
+    publicProjectionVersion: asNumber(value.publicProjectionVersion),
   };
 };
 

@@ -16,10 +16,26 @@ export type RunLogCursor = {
   sequence: number;
 };
 
-/** 画面に出す1行。番号は backend から届いた行だけが持つ。 */
+/** 画面に出す1行。番号は backend から届いた行だけが持つ。v1 の記録は構造つきで持つ。 */
 export type RunLogLineView = {
   sequence?: number;
   text: string;
+  recordedAt?: Date;
+  kind?: string;
+  step?: string;
+  json?: string;
+};
+
+/** v1 の記録1件（issue #80 A1）。 */
+export type RunRecordView = {
+  sequence: number;
+  kind: string;
+  step: string;
+  recordedAt: Date | undefined;
+  timeApproximate: boolean;
+  json: string;
+  truncated: boolean;
+  wireSize: number;
 };
 
 /** セッションログからの活動の印。 */
@@ -36,6 +52,11 @@ export type RunLogView = {
   cursor: RunLogCursor | undefined;
   activity: RunSessionActivityView | undefined;
   logsRemoved: boolean;
+  // v1 の状態（issue #80 A1）。v0 の間は持たない。
+  recordVersion?: number;
+  lastSuccessAt?: Date;
+  tailUnconfirmed?: boolean;
+  historyOmitted?: boolean;
 };
 
 /** Route Handler から届いた追記分。 */
@@ -45,6 +66,14 @@ export type RunUpdates = {
   lines: readonly { sequence: number; text: string }[];
   activity: RunSessionActivityView;
   logsRemoved: boolean;
+  // v1 の項目（issue #80 A1）。v0 の応答には現れない。
+  recordVersion?: number;
+  records?: readonly RunRecordView[];
+  oldestSequence?: number;
+  nextSequence?: number;
+  historyOmitted?: boolean;
+  lastSuccessAt?: Date;
+  tailUnconfirmed?: boolean;
 };
 
 export function initialRunLogView(logTail: string, logsRemoved: boolean): RunLogView {
@@ -58,6 +87,9 @@ export function initialRunLogView(logTail: string, logsRemoved: boolean): RunLog
 
 /** 追記分を適用した新しい状態を返す。元の状態は変えない。 */
 export function applyRunUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
+  if (updates.recordVersion !== undefined) {
+    return applyRecordUpdates(view, updates);
+  }
   const merged = updates.reset ? updates.lines : [...view.lines, ...updates.lines];
   const last = updates.lines.at(-1);
   let cursor: RunLogCursor | undefined;
@@ -67,10 +99,60 @@ export function applyRunUpdates(view: RunLogView, updates: RunUpdates): RunLogVi
     cursor = view.cursor;
   }
   return {
+    ...view,
     lines: merged.slice(Math.max(0, merged.length - MAX_RUN_LOG_LINES)),
     cursor,
     activity: updates.activity,
     logsRemoved: updates.logsRemoved,
+  };
+}
+
+/** v1（記録の窓）の追記分を適用する。版が変わった最初の応答は logsRemoved だけを適用し、
+ * それ以外は捨てて位置なしで取り直す。末尾未確認の間は確認済みの行と位置を保つ。 */
+function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
+  if (view.recordVersion !== undefined && view.recordVersion !== updates.recordVersion) {
+    return { ...view, cursor: undefined, recordVersion: updates.recordVersion, logsRemoved: updates.logsRemoved };
+  }
+  if (updates.logsRemoved) {
+    return {
+      ...view,
+      lines: [],
+      cursor: undefined,
+      activity: updates.activity,
+      logsRemoved: true,
+      recordVersion: updates.recordVersion,
+      tailUnconfirmed: false,
+    };
+  }
+  if (updates.tailUnconfirmed === true) {
+    return {
+      ...view,
+      activity: updates.activity,
+      logsRemoved: updates.logsRemoved,
+      recordVersion: updates.recordVersion,
+      tailUnconfirmed: true,
+    };
+  }
+  const recordLines: RunLogLineView[] = (updates.records ?? []).map((record) => ({
+    sequence: record.sequence,
+    text: "",
+    recordedAt: record.recordedAt,
+    kind: record.kind,
+    step: record.step,
+    json: record.json,
+  }));
+  const merged = updates.reset ? recordLines : [...view.lines, ...recordLines];
+  const next = updates.nextSequence ?? recordLines.at(-1)?.sequence ?? view.cursor?.sequence ?? 0;
+  return {
+    ...view,
+    lines: merged.slice(Math.max(0, merged.length - MAX_RUN_LOG_LINES)),
+    cursor: { epoch: updates.epoch, sequence: next },
+    activity: updates.activity,
+    logsRemoved: updates.logsRemoved,
+    recordVersion: updates.recordVersion,
+    lastSuccessAt: updates.lastSuccessAt ?? view.lastSuccessAt,
+    tailUnconfirmed: false,
+    historyOmitted: updates.historyOmitted ?? view.historyOmitted,
   };
 }
 
@@ -129,7 +211,7 @@ export function restoreRunUpdates(json: unknown): RunUpdates {
   if (latestTool !== undefined && typeof latestTool !== "string") {
     throw new Error("追記分の応答の道具名が文字列ではありません。");
   }
-  return {
+  const restored: RunUpdates = {
     epoch: toNumber(raw.epoch, "世代"),
     reset: raw.reset === true,
     lines: lines.map((line) => {
@@ -147,4 +229,48 @@ export function restoreRunUpdates(json: unknown): RunUpdates {
     },
     logsRemoved: raw.logsRemoved === true,
   };
+  // v1 の項目は、応答に現れたときだけ復元する（issue #80 A1）。v0 の応答の形は変えない。
+  if (raw.recordVersion !== undefined) {
+    restored.recordVersion = toNumber(raw.recordVersion, "記録の版");
+  }
+  if (raw.records !== undefined) {
+    if (!Array.isArray(raw.records)) {
+      throw new Error("追記分の応答の記録が配列ではありません。");
+    }
+    restored.records = raw.records.map((value) => {
+      const record = toRecord(value, "記録");
+      const kind = record.kind ?? "";
+      const step = record.step ?? "";
+      const json = record.redactedJson ?? "";
+      if (typeof kind !== "string" || typeof step !== "string" || typeof json !== "string") {
+        throw new Error("追記分の応答の記録の項目が文字列ではありません。");
+      }
+      return {
+        sequence: toNumber(record.sequence, "記録の番号"),
+        kind,
+        step,
+        recordedAt: toOptionalDate(record.recordedAt),
+        timeApproximate: record.timeApproximate === true,
+        json,
+        truncated: record.truncated === true,
+        wireSize: toNumber(record.wireSize, "記録の大きさ"),
+      };
+    });
+  }
+  if (raw.oldestSequence !== undefined) {
+    restored.oldestSequence = toNumber(raw.oldestSequence, "最古の番号");
+  }
+  if (raw.nextSequence !== undefined) {
+    restored.nextSequence = toNumber(raw.nextSequence, "末尾の番号");
+  }
+  if (raw.historyOmitted !== undefined) {
+    restored.historyOmitted = raw.historyOmitted === true;
+  }
+  if (raw.lastSuccessAt !== undefined) {
+    restored.lastSuccessAt = toOptionalDate(raw.lastSuccessAt);
+  }
+  if (raw.tailUnconfirmed !== undefined) {
+    restored.tailUnconfirmed = raw.tailUnconfirmed === true;
+  }
+  return restored;
 }

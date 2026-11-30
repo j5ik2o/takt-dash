@@ -102,8 +102,12 @@ export type BackendClient = {
   getActivity(timing?: TimingSink): Promise<GetActivityResponse>;
   getRunDetail(runSlug: string, timing?: TimingSink): Promise<GetRunDetailResponse>;
   getRunContent(runSlug: RunSlug, target: RunContentTarget): Promise<GetRunContentResponse>;
-  // 位置を省くと、backend は全体を置き換える行を返す。
-  getRunUpdates(runSlug: RunSlug, cursor: RunLogCursor | undefined): Promise<GetRunUpdatesResponse>;
+  // 位置を省くと、backend は全体を置き換える行を返す。recordVersion に 1 を渡すと記録の窓（v1）を要求する。
+  getRunUpdates(
+    runSlug: RunSlug,
+    cursor: RunLogCursor | undefined,
+    recordVersion?: number,
+  ): Promise<GetRunUpdatesResponse>;
   getConversation(request: GetConversationRequest, timing?: TimingSink): Promise<GetConversationResponse>;
   getGoalDetail(goalId: string, timing?: TimingSink): Promise<GetGoalDetailResponse>;
   getTaskDetail(project: string, taskName: string, goalId?: string, timing?: TimingSink): Promise<GetTaskDetailResponse>;
@@ -154,6 +158,23 @@ const DEFAULT_UNARY_DEADLINE_MS = 30_000;
 // 順に何回も呼ぶので、backend はこの RPC だけ総上限（backend/src/grpc/mod.rs の RUN_DETAIL_BUDGET、
 // 45 秒）を持つ。それより 5 秒長くし、backend の DEADLINE_EXCEEDED（説明つき）が先に届くようにする。
 export const RUN_DETAIL_DEADLINE_MS = 50_000;
+
+/**
+ * 公開射影の保証が無い詳細を、最小表示へ縮退させる（issue #80 A1）。
+ *
+ * 状態の列挙・件数・時刻だけを残し、自由文（タスク本文・要約・ログ末尾）、名前
+ * （レポート名・ステップ名・現在ステップ）、ステップ本文は写さない。レポートは
+ * 件数と大きさだけを残し、名前は空にする（画面は取得できない旨を出す）。
+ */
+export const toPublicDetail = (detail: GetRunDetailResponse): GetRunDetailResponse => ({
+  ...detail,
+  taskText: "",
+  summary: "",
+  currentStep: undefined,
+  logTail: "",
+  stepLogs: detail.stepLogs.map((log) => ({ ...log, stepName: "ステップ", persona: "", content: "" })),
+  reports: detail.reports.map((report) => ({ ...report, filename: "" })),
+});
 
 // run を対象にする RPC の結果から「run が見つからない」を作る。
 const expectRun = <Response extends { runSlug: string }>(
@@ -227,8 +248,8 @@ function createRunOperations(
   runDetailOptions: CallOptionsFactory,
 ): RunOperations {
   return {
-    getRunDetail: (runSlug, timing) =>
-      expectRun(runSlug, () =>
+    getRunDetail: async (runSlug, timing) => {
+      const detail = await expectRun(runSlug, () =>
         timedUnary(timing, "GetRunDetail", () =>
           unary<{ runSlug: string }, GetRunDetailResponse>(
             (request, metadata, callOptions, callback) =>
@@ -237,7 +258,11 @@ function createRunOperations(
             runDetailOptions(),
           ),
         ),
-      ),
+      );
+      // 公開射影の保証が無い（旧 backend の）詳細は、自由文・名前・本文を写さない最小表示へ
+      // 縮退してから返す（issue #80 A1）。保証版 1 の詳細はそのまま返す。
+      return detail.publicProjectionVersion === 1 ? detail : toPublicDetail(detail);
+    },
     getRunContent: (runSlug, target) => {
       const request: GetRunContentRequest =
         "report" in target ? { runSlug, reportFilename: target.report } : { runSlug, instructionId: target.instruction };
@@ -253,15 +278,19 @@ function createRunOperations(
         (content) => content.runSlug === runSlug,
       );
     },
-    getRunUpdates: (runSlug, cursor) => {
-      const request: GetRunUpdatesRequest =
-        cursor === undefined ? { runSlug } : { runSlug, epoch: cursor.epoch, afterSequence: cursor.sequence };
+    getRunUpdates: (runSlug, cursor, recordVersion = 0) => {
+      const request: GetRunUpdatesRequest = {
+        runSlug,
+        recordVersion,
+        ...(cursor === undefined ? {} : { epoch: cursor.epoch, afterSequence: cursor.sequence }),
+      };
       return expectRun(runSlug, () =>
         unary<GetRunUpdatesRequest, GetRunUpdatesResponse>(
           (unaryRequest, metadata, callOptions, callback) =>
             client.getRunUpdates(unaryRequest, metadata, callOptions, callback),
           request,
-          readOptions(),
+          // 追記分も backend の総上限（45 秒）に合わせ、Web は 50 秒まで待つ（issue #80 A1）。
+          runDetailOptions(),
         ),
       );
     },

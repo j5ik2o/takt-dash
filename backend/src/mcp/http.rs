@@ -636,6 +636,17 @@ impl HttpReadHandle {
     crate::mcp::ReadToolSet::new(self, cwd.to_path_buf()).read_remote_run(run_slug).await
   }
 
+  /// takt_get_run の要約をページ指定つきで1回だけ読む（issue #80 A1）。
+  pub async fn read_remote_run_page(
+    &mut self,
+    cwd: &std::path::Path,
+    run_slug: &crate::domain::RunSlug,
+    offset: u64,
+    limit: u64,
+  ) -> Result<serde_json::Value, crate::mcp::ToolError> {
+    crate::mcp::ReadToolSet::new(self, cwd.to_path_buf()).read_remote_run_page(run_slug, offset, limit).await
+  }
+
   /// 詳細用に、指示書の一覧とタスク本文まで読む。
   pub async fn read_remote_run_detail(
     &mut self,

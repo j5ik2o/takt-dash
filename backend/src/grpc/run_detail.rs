@@ -61,25 +61,40 @@ pub(super) async fn within_budget<T>(
 
 /// 回り道（takt_get_run）でも読めなかったときの状態。
 ///
-/// - 道具の時間切れは「応答なし」（DEADLINE_EXCEEDED）。
+/// - 道具の時間切れは「応答なし」（DEADLINE_EXCEEDED）で、分類は `upstream-slow`。
 /// - 時間切れ以外の輸送の失敗（起動・入出力・送れなかった要求・HTTP など）は UNAVAILABLE。HTTP の
 ///   セッションの確立の時間切れも、書き込みの再送の判定のため `NotSent`
 ///   に包まれて届くので、ここに入る。
 /// - takt-mcp が答えた失敗（道具のエラー、JSON-RPC のエラー、解析の失敗）は、保存場所の読み取りの
-///   失敗 `local` の状態。
+///   失敗 `local` の状態コードを保ちます。
+///
+/// どの場合も分類は `upstream-failed`（時間切れは `upstream-slow`）をメタデータで付け、文面は
+/// 固定の文だけにします（issue #80 A1）。元の応答や理由の本文は文面にもメタデータにも入れません。
 ///
 /// 輸送の失敗は run が無いことを意味しないため、保存場所の対応表に無い run（`NotListed`）を
 /// NOT_FOUND（画面の 404）にしません。
 pub(super) fn remote_failure_status(local: RunReadFailure, remote: &ToolError) -> Status {
   match remote {
-    | ToolError::Transport(TransportError::Timeout(seconds)) => Status::deadline_exceeded(format!(
-      "takt-mcp から {seconds} 秒以内に run の詳細の応答がありませんでした（保存場所: {local}）。"
-    )),
-    | ToolError::Transport(TransportError::Rpc { .. }) => run_read_failure_status(local),
-    | ToolError::Transport(error) => {
-      Status::unavailable(format!("takt-mcp から run の詳細を読めませんでした: {error}（保存場所: {local}）。"))
-    },
-    | ToolError::Tool(_) | ToolError::Parse(_) | ToolError::Skipped => run_read_failure_status(local),
+    | ToolError::Transport(TransportError::Timeout(_)) => super::failure::classified_status(
+      tonic::Code::DeadlineExceeded,
+      "takt-mcp からの取得に時間がかかっています。",
+      super::failure::UPSTREAM_SLOW,
+    ),
+    | ToolError::Transport(TransportError::Rpc { .. }) => super::failure::classified_status(
+      run_read_failure_status(local).code(),
+      "takt-mcp から取得できませんでした。",
+      super::failure::UPSTREAM_FAILED,
+    ),
+    | ToolError::Transport(_) => super::failure::classified_status(
+      tonic::Code::Unavailable,
+      "takt-mcp から取得できませんでした。",
+      super::failure::UPSTREAM_FAILED,
+    ),
+    | ToolError::Tool(_) | ToolError::Parse(_) | ToolError::Skipped => super::failure::classified_status(
+      run_read_failure_status(local).code(),
+      "takt-mcp から取得できませんでした。",
+      super::failure::UPSTREAM_FAILED,
+    ),
   }
 }
 
@@ -119,10 +134,11 @@ impl TaktDashServiceImpl {
       project: target.view.name.clone(),
       goal_id: goal_id.map(|goal_id| goal_id.as_str().to_owned()).unwrap_or_default(),
       task_name,
-      summary: stored_run.as_ref().map(|run| run.summary.clone()).unwrap_or_default(),
+      summary: stored_run.as_ref().map(|run| crate::run_log::public_text(&run.summary)).unwrap_or_default(),
       instructions: instructions.as_ref().map(|list| list.iter().map(run_instruction).collect()).unwrap_or_default(),
       server_connected: target.view.connected,
       server_last_read_at: optional_timestamp(target.view.last_read_at),
+      public_projection_version: super::PUBLIC_PROJECTION_VERSION,
       ..Default::default()
     };
     match read {
@@ -173,6 +189,19 @@ impl TaktDashServiceImpl {
       },
       | Err(failure) => return Err(run_read_failure_status(failure)),
     }
+    // レポートの一覧は公開レジストリを通してから返します。親ディレクトリを含む名前や
+    // 予約済みの綴りの名前は別名になり、掃除された run の一覧は空になって旧別名が切れます。
+    let candidates: Vec<ReportEntry> = response
+      .reports
+      .iter()
+      .map(|report| ReportEntry { filename: report.filename.clone(), size_bytes: report.size_bytes })
+      .collect();
+    response.reports = self
+      .report_registry
+      .publish(target.resolved.project.as_str(), run_slug.as_str(), &candidates)
+      .into_iter()
+      .map(|report| RunReport { filename: report.filename, size_bytes: report.size_bytes })
+      .collect();
     Ok(response)
   }
 }
@@ -185,11 +214,11 @@ pub(super) fn fill_from_run_log(
 ) -> Option<DateTime<Utc>> {
   let started_at = view.started_at(task);
   let last_log_at = view.resolve_last_log_at(started_at);
-  response.task_text = view.task_text.clone().unwrap_or_default();
+  response.task_text = view.task_text.as_deref().map(crate::run_log::public_text).unwrap_or_default();
   response.workflow = view.workflow.clone().unwrap_or_default();
   response.status = run_status(view.status) as i32;
   response.started_at = optional_timestamp(started_at);
-  response.current_step = view.current_step.clone();
+  response.current_step = view.current_step.as_deref().map(crate::run_log::public_text);
   response.current_iteration = view.current_iteration;
   response.current_step_started_at = optional_timestamp(view.current_step_started_at);
   response.current_step_execution_count = view.current_step_execution_count;
@@ -216,7 +245,7 @@ pub(super) async fn fill_from_takt_get_run(
   let remote = match source.read_remote_run_detail(cwd, run_slug).await {
     | Ok(remote) => remote,
     | Err(error) => {
-      tracing::warn!(run_slug = %run_slug.as_str(), local = %failure, error = %error, "run 詳細を保存場所からも takt_get_run からも読めませんでした。");
+      tracing::warn!(run_slug = %run_slug.as_str(), local = failure.class(), error = error.class(), "run 詳細を保存場所からも takt_get_run からも読めませんでした。");
       return Err(remote_failure_status(failure, &error));
     },
   };
@@ -257,8 +286,8 @@ pub(super) async fn remote_run_updates(
   let remote = match source.read_remote_run(cwd, run_slug).await {
     | Ok(remote) => remote,
     | Err(error) => {
-      tracing::warn!(run_slug = %run_slug.as_str(), local = %failure, error = %error, "run の追記分を保存場所からも takt_get_run からも読めませんでした。");
-      return Err(run_read_failure_status(failure));
+      tracing::warn!(run_slug = %run_slug.as_str(), local = failure.class(), error = error.class(), "run の追記分を保存場所からも takt_get_run からも読めませんでした。");
+      return Err(remote_failure_status(failure, &error));
     },
   };
   Ok(run_updates_from_remote(&remote, after))

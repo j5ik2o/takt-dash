@@ -1,5 +1,6 @@
 import type { NextRequest } from "next/server";
-import { getBackendClient, RunNotFoundError } from "../../../../../src/grpc/client";
+import * as grpc from "@grpc/grpc-js";
+import { BackendUnavailableError, getBackendClient, RunNotFoundError } from "../../../../../src/grpc/client";
 import { GetRunUpdatesResponse } from "../../../../../src/proto/taktdash";
 import { DomainPrimitiveError, toRunSlug, type RunSlug } from "../../../../../src/state/domain-primitives";
 import type { RunLogCursor } from "../../../../../src/state/run-log-stream";
@@ -15,6 +16,9 @@ const NO_STORE = { "Cache-Control": "no-store" };
 
 const errorResponse = (message: string, status: number): Response =>
   Response.json({ error: message }, { status, headers: NO_STORE });
+
+const classifiedResponse = (message: string, failure: string, status: number): Response =>
+  Response.json({ error: message, failure }, { status, headers: NO_STORE });
 
 const DECIMAL = /^\d+$/;
 
@@ -33,6 +37,26 @@ const parseCursor = (params: URLSearchParams): RunLogCursor | undefined | null =
   return Number.isSafeInteger(cursor.epoch) && Number.isSafeInteger(cursor.sequence) ? cursor : null;
 };
 
+// ?record_version= は省略か 0 か 1 だけを受ける。重複（同値も）・空・符号・小数・未知の版は
+// 指定の誤りとして null で返す（issue #80 A1）。
+const parseRecordVersion = (params: URLSearchParams): number | null => {
+  const values = params.getAll("record_version");
+  if (values.length === 0) {
+    return 0;
+  }
+  if (values.length > 1) {
+    return null;
+  }
+  const value = values[0];
+  if (value === "0") {
+    return 0;
+  }
+  if (value === "1") {
+    return 1;
+  }
+  return null;
+};
+
 const parseRunSlug = (slug: string): RunSlug | undefined => {
   try {
     return toRunSlug(slug);
@@ -49,15 +73,34 @@ export async function GET(request: NextRequest, context: RunUpdatesRouteContext)
   const { slug } = await context.params;
   const runSlug = parseRunSlug(slug);
   const cursor = parseCursor(request.nextUrl.searchParams);
-  if (runSlug === undefined || cursor === null) {
+  const recordVersion = parseRecordVersion(request.nextUrl.searchParams);
+  if (runSlug === undefined || cursor === null || recordVersion === null) {
     return errorResponse("run と続きの位置（epoch と after の両方か、どちらも無し）を正しく指定してください。", 400);
   }
   try {
-    const updates = await getBackendClient().getRunUpdates(runSlug, cursor);
+    const updates = await getBackendClient().getRunUpdates(runSlug, cursor, recordVersion);
     return Response.json(GetRunUpdatesResponse.toJSON(updates), { headers: NO_STORE });
   } catch (error) {
     if (error instanceof RunNotFoundError) {
       return errorResponse("run が見つかりません。", 404);
+    }
+    // backend が分類を付けた失敗は、分類ごとの固定の応答で返す（issue #80 A1）。
+    // 元の文面や詳細は応答へ写さない。
+    if (error instanceof BackendUnavailableError && error.failureClass === "upstream-slow") {
+      return classifiedResponse("takt-mcp からの取得に時間がかかっています。", "upstream-slow", 504);
+    }
+    if (error instanceof BackendUnavailableError && error.failureClass === "upstream-failed") {
+      return classifiedResponse("takt-mcp から取得できませんでした。", "upstream-failed", 503);
+    }
+    const code = (error as grpc.ServiceError | undefined)?.code;
+    if (code === grpc.status.RESOURCE_EXHAUSTED) {
+      return Response.json(
+        { error: "同時に開ける記録の窓が上限に達しています。", failure: "capacity" },
+        { status: 429, headers: { ...NO_STORE, "Retry-After": "5" } },
+      );
+    }
+    if (code === grpc.status.INVALID_ARGUMENT) {
+      return errorResponse("run と続きの位置（epoch と after の両方か、どちらも無し）を正しく指定してください。", 400);
     }
     return toBackendUnavailableResponse(error);
   }
