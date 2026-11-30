@@ -235,7 +235,7 @@ impl TaktDashServiceImpl {
       refresh_demand,
       runs_assembler: Arc::new(move |views, store, now| assemble_runs(views, store, now, &assembler_registry)),
       report_registry,
-      remote_v1: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+      remote_v1: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
       remote_v1_jobs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
       v1_leases: Arc::new(Mutex::new(std::collections::HashMap::new())),
       v1_protected: Arc::new(Mutex::new(std::collections::HashMap::new())),

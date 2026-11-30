@@ -74,55 +74,63 @@ impl TaktDashServiceImpl {
   /// 取得の失敗の共有が残る間は状態を残すため候補にしません。候補が無ければ
   /// 上限のエラーを返し、保護中の窓は追い出しません。
   ///
-  /// 退避の記録が上限で落ちた鍵は戻り値で返します。呼び出し側は、対応する
-  /// 遠隔の状態をその場で捨てます。記録だけが落ちて状態が残ると、再入場で
-  /// 古い世代が再利用されてしまうためです。
-  pub(super) fn admit_v1(
-    &self,
-    project: &str,
-    run_slug: &RunSlug,
-  ) -> Result<(V1Admission, Vec<(String, String)>), Status> {
+  /// 退避の記録が上限で落ちた鍵の遠隔の状態は、入場の中で捨てます。入場と
+  /// 状態の削除を呼び出し側の非同期の手順へ分けると、その RPC が状態の鍵を
+  /// 待つ間に取り消されたとき削除が失われ、再入場で古い世代が返るためです。
+  /// 記録だけが落ちて状態が残る組み合わせを作りません。
+  pub(super) fn admit_v1(&self, project: &str, run_slug: &RunSlug) -> Result<V1Admission, Status> {
     let key = (project.to_owned(), run_slug.as_str().to_owned());
     let now = self.now();
-    let mut leases = self.v1_leases.lock().map_err(|_| Status::internal("v1 の入場記録を取得できませんでした。"))?;
-    if let Some(lease) = leases.get_mut(&key) {
-      lease.refs += 1;
+    let (admission, pruned) = {
+      let mut leases = self.v1_leases.lock().map_err(|_| Status::internal("v1 の入場記録を取得できませんでした。"))?;
+      if let Some(lease) = leases.get_mut(&key) {
+        lease.refs += 1;
+        self.rebuild_v1_protected(project, &leases);
+        return Ok(V1Admission { leases: self.v1_leases.clone(), key, active: Arc::new(AtomicBool::new(true)) });
+      }
+      let mut pruned = Vec::new();
+      let count = leases.keys().filter(|(name, _)| name == project).count();
+      if count >= 32 {
+        let victim = leases
+          .iter()
+          .filter(|(candidate, lease)| {
+            candidate.0 == project && lease.refs == 0 && lease.until.is_some_and(|until| until <= now)
+          })
+          .min_by_key(|(candidate, lease)| (lease.until, lease.order, (*candidate).clone()))
+          .map(|(candidate, _)| candidate.clone());
+        match victim {
+          | Some(victim) => {
+            leases.remove(&victim);
+            if let Ok(mut keys) = self.remote_v1_retired.lock() {
+              pruned = keys.insert(victim.clone());
+            }
+            if let Ok(mut keys) = self.local_v1_retired.lock() {
+              keys.insert(victim);
+            }
+          },
+          | None => {
+            self.rebuild_v1_protected(project, &leases);
+            return Err(Status::resource_exhausted("同時に開ける記録の窓が上限に達しています。"));
+          },
+        }
+      }
+      let order = NEXT_V1_LEASE_ORDER.fetch_add(1, Ordering::Relaxed);
+      leases.insert(key.clone(), V1Lease { refs: 1, until: None, order });
       self.rebuild_v1_protected(project, &leases);
-      return Ok((
-        V1Admission { leases: self.v1_leases.clone(), key, active: Arc::new(AtomicBool::new(true)) },
-        Vec::new(),
-      ));
-    }
-    let mut pruned = Vec::new();
-    let count = leases.keys().filter(|(name, _)| name == project).count();
-    if count >= 32 {
-      let victim = leases
-        .iter()
-        .filter(|(candidate, lease)| {
-          candidate.0 == project && lease.refs == 0 && lease.until.is_some_and(|until| until <= now)
-        })
-        .min_by_key(|(candidate, lease)| (lease.until, lease.order, (*candidate).clone()))
-        .map(|(candidate, _)| candidate.clone());
-      match victim {
-        | Some(victim) => {
-          leases.remove(&victim);
-          if let Ok(mut keys) = self.remote_v1_retired.lock() {
-            pruned = keys.insert(victim.clone());
-          }
-          if let Ok(mut keys) = self.local_v1_retired.lock() {
-            keys.insert(victim);
-          }
-        },
-        | None => {
-          self.rebuild_v1_protected(project, &leases);
-          return Err(Status::resource_exhausted("同時に開ける記録の窓が上限に達しています。"));
-        },
+      (V1Admission { leases: self.v1_leases.clone(), key, active: Arc::new(AtomicBool::new(true)) }, pruned)
+    };
+    // 入場の記録の鍵を外してから、落ちた鍵の遠隔の状態を捨てます。遠隔の
+    // 取得側は状態の鍵を持ったまま入場の記録の鍵を取るため、取る順序を
+    // そろえます。非同期の待ちを挟まないため、この入場の取消で削除が
+    // 失われることはありません。
+    if !pruned.is_empty() {
+      if let Ok(mut states) = self.remote_v1.lock() {
+        for candidate in &pruned {
+          states.remove(candidate);
+        }
       }
     }
-    let order = NEXT_V1_LEASE_ORDER.fetch_add(1, Ordering::Relaxed);
-    leases.insert(key.clone(), V1Lease { refs: 1, until: None, order });
-    self.rebuild_v1_protected(project, &leases);
-    Ok((V1Admission { leases: self.v1_leases.clone(), key, active: Arc::new(AtomicBool::new(true)) }, pruned))
+    Ok(admission)
   }
 
   /// v1 の poll の成功を記録し、完了時点から 60 秒の lease を付けます。
@@ -146,15 +154,7 @@ impl TaktDashServiceImpl {
     client_timeout: Option<Duration>,
   ) -> Result<GetRunUpdatesResponse, Status> {
     let project = target.resolved.project.as_str();
-    let (admission, pruned) = self.admit_v1(project, &run_slug)?;
-    // 退避の記録が上限で落ちた窓は、遠隔の状態をここで捨てます。記録が無い
-    // 窓の状態が残ると、再入場で古い世代が再利用されてしまいます。
-    if !pruned.is_empty() {
-      let mut states = self.remote_v1.lock().await;
-      for candidate in &pruned {
-        states.remove(candidate);
-      }
-    }
+    let admission = self.admit_v1(project, &run_slug)?;
     // 入場でこの窓の退避が決まっていたら、集計を捨ててから読み直します。退避の
     // 鍵の受け取りと破棄は、読みと同じ集計の鍵の中で行います。同時に再入場した
     // 読みが、退避前の集計と退避後の集計に分かれて別々の世代を返さないためです。
@@ -221,7 +221,7 @@ impl TaktDashServiceImpl {
   ) -> Result<V1Outcome, Status> {
     let key = (target.resolved.project.as_str().to_owned(), run_slug.as_str().to_owned());
     let state = {
-      let mut states = self.remote_v1.lock().await;
+      let mut states = self.remote_v1.lock().unwrap_or_else(|error| error.into_inner());
       // 入場の整理で選ばれた期限切れの窓は、遠隔の状態もここで退避させます。
       // 入場と一体の退避のため、状態の有無を判定する前に行います。
       if let Ok(mut retired) = self.remote_v1_retired.lock() {
