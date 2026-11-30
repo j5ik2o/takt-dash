@@ -57,7 +57,19 @@ export type RunLogView = {
   lastSuccessAt?: Date;
   tailUnconfirmed?: boolean;
   historyOmitted?: boolean;
+  // 未知の版への応答を受けたため、次の取得だけ位置なしの v0 で問い合わせる。
+  versionProbe?: boolean;
+  // 未知の版が v0 の問い合わせでも続いたため、版非対応として自動取得を止める。
+  unsupportedVersion?: boolean;
 };
+
+/** 次の取得で要求する記録の版。未知版の探りと、v0 で確定した後は 0、それ以外は 1 です。 */
+export function runLogRequestVersion(view: RunLogView): number {
+  if (view.versionProbe === true || view.recordVersion === 0) {
+    return 0;
+  }
+  return 1;
+}
 
 /** Route Handler から届いた追記分。 */
 export type RunUpdates = {
@@ -87,8 +99,29 @@ export function initialRunLogView(logTail: string, logsRemoved: boolean): RunLog
 
 /** 追記分を適用した新しい状態を返す。元の状態は変えない。 */
 export function applyRunUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
-  if (updates.recordVersion !== undefined) {
+  const version = updates.recordVersion;
+  if (version !== undefined && version !== 0 && version !== 1) {
+    // 未知の版。応答の中身は取り込まず、位置なしの v0 で一度だけ問い合わせます。
+    // v0 でも未知の版が続いたら、確認済みの表示を保って版非対応にします。
+    if (updates.logsRemoved) {
+      return { ...view, lines: [], cursor: undefined, logsRemoved: true, tailUnconfirmed: false };
+    }
+    if (view.versionProbe === true) {
+      return { ...view, versionProbe: false, unsupportedVersion: true };
+    }
+    return { ...view, cursor: undefined, versionProbe: true, logsRemoved: updates.logsRemoved };
+  }
+  if (version === 1) {
     return applyRecordUpdates(view, updates);
+  }
+  // v0 の応答（版の項目が無い応答を含みます）。
+  if (view.recordVersion === 1 && view.cursor !== undefined && view.versionProbe !== true) {
+    // 確定した v1 の位置へ宛てた応答で版が変わったため、この応答は捨てて
+    // 位置なしで取り直してから v0 の窓へ切り替えます。logsRemoved だけは先に適用します。
+    if (updates.logsRemoved) {
+      return { ...view, lines: [], cursor: undefined, logsRemoved: true, recordVersion: 0, tailUnconfirmed: false };
+    }
+    return { ...view, cursor: undefined, recordVersion: 0, logsRemoved: updates.logsRemoved };
   }
   const merged = updates.reset ? updates.lines : [...view.lines, ...updates.lines];
   const last = updates.lines.at(-1);
@@ -104,15 +137,21 @@ export function applyRunUpdates(view: RunLogView, updates: RunUpdates): RunLogVi
     cursor,
     activity: updates.activity,
     logsRemoved: updates.logsRemoved,
+    recordVersion: 0,
+    versionProbe: false,
+    historyOmitted: updates.historyOmitted ?? (updates.reset ? false : view.historyOmitted),
   };
 }
 
-/** v1（記録の窓）の追記分を適用する。版が変わった最初の応答は logsRemoved だけを適用し、
- * それ以外は捨てて位置なしで取り直す。末尾未確認の間は確認済みの行と位置を保つ。 */
+/** 応答を確定できなかったため、確認済みの表示と省略注記を保ったまま位置なしで取り直す。 */
+function refetchWithoutCursor(view: RunLogView, updates: RunUpdates): RunLogView {
+  return { ...view, cursor: undefined, activity: updates.activity };
+}
+
+/** v1（記録の窓）の追記分を適用する。行・位置・省略注記は、応答が確定できたときに
+ * 一括で置き換えます。差分に欠番や重複がある応答は捨てて位置なしで取り直します。
+ * 末尾未確認の間は確認済みの行と位置を保ちます。 */
 function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
-  if (view.recordVersion !== undefined && view.recordVersion !== updates.recordVersion) {
-    return { ...view, cursor: undefined, recordVersion: updates.recordVersion, logsRemoved: updates.logsRemoved };
-  }
   if (updates.logsRemoved) {
     return {
       ...view,
@@ -120,8 +159,9 @@ function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
       cursor: undefined,
       activity: updates.activity,
       logsRemoved: true,
-      recordVersion: updates.recordVersion,
+      recordVersion: 1,
       tailUnconfirmed: false,
+      versionProbe: false,
     };
   }
   if (updates.tailUnconfirmed === true) {
@@ -129,11 +169,18 @@ function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
       ...view,
       activity: updates.activity,
       logsRemoved: updates.logsRemoved,
-      recordVersion: updates.recordVersion,
+      recordVersion: 1,
       tailUnconfirmed: true,
+      versionProbe: false,
     };
   }
-  const recordLines: RunLogLineView[] = (updates.records ?? []).map((record) => ({
+  const records = updates.records ?? [];
+  const sequences = records.map((record) => record.sequence);
+  const consecutive = sequences.every((sequence, index) => index === 0 || sequence === sequences[index - 1] + 1);
+  if (!consecutive) {
+    return refetchWithoutCursor(view, updates);
+  }
+  const recordLines: RunLogLineView[] = records.map((record) => ({
     sequence: record.sequence,
     text: "",
     recordedAt: record.recordedAt,
@@ -141,18 +188,55 @@ function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
     step: record.step,
     json: record.json,
   }));
-  const merged = updates.reset ? recordLines : [...view.lines, ...recordLines];
-  const next = updates.nextSequence ?? recordLines.at(-1)?.sequence ?? view.cursor?.sequence ?? 0;
+  if (updates.reset) {
+    if (records.length > 0) {
+      if (updates.oldestSequence !== undefined && sequences[0] !== updates.oldestSequence) {
+        return refetchWithoutCursor(view, updates);
+      }
+      if (updates.nextSequence !== undefined && sequences.at(-1) !== updates.nextSequence) {
+        return refetchWithoutCursor(view, updates);
+      }
+    }
+    // 空の reset では省略された nextSequence を 0 として、新しい世代の空窓を確定します。
+    const next = updates.nextSequence ?? sequences.at(-1) ?? 0;
+    return {
+      ...view,
+      lines: recordLines,
+      cursor: { epoch: updates.epoch, sequence: next },
+      activity: updates.activity,
+      logsRemoved: updates.logsRemoved,
+      recordVersion: 1,
+      lastSuccessAt: updates.lastSuccessAt ?? view.lastSuccessAt,
+      tailUnconfirmed: false,
+      historyOmitted: updates.historyOmitted ?? false,
+      versionProbe: false,
+    };
+  }
+  const cursor = view.cursor;
+  if (cursor === undefined || cursor.epoch !== updates.epoch) {
+    return refetchWithoutCursor(view, updates);
+  }
+  if (records.length > 0 && sequences[0] !== cursor.sequence + 1) {
+    return refetchWithoutCursor(view, updates);
+  }
+  if (updates.nextSequence !== undefined && records.length > 0 && sequences.at(-1) !== updates.nextSequence) {
+    return refetchWithoutCursor(view, updates);
+  }
+  if (updates.nextSequence !== undefined && updates.nextSequence < cursor.sequence) {
+    return refetchWithoutCursor(view, updates);
+  }
+  const next = updates.nextSequence ?? sequences.at(-1) ?? cursor.sequence;
   return {
     ...view,
-    lines: merged.slice(Math.max(0, merged.length - MAX_RUN_LOG_LINES)),
+    lines: [...view.lines, ...recordLines].slice(Math.max(0, view.lines.length + recordLines.length - MAX_RUN_LOG_LINES)),
     cursor: { epoch: updates.epoch, sequence: next },
     activity: updates.activity,
     logsRemoved: updates.logsRemoved,
-    recordVersion: updates.recordVersion,
+    recordVersion: 1,
     lastSuccessAt: updates.lastSuccessAt ?? view.lastSuccessAt,
     tailUnconfirmed: false,
     historyOmitted: updates.historyOmitted ?? view.historyOmitted,
+    versionProbe: false,
   };
 }
 

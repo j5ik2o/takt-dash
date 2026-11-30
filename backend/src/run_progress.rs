@@ -127,8 +127,111 @@ const V1_WINDOW_RECORDS: usize = 200;
 const V1_KEPT_RECORDS: usize = 400;
 /// v1 の窓のバイト予算（512 KiB から応答枠 4 KiB を引いた 508 KiB）。
 const V1_WINDOW_BYTES: usize = 508 * 1024;
+/// 1件の記録の符号化の上限（包みを含む16 KiB）。
+const V1_RECORD_MAX_BYTES: usize = 16 * 1024;
 /// 1件の記録の JSON の上限（16 KiB の枠から包みの分を引いた値）。
 const V1_RECORD_JSON_BYTES: usize = 16 * 1024 - 512;
+
+/// varint のバイト数。
+pub(crate) fn varint_len(mut value: u64) -> usize {
+  let mut len = 1;
+  while value >= 0x80 {
+    value >>= 7;
+    len += 1;
+  }
+  len
+}
+
+impl PublicRecord {
+  /// BFF が返す JSON での、この記録1件のバイト数。生成コードの toJSON と同じ項目だけを
+  /// 同じ値で出し、`wire_size` の桁も含めて数えます（並びは長さに影響しません）。
+  fn json_len(&self, wire_size: usize) -> usize {
+    let mut map = serde_json::Map::new();
+    if !self.source.is_empty() {
+      map.insert("source".to_owned(), Value::String(self.source.clone()));
+    }
+    if !self.filename.is_empty() {
+      map.insert("filename".to_owned(), Value::String(self.filename.clone()));
+    }
+    if !self.kind.is_empty() {
+      map.insert("kind".to_owned(), Value::String(self.kind.clone()));
+    }
+    if let Some(recorded_at) = self.recorded_at {
+      map.insert(
+        "recordedAt".to_owned(),
+        Value::String(recorded_at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)),
+      );
+    }
+    if self.time_approximate {
+      map.insert("timeApproximate".to_owned(), Value::Bool(true));
+    }
+    if let Some(step) = self.step.as_deref().filter(|step| !step.is_empty()) {
+      map.insert("step".to_owned(), Value::String(step.to_owned()));
+    }
+    if let Some(iteration) = self.iteration {
+      map.insert("iteration".to_owned(), Value::from(iteration));
+    }
+    if self.sequence != 0 {
+      map.insert("sequence".to_owned(), Value::from(self.sequence));
+    }
+    if !self.json.is_empty() {
+      map.insert("redactedJson".to_owned(), Value::String(self.json.clone()));
+    }
+    if self.truncated {
+      map.insert("truncated".to_owned(), Value::Bool(true));
+    }
+    if wire_size != 0 {
+      map.insert("wireSize".to_owned(), Value::from(wire_size));
+    }
+    serde_json::to_string(&Value::Object(map)).map_or(usize::MAX, |text| text.len())
+  }
+
+  /// protobuf での、この記録1件のメッセージのバイト数（`wire_size` の値を含みます）。
+  fn proto_len(&self, wire_size: usize) -> usize {
+    use prost::Message as _;
+    let proto = crate::takt_dash::v1::RunLogRecord {
+      source:           self.source.clone(),
+      filename:         self.filename.clone(),
+      kind:             self.kind.clone(),
+      recorded_at:      self.recorded_at.map(|time| prost_types::Timestamp {
+        seconds: time.timestamp(),
+        nanos:   time.timestamp_subsec_nanos() as i32,
+      }),
+      time_approximate: self.time_approximate,
+      step:             self.step.clone().unwrap_or_default(),
+      iteration:        self.iteration,
+      sequence:         i64::try_from(self.sequence).unwrap_or(i64::MAX),
+      redacted_json:    self.json.clone(),
+      truncated:        self.truncated,
+      wire_size:        i64::try_from(wire_size).unwrap_or(i64::MAX),
+    };
+    proto.encoded_len()
+  }
+
+  /// 送信の大きさ。protobuf の符号化長と、BFF の JSON（区切り1バイトを含む）の
+  /// 大きい側です。自身の `wire_size` の桁で両方が変わるため、値が安定するまで繰り返します。
+  pub fn wire_size(&self) -> usize {
+    let mut size = 0usize;
+    loop {
+      let next = self.proto_len(size).max(self.json_len(size) + 1);
+      if next == size {
+        return size;
+      }
+      size = next;
+    }
+  }
+
+  /// 窓の予算判定に使う JSON 側の大きさ（配列の区切りを含む）。
+  fn json_cost(&self) -> usize {
+    self.json_len(self.wire_size()) + 1
+  }
+
+  /// 窓の予算判定に使う protobuf 側の大きさ（応答の中のタグと長さの接頭辞を含む）。
+  fn proto_cost(&self) -> usize {
+    let len = self.proto_len(self.wire_size());
+    len + 1 + varint_len(len as u64)
+  }
+}
 
 /// run を保存場所から読めなかった理由。
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
@@ -469,7 +572,7 @@ impl RunProgress {
     }
     let sequence = self.v1_next;
     self.v1_next += 1;
-    self.v1_records.push_back(PublicRecord {
+    let mut public = PublicRecord {
       sequence,
       source: "body".to_owned(),
       filename: filename.to_owned(),
@@ -480,7 +583,19 @@ impl RunProgress {
       iteration: record.get("iteration").and_then(Value::as_i64).and_then(|iteration| i32::try_from(iteration).ok()),
       json,
       truncated,
-    });
+    };
+    // 包みを含めた符号化が1件の上限（16 KiB）を超える記録は、固定の切詰め注記だけにします。
+    if public.wire_size() > V1_RECORD_MAX_BYTES {
+      let mut note = serde_json::Map::new();
+      note.insert("type".to_owned(), Value::String(public.kind.clone()));
+      if let Some(timestamp) = record.get("timestamp").cloned() {
+        note.insert("timestamp".to_owned(), timestamp);
+      }
+      note.insert("note".to_owned(), Value::String("記録が大きいため省略しました".to_owned()));
+      public.json = Value::Object(note).to_string();
+      public.truncated = true;
+    }
+    self.v1_records.push_back(public);
     while self.v1_records.len() > V1_KEPT_RECORDS {
       self.v1_records.pop_front();
       self.v1_omitted = true;
@@ -493,17 +608,20 @@ impl RunProgress {
     let run_dir = self.resolve(run_slug)?;
     self.ingest_body_log(&run_dir);
     let activity = self.reader.read_session_activity(&run_dir);
-    let wire = |record: &PublicRecord| {
-      record.json.len() + record.filename.len() + record.kind.len() + record.step.as_deref().map_or(0, str::len) + 64
-    };
+    // 窓は、protobuf と BFF の JSON の両方で記録の予算（508 KiB）に収まる最大の連続した
+    // 末尾です。JSON 側は配列の括弧の分を差し引いて判定します。
     let mut window: Vec<PublicRecord> = Vec::new();
-    let mut bytes = 0usize;
+    let mut json_bytes = 0usize;
+    let mut proto_bytes = 0usize;
     for record in self.v1_records.iter().rev() {
-      let size = wire(record);
-      if window.len() >= V1_WINDOW_RECORDS || bytes + size > V1_WINDOW_BYTES {
+      if window.len() >= V1_WINDOW_RECORDS
+        || json_bytes + record.json_cost() > V1_WINDOW_BYTES - 1
+        || proto_bytes + record.proto_cost() > V1_WINDOW_BYTES
+      {
         break;
       }
-      bytes += size;
+      json_bytes += record.json_cost();
+      proto_bytes += record.proto_cost();
       window.push(record.clone());
     }
     window.reverse();
@@ -521,8 +639,9 @@ impl RunProgress {
       | Some(cursor) => {
         let diff: Vec<PublicRecord> =
           self.v1_records.iter().filter(|record| record.sequence > cursor.sequence).cloned().collect();
-        let diff_bytes: usize = diff.iter().map(&wire).sum();
-        if diff.len() > V1_WINDOW_RECORDS || diff_bytes > V1_WINDOW_BYTES {
+        let diff_json: usize = diff.iter().map(|record| record.json_cost()).sum();
+        let diff_proto: usize = diff.iter().map(|record| record.proto_cost()).sum();
+        if diff.len() > V1_WINDOW_RECORDS || diff_json > V1_WINDOW_BYTES - 1 || diff_proto > V1_WINDOW_BYTES {
           Ok(RunUpdatesV1 {
             epoch: self.v1_epoch,
             reset: true,
@@ -538,7 +657,8 @@ impl RunProgress {
             reset: false,
             oldest: diff.first().map_or(cursor.sequence + 1, |record| record.sequence),
             next: diff.last().map_or(cursor.sequence, |record| record.sequence),
-            omitted: false,
+            // 同じ世代の欠落注記は、空差分でも取り消しません。
+            omitted: self.v1_omitted || trimmed,
             records: diff,
             activity,
           })
@@ -746,12 +866,17 @@ impl StepStart {
 }
 
 /// 1プロジェクトの run の集計。プロジェクトの cwd と、run ごとの集計を持ちます。
+///
+/// v0 と詳細が使う従来の集計と、v1（記録の窓）の集計は別の表で持ちます（issue #80 A1）。
+/// 保持の上限は用途ごとに32件で、片方の読みがもう片方の窓を追い出すことはありません。
+/// v1 の入場と lease は grpc 側が用途別の表に合わせて管理します。
 #[derive(Debug)]
 pub struct ProjectRunLogs {
   project_cwd:    PathBuf,
   worktrees_root: PathBuf,
   initial_read:   InitialRead,
   runs:           BTreeMap<RunSlug, RunProgress>,
+  v1_runs:        BTreeMap<RunSlug, RunProgress>,
   read_sequence:  u64,
 }
 
@@ -770,7 +895,14 @@ impl ProjectRunLogs {
   /// 読み位置を持たない本体ログの読み始めを指定して集計を作る。
   pub fn with_initial_read(project_cwd: PathBuf, initial_read: InitialRead) -> Self {
     let worktrees_root = worktrees_root(&project_cwd);
-    ProjectRunLogs { project_cwd, worktrees_root, initial_read, runs: BTreeMap::new(), read_sequence: 0 }
+    ProjectRunLogs {
+      project_cwd,
+      worktrees_root,
+      initial_read,
+      runs: BTreeMap::new(),
+      v1_runs: BTreeMap::new(),
+      read_sequence: 0,
+    }
   }
 
   /// run を読み、前回の続きを集計へ足して現在の状態を返す。
@@ -784,44 +916,57 @@ impl ProjectRunLogs {
     self.with_progress(run_slug, |progress| progress.read_updates(run_slug, after))
   }
 
-  /// run の v1 の窓を読む。集計の取り出し方と追い出しは [`ProjectRunLogs::read`] と同じです。
+  /// run の v1 の窓を読む。集計は v0・詳細とは別の表（用途ごとに上限32件）で持ち、
+  /// 従来の読みに追い出されることはありません。
   pub fn read_updates_v1(
     &mut self,
     run_slug: &RunSlug,
     after: Option<LogCursor>,
   ) -> Result<RunUpdatesV1, RunReadFailure> {
-    self.with_progress(run_slug, |progress| progress.read_updates_v1(run_slug, after))
+    let runs = std::mem::take(&mut self.v1_runs);
+    let (result, runs) = self.with_progress_in(runs, run_slug, |progress| progress.read_updates_v1(run_slug, after));
+    self.v1_runs = runs;
+    result
   }
 
   /// run の集計を取り出すか作り、最後に読んだ順を記録して `read` を呼ぶ。呼んだ後に、保持する
   /// run の上限を超えた分を、最後に読んだのが古い順に捨てる。
   fn with_progress<T>(&mut self, run_slug: &RunSlug, read: impl FnOnce(&mut RunProgress) -> T) -> T {
+    let runs = std::mem::take(&mut self.runs);
+    let (result, runs) = self.with_progress_in(runs, run_slug, read);
+    self.runs = runs;
+    result
+  }
+
+  /// 指定した表の中で集計を取り出して読み、表ごとに上限を超えた分を古い順に捨てる。
+  fn with_progress_in<T>(
+    &mut self,
+    mut runs: BTreeMap<RunSlug, RunProgress>,
+    run_slug: &RunSlug,
+    read: impl FnOnce(&mut RunProgress) -> T,
+  ) -> (T, BTreeMap<RunSlug, RunProgress>) {
     self.read_sequence += 1;
     let sequence = self.read_sequence;
-    let progress = self
-      .runs
+    let progress = runs
       .entry(run_slug.clone())
       .or_insert_with(|| RunProgress::new(self.project_cwd.clone(), self.worktrees_root.clone(), self.initial_read));
     progress.last_read = sequence;
     let result = read(progress);
-    self.evict_least_recently_read();
-    result
+    while runs.len() > MAX_TRACKED_RUNS {
+      let Some(oldest) =
+        runs.iter().min_by_key(|(_, progress)| progress.last_read).map(|(run_slug, _)| run_slug.clone())
+      else {
+        break;
+      };
+      runs.remove(&oldest);
+    }
+    (result, runs)
   }
 
-  /// 指定した run 以外の集計を捨てる。
+  /// 指定した run 以外の集計を捨てる。v1 の表にも同じく適用します。
   pub fn retain(&mut self, run_slugs: &[RunSlug]) {
     self.runs.retain(|run_slug, _| run_slugs.contains(run_slug));
-  }
-
-  fn evict_least_recently_read(&mut self) {
-    while self.runs.len() > MAX_TRACKED_RUNS {
-      let Some(oldest) =
-        self.runs.iter().min_by_key(|(_, progress)| progress.last_read).map(|(run_slug, _)| run_slug.clone())
-      else {
-        return;
-      };
-      self.runs.remove(&oldest);
-    }
+    self.v1_runs.retain(|run_slug, _| run_slugs.contains(run_slug));
   }
 }
 

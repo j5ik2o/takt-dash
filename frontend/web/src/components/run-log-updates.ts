@@ -5,14 +5,20 @@
 // startPolling に従う。ログが残っていない run は取得を始めず、取得の途中でログが残っていないと
 // 分かったら、その応答を適用して止まる。取得に失敗した間は直前の状態を保ち、次の成功で続きから
 // 再開する。
-import { applyRunUpdates, type RunLogCursor, type RunLogView, type RunUpdates } from "../state/run-log-stream";
+import {
+  applyRunUpdates,
+  runLogRequestVersion,
+  type RunLogCursor,
+  type RunLogView,
+  type RunUpdates,
+} from "../state/run-log-stream";
 import { startPolling, type PollingHandle } from "./polling";
 
 export type StartRunLogUpdatesOptions = {
   signal: AbortSignal;
   intervalMs: number;
   initialView: RunLogView;
-  fetchUpdates: (cursor: RunLogCursor | undefined) => Promise<RunUpdates>;
+  fetchUpdates: (cursor: RunLogCursor | undefined, recordVersion: number) => Promise<RunUpdates>;
   onView: (view: RunLogView) => void;
   onError: (error: unknown) => void;
 };
@@ -25,11 +31,11 @@ export function startRunLogUpdates(options: StartRunLogUpdatesOptions): PollingH
   const polling: PollingHandle = startPolling({
     intervalMs: options.intervalMs,
     signal: options.signal,
-    load: () => options.fetchUpdates(view.cursor),
+    load: () => options.fetchUpdates(view.cursor, runLogRequestVersion(view)),
     onValue: (updates) => {
       view = applyRunUpdates(view, updates);
       options.onView(view);
-      if (view.logsRemoved) {
+      if (view.logsRemoved || view.unsupportedVersion === true) {
         polling.stop();
       }
     },

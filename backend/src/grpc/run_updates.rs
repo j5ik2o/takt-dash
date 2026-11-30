@@ -123,7 +123,50 @@ fn fresh_v1_epoch() -> u64 {
   base.saturating_add(NEXT.fetch_add(1, Ordering::Relaxed)) & ((1 << 53) - 1)
 }
 
-/// 公開記録を proto の形にする。wire_size は符号化長そのものです。
+/// BFF が返す JSON での、記録1件のバイト数。生成コードの toJSON と同じ項目だけを
+/// 同じ値で数えます（並びは長さに影響しません）。
+fn record_json_len(record: &RunLogRecord) -> usize {
+  let mut map = serde_json::Map::new();
+  if !record.source.is_empty() {
+    map.insert("source".to_owned(), Value::String(record.source.clone()));
+  }
+  if !record.filename.is_empty() {
+    map.insert("filename".to_owned(), Value::String(record.filename.clone()));
+  }
+  if !record.kind.is_empty() {
+    map.insert("kind".to_owned(), Value::String(record.kind.clone()));
+  }
+  if let Some(recorded_at) = &record.recorded_at {
+    if let Some(time) = DateTime::from_timestamp(recorded_at.seconds, u32::try_from(recorded_at.nanos).unwrap_or(0)) {
+      map.insert("recordedAt".to_owned(), Value::String(time.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)));
+    }
+  }
+  if record.time_approximate {
+    map.insert("timeApproximate".to_owned(), Value::Bool(true));
+  }
+  if !record.step.is_empty() {
+    map.insert("step".to_owned(), Value::String(record.step.clone()));
+  }
+  if let Some(iteration) = record.iteration {
+    map.insert("iteration".to_owned(), Value::from(iteration));
+  }
+  if record.sequence != 0 {
+    map.insert("sequence".to_owned(), Value::from(record.sequence));
+  }
+  if !record.redacted_json.is_empty() {
+    map.insert("redactedJson".to_owned(), Value::String(record.redacted_json.clone()));
+  }
+  if record.truncated {
+    map.insert("truncated".to_owned(), Value::Bool(true));
+  }
+  if record.wire_size != 0 {
+    map.insert("wireSize".to_owned(), Value::from(record.wire_size));
+  }
+  serde_json::to_string(&Value::Object(map)).map_or(usize::MAX, |text| text.len())
+}
+
+/// 公開記録を proto の形にする。wire_size は、protobuf の符号化長と BFF の JSON
+/// （区切りを含む）の大きい側で、自身の桁で変わるため安定するまで繰り返して決めます。
 fn to_record(record: &PublicRecord) -> RunLogRecord {
   let mut proto = RunLogRecord {
     source:           record.source.clone(),
@@ -138,10 +181,15 @@ fn to_record(record: &PublicRecord) -> RunLogRecord {
     truncated:        record.truncated,
     wire_size:        0,
   };
-  let size = proto.encoded_len();
-  proto.wire_size = i64::try_from(size).unwrap_or(i64::MAX);
-  let size = proto.encoded_len();
-  proto.wire_size = i64::try_from(size).unwrap_or(i64::MAX);
+  let mut size = 0i64;
+  loop {
+    proto.wire_size = size;
+    let next = i64::try_from(proto.encoded_len().max(record_json_len(&proto) + 1)).unwrap_or(i64::MAX);
+    if next == size {
+      break;
+    }
+    size = next;
+  }
   proto
 }
 
@@ -402,17 +450,22 @@ fn remote_record(row: &Value, index: u64) -> RunLogRecord {
 }
 
 /// 窓のバイト予算（508 KiB）と件数（200）に収まる最大の連続した末尾を取り出す。
+/// バイトは protobuf と BFF の JSON の両方で判定します。
 fn trim_window(records: Vec<RunLogRecord>) -> (Vec<RunLogRecord>, bool) {
   let mut kept: Vec<RunLogRecord> = Vec::new();
-  let mut bytes = 0usize;
+  let mut json_bytes = 0usize;
+  let mut proto_bytes = 0usize;
   let mut trimmed = false;
   for record in records.into_iter().rev() {
-    let size = usize::try_from(record.wire_size).unwrap_or(usize::MAX);
-    if kept.len() >= 200 || bytes + size > 508 * 1024 {
+    let json_cost = record_json_len(&record) + 1;
+    let proto_len = record.encoded_len();
+    let proto_cost = proto_len + 1 + crate::run_progress::varint_len(proto_len as u64);
+    if kept.len() >= 200 || json_bytes + json_cost > 508 * 1024 - 1 || proto_bytes + proto_cost > 508 * 1024 {
       trimmed = true;
       break;
     }
-    bytes += size;
+    json_bytes += json_cost;
+    proto_bytes += proto_cost;
     kept.push(record);
   }
   kept.reverse();
