@@ -159,20 +159,25 @@ pub enum MetaRead {
 #[derive(Debug, Clone, PartialEq)]
 pub struct BodyLogRead {
   /// 4 キーを除去し長さの上限を適用したレコード。
-  pub records:      Vec<Value>,
+  pub records:             Vec<Value>,
   /// `records` と同じ順序の、run ディレクトリからの相対ファイル名。
-  pub record_files: Vec<String>,
+  pub record_files:        Vec<String>,
   /// 解釈できずに飛ばした行の件数。
-  pub skipped:      usize,
+  pub skipped:             usize,
+  /// この読みで最後に現れた workflow_start より後で飛ばした行の件数。読みの
+  /// 中に workflow_start が無ければ、飛ばした行のすべてが現在の世代へ帰属
+  /// するため `skipped` と同じです。欠落を入力順に世代へ帰属させるために
+  /// 使います。
+  pub skipped_after_start: usize,
   /// 本体ログの置き場が残っていない。
-  pub missing:      bool,
+  pub missing:             bool,
   /// この呼び出しで読んだ本体ログのバイト数の合計。末尾から読み始めるときに、範囲の直前が行の
   /// 区切りかを確かめるために読む1バイトは含めません。
-  pub bytes_read:   u64,
+  pub bytes_read:          u64,
   /// 末尾の範囲から読み始め、範囲より前の記録を読んでいないファイルがあった。
-  pub skipped_head: bool,
+  pub skipped_head:        bool,
   /// 読み位置を使わずに読み始めたファイル（初めて読む、縮小した、置き換わった）があった。
-  pub restarted:    bool,
+  pub restarted:           bool,
 }
 
 /// run の `reports/` の下にある1件のレポート。
@@ -516,6 +521,7 @@ impl RunLogReader {
     let mut records = Vec::new();
     let mut record_files = Vec::new();
     let mut skipped = 0;
+    let mut skipped_after_start = 0;
     let mut bytes_read = 0;
     let mut skipped_head = false;
     let mut restarted = false;
@@ -598,7 +604,10 @@ impl RunLogReader {
           .map(|relative| relative.to_string_lossy().replace('\\', "/"))
           .unwrap_or_else(|_| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
         pump.run(&mut self.input_budget, &mut |line| match line {
-          | PumpedLine::Oversized => skipped += 1,
+          | PumpedLine::Oversized => {
+            skipped += 1;
+            skipped_after_start += 1;
+          },
           | PumpedLine::Complete(line) => {
             let line = line.strip_suffix(b"\n").unwrap_or(line);
             if line.is_empty() {
@@ -606,17 +615,25 @@ impl RunLogReader {
             }
             let Ok(text) = std::str::from_utf8(line) else {
               skipped += 1;
+              skipped_after_start += 1;
               return;
             };
             let Ok(mut record) = serde_json::from_str::<Value>(text) else {
               skipped += 1;
+              skipped_after_start += 1;
               return;
             };
             if !record.is_object() {
               skipped += 1;
+              skipped_after_start += 1;
               return;
             }
             sanitize(&mut record);
+            if record.get("type").and_then(Value::as_str) == Some("workflow_start") {
+              // 新しい世代が始まるため、ここより前で飛ばした行は前の世代へ
+              // 帰属させ、数え直します。
+              skipped_after_start = 0;
+            }
             if let Some(cap) = &cap {
               work += record_work_estimate(&record);
               if work >= WORKING_TRIP_BYTES {
@@ -661,7 +678,7 @@ impl RunLogReader {
     if in_batch {
       self.batch_work = work;
     }
-    BodyLogRead { records, record_files, skipped, missing, bytes_read, skipped_head, restarted }
+    BodyLogRead { records, record_files, skipped, skipped_after_start, missing, bytes_read, skipped_head, restarted }
   }
 
   /// 本体ログの読み位置を1つでも持っているか。

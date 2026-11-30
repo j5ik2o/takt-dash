@@ -240,12 +240,15 @@ impl RunProgress {
       self.active = true;
       self.v1_omitted = true;
     }
-    if body_log.skipped > 0 {
-      self.v1_omitted = true;
-    }
     for (record, filename) in body_log.records.iter().zip(body_log.record_files.iter()) {
       self.ingest(record);
       self.push_v1_record(record, filename, "body");
+    }
+    // この読みで最後の workflow_start より後で飛ばした行の欠落は、取り込んだ
+    // 後の世代へ帰属させます。世代の初期化より前に印を立てると、初期化で
+    // 消えてしまいます。
+    if body_log.skipped_after_start > 0 {
+      self.v1_omitted = true;
     }
     // 付随・セッションの入口の記録も、同じ窓へ同じ公開射影で足します（issue #80 A1）。
     // 解釈できずに飛ばした行は、本体ログと同じく省略の印を立てます。
