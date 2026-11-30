@@ -535,108 +535,127 @@ impl RunLogReader {
     // バッチでは、見積もりの合計を呼び出しの始めに引き継いで終わりに戻し、
     // 本体・付随・セッションの呼び出しをまたいで合算します。
     let mut work: u64 = if in_batch { self.batch_work } else { 0 };
-    let mut files = logs_dir.as_deref().map(|dir| self.log_dir_page(dir)).unwrap_or_default();
-    files.retain(|path| {
-      path.extension().and_then(|extension| extension.to_str()) == Some(BODY_LOG_EXTENSION)
-        && path
-          .file_name()
-          .and_then(|name| name.to_str())
-          .is_some_and(|name| !SESSION_LOG_SIDECAR_SUFFIXES.iter().any(|suffix| name.ends_with(suffix)))
-    });
-    for path in files {
-      if self.input_budget == 0 || !self.batch_active() {
-        break;
-      }
-      let Ok(metadata) = fs::metadata(&path) else {
-        continue;
-      };
-      let size = metadata.len();
-      let inode = metadata.ino();
-      let (start, from_tail, discarding, partial) = match self.cursors.get(&path) {
-        | Some(cursor)
-          if cursor.inode == inode
-            && size >= cursor.offset + if cursor.discarding { 0 } else { cursor.partial.len() as u64 } =>
-        {
-          (cursor.offset, false, cursor.discarding, cursor.partial.clone())
-        },
-        | _ => {
-          // 読み直しになるのは、読み位置を持つファイルが置き換わったか
-          // 縮んだときと、読み位置がまだ無い（すべて捨てた直後を含む）とき
-          // だけです。ほかのファイルの読み位置が残っている状態で前回まで
-          // 無かったファイルが現れた場合は、既存の窓の世代と読み位置を
-          // 保ったまま、そのファイルを新しい追記として読みます（issue #80 A1）。
-          if self.cursors.contains_key(&path) || self.cursors.is_empty() {
-            restarted = true;
-          }
-          match self.initial_read {
-            | InitialRead::Tail(limit) if size > limit => (size - limit, true, false, Vec::new()),
-            | InitialRead::Tail(_) | InitialRead::Start => (0, false, false, Vec::new()),
-          }
-        },
-      };
-      // 末尾から読むときは、範囲の直前の1バイトも読み、範囲の先頭が行頭かを確かめる。
-      // 行頭でなければ、先頭の部分行は知らせずに読み捨てます。続きから読むときは、
-      // 組み立て中の行のバイト列の分だけ先から読みます（その分は消費済みの位置に
-      // 含まれません）。
-      let read_from = if from_tail { start - 1 } else { start + partial.len() as u64 };
-      let Ok(mut file) = File::open(&path) else {
-        continue;
-      };
-      if file.seek(SeekFrom::Start(read_from)).is_err() {
-        continue;
-      }
-      let base = if from_tail { LinePump::discarding_prefix(file) } else { LinePump::new(file, partial, discarding) };
-      let mut pump = base.with_stop(self.batch_guard.clone()).with_cap(cap.clone());
-      let filename = path
-        .strip_prefix(run_dir)
-        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-        .unwrap_or_else(|_| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
-      pump.run(&mut self.input_budget, &mut |line| match line {
-        | PumpedLine::Oversized => skipped += 1,
-        | PumpedLine::Complete(line) => {
-          let line = line.strip_suffix(b"\n").unwrap_or(line);
-          if line.is_empty() {
-            return;
-          }
-          let Ok(text) = std::str::from_utf8(line) else {
-            skipped += 1;
-            return;
-          };
-          let Ok(mut record) = serde_json::from_str::<Value>(text) else {
-            skipped += 1;
-            return;
-          };
-          if !record.is_object() {
-            skipped += 1;
-            return;
-          }
-          sanitize(&mut record);
-          if let Some(cap) = &cap {
-            work += record_work_estimate(&record);
-            if work >= WORKING_TRIP_BYTES {
-              cap.store(false, std::sync::atomic::Ordering::SeqCst);
-            }
-          }
-          records.push(record);
-          record_files.push(filename.clone());
-        },
+    // バッチの中では1頁だけを処理します。バッチの外の集計読み（旧詳細・
+    // 要約）では、候補の到達を1頁で打ち切らず、巡回の周回が完了するまで
+    // 頁を進めます。読み取り量の上限は、ファイルごとの読み位置と末尾読みの
+    // 範囲で従来どおり決まります（候補の到達と読み取りバイトの上限は別です）。
+    let rounds_at_start = logs_dir.as_deref().map(|dir| self.dir_completed_round(dir)).unwrap_or(0);
+    loop {
+      let mut files = logs_dir.as_deref().map(|dir| self.log_dir_page(dir)).unwrap_or_default();
+      files.retain(|path| {
+        path.extension().and_then(|extension| extension.to_str()) == Some(BODY_LOG_EXTENSION)
+          && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| !SESSION_LOG_SIDECAR_SUFFIXES.iter().any(|suffix| name.ends_with(suffix)))
       });
-      bytes_read += pump.pulled().saturating_sub(u64::from(from_tail));
-      if from_tail {
-        if !pump.prefix_done() {
-          // 末尾の範囲に改行が無く、部分行の読み捨てが終わりませんでした。読み捨ての
-          // 続きから再開できるよう位置を残し、変わらない末尾を読み直さないように
-          // します。改行を見た時点で、読み捨てた行は欠落として数えます。
-          let partial = pump.take_partial();
-          let offset = read_from + pump.consumed();
-          self.cursors.insert(path, Cursor { offset, inode, discarding: true, partial });
+      for path in files {
+        if self.input_budget == 0 || !self.batch_active() {
+          break;
+        }
+        let Ok(metadata) = fs::metadata(&path) else {
+          continue;
+        };
+        let size = metadata.len();
+        let inode = metadata.ino();
+        let (start, from_tail, discarding, partial) = match self.cursors.get(&path) {
+          | Some(cursor)
+            if cursor.inode == inode
+              && size >= cursor.offset + if cursor.discarding { 0 } else { cursor.partial.len() as u64 } =>
+          {
+            (cursor.offset, false, cursor.discarding, cursor.partial.clone())
+          },
+          | _ => {
+            // 読み直しになるのは、読み位置を持つファイルが置き換わったか
+            // 縮んだときと、読み位置がまだ無い（すべて捨てた直後を含む）とき
+            // だけです。ほかのファイルの読み位置が残っている状態で前回まで
+            // 無かったファイルが現れた場合は、既存の窓の世代と読み位置を
+            // 保ったまま、そのファイルを新しい追記として読みます（issue #80 A1）。
+            if self.cursors.contains_key(&path) || self.cursors.is_empty() {
+              restarted = true;
+            }
+            match self.initial_read {
+              | InitialRead::Tail(limit) if size > limit => (size - limit, true, false, Vec::new()),
+              | InitialRead::Tail(_) | InitialRead::Start => (0, false, false, Vec::new()),
+            }
+          },
+        };
+        // 末尾から読むときは、範囲の直前の1バイトも読み、範囲の先頭が行頭かを確かめる。
+        // 行頭でなければ、先頭の部分行は知らせずに読み捨てます。続きから読むときは、
+        // 組み立て中の行のバイト列の分だけ先から読みます（その分は消費済みの位置に
+        // 含まれません）。
+        let read_from = if from_tail { start - 1 } else { start + partial.len() as u64 };
+        let Ok(mut file) = File::open(&path) else {
+          continue;
+        };
+        if file.seek(SeekFrom::Start(read_from)).is_err() {
           continue;
         }
-        skipped_head = true;
+        let base = if from_tail { LinePump::discarding_prefix(file) } else { LinePump::new(file, partial, discarding) };
+        let mut pump = base.with_stop(self.batch_guard.clone()).with_cap(cap.clone());
+        let filename = path
+          .strip_prefix(run_dir)
+          .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+          .unwrap_or_else(|_| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
+        pump.run(&mut self.input_budget, &mut |line| match line {
+          | PumpedLine::Oversized => skipped += 1,
+          | PumpedLine::Complete(line) => {
+            let line = line.strip_suffix(b"\n").unwrap_or(line);
+            if line.is_empty() {
+              return;
+            }
+            let Ok(text) = std::str::from_utf8(line) else {
+              skipped += 1;
+              return;
+            };
+            let Ok(mut record) = serde_json::from_str::<Value>(text) else {
+              skipped += 1;
+              return;
+            };
+            if !record.is_object() {
+              skipped += 1;
+              return;
+            }
+            sanitize(&mut record);
+            if let Some(cap) = &cap {
+              work += record_work_estimate(&record);
+              if work >= WORKING_TRIP_BYTES {
+                cap.store(false, std::sync::atomic::Ordering::SeqCst);
+              }
+            }
+            records.push(record);
+            record_files.push(filename.clone());
+          },
+        });
+        bytes_read += pump.pulled().saturating_sub(u64::from(from_tail));
+        if from_tail {
+          if !pump.prefix_done() {
+            // 末尾の範囲に改行が無く、部分行の読み捨てが終わりませんでした。読み捨ての
+            // 続きから再開できるよう位置を残し、変わらない末尾を読み直さないように
+            // します。改行を見た時点で、読み捨てた行は欠落として数えます。
+            let partial = pump.take_partial();
+            let offset = read_from + pump.consumed();
+            self.cursors.insert(path, Cursor { offset, inode, discarding: true, partial });
+            continue;
+          }
+          skipped_head = true;
+        }
+        let partial = pump.take_partial();
+        let offset = if from_tail { read_from + pump.consumed() } else { start + pump.consumed() };
+        self.cursors.insert(path, Cursor { offset, inode, discarding: pump.discarding(), partial });
       }
-      let partial = pump.take_partial();
-      let offset = if from_tail { read_from + pump.consumed() } else { start + pump.consumed() };
-      self.cursors.insert(path, Cursor { offset, inode, discarding: pump.discarding(), partial });
+      if self.batch_cap.is_some() || logs_dir.is_none() {
+        break;
+      }
+      if logs_dir.as_deref().is_some_and(|dir| self.dir_completed_round(dir) > rounds_at_start) {
+        break;
+      }
+      // 次の頁を引くために、今の頁を手放します。
+      if let Some(dir) = &logs_dir {
+        if let Some(walk) = self.dir_walks.get(dir) {
+          walk.lock().unwrap_or_else(|error| error.into_inner()).page = None;
+        }
+      }
     }
 
     if in_batch {
