@@ -395,6 +395,16 @@ pub(super) async fn fetch_remote_v1(
                 let outcome = confirm_remote(&mut state, records, first.total, last_row_json, (clock)());
                 return (state, Ok(outcome));
               },
+              | Some(first) if first.total == page.total => {
+                // 先頭の頁は検証できたが、大きさの上限で末尾まで届きません
+                // でした。2つの応答の行は連結せず、末尾を含む照合の頁の連続
+                // 部分（末尾の1件）だけを、省略付きの新しい世代として採用
+                // します（設計657856cの77–82行）。
+                let records = vec![remote_record(&page.rows[0], page.total - 1)];
+                state.hint_total = Some(page.total);
+                let outcome = confirm_remote(&mut state, records, page.total, row_json, (clock)());
+                return (state, Ok(outcome));
+              },
               | _ => {
                 let outcome = state.mark_unconfirmed((clock)());
                 return (state, Ok(outcome));
