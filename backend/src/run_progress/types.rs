@@ -235,9 +235,13 @@ impl PublicRecord {
       kind,
       recorded_at,
       time_approximate: recorded_at.is_none(),
-      // 種類を特定できない記録では、未確認の step を公開しません。
+      // 種類を特定できない記録では、未確認の step と反復回数を公開しません。
       step: if is_unknown { None } else { record.get("step").and_then(Value::as_str).map(str::to_owned) },
-      iteration: record.get("iteration").and_then(Value::as_i64).and_then(|iteration| i32::try_from(iteration).ok()),
+      iteration: if is_unknown {
+        None
+      } else {
+        record.get("iteration").and_then(Value::as_i64).and_then(|iteration| i32::try_from(iteration).ok())
+      },
       json,
       truncated,
     };
@@ -262,9 +266,12 @@ impl PublicRecord {
       "type": "step_complete",
       "step": public_text(step),
       "status": public_text(row.get("status").and_then(Value::as_str).unwrap_or_default()),
-      // 型が合う値だけを固定キーへ入れます。数値でない反復回数は入れません。
-      "iteration": row.get("iteration").and_then(Value::as_i64).map(Value::from).unwrap_or(Value::Null),
     });
+    // 反復回数は、型の合う値だけを入れます。null や行の位置からの代替値は
+    // 作りません。
+    if let Some(iteration) = row.get("iteration").and_then(Value::as_i64) {
+      public["iteration"] = Value::from(iteration);
+    }
     // 公開 JSON の時刻は、記録時刻として解析できた値だけを入れます。解析できない
     // 文字列は、時刻が無い記録として扱います。
     if let Some(timestamp) = timestamp.filter(|_| recorded_at.is_some()) {
@@ -279,11 +286,7 @@ impl PublicRecord {
       recorded_at,
       time_approximate: recorded_at.is_none(),
       step: (!step.is_empty()).then(|| public_text(step)),
-      iteration: row
-        .get("iteration")
-        .and_then(Value::as_i64)
-        .and_then(|iteration| i32::try_from(iteration).ok())
-        .or_else(|| i32::try_from(index + 1).ok()),
+      iteration: row.get("iteration").and_then(Value::as_i64).and_then(|iteration| i32::try_from(iteration).ok()),
       json: public.to_string(),
       truncated: false,
     }
