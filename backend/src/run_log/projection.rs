@@ -165,10 +165,27 @@ const ERROR_OBJECT_KEYS: [&str; 15] = [
 /// 公開記録の JSON を、既知のキーだけで組み直す（issue #80 A1）。
 ///
 /// 読み取りの射影（[`sanitize`]）は無害な未知の項目を保ちますが、公開する記録の JSON は
-/// 型付きの公開構築として、既知のキーだけを残します。`usage` の直下は6つのキーだけです。
-/// 値そのものには触れません（文字列の印付けは [`sanitize`] の担当です）。
+/// 型付きの公開構築として、既知のキーだけを残し、型の合わない値はその欄を
+/// 省きます。`usage` の直下は6つのキーだけです。文字列の印付けは
+/// [`sanitize`] の担当です。
 pub(crate) fn project_known_fields(value: &mut Value) {
   project_known_fields_at(value, None);
+}
+
+/// 既知の項目の値の型。型の合わない値は、その欄を省きます（承認設計の
+/// 「既知のイベントで誤った型の値はその欄を省く」）。ここに無い項目は、値の
+/// 形を問いません。
+fn known_field_type_ok(key: &str, item: &Value) -> bool {
+  match key {
+    | "type" | "event_type" | "kind" | "timestamp" | "step" | "persona" | "status" | "model" | "provider" | "tool"
+    | "name" | "phase_name" | "stage" | "method" | "rule" | "reason" | "text" | "role" | "next_step" | "workflow"
+    | "started_at" | "ended_at" => item.is_string(),
+    | "iteration" | "index" | "attempt" | "exit_code" | "duration_ms" | "phase" => item.is_i64() || item.is_u64(),
+    | "parallel" | "isError" | "success" | "usage_missing" => item.is_boolean(),
+    | "usage" => item.is_object(),
+    | "argv" => item.is_array(),
+    | _ => true,
+  }
 }
 
 fn project_known_fields_at(value: &mut Value, parent_key: Option<&str>) {
@@ -178,7 +195,7 @@ fn project_known_fields_at(value: &mut Value, parent_key: Option<&str>) {
         if parent_key == Some("usage") {
           return USAGE_KEYS.contains(&key.as_str()) && is_safe_count(item);
         }
-        KNOWN_KEYS.contains(&key.as_str())
+        KNOWN_KEYS.contains(&key.as_str()) && known_field_type_ok(key, item)
       });
       let keys: Vec<String> = map.keys().cloned().collect();
       for key in keys {
