@@ -132,13 +132,20 @@ fn healthy_remote_runs(slugs: &[String]) -> Value {
 }
 
 async fn mixed_project(count: usize) -> (GrpcHarness, grpc_harness::RunningServer, Arc<AtomicI64>, Vec<String>) {
+  mixed_project_with_locals(count, &["local-1".into()]).await
+}
+
+async fn mixed_project_with_locals(
+  count: usize,
+  locals: &[String],
+) -> (GrpcHarness, grpc_harness::RunningServer, Arc<AtomicI64>, Vec<String>) {
   let slugs: Vec<_> = (0..count).map(|n| format!("remote-{n}")).collect();
   let state = healthy_remote_runs(&slugs);
   let harness =
     GrpcHarness::builder().single_project(project("first", project_dir()), server_meta(), state).http_read().build();
   let at = time("2026-11-30T09:00:00Z");
-  local_runs(&harness, "first", &["local-1".into()]);
-  let runs = slugs.iter().map(String::as_str).chain(["local-1"]).map(|slug| run(slug, "plan", at)).collect();
+  local_runs(&harness, "first", locals);
+  let runs = slugs.iter().chain(locals).map(|slug| run(slug, "plan", at)).collect();
   harness.store.record_success("first", ProjectSnapshot { runs, ..ProjectSnapshot::empty() }, at);
   let tick = Arc::new(AtomicI64::new(at.timestamp()));
   let clock = tick.clone();
@@ -168,6 +175,48 @@ async fn admitting_a_local_window_replaces_the_oldest_unprotected_remote_window(
   server.stop().await;
   assert_ne!(reread.epoch, oldest.epoch, "the local admission must retire the sole eligible remote generation");
   assert!(reread.reset && reread.records.len() == 1);
+}
+
+async fn assert_remote_reentry_after_local_admissions(local_count: usize) {
+  let locals: Vec<_> = (1..=local_count).map(|n| format!("local-{n}")).collect();
+  let (_harness, server, tick, remotes) = mixed_project_with_locals(1, &locals).await;
+  let remote = &remotes[0];
+  let initial = poll_run(server.address, remote, None).await.unwrap();
+  assert!(!initial.tail_unconfirmed);
+  super::a1_remote_tail::assert_tail(&initial, 0, false);
+
+  // Fill the other 31 slots ten seconds later. At t=61 the remote is the only
+  // expired lease, so the next successful local admission must evict it.
+  tick.fetch_add(10, Ordering::SeqCst);
+  for slug in &locals[..31] {
+    let window = poll_run(server.address, slug, None).await.unwrap();
+    assert!(window.reset && window.records.len() == 1);
+  }
+  tick.fetch_add(51, Ordering::SeqCst);
+  for slug in &locals[31..] {
+    let window = poll_run(server.address, slug, None).await.unwrap();
+    assert!(window.reset && window.records.len() == 1);
+    tick.fetch_add(61, Ordering::SeqCst);
+  }
+
+  let reopened = poll_run(server.address, remote, Some((initial.epoch, initial.next))).await.unwrap();
+  server.stop().await;
+  assert_eq!(
+    (reopened.epoch != initial.epoch, reopened.reset, !reopened.tail_unconfirmed, reopened.records.len()),
+    (true, true, true, 1),
+    "reopening the evicted remote after {local_count} local admissions must reset to the confirmed row"
+  );
+  super::a1_remote_tail::assert_tail(&reopened, 0, false);
+}
+
+#[tokio::test]
+async fn remote_reentry_after_32_local_admissions_resets_to_the_confirmed_row() {
+  assert_remote_reentry_after_local_admissions(32).await;
+}
+
+#[tokio::test]
+async fn remote_reentry_after_96_local_admissions_resets_to_the_confirmed_row() {
+  assert_remote_reentry_after_local_admissions(96).await;
 }
 
 #[tokio::test]

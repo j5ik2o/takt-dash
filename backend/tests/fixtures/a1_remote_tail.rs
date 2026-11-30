@@ -93,7 +93,7 @@ fn positions(harness: &GrpcHarness) -> Vec<(u64, u64)> {
 
 // Decode the actual record using the repository proto when v1 becomes available.
 // Its iteration identifies the upstream row even when its step name is redacted.
-fn assert_tail(window: &Window, index: usize, omitted: bool) {
+pub(super) fn assert_tail(window: &Window, index: usize, omitted: bool) {
   use std::{
     io::Write,
     process::{Command, Stdio},
