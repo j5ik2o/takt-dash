@@ -58,6 +58,10 @@ export type RunLogView = {
   logsRemoved: boolean;
   // v1 の状態（issue #80 A1）。v0 の間は持たない。
   recordVersion?: number;
+  // 確定した窓に入っている全記録の番号と大きさ（表示しない付随・セッションの
+  // 記録も含みます）。窓の上限（200件・508 KiB）は表示行だけでなく全記録で
+  // 数えるため、行とは別に持ちます。
+  recordWindow?: readonly { sequence: number; wireSize: number }[];
   lastSuccessAt?: Date;
   tailUnconfirmed?: boolean;
   historyOmitted?: boolean;
@@ -227,6 +231,12 @@ function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
       versionProbe: false,
     };
   }
+  if (view.recordVersion === 0) {
+    // v0 で確定した表示への v1 の応答（差分・reset・末尾未確認）は、どれも旧版の
+    // 位置に対する応答として採用しません。表示と省略注記を保って位置なしで
+    // 取り直し、次の要求は v1 で問い合わせます。
+    return { ...view, cursor: undefined, recordVersion: undefined, activity: updates.activity };
+  }
   if (updates.tailUnconfirmed === true) {
     return {
       ...view,
@@ -236,11 +246,6 @@ function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
       tailUnconfirmed: true,
       versionProbe: false,
     };
-  }
-  if (!updates.reset && view.recordVersion === 0) {
-    // v0 で確定した位置への v1 の差分は、世代と番号が続いていても採用しません。
-    // 表示を保って位置なしで取り直し、次の要求は v1 で問い合わせます。
-    return { ...view, cursor: undefined, recordVersion: undefined, activity: updates.activity };
   }
   const prepared = prepareRecords(updates);
   if (prepared === undefined) {
@@ -253,8 +258,8 @@ function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
 }
 
 /** v1 の reset を適用する。非空の reset は最古と末尾の両方を持ち、件数がその範囲と
- * 一致しなければ採用しません。空の reset は末尾が0（または省略）のときだけ確定し、
- * 非ゼロなら表示と省略注記を保って位置なしで取り直します。 */
+ * 一致しなければ採用しません。空の reset は末尾が0（または省略）で最古が1（または
+ * 省略）のときだけ確定し、食い違うなら表示と省略注記を保って位置なしで取り直します。 */
 function applyRecordReset(view: RunLogView, updates: RunUpdates, prepared: PreparedRecords): RunLogView {
   const { records, sequences } = prepared;
   if (records.length > 0) {
@@ -269,12 +274,16 @@ function applyRecordReset(view: RunLogView, updates: RunUpdates, prepared: Prepa
     }
   } else if (updates.nextSequence !== undefined && updates.nextSequence !== 0) {
     return refetchWithoutCursor(view, updates);
+  } else if (updates.oldestSequence !== undefined && updates.oldestSequence !== 1) {
+    // 空窓の最古は1です。食い違う最古を持つ空の reset は確定しません。
+    return refetchWithoutCursor(view, updates);
   }
   // 空の reset では省略された nextSequence を 0 として、新しい世代の空窓を確定します。
   const next = updates.nextSequence ?? sequences.at(-1) ?? 0;
   return {
     ...view,
     lines: prepared.lines,
+    recordWindow: records.map((record) => ({ sequence: record.sequence, wireSize: record.wireSize })),
     cursor: { epoch: updates.epoch, sequence: next },
     activity: updates.activity,
     logsRemoved: updates.logsRemoved,
@@ -287,13 +296,19 @@ function applyRecordReset(view: RunLogView, updates: RunUpdates, prepared: Prepa
 }
 
 /** v1 の差分を適用する。位置を飛ばす差分と、次の位置が無い・最後の記録と合わない
- * 非空の差分は採用しません。足した結果も、件数と累積の大きさの上限へ先頭から
- * 落として末尾へ絞り、落とした場合は省略注記を立てます。上流の最古が進んでも、
- * 確認済みの行は上限の絞り以外では落としません。 */
+ * 非空の差分は採用しません。保持位置が上流の最古より前（最古−1 より前）を指す
+ * 差分は、続きが欠けるため確定せず位置なしで取り直します。足した結果も、全記録
+ * （表示しない記録も含みます）で数えた件数と累積の大きさの上限へ先頭から落として
+ * 連続した末尾へ絞り、画面の行はその確定した窓から選びます。落とした場合は省略
+ * 注記を立てます。上流の最古が進んでも、確認済みの行は上限の絞り以外では
+ * 落としません。 */
 function applyRecordDiff(view: RunLogView, updates: RunUpdates, prepared: PreparedRecords): RunLogView {
   const { records, sequences } = prepared;
   const cursor = view.cursor;
   if (cursor === undefined || cursor.epoch !== updates.epoch) {
+    return refetchWithoutCursor(view, updates);
+  }
+  if (updates.oldestSequence !== undefined && cursor.sequence < updates.oldestSequence - 1) {
     return refetchWithoutCursor(view, updates);
   }
   if (records.length > 0) {
@@ -309,24 +324,33 @@ function applyRecordDiff(view: RunLogView, updates: RunUpdates, prepared: Prepar
     return refetchWithoutCursor(view, updates);
   }
   const next = updates.nextSequence ?? cursor.sequence;
-  let lines = [...view.lines, ...prepared.lines];
-  let wireBytes = lines.reduce((sum, line) => sum + (line.wireSize ?? 0), 0);
+  // 窓の算定は全記録で行います。窓の保持が無い状態（復元した表示など）では、
+  // 表示行の番号と大きさから窓を組み直します。
+  const previousWindow =
+    view.recordWindow ??
+    view.lines.flatMap((line) =>
+      line.sequence === undefined ? [] : [{ sequence: line.sequence, wireSize: line.wireSize ?? 0 }],
+    );
+  let window = [...previousWindow, ...records.map((record) => ({ sequence: record.sequence, wireSize: record.wireSize }))];
+  let windowBytes = window.reduce((sum, entry) => sum + entry.wireSize, 0);
   let dropped = false;
-  for (;;) {
-    const head = lines[0];
+  while (window.length > MAX_RUN_LOG_LINES || windowBytes > MAX_RUN_LOG_WIRE_BYTES) {
+    const head = window[0];
     if (head === undefined) {
       break;
     }
-    if (lines.length <= MAX_RUN_LOG_LINES && wireBytes <= MAX_RUN_LOG_WIRE_BYTES) {
-      break;
-    }
-    wireBytes -= head.wireSize ?? 0;
-    lines = lines.slice(1);
+    windowBytes -= head.wireSize;
+    window = window.slice(1);
     dropped = true;
   }
+  const windowStart = window[0]?.sequence;
+  const lines = [...view.lines, ...prepared.lines].filter(
+    (line) => line.sequence === undefined || windowStart === undefined || line.sequence >= windowStart,
+  );
   return {
     ...view,
     lines,
+    recordWindow: window,
     cursor: { epoch: updates.epoch, sequence: next },
     activity: updates.activity,
     logsRemoved: updates.logsRemoved,
