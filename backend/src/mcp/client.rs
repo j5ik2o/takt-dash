@@ -32,6 +32,10 @@ pub enum TransportError {
   NotSent(String),
   #[error("takt-mcp から {0} 秒以内に応答がありませんでした")]
   Timeout(u64),
+  /// 要求を送る前の確立が期限切れになった。takt-mcp は要求を受け取っておらず、失敗の
+  /// 理由は期限切れです。送ったあとの時間切れ（結果が不明）とは区別します。
+  #[error("takt-mcp へ要求を送る前の確立が {0} 秒以内に終わりませんでした")]
+  NotSentTimeout(u64),
   #[error("takt-mcp の再起動を抑制しています。あと {0} 秒ほど待ってから再試行します")]
   Backoff(u64),
   #[error("takt-mcp の応答が JSON として不正です: {0}")]
@@ -54,6 +58,7 @@ impl TransportError {
       | TransportError::Io(_) => "transport_io",
       | TransportError::NotSent(_) => "transport_not_sent",
       | TransportError::Timeout(_) => "transport_timeout",
+      | TransportError::NotSentTimeout(_) => "transport_not_sent_timeout",
       | TransportError::Backoff(_) => "transport_backoff",
       | TransportError::InvalidJson(_) => "transport_invalid_json",
       | TransportError::Http(_) => "transport_http",

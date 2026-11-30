@@ -332,6 +332,11 @@ impl SessionInner {
       let collected = timeout(request_timeout, read_body(response.into_body()))
         .await
         .map_err(|_| ExchangeError::Transport(TransportError::Timeout(request_timeout.as_secs())))??;
+      if status == StatusCode::GATEWAY_TIMEOUT {
+        // 上流が明示した期限切れ（HTTP 504）は、こちらで測った時間切れと同じ期限の
+        // 分類にします（issue #80 A1）。
+        return Err(ExchangeError::Transport(TransportError::Timeout(request_timeout.as_secs())));
+      }
       if !status.is_success() && status != StatusCode::ACCEPTED && status != StatusCode::NO_CONTENT {
         return Err(ExchangeError::Status(status));
       }
@@ -468,9 +473,14 @@ impl HttpReadHandle {
     }
     let inner = self.session.inner.clone();
     let request_timeout = self.request_timeout;
-    tokio::spawn(async move { inner.establish(request_timeout).await })
-      .await
-      .map_err(|error| TransportError::Io(format!("HTTP セッションの確立が中断されました: {error}")))?
+    match tokio::spawn(async move { inner.establish(request_timeout).await }).await {
+      | Ok(Ok(session)) => Ok(session),
+      // 確立の期限切れは、道具をまだ送っていないことと期限切れの両方を型で保ちます。
+      // 送ったあとの時間切れ（結果が不明）へ誤って変換しません（issue #80 A1）。
+      | Ok(Err(TransportError::Timeout(seconds))) => Err(TransportError::NotSentTimeout(seconds)),
+      | Ok(Err(error)) => Err(error),
+      | Err(error) => Err(TransportError::Io(format!("HTTP セッションの確立が中断されました: {error}"))),
+    }
   }
 
   /// 次の呼び出しが補助の読みで、予算の印が立っているか。
@@ -547,11 +557,12 @@ impl HttpReadHandle {
 
 /// セッションを確立できなかった失敗を、道具を送る前の失敗として返す。
 ///
-/// 初期化の時間切れは、遅延として扱えるよう型を保ちます（issue #80 A1）。道具を
-/// 送っていないことは、確立の段で起きた失敗であることから呼び出し側が判断します。
+/// 初期化の時間切れは、遅延として扱えるよう型を保ちます（issue #80 A1）。確立の段で
+/// 期限切れになった失敗は、送っていないことと期限切れの両方を保つ
+/// [`TransportError::NotSentTimeout`] のまま返します。
 fn not_sent(error: TransportError) -> TransportError {
   match error {
-    | error @ (TransportError::NotSent(_) | TransportError::Timeout(_)) => error,
+    | error @ (TransportError::NotSent(_) | TransportError::NotSentTimeout(_) | TransportError::Timeout(_)) => error,
     | error => TransportError::NotSent(format!("セッションを確立できませんでした（{error}）")),
   }
 }
