@@ -143,7 +143,9 @@ export function applyRunUpdates(view: RunLogView, updates: RunUpdates): RunLogVi
     if (view.versionProbe === true) {
       return { ...view, versionProbe: false, unsupportedVersion: true };
     }
-    return { ...view, cursor: undefined, versionProbe: true, logsRemoved: updates.logsRemoved };
+    // 未知の版への位置なし v0 の探索は、v1 への切替待ちより優先します。切替待ちの
+    // 印は解き、次の取得を位置なしの v0 にします。
+    return { ...view, cursor: undefined, versionProbe: true, v1SwitchPending: false, logsRemoved: updates.logsRemoved };
   }
   if (version === 1) {
     return applyRecordUpdates(view, updates);

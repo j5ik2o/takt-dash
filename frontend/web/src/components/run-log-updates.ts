@@ -45,6 +45,14 @@ export function startRunLogUpdates(options: StartRunLogUpdatesOptions): PollingH
         probing = false;
         const version = updates.recordVersion;
         if (version === 0 || version === undefined) {
+          if (updates.logsRemoved) {
+            // 探索への応答でも logsRemoved は版の判定より先に採用し、表示を
+            // 消して自動取得を止めます。
+            view = applyRunUpdates({ ...view, v1Probe: false }, updates);
+            options.onView(view);
+            polling.stop();
+            return;
+          }
           // 探索への旧版の応答は表示へ混ぜません。印だけを解き、確定済みの
           // 位置から通常の v0 取得を再開します。
           view = { ...view, v1Probe: false };

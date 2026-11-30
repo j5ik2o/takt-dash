@@ -163,21 +163,24 @@ export function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLo
  * 省略）のときだけ確定し、食い違うなら表示と省略注記を保って位置なしで取り直します。 */
 function applyRecordReset(view: RunLogView, updates: RunUpdates, prepared: PreparedRecords): RunLogView {
   const { records, sequences } = prepared;
+  // v1 への切替待ちで不正な reset を受けたら、活動を含む確定した状態をすべて
+  // 保ちます。通常の v1 では、表示と省略注記を保って位置なしで取り直します。
+  const reject = (): RunLogView => (view.recordVersion === 0 ? view : refetchWithoutCursor(view, updates));
   if (records.length > 0) {
     if (updates.oldestSequence === undefined || updates.nextSequence === undefined) {
-      return refetchWithoutCursor(view, updates);
+      return reject();
     }
     if (sequences[0] !== updates.oldestSequence || sequences.at(-1) !== updates.nextSequence) {
-      return refetchWithoutCursor(view, updates);
+      return reject();
     }
     if (records.length !== updates.nextSequence - updates.oldestSequence + 1) {
-      return refetchWithoutCursor(view, updates);
+      return reject();
     }
   } else if (updates.nextSequence !== undefined && updates.nextSequence !== 0) {
-    return refetchWithoutCursor(view, updates);
+    return reject();
   } else if (updates.oldestSequence !== undefined && updates.oldestSequence !== 1) {
     // 空窓の最古は1です。食い違う最古を持つ空の reset は確定しません。
-    return refetchWithoutCursor(view, updates);
+    return reject();
   }
   // 空の reset では省略された nextSequence を 0 として、新しい世代の空窓を確定します。
   const next = updates.nextSequence ?? sequences.at(-1) ?? 0;
