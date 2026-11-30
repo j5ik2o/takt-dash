@@ -168,22 +168,71 @@ const createAttemptUrls = (url: string, screen: string): (() => string) => {
   };
 };
 
+type ActivityWatchdog = {
+  /** 有効な受信（または接続の開始）を記録し、見張りを張り直す。 */
+  markActive: (target: EventSourceLike) => void;
+  /** 見張りの発火と checkStale で共通の判定を行う。 */
+  evaluate: (target: EventSourceLike) => void;
+  clear: () => void;
+};
+
+/**
+ * 無音の見張り。最後の有効な受信からの経過を壁時計で判定し、見張り時間を過ぎたら
+ * 切断として扱います（issue #383）。見張りのタイマーは常に1本だけ持ちます。
+ */
+const createActivityWatchdog = (options: {
+  schedule: Schedule;
+  now: () => number;
+  staleTimeoutMs: number;
+  isCurrent: (target: EventSourceLike) => boolean;
+  disconnect: (target: EventSourceLike) => void;
+}): ActivityWatchdog => {
+  const watchdog = createTimerSlot(options.schedule);
+  let lastActivityAt = 0; // 最後の有効な受信（または接続の開始）の壁時計
+  const evaluate = (target: EventSourceLike): void => {
+    if (!options.isCurrent(target)) {
+      return;
+    }
+    const judged = judgeFreshness(options.now(), lastActivityAt, options.staleTimeoutMs);
+    if (judged.stale) {
+      options.disconnect(target);
+    } else {
+      lastActivityAt = judged.lastActivityAt;
+      watchdog.set(() => evaluate(target), judged.rearmDelayMs);
+    }
+  };
+  return {
+    markActive: (target) => {
+      lastActivityAt = options.now();
+      watchdog.set(() => evaluate(target), options.staleTimeoutMs);
+    },
+    evaluate,
+    clear: watchdog.clear,
+  };
+};
+
 export function openStateStream(options: OpenStateStreamOptions): StateStream {
   const staleTimeoutMs = options.staleTimeoutMs ?? STATE_STREAM_STALE_TIMEOUT_MS;
   assertStaleTimeout(staleTimeoutMs);
   const now = options.now ?? (() => Date.now());
   const reconnect = createTimerSlot(options.scheduleReconnect ?? scheduleWithTimeout);
-  const watchdog = createTimerSlot(options.scheduleWatchdog ?? scheduleWithTimeout);
   let closed = false;
   // 現在の接続。切断・close で undefined にし、古い接続のイベントはこれと比べて捨てる。
   let source: EventSourceLike | undefined;
   // 連続失敗の回数。受信に成功したら 0 に戻し、次の失敗を再び 1 秒待ちから始める。
   let consecutiveFailures = 0;
-  let lastActivityAt = 0; // 最後の有効な受信（または接続の開始）の壁時計
   const nextUrl = createAttemptUrls(options.url, options.screenId ?? createScreenId());
   const isCurrent = (target: EventSourceLike) => !closed && source === target;
 
-  const disconnect = (target: EventSourceLike) => {
+  const watchdog = createActivityWatchdog({
+    schedule: options.scheduleWatchdog ?? scheduleWithTimeout,
+    now,
+    staleTimeoutMs,
+    isCurrent,
+    disconnect,
+  });
+
+  function disconnect(target: EventSourceLike): void {
     if (!isCurrent(target)) {
       return;
     }
@@ -198,26 +247,7 @@ export function openStateStream(options: OpenStateStreamOptions): StateStream {
     consecutiveFailures += 1;
     // close は予約を取り消し、取り消した予約は発火しても走らない（createTimerSlot）。
     reconnect.set(connect, delayMs);
-  };
-
-  // 見張りの発火と checkStale で共通の判定。
-  const evaluateFreshness = (target: EventSourceLike) => {
-    if (!isCurrent(target)) {
-      return;
-    }
-    const judged = judgeFreshness(now(), lastActivityAt, staleTimeoutMs);
-    if (judged.stale) {
-      disconnect(target);
-    } else {
-      lastActivityAt = judged.lastActivityAt;
-      watchdog.set(() => evaluateFreshness(target), judged.rearmDelayMs);
-    }
-  };
-
-  const markActive = (target: EventSourceLike) => {
-    lastActivityAt = now();
-    watchdog.set(() => evaluateFreshness(target), staleTimeoutMs);
-  };
+  }
 
   const connect = () => {
     const current = options.createEventSource(nextUrl());
@@ -232,12 +262,12 @@ export function openStateStream(options: OpenStateStreamOptions): StateStream {
       const state = degradeUnguaranteedState(restoreDashboardState(JSON.parse(event.data)));
       consecutiveFailures = 0;
       // onState の中で close されてもタイマーが残らないよう、見張りを先に張り直す。
-      markActive(current);
+      watchdog.markActive(current);
       options.onState(state);
     };
     current.onerror = () => disconnect(current);
     // 1 件も届かないまま黙る接続も検知できるよう、開いた時点から見張る。
-    markActive(current);
+    watchdog.markActive(current);
   };
 
   connect();
@@ -245,7 +275,7 @@ export function openStateStream(options: OpenStateStreamOptions): StateStream {
   return {
     checkStale: () => {
       if (source !== undefined) {
-        evaluateFreshness(source);
+        watchdog.evaluate(source);
       }
     },
     close: () => {

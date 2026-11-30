@@ -1,0 +1,752 @@
+//! 公開射影と秘匿情報のマスク。
+//!
+//! 記録を公開の形へ射影するときに、既知のキーだけを残し、秘匿らしい値と自由文を
+//! マスクします。射影の上限（深さ・件数・要約の長さ）はここで一括して持ちます。
+
+use serde_json::Value;
+
+use super::MAX_SUMMARY_CHARS;
+
+const MASK: &str = "***";
+/// 公開射影で辿る入れ子の深さの上限（issue #80 A1）。
+const MAX_PROJECTION_DEPTH: usize = 8;
+/// 公開射影で残す配列の要素数の上限（issue #80 A1）。
+const MAX_PROJECTION_ITEMS: usize = 50;
+/// 完了したステップの種類。本文（content）を残せるのはこの種類だけです。
+const COMPLETION_KINDS: [&str; 2] = ["step_complete", "phase_complete"];
+/// エラーの種類。本文や理由を持たず、分類だけを残します。
+const ERROR_KINDS: [&str; 3] = ["error", "assistant_error", "tool_result"];
+/// 名前（小文字化し `_` と `-` を除いた形）にこれらを含むキーは、値ごと除去します。
+const SENSITIVE_KEY_PARTS: [&str; 10] = [
+  "authorization",
+  "token",
+  "secret",
+  "password",
+  "passwd",
+  "cookie",
+  "setcookie",
+  "apikey",
+  "privatekey",
+  "credential",
+];
+/// プロンプト本文のキー（名前を正規化した形）。すべての種類で除去します。
+const PROMPT_KEY_NAMES: [&str; 3] = ["systemprompt", "userinstruction", "instruction"];
+/// usage の直下で数値として残せる6つのキー（issue #80 A1 の使用量の例外）。
+const USAGE_KEYS: [&str; 6] = [
+  "input_tokens",
+  "output_tokens",
+  "total_tokens",
+  "cached_input_tokens",
+  "cache_creation_input_tokens",
+  "cache_read_input_tokens",
+];
+/// 公開記録の JSON に残す既知のキー（issue #80 A1）。公開記録は [`project_known_fields`] で
+/// このキーだけを残して組み直します。読み取りの射影（[`sanitize`]）は別の契約で、
+/// 無害な未知の項目を保ちます。
+const KNOWN_KEYS: [&str; 42] = [
+  "type",
+  "event",
+  "event_type",
+  "kind",
+  "data",
+  "timestamp",
+  "step",
+  "persona",
+  "iteration",
+  "status",
+  "model",
+  "provider",
+  "stack",
+  "parallel",
+  "isError",
+  "content",
+  "usage",
+  "success",
+  "usage_missing",
+  "reason",
+  "tool",
+  "name",
+  "value",
+  "headers",
+  "argv",
+  "phase",
+  "phase_name",
+  "stage",
+  "method",
+  "rule",
+  "result",
+  "text",
+  "items",
+  "index",
+  "id",
+  "role",
+  "next_step",
+  "attempt",
+  "exit_code",
+  "duration_ms",
+  "started_at",
+  "ended_at",
+];
+
+/// エラーの種類のオブジェクトに残すキー。
+const ERROR_OBJECT_KEYS: [&str; 15] = [
+  "type",
+  "kind",
+  "event",
+  "event_type",
+  "data",
+  "timestamp",
+  "step",
+  "persona",
+  "iteration",
+  "status",
+  "model",
+  "workflow",
+  "stack",
+  "parallel",
+  "isError",
+];
+
+/// 公開記録の JSON を、既知のキーだけで組み直す（issue #80 A1）。
+///
+/// 読み取りの射影（[`sanitize`]）は無害な未知の項目を保ちますが、公開する記録の JSON は
+/// 型付きの公開構築として、既知のキーだけを残します。`usage` の直下は6つのキーだけです。
+/// 値そのものには触れません（文字列の印付けは [`sanitize`] の担当です）。
+pub(crate) fn project_known_fields(value: &mut Value) {
+  project_known_fields_at(value, None);
+}
+
+fn project_known_fields_at(value: &mut Value, parent_key: Option<&str>) {
+  match value {
+    | Value::Object(map) => {
+      map.retain(|key, item| {
+        if parent_key == Some("usage") {
+          return USAGE_KEYS.contains(&key.as_str())
+            && (item.as_u64().is_some() || item.as_i64().is_some_and(|number| number >= 0));
+        }
+        KNOWN_KEYS.contains(&key.as_str())
+      });
+      let keys: Vec<String> = map.keys().cloned().collect();
+      for key in keys {
+        if let Some(item) = map.get_mut(&key) {
+          project_known_fields_at(item, Some(key.as_str()));
+        }
+      }
+    },
+    | Value::Array(items) => {
+      for item in items.iter_mut() {
+        project_known_fields_at(item, parent_key);
+      }
+    },
+    | _ => {},
+  }
+}
+
+/// キーの名前を照合用に正規化する（小文字化し、`_` と `-` を除く）。
+fn normalize_key(key: &str) -> String {
+  key.chars().filter(|character| *character != '_' && *character != '-').flat_map(char::to_lowercase).collect()
+}
+
+/// 正規化した名前が秘密を表す部分を含むか。
+fn is_sensitive_name(normalized: &str) -> bool {
+  SENSITIVE_KEY_PARTS.iter().any(|part| normalized.contains(part))
+}
+
+/// キーが平らな項目名か（空白や引用符を含む動的なキーは公開しません）。
+fn is_plain_key(key: &str) -> bool {
+  !key.is_empty()
+    && key.len() <= 128
+    && key.chars().all(|character| character.is_alphanumeric() || matches!(character, '_' | '-' | '.'))
+    && !key.chars().next().is_some_and(|first| first.is_ascii_digit())
+}
+
+/// 生成された印のように見えるキー（長い桁の並びを含む）は動的なキーとして除去します。
+fn looks_generated_key(key: &str) -> bool {
+  let mut run = 0_usize;
+  for character in key.chars() {
+    if character.is_ascii_digit() {
+      run += 1;
+      if run >= 6 {
+        return true;
+      }
+    } else {
+      run = 0;
+    }
+  }
+  false
+}
+
+/// 記録の種類。`type`、包んだ出来事の `event.type`、`event_type`、`kind` の順に見ます。
+fn record_kind(record: &Value) -> Option<&str> {
+  record
+    .get("type")
+    .and_then(Value::as_str)
+    .or_else(|| record.get("event").and_then(|event| event.get("type")).and_then(Value::as_str))
+    .or_else(|| record.get("event_type").and_then(Value::as_str))
+    .or_else(|| record.get("kind").and_then(Value::as_str))
+}
+
+/// 開始の種類か（`task` と本文の別名を落とす対象）。
+fn is_start_kind(kind: Option<&str>) -> bool {
+  kind.is_some_and(|kind| kind.ends_with("_start"))
+}
+
+/// 記録へ公開射影を適用する（issue #80 A1）。
+///
+/// 入口で読み取った記録を、公開してよい形だけに作り替えます。プロンプト本文と秘密らしい名前の
+/// 項目は値ごと除去し、残す文字列は秘密の形を印へ置き換えてから長さの上限で切ります。
+/// 完了したステップの本文だけは、射影を通したうえで残します。エラーの種類は分類だけを残し、
+/// 認識できない本文は残しません。射影は冪等です（射影済みの記録へ再適用しても変わりません）。
+pub(crate) fn sanitize(value: &mut Value) {
+  let root_kind = record_kind(value).map(str::to_owned);
+  sanitize_value(value, 0, true, root_kind.as_deref(), None);
+}
+
+fn sanitize_value(value: &mut Value, depth: usize, root: bool, root_kind: Option<&str>, parent_key: Option<&str>) {
+  match value {
+    | Value::Object(map) => {
+      if depth > MAX_PROJECTION_DEPTH {
+        map.clear();
+        return;
+      }
+      let own_kind = map
+        .get("type")
+        .and_then(Value::as_str)
+        .or_else(|| map.get("event_type").and_then(Value::as_str))
+        .map(str::to_owned);
+      let is_error_object = own_kind.as_deref().is_some_and(|kind| ERROR_KINDS.contains(&kind));
+      map.retain(|key, item| {
+        let normalized = normalize_key(key);
+        if PROMPT_KEY_NAMES.contains(&normalized.as_str()) {
+          return false;
+        }
+        if key == "content" && !(root && root_kind.is_some_and(|kind| COMPLETION_KINDS.contains(&kind))) {
+          return false;
+        }
+        if root && is_start_kind(root_kind) && key == "task" {
+          return false;
+        }
+        if is_error_object && !ERROR_OBJECT_KEYS.contains(&key.as_str()) {
+          return false;
+        }
+        if parent_key == Some("usage") {
+          // 使用量の例外は、6つのキーの負でない整数の数値だけを残します。
+          return USAGE_KEYS.contains(&key.as_str())
+            && (item.as_u64().is_some() || item.as_i64().is_some_and(|number| number >= 0));
+        }
+        if is_sensitive_name(&normalized) {
+          return false;
+        }
+        if !is_plain_key(key) || looks_generated_key(key) {
+          return false;
+        }
+        true
+      });
+      if is_error_object {
+        // エラーの data は分類（isError）だけを残します。
+        let keep_data = match map.get_mut("data") {
+          | Some(Value::Object(data)) => {
+            let is_error = data.get("isError").cloned();
+            data.clear();
+            if let Some(is_error) = is_error {
+              if is_error.is_boolean() {
+                data.insert("isError".to_owned(), is_error);
+              }
+            }
+            true
+          },
+          | Some(_) => false,
+          | None => true,
+        };
+        if !keep_data {
+          map.remove("data");
+        }
+      }
+      let keys: Vec<String> = map.keys().cloned().collect();
+      for key in keys {
+        let normalized = normalize_key(&key);
+        if let Some(item) = map.get_mut(&key) {
+          sanitize_value(item, depth + 1, false, root_kind, Some(&normalized));
+        }
+      }
+      project_pairs(map);
+    },
+    | Value::Array(items) => {
+      if depth > MAX_PROJECTION_DEPTH {
+        items.clear();
+        return;
+      }
+      items.truncate(MAX_PROJECTION_ITEMS);
+      for item in items.iter_mut() {
+        sanitize_value(item, depth + 1, false, root_kind, parent_key);
+      }
+    },
+    | Value::String(text) => {
+      *text = mask_text(text);
+      // 上限を超えて切った文字列だけ、末尾に省略記号を付けます（issue #230）。
+      if text.chars().nth(MAX_SUMMARY_CHARS).is_some() {
+        *text = crate::model::truncate_chars(text, MAX_SUMMARY_CHARS);
+      }
+    },
+    | _ => {},
+  }
+}
+
+/// headers の名前と値の組と、argv の引数と次の要素の組を、親の単位で判定します。
+fn project_pairs(map: &mut serde_json::Map<String, Value>) {
+  if let Some(Value::String(name)) = map.get("name") {
+    if is_sensitive_name(&normalize_key(name)) && map.contains_key("value") {
+      map.insert("value".to_owned(), Value::String(MASK.to_owned()));
+    }
+  }
+  if let Some(Value::Array(argv)) = map.get_mut("argv") {
+    let mut index = 0;
+    while index < argv.len() {
+      let flag = argv[index].as_str().and_then(sensitive_flag_name);
+      if let Some(name) = flag {
+        if name.1 {
+          index += 1;
+        } else if index + 1 < argv.len() && argv[index + 1].is_string() {
+          argv[index + 1] = Value::String(MASK.to_owned());
+          index += 2;
+        } else {
+          index += 1;
+        }
+      } else {
+        index += 1;
+      }
+    }
+  }
+}
+
+/// `--名前` か `--名前=値` の形で、名前が秘密を表す引数なら（名前, `=` 付きか）を返す。
+fn sensitive_flag_name(argument: &str) -> Option<(&str, bool)> {
+  let rest = argument.strip_prefix("--")?;
+  let (name, has_value) = match rest.split_once('=') {
+    | Some((name, _)) => (name, true),
+    | None => (rest, false),
+  };
+  if !name.is_empty() && is_sensitive_name(&normalize_key(name)) {
+    Some((name, has_value))
+  } else {
+    None
+  }
+}
+
+/// 文字列の中の秘密の形を印へ置き換える。切り詰めはしません。
+pub(crate) fn mask_text(text: &str) -> String {
+  let text = mask_pem_blocks(text);
+  let text = mask_jwt(&text);
+  let text = mask_url_userinfo(&text);
+  let text = mask_bearer(&text);
+  let text = mask_known_tokens(&text);
+  let text = mask_flag_values(&text);
+  mask_env_values(&text)
+}
+
+/// 名前や短い表示へ使う公開射影（印への置き換えと長さの上限）。
+pub(crate) fn public_text(text: &str) -> String {
+  let masked = mask_text(text);
+  if masked.chars().nth(MAX_SUMMARY_CHARS).is_some() {
+    crate::model::truncate_chars(&masked, MAX_SUMMARY_CHARS)
+  } else {
+    masked
+  }
+}
+
+/// PEM の秘密鍵ブロックを印へ置き換える。終わりの印が無いブロックは末尾まで置き換えます。
+fn mask_pem_blocks(text: &str) -> String {
+  let mut output = String::with_capacity(text.len());
+  let mut rest = text;
+  loop {
+    let Some(begin) = rest.find("-----BEGIN ") else {
+      output.push_str(rest);
+      return output;
+    };
+    let header_end = rest[begin + 11..].find("-----").map(|offset| begin + 11 + offset + 5);
+    let is_private = header_end.is_some_and(|end| rest[begin..end].contains("PRIVATE KEY"));
+    if !is_private {
+      let upto = header_end.unwrap_or(rest.len());
+      output.push_str(&rest[..upto]);
+      rest = &rest[upto..];
+      continue;
+    }
+    output.push_str(&rest[..begin]);
+    output.push_str(MASK);
+    let after_header = &rest[header_end.expect("秘密鍵のヘッダには終わりがあります")..];
+    rest = match after_header.find("-----END ") {
+      | Some(end_begin) => {
+        let tail = &after_header[end_begin + 9..];
+        match tail.find("-----") {
+          | Some(end_offset) => &tail[end_offset + 5..],
+          | None => "",
+        }
+      },
+      | None => "",
+    };
+  }
+}
+
+/// JWT の形（`eyJ` で始まる3つの区切り）を印へ置き換える。
+fn mask_jwt(text: &str) -> String {
+  let mut output = String::with_capacity(text.len());
+  let mut rest = text;
+  while let Some(start) = rest.find("eyJ") {
+    let candidate = &rest[start..];
+    let mut segments = candidate.splitn(4, '.');
+    let first = segments.next().unwrap_or_default();
+    let second = segments.next();
+    let third = segments.next();
+    let is_segment = |segment: &str| {
+      !segment.is_empty() && segment.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '='))
+    };
+    let token_len = match (second, third) {
+      | (Some(second), Some(third)) if is_segment(first) && is_segment(second) => {
+        let third_len = third.chars().take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '=')).count();
+        first.len() + 1 + second.len() + 1 + third_len
+      },
+      | _ => 0,
+    };
+    if token_len == 0 {
+      output.push_str(&rest[..start + 3]);
+      rest = &rest[start + 3..];
+      continue;
+    }
+    output.push_str(&rest[..start]);
+    output.push_str(MASK);
+    rest = &rest[start + token_len..];
+  }
+  output.push_str(rest);
+  output
+}
+
+/// URL の authority にあるユーザー情報を印へ置き換える。ホストは残します。
+///
+/// authority は空白・引用符・`/`・`?`・`#` で終わります。その中では、まず `;` や `,` の
+/// 手前までを authority とみなしてホストを探し、見つからなければ区切りの先まで広げて
+/// 探し直します（パスワードの中に `;` や `@` を含む形に対応するため）。どちらでも
+/// ホストを特定できなければ、最後の `@` の手前をユーザー情報として置き換えます。
+fn mask_url_userinfo(text: &str) -> String {
+  let mut output = String::with_capacity(text.len());
+  let mut rest = text;
+  while let Some(scheme_end) = rest.find("://") {
+    let authority_start = scheme_end + 3;
+    let tail = &rest[authority_start..];
+    let authority_len = tail
+      .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '/' | '?' | '#'))
+      .unwrap_or(tail.len());
+    let authority = &tail[..authority_len];
+    let masked = mask_authority(authority);
+    output.push_str(&rest[..authority_start]);
+    match masked {
+      | Some(authority) => output.push_str(&authority),
+      | None => output.push_str(authority),
+    }
+    rest = &tail[authority_len..];
+  }
+  output.push_str(rest);
+  output
+}
+
+/// authority のユーザー情報を置き換えた文字列を返す。`@` が無ければ `None` です。
+fn mask_authority(authority: &str) -> Option<String> {
+  if !authority.contains('@') {
+    return None;
+  }
+  let mut boundaries: Vec<usize> =
+    authority.char_indices().filter(|(_, c)| matches!(c, ';' | ',')).map(|(index, _)| index).collect();
+  boundaries.push(authority.len());
+  for boundary in boundaries {
+    let part = &authority[..boundary];
+    if let Some(at) = valid_host_at(part) {
+      return Some(format!("{}{}", mask_userinfo(&part[..at]), &authority[at..]));
+    }
+  }
+  let at = authority.rfind('@')?;
+  Some(format!("{}{}", mask_userinfo(&authority[..at]), &authority[at..]))
+}
+
+/// ユーザー情報を印へ置き換える。ユーザー名と区切りの `:` は残します。
+fn mask_userinfo(userinfo: &str) -> String {
+  match userinfo.find(':') {
+    | Some(colon) => format!("{}:{}", &userinfo[..colon], MASK),
+    | None => MASK.to_owned(),
+  }
+}
+
+/// authority の中で、妥当なホストが続く最初の `@` の位置を返す。
+fn valid_host_at(authority: &str) -> Option<usize> {
+  for (at, _) in authority.match_indices('@') {
+    let after = &authority[at + 1..];
+    let host_len = after.find([';', ',', '/', '?', '#']).unwrap_or(after.len());
+    if is_valid_host(&after[..host_len]) {
+      return Some(at);
+    }
+  }
+  None
+}
+
+/// ホスト名として妥当な形か（印や区切りを含まない）。長い16進文字列は印とみなします。
+fn is_valid_host(host: &str) -> bool {
+  if host.is_empty() || host.len() > 253 {
+    return false;
+  }
+  let (name, _port) = match host.rsplit_once(':') {
+    | Some((name, port)) if !port.is_empty() && port.chars().all(|c| c.is_ascii_digit()) => (name, port),
+    | _ => (host, ""),
+  };
+  if name.len() >= 8 && name.chars().all(|c| c.is_ascii_hexdigit()) {
+    return false;
+  }
+  !name.is_empty()
+    && !name.starts_with('.')
+    && !name.ends_with('.')
+    && name.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+}
+
+/// 値の範囲（バイト数）。引用符で始まる値は対応する引用符まで、無ければ空白や区切りまでです。
+/// 閉じていない引用符の値は末尾までです。戻り値は (値の長さ, 引用符で囲まれていたか) です。
+fn value_extent(text: &str) -> (usize, bool) {
+  let mut chars = text.char_indices();
+  match chars.next() {
+    | Some((_, quote)) if quote == '"' || quote == '\'' => {
+      for (index, character) in chars {
+        if character == quote {
+          return (index, true);
+        }
+      }
+      (text.len(), true)
+    },
+    | _ => {
+      let end =
+        text.find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | ';' | ',')).unwrap_or(text.len());
+      (end, false)
+    },
+  }
+}
+
+/// `Bearer` の後に続く印を置き換える。
+fn mask_bearer(text: &str) -> String {
+  let bytes = text.as_bytes();
+  let mut output = String::with_capacity(text.len());
+  let mut copied = 0_usize;
+  let mut search = 0_usize;
+  while search + 6 <= bytes.len() {
+    if !bytes[search..search + 6].eq_ignore_ascii_case(b"bearer") {
+      search += 1;
+      continue;
+    }
+    let before_ok = search == 0 || !bytes[search - 1].is_ascii_alphanumeric();
+    let after = search + 6;
+    let mut token_start = after;
+    while token_start < text.len() && text.as_bytes()[token_start].is_ascii_whitespace() {
+      token_start += 1;
+    }
+    if !before_ok || token_start == after || token_start >= text.len() {
+      search = after;
+      continue;
+    }
+    let (token_len, _) = value_extent(&text[token_start..]);
+    if token_len == 0 {
+      search = after;
+      continue;
+    }
+    output.push_str(&text[copied..token_start]);
+    output.push_str(MASK);
+    copied = token_start + token_len;
+    search = copied;
+  }
+  output.push_str(&text[copied..]);
+  output
+}
+
+/// 既知の接頭辞を持つ印（API キーやアクセストークンの形）を印へ置き換える。
+fn mask_known_tokens(text: &str) -> String {
+  const PREFIXES: [&str; 10] =
+    ["github_pat_", "ghp_", "gho_", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "sk-", "AKIA"];
+  let mut output = String::with_capacity(text.len());
+  let mut rest = text;
+  loop {
+    let mut earliest: Option<(usize, &str)> = None;
+    for prefix in PREFIXES {
+      let mut from = 0_usize;
+      while let Some(found) = rest[from..].find(prefix) {
+        let index = from + found;
+        // 単語の途中にある接頭辞（task- の中の sk- など）は印とみなしません。
+        let boundary_ok =
+          index == 0 || !rest.as_bytes()[index - 1].is_ascii_alphanumeric() && rest.as_bytes()[index - 1] != b'_';
+        if boundary_ok {
+          if earliest.is_none_or(|(current, _)| index < current) {
+            earliest = Some((index, prefix));
+          }
+          break;
+        }
+        from = index + 1;
+      }
+    }
+    let Some((index, prefix)) = earliest else {
+      output.push_str(rest);
+      return output;
+    };
+    let token_start = index + prefix.len();
+    let token_len = rest[token_start..]
+      .chars()
+      .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.' | '~' | '+'))
+      .map(char::len_utf8)
+      .sum::<usize>();
+    if token_len == 0 {
+      output.push_str(&rest[..token_start]);
+      rest = &rest[token_start..];
+      continue;
+    }
+    output.push_str(&rest[..index]);
+    output.push_str(MASK);
+    rest = &rest[token_start + token_len..];
+  }
+}
+
+/// `--名前=値` と `--名前 値` の値（名前が秘密を表すもの）を印へ置き換える。
+fn mask_flag_values(text: &str) -> String {
+  let mut output = String::with_capacity(text.len());
+  let mut rest = text;
+  while let Some(index) = rest.find("--") {
+    let after = &rest[index + 2..];
+    let name_len = after
+      .chars()
+      .take_while(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
+      .map(char::len_utf8)
+      .sum::<usize>();
+    let name = &after[..name_len];
+    if name.is_empty() || !is_sensitive_name(&normalize_key(name)) {
+      output.push_str(&rest[..index + 2]);
+      rest = after;
+      continue;
+    }
+    let value_at = index + 2 + name_len;
+    let tail = &rest[value_at..];
+    if let Some(stripped) = tail.strip_prefix('=') {
+      let (len, quoted) = value_extent(stripped);
+      output.push_str(&rest[..value_at + 1]);
+      rest = push_masked_value(&mut output, stripped, len, quoted);
+      continue;
+    }
+    let skipped = tail.len() - tail.trim_start().len();
+    if skipped == 0 || tail.trim_start().is_empty() {
+      output.push_str(&rest[..value_at]);
+      rest = tail;
+      continue;
+    }
+    let value = &tail[skipped..];
+    let (len, quoted) = value_extent(value);
+    output.push_str(&rest[..value_at + skipped]);
+    rest = push_masked_value(&mut output, value, len, quoted);
+    if rest.is_empty() {
+      break;
+    }
+  }
+  output.push_str(rest);
+  output
+}
+
+/// 値の範囲を印へ置き換えて出力へ足し、残りの文字列を返す。引用符は前後とも残します。
+fn push_masked_value<'a>(output: &mut String, value: &'a str, len: usize, quoted: bool) -> &'a str {
+  if quoted {
+    if let Some(quote) = value.chars().next() {
+      output.push(quote);
+    }
+    output.push_str(MASK);
+    if len < value.len() {
+      return &value[len..];
+    }
+    return "";
+  }
+  output.push_str(MASK);
+  &value[len..]
+}
+
+/// `名前=値` の値（名前が秘密を表すもの）を印へ置き換える。
+fn mask_env_values(text: &str) -> String {
+  let bytes = text.as_bytes();
+  let mut output = String::with_capacity(text.len());
+  let mut copied = 0_usize;
+  let mut search = 0_usize;
+  while search < bytes.len() {
+    let first = bytes[search];
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+      search += 1;
+      continue;
+    }
+    let mut end = search + 1;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+      end += 1;
+    }
+    let name = &text[search..end];
+    let boundary_ok = search == 0 || !(bytes[search - 1].is_ascii_alphanumeric() || bytes[search - 1] == b'_');
+    if !boundary_ok || end >= bytes.len() || bytes[end] != b'=' || !is_sensitive_name(&normalize_key(name)) {
+      search = end;
+      continue;
+    }
+    let value_start = end + 1;
+    let (len, quoted) = value_extent(&text[value_start..]);
+    output.push_str(&text[copied..value_start]);
+    if quoted {
+      if let Some(quote) = text[value_start..].chars().next() {
+        output.push(quote);
+      }
+    }
+    output.push_str(MASK);
+    copied = value_start + len;
+    search = copied;
+    if quoted && len >= text[value_start..].len() {
+      break;
+    }
+  }
+  output.push_str(&text[copied..]);
+  output
+}
+
+/// 道具名の公開形。秘密の形を含む名前と、識別子の形でない自由文の名前は固定の名前にします。
+/// どちらの疑いも無い名前は、従来どおり要約の上限で切り詰めて残します。
+pub(crate) fn public_tool_name(name: &str) -> String {
+  const KNOWN_TOOLS: [&str; 30] = [
+    "Read",
+    "Write",
+    "Edit",
+    "MultiEdit",
+    "Bash",
+    "BashOutput",
+    "KillShell",
+    "Grep",
+    "Glob",
+    "LS",
+    "Task",
+    "WebFetch",
+    "WebSearch",
+    "NotebookEdit",
+    "NotebookRead",
+    "TodoWrite",
+    "ExitPlanMode",
+    "EnterPlanMode",
+    "Skill",
+    "SlashCommand",
+    "shell",
+    "exec_command",
+    "apply_patch",
+    "update_plan",
+    "view_image",
+    "read_file",
+    "write_file",
+    "edit_file",
+    "web_search",
+    "spawn_agent",
+  ];
+  if KNOWN_TOOLS.contains(&name) {
+    return name.to_owned();
+  }
+  let identifier_like =
+    !name.is_empty() && name.chars().all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '-' | '.'));
+  if !identifier_like || mask_text(name) != name {
+    return "その他の道具".to_owned();
+  }
+  public_text(name)
+}
