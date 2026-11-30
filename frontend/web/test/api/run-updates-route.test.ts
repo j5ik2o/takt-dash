@@ -202,3 +202,39 @@ test("v1 の保護枠が満杯なら BFF が 429 と再試行時刻を返す", a
     await server.shutdown();
   }
 });
+
+test("分類なしの期限終了は上流の遅れと断定せず、診断文を公開しない", async () => {
+  const details = "SyntheticDeadlineDiagnostic";
+  const server = await startTaktDashServer({ runUpdates: { code: grpc.status.DEADLINE_EXCEEDED, details } });
+  try {
+    await withServerEnv(server.address, async () => {
+      const response = await getRunUpdates(new NextRequest("http://localhost/api/runs/run-aaa/updates"), runContext("run-aaa"));
+      assert.ok(response.status >= 500 && response.status < 600);
+      const body = await response.json();
+      assert.doesNotMatch(body.error, /SyntheticDeadlineDiagnostic|takt-mcp/);
+      assert.notEqual(body.failure, "upstream-slow");
+    });
+  } finally {
+    await server.shutdown();
+  }
+});
+
+test("上流の遅れと明示された期限終了は固定の504応答になる", async () => {
+  const metadata = new grpc.Metadata();
+  metadata.set("x-takt-dash-failure", "upstream-slow");
+  const server = await startTaktDashServer({
+    runUpdates: { code: grpc.status.DEADLINE_EXCEEDED, details: "SyntheticDeadlineDiagnostic", metadata },
+  });
+  try {
+    await withServerEnv(server.address, async () => {
+      const response = await getRunUpdates(new NextRequest("http://localhost/api/runs/run-aaa/updates"), runContext("run-aaa"));
+      assert.equal(response.status, 504);
+      assert.deepEqual(await response.json(), {
+        error: "takt-mcp からの取得に時間がかかっています。",
+        failure: "upstream-slow",
+      });
+    });
+  } finally {
+    await server.shutdown();
+  }
+});

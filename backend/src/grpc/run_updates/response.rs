@@ -215,3 +215,18 @@ pub(super) fn activity_proto(activity: &SessionActivity) -> RunSessionActivity {
     updated_at:     optional_timestamp(activity.updated_at),
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn client_timeout_rejects_a_duration_out_of_range() {
+    let mut metadata = tonic::metadata::MetadataMap::new();
+    metadata.insert("grpc-timeout", "1.5S".parse().unwrap());
+    assert_eq!(client_timeout(&metadata), Some(Duration::from_millis(1500)));
+
+    metadata.insert("grpc-timeout", format!("{}H", u128::MAX).parse().unwrap());
+    assert_eq!(client_timeout(&metadata), None);
+  }
+}

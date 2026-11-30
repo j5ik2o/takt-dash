@@ -861,3 +861,30 @@ async fn initial_session_establishment_rechecks_auxiliary_budget_before_send() {
   assert!(server.recorded_calls().is_empty(), "an exhausted auxiliary reached the server");
   assert!(matches!(result, Err(CallError::Transport(TransportError::NotSent(_)))));
 }
+
+#[tokio::test]
+async fn bare_session_404_does_not_replay_a_write_but_allows_the_next_write_to_reconnect() {
+  let directory = tempfile::tempdir().unwrap();
+  let state = write_state(directory.path(), json!({ "httpStatus": { "takt_answer_goal_question": 404 } }));
+  let server = HttpMockServer::start(&state, None);
+  let cwd = project_dir(directory.path());
+  let mut writer = HttpReadHandle::new_for_write(server.connection(), std::time::Duration::from_secs(10));
+  let (goal_id, question_id) = answer_ids();
+  let calls = || server.recorded_calls().iter().filter(|call| call["name"] == "takt_answer_goal_question").count();
+
+  let result = takt_dash_backend::mcp::WriteToolSet::new(&mut writer, cwd.clone())
+    .answer_goal_question(&goal_id, &question_id, json!({ "text": "fixture first operation" }))
+    .await;
+  assert!(matches!(result, Err(ToolError::Transport(_))));
+  assert_eq!(calls(), 1, "one attempt for the failed write");
+  assert_eq!(server.created_session_count(), 1, "the failed operation does not reconnect");
+
+  // The server is healthy for the next independently requested write.
+  std::fs::write(&state, "{}").unwrap();
+  takt_dash_backend::mcp::WriteToolSet::new(&mut writer, cwd)
+    .answer_goal_question(&goal_id, &question_id, json!({ "text": "fixture next operation" }))
+    .await
+    .unwrap();
+  assert_eq!(calls(), 2, "one attempt for each of the two operations");
+  assert_eq!(server.created_session_count(), 2, "the next operation establishes a fresh session");
+}
