@@ -106,6 +106,12 @@ export async function GET(request: NextRequest, context: RunUpdatesRouteContext)
     if (code === grpc.status.INVALID_ARGUMENT) {
       return errorResponse("run と続きの位置（epoch と after の両方か、どちらも無し）を正しく指定してください。", 400);
     }
+    // 分類の無い期限終了は、この経路自身の期限に達したものであり、接続不能とは
+    // 表示を分けます。明示された上流の遅れは上の分岐で固定の 504 にしています
+    // （issue #80 A1）。
+    if (error instanceof BackendUnavailableError && error.failure === "no-response") {
+      return errorResponse("backend が応答しません。", 503);
+    }
     return toBackendUnavailableResponse(error);
   }
 }

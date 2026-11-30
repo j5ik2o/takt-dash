@@ -22,7 +22,6 @@ use std::{
     atomic::{AtomicBool, Ordering},
     Arc, Mutex,
   },
-  time::Duration,
 };
 
 pub(crate) use admission::RetiredKeys;
@@ -167,7 +166,7 @@ impl TaktDashServiceImpl {
     run_logs: &RunLogHandle,
     run_slug: RunSlug,
     after: Option<LogCursor>,
-    client_timeout: Option<Duration>,
+    deadline: tokio::time::Instant,
   ) -> Result<GetRunUpdatesResponse, Status> {
     let project = target.resolved.project.as_str();
     let admission = self.admit_v1(project, &run_slug)?;
@@ -215,7 +214,7 @@ impl TaktDashServiceImpl {
         ..Default::default()
       }),
       | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
-        let outcome = self.remote_v1_poll(target, &run_slug, failure, client_timeout).await?;
+        let outcome = self.remote_v1_poll(target, &run_slug, failure, deadline).await?;
         if !outcome.tail_unconfirmed {
           self.renew_v1_lease(project, &run_slug);
         }
@@ -233,7 +232,7 @@ impl TaktDashServiceImpl {
     target: &RunTarget,
     run_slug: &RunSlug,
     local_failure: RunReadFailure,
-    client_timeout: Option<Duration>,
+    deadline: tokio::time::Instant,
   ) -> Result<V1Outcome, Status> {
     let key = (target.resolved.project.as_str().to_owned(), run_slug.as_str().to_owned());
     let state = {
@@ -353,12 +352,12 @@ impl TaktDashServiceImpl {
         (waiter, receiver)
       }
     };
-    // 組の結果を待ちます。待ちの上限は、到着からの45秒とクライアントの残り期限の
-    // 短い方です。自分の期限へ達したら、組はほかの待ち手のために残し、確認済みの
-    // 窓を保持して返します。future が落ちればガードが参照だけを外します（最後の
-    // 待ち手なら組を片付けます）。
-    let wait_limit = client_timeout.map_or(Duration::from_secs(45), |timeout| timeout.min(Duration::from_secs(45)));
-    let wait_deadline = tokio::time::Instant::now() + wait_limit;
+    // 組の結果を待ちます。待ちの上限は、要求の受信時点で固定した絶対期限です。
+    // ローカル読みや対象の解決に使った時間も含むため、後から来た待ち手が共有組の
+    // 上限を伸ばすことはありません。自分の期限へ達したら、組はほかの待ち手の
+    // ために残し、確認済みの窓を保持して返します。future が落ちればガードが
+    // 参照だけを外します（最後の待ち手なら組を片付けます）。
+    let wait_deadline = deadline;
     let result = loop {
       if let Some(result) = outcome_rx.borrow().clone() {
         break result;

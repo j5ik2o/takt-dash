@@ -499,6 +499,11 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
     let _timing = RpcTimingGuard::start("GetRunUpdates", &self.activity);
     // クライアントが申告した残り期限。共有取得の待ち手ごとの待ちの上限に使います。
     let client_timeout = run_updates::client_timeout(request.metadata());
+    // 受信時点を起点とする絶対期限。申告された期限と総上限（45 秒）の短い方で
+    // 固定し、対象の解決・ローカル読みの待ち・遠隔の共有取得の待ちが、すべて
+    // この残り時間を分け合います（issue #80 A1）。
+    let deadline =
+      tokio::time::Instant::now() + client_timeout.map_or(RUN_DETAIL_BUDGET, |timeout| timeout.min(RUN_DETAIL_BUDGET));
     let request = request.into_inner();
     // 記録の版は省略/0 が v0、明示の 1 だけが v1 です。それ以外は入力の誤りです。
     if request.record_version > 1 {
@@ -509,16 +514,16 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
     let target = self.resolve_run_target(&run_slug)?;
     // GetRunDetail と同じ取っ手を使い、本体ログを前回の読み位置の続きから読む。
     let run_logs = self.run_log_handle(&target.resolved.project, &target.resolved.cwd)?;
-    // 詳細と同じ総上限（45 秒）を、解決・待ち・読み取りのすべてに適用します（issue #80 A1）。
+    // 受信時点の絶対期限を、解決・待ち・読み取りのすべてに適用します（issue #80 A1）。
     let work = async {
       if request.record_version == 1 {
-        self.read_updates_v1(&target, &run_logs, run_slug.clone(), after, client_timeout).await
+        self.read_updates_v1(&target, &run_logs, run_slug.clone(), after, deadline).await
       } else {
         let mut source = self.read_source(&target.resolved);
         read_updates_response(&run_logs, &mut source, &target.resolved.cwd, run_slug.clone(), after).await
       }
     };
-    let response = match tokio::time::timeout(RUN_DETAIL_BUDGET, work).await {
+    let response = match tokio::time::timeout_at(deadline, work).await {
       | Ok(response) => response?,
       | Err(_) => return Err(Status::deadline_exceeded("取得に時間がかかっています。")),
     };
