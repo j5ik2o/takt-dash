@@ -12,6 +12,9 @@ import { formatClock } from "./format";
 /** 画面が保持する行の上限。backend が番号付きで保持する行の上限と同じです。 */
 export const MAX_RUN_LOG_LINES = 200;
 
+/** 応答1回分に含まれる記録の大きさの合計の上限。backend の窓のバイト上限と同じです。 */
+export const MAX_RUN_LOG_WIRE_BYTES = 508 * 1024;
+
 /** 前回受け取った行の位置。 */
 export type RunLogCursor = {
   epoch: number;
@@ -170,8 +173,12 @@ function recordLineText(record: RunRecordView): string | undefined {
   return [time, kind, record.step].filter((part) => part !== "").join(" ");
 }
 
+/** 世代・番号・大きさとして採用できる、安全な非負整数かどうか。 */
+const isSafeCount = (value: number): boolean => Number.isSafeInteger(value) && value >= 0;
+
 /** v1（記録の窓）の追記分を適用する。行・位置・省略注記は、応答が確定できたときに
- * 一括で置き換えます。差分に欠番や重複がある応答は捨てて位置なしで取り直します。
+ * 一括で置き換えます。欠番や重複がある応答、位置を飛ばす空の差分、次の位置が無い
+ * 非空の差分、件数や大きさの上限を超える応答は捨てて位置なしで取り直します。
  * 末尾未確認の間は確認済みの行と位置を保ちます。 */
 function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
   if (updates.logsRemoved) {
@@ -202,6 +209,17 @@ function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
   if (!consecutive) {
     return refetchWithoutCursor(view, updates);
   }
+  // 世代・番号・大きさが安全な非負整数でない応答と、件数と大きさの上限を超える
+  // 応答は採用しません。
+  const countsValid =
+    isSafeCount(updates.epoch) &&
+    (updates.oldestSequence === undefined || isSafeCount(updates.oldestSequence)) &&
+    (updates.nextSequence === undefined || isSafeCount(updates.nextSequence)) &&
+    records.every((record) => isSafeCount(record.sequence) && isSafeCount(record.wireSize));
+  const wireBytes = records.reduce((sum, record) => sum + record.wireSize, 0);
+  if (!countsValid || records.length > MAX_RUN_LOG_LINES || wireBytes > MAX_RUN_LOG_WIRE_BYTES) {
+    return refetchWithoutCursor(view, updates);
+  }
   const recordLines: RunLogLineView[] = [];
   for (const record of records) {
     const text = recordLineText(record);
@@ -211,10 +229,15 @@ function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
   }
   if (updates.reset) {
     if (records.length > 0) {
-      if (updates.oldestSequence !== undefined && sequences[0] !== updates.oldestSequence) {
+      // 非空の reset は最古と末尾の両方を持ち、件数がその範囲と一致しなければ
+      // 採用しません。
+      if (updates.oldestSequence === undefined || updates.nextSequence === undefined) {
         return refetchWithoutCursor(view, updates);
       }
-      if (updates.nextSequence !== undefined && sequences.at(-1) !== updates.nextSequence) {
+      if (sequences[0] !== updates.oldestSequence || sequences.at(-1) !== updates.nextSequence) {
+        return refetchWithoutCursor(view, updates);
+      }
+      if (records.length !== updates.nextSequence - updates.oldestSequence + 1) {
         return refetchWithoutCursor(view, updates);
       }
     }
@@ -237,16 +260,19 @@ function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
   if (cursor === undefined || cursor.epoch !== updates.epoch) {
     return refetchWithoutCursor(view, updates);
   }
-  if (records.length > 0 && sequences[0] !== cursor.sequence + 1) {
+  if (records.length > 0) {
+    if (sequences[0] !== cursor.sequence + 1) {
+      return refetchWithoutCursor(view, updates);
+    }
+    // 非空の差分は次の位置を必ず持ち、最後の記録と一致しなければ採用しません。
+    if (updates.nextSequence === undefined || sequences.at(-1) !== updates.nextSequence) {
+      return refetchWithoutCursor(view, updates);
+    }
+  } else if (updates.nextSequence !== undefined && updates.nextSequence !== cursor.sequence) {
+    // 空の差分は位置を進めません。次の位置が省略された場合は現在の位置を保ちます。
     return refetchWithoutCursor(view, updates);
   }
-  if (updates.nextSequence !== undefined && records.length > 0 && sequences.at(-1) !== updates.nextSequence) {
-    return refetchWithoutCursor(view, updates);
-  }
-  if (updates.nextSequence !== undefined && updates.nextSequence < cursor.sequence) {
-    return refetchWithoutCursor(view, updates);
-  }
-  const next = updates.nextSequence ?? sequences.at(-1) ?? cursor.sequence;
+  const next = updates.nextSequence ?? cursor.sequence;
   return {
     ...view,
     lines: [...view.lines, ...recordLines].slice(Math.max(0, view.lines.length + recordLines.length - MAX_RUN_LOG_LINES)),
