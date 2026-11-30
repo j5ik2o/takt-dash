@@ -544,3 +544,83 @@ async fn an_oversized_body_line_does_not_hide_the_record_after_its_newline() {
   server.stop().await;
   panic!("no record after the terminated oversized line despite 128 polls of an unchanged body");
 }
+
+#[tokio::test]
+async fn v1_local_record_envelopes_omit_unclassified_filenames() {
+  let harness = seeded_harness();
+  let fixture = running_run_files(&harness);
+  fixture.append_records("run-1", &[benign_step()]);
+  let body = fixture.run_dir("run-1").join("logs/unclassified-fixture-body.jsonl");
+  std::fs::rename(fixture.body_log("run-1"), body).unwrap();
+  let session = phase1_dir(&fixture, "run-1").join("unclassified-fixture-session.jsonl");
+  append_text(&session, "{\"type\":\"tool_use\",\"step\":\"session-control\"}\n");
+
+  let server = start_server(&harness).await;
+  let window = a1_updates_wire::poll_run(server.address, "run-1", None).await.unwrap();
+  server.stop().await;
+  let records: Vec<_> = window
+    .records
+    .iter()
+    .map(|wire| takt_dash_backend::takt_dash::v1::RunLogRecord::decode(wire.as_slice()).unwrap())
+    .collect();
+  let body = records.iter().find(|row| row.step == "fixture-control").expect("body control record");
+  let session = records.iter().find(|row| row.step == "session-control").expect("session control record");
+  assert_eq!(body.source, "body");
+  assert_eq!(session.source, "session");
+  assert_eq!(
+    [body, session].map(|row| row.filename.contains("unclassified-fixture-")),
+    [false, false],
+    "only classified envelope names can be public",
+  );
+}
+
+#[tokio::test]
+async fn v1_truncation_note_uses_only_a_typed_timestamp() {
+  let harness = seeded_harness();
+  let fixture = running_run_files(&harness);
+  let body = fixture.body_log("run-1");
+  let long_items = vec!["x".repeat(480); 40];
+  append_text(
+    &body,
+    &format!(
+      "{}\n",
+      json!({
+        "type": "step_complete", "step": "fixture-overflow", "items": long_items, "timestamp": { "unlisted": "fixture" },
+      })
+    ),
+  );
+  let server = start_server(&harness).await;
+  let window = super::a1_updates_wire::poll_run(server.address, "run-1", None).await.unwrap();
+  server.stop().await;
+  let records: Vec<_> = window
+    .records
+    .iter()
+    .map(|wire| takt_dash_backend::takt_dash::v1::RunLogRecord::decode(wire.as_slice()).unwrap())
+    .collect();
+  let record = records.iter().find(|r| r.step == "fixture-overflow").expect("overflow record");
+  let public: Value = serde_json::from_str(&record.redacted_json).unwrap();
+  assert!(record.truncated && record.wire_size <= 16 * 1024);
+  assert!(record.recorded_at.is_none() && public.get("timestamp").is_none(), "an untyped timestamp is absent");
+}
+
+#[tokio::test]
+async fn v1_remote_record_omits_an_unparseable_timestamp() {
+  let harness = seeded_remote_harness();
+  let mut state = remote_run_state();
+  state["runs"]["run-1"]["stepLogs"] = json!([
+    {"index":0,"step":"plan","status":"done","timestamp":"fixture invalid date"},
+    {"index":1,"step":"review","status":"done","timestamp":"2026-11-13T09:11:00Z"}
+  ]);
+  state["boundedStepLogs"] = json!({});
+  harness.rewrite_state(state);
+  let mut findings = Findings::default();
+  let rows = projected_rows(&harness, &[], &mut findings).await;
+  findings.finish();
+  let invalid = rows.iter().find(|row| row.step == "plan").expect("step with the invalid timestamp");
+  let valid = rows.iter().find(|row| row.step == "review").expect("step with the valid timestamp");
+  let invalid_json: Value = serde_json::from_str(&invalid.json).unwrap();
+  let valid_json: Value = serde_json::from_str(&valid.json).unwrap();
+  assert_eq!(valid.at, Some(proto_timestamp(time("2026-11-13T09:11:00Z"))));
+  assert!(valid_json["timestamp"].is_string());
+  assert!(invalid.at.is_none() && invalid_json.get("timestamp").is_none());
+}

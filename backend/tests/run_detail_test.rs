@@ -1052,3 +1052,42 @@ async fn get_run_detail_fills_goal_id_from_a_listed_task_that_only_has_a_source_
   assert_eq!(detail.task_name, "implement", "タスク名を補います");
   assert_eq!(detail.status, RunStatus::Completed as i32);
 }
+
+#[tokio::test]
+async fn benign_local_task_body_is_not_cut_at_the_summary_limit() {
+  let harness = seeded_harness(mcp_state());
+  let fixture = running_run_files(&harness);
+  let body = format!("{}\nFinal fixture instruction.", "ordinary instructions. ".repeat(32));
+  let mut meta = running_meta("implement", 3, WORKFLOW, "2026-11-13T09:00:00Z");
+  meta["task"] = json!(body);
+  fixture.write_meta("run-1", &meta);
+  let detail = request_detail(&harness, "run-1").await.unwrap();
+  assert!(detail.task_text == body, "the complete non-sensitive local task body is retained");
+}
+
+#[tokio::test]
+async fn benign_remote_task_body_is_not_cut_at_the_summary_limit() {
+  let mut state = remote_run_state();
+  let body = format!("{}\nFinal fixture instruction.", "ordinary instructions. ".repeat(32));
+  state["runs"]["run-1"]["taskText"] = json!(body);
+  let harness = seeded_harness(state);
+  let detail = request_detail(&harness, "run-1").await.unwrap();
+  assert!(detail.task_text == body, "the complete non-sensitive remote task body is retained");
+}
+
+#[test]
+fn task_summary_projects_placeholder_values_before_truncation() {
+  use takt_dash_backend::{domain::RunSlug, model::TaskStatus, run_progress::ProjectRunLogs};
+  let harness = seeded_harness(mcp_state());
+  let fixture = running_run_files(&harness);
+  let prefix = "a".repeat(62);
+  let text = format!("{prefix} https://{user}@example.invalid/resource", user = "fixture-user".repeat(5));
+  let mut meta = running_meta("implement", 3, WORKFLOW, "2026-11-13T09:00:00Z");
+  meta["task"] = json!(text);
+  fixture.write_meta("run-1", &meta);
+  let mut logs = ProjectRunLogs::new(harness.project_dir().into());
+  let slug = RunSlug::try_from("run-1").unwrap();
+  let entry = logs.read(&slug).unwrap().run_entry(&slug, &common::task("fixture", TaskStatus::Running));
+  assert!(entry.summary.starts_with(&prefix));
+  assert!(!entry.summary.contains("fixture"), "the summary does not contain any of the placeholder user name");
+}

@@ -162,3 +162,30 @@ fn a1_usage_keeps_numeric_token_counts() {
   sanitize(&mut value);
   assert!(value["usage"] == usage && value["usage_missing"] == false, "usage counters");
 }
+
+#[test]
+fn error_projection_uses_each_supported_kind_field() {
+  for kind_field in ["type", "event_type", "kind"] {
+    let mut record = json!({ (kind_field): "error", "data": { "isError": true, "text": "fixture diagnostic" } });
+    sanitize(&mut record);
+    assert!(record["data"] == json!({ "isError": true }), "{kind_field}: expected only the error class");
+  }
+}
+
+#[test]
+fn wrapped_error_projection_keeps_the_wrapper_and_only_the_error_class() {
+  let mut record = json!({
+    "kind": "provider_event", "event": { "kind": "error", "data": { "isError": true, "text": "fixture diagnostic" } },
+  });
+  sanitize(&mut record);
+  assert_eq!(record["kind"], "provider_event");
+  assert!(record["event"]["data"] == json!({ "isError": true }), "expected only the nested error class");
+}
+
+#[test]
+fn masking_quoted_placeholder_values_respects_the_escaped_quote() {
+  let fixture = r#"--token "fixture\"inside" label=visible"#;
+  let masked = super::projection::mask_text(fixture);
+  assert!(!masked.contains("inside"), "the complete quoted fixture value is masked");
+  assert!(masked.ends_with("label=visible"));
+}
