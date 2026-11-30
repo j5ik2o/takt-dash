@@ -107,21 +107,9 @@ export function LiveRunLog({ runSlug, logTail, logsRemoved }: LiveRunLogProps): 
       ) : null}
       {view.historyOmitted ? <p className="note">これより古い記録は省略しています。</p> : null}
       <ol className="log-tail" aria-label="ログの行">
-        {view.lines.map((line, index) =>
-          line.json === undefined ? (
-            <li key={line.sequence ?? `initial-${index}`}>{line.text}</li>
-          ) : (
-            <li key={line.sequence ?? `initial-${index}`}>
-              {line.recordedAt ? `${formatClock(line.recordedAt)} ` : ""}
-              {line.kind}
-              {line.step ? ` ${line.step}` : ""}
-              <details>
-                <summary>記録の詳細</summary>
-                <pre>{line.json}</pre>
-              </details>
-            </li>
-          ),
-        )}
+        {view.lines.map((line, index) => (
+          <li key={line.sequence ?? `initial-${index}`}>{line.text}</li>
+        ))}
       </ol>
       {view.lastSuccessAt ? (
         <p className="note">最後に取得できたのは {formatClock(view.lastSuccessAt)} です。</p>

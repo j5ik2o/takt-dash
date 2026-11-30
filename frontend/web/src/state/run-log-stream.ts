@@ -7,6 +7,8 @@
 // 生成コード（src/proto/taktdash.ts）の fromJSON は @grpc/grpc-js を値として読み込むため、
 // ブラウザ側のバンドルへ持ち込めない。応答の JSON はここで復元する。
 
+import { formatClock } from "./format";
+
 /** 画面が保持する行の上限。backend が番号付きで保持する行の上限と同じです。 */
 export const MAX_RUN_LOG_LINES = 200;
 
@@ -16,19 +18,16 @@ export type RunLogCursor = {
   sequence: number;
 };
 
-/** 画面に出す1行。番号は backend から届いた行だけが持つ。v1 の記録は構造つきで持つ。 */
+/** 画面に出す1行。番号は backend から届いた行だけが持つ。 */
 export type RunLogLineView = {
   sequence?: number;
   text: string;
-  recordedAt?: Date;
-  kind?: string;
-  step?: string;
-  json?: string;
 };
 
 /** v1 の記録1件（issue #80 A1）。 */
 export type RunRecordView = {
   sequence: number;
+  source: string;
   kind: string;
   step: string;
   recordedAt: Date | undefined;
@@ -148,6 +147,29 @@ function refetchWithoutCursor(view: RunLogView, updates: RunUpdates): RunLogView
   return { ...view, cursor: undefined, activity: updates.activity };
 }
 
+/**
+ * v1 の記録を、ログの行の文字列にする（issue #80 A1）。
+ *
+ * 用途の見分けは proto の record source に基づきます。ローカル本体（body）は従来形式
+ * （ISO時刻＋分類＋step）の1行だけを描画し、構造化した JSON は出しません。遠隔
+ * （remote）の記録時刻は従来どおり時計形式です。付随・セッション（session）と
+ * 出所が分からない記録は、推定でログへ昇格させず、行にしません。公開項目が欠けて
+ * いれば、原文や未保証の内容で補わず、欠けた項目を省いた固定の形にします。
+ */
+function recordLineText(record: RunRecordView): string | undefined {
+  if (record.source !== "body" && record.source !== "remote") {
+    return undefined;
+  }
+  const time =
+    record.recordedAt === undefined
+      ? ""
+      : record.source === "remote"
+        ? formatClock(record.recordedAt)
+        : record.recordedAt.toISOString();
+  const kind = record.kind === "" ? "記録" : record.kind;
+  return [time, kind, record.step].filter((part) => part !== "").join(" ");
+}
+
 /** v1（記録の窓）の追記分を適用する。行・位置・省略注記は、応答が確定できたときに
  * 一括で置き換えます。差分に欠番や重複がある応答は捨てて位置なしで取り直します。
  * 末尾未確認の間は確認済みの行と位置を保ちます。 */
@@ -180,14 +202,13 @@ function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
   if (!consecutive) {
     return refetchWithoutCursor(view, updates);
   }
-  const recordLines: RunLogLineView[] = records.map((record) => ({
-    sequence: record.sequence,
-    text: "",
-    recordedAt: record.recordedAt,
-    kind: record.kind,
-    step: record.step,
-    json: record.json,
-  }));
+  const recordLines: RunLogLineView[] = [];
+  for (const record of records) {
+    const text = recordLineText(record);
+    if (text !== undefined) {
+      recordLines.push({ sequence: record.sequence, text });
+    }
+  }
   if (updates.reset) {
     if (records.length > 0) {
       if (updates.oldestSequence !== undefined && sequences[0] !== updates.oldestSequence) {
@@ -339,14 +360,16 @@ export function restoreRunUpdates(json: unknown): RunUpdates {
     }
     restored.records = raw.records.map((value) => {
       const record = toRecord(value, "記録");
+      const source = record.source ?? "";
       const kind = record.kind ?? "";
       const step = record.step ?? "";
       const json = record.redactedJson ?? "";
-      if (typeof kind !== "string" || typeof step !== "string" || typeof json !== "string") {
+      if (typeof source !== "string" || typeof kind !== "string" || typeof step !== "string" || typeof json !== "string") {
         throw new Error("追記分の応答の記録の項目が文字列ではありません。");
       }
       return {
         sequence: toNumber(record.sequence, "記録の番号"),
+        source,
         kind,
         step,
         recordedAt: toOptionalDate(record.recordedAt),
