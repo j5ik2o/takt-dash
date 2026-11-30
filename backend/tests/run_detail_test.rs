@@ -568,9 +568,9 @@ fn assert_detail_from_takt_get_run(detail: &GetRunDetailResponse, harness: &Grpc
   assert_eq!(detail.current_step_started_at, Some(timestamp("2026-11-13T09:20:00Z")));
   assert_eq!(detail.current_step_execution_count, Some(2));
   assert_eq!(step_log_names(detail), vec!["remote-plan".to_owned()], "step_logs は takt_get_run の stepLogs です");
-  let reports: Vec<(&str, i64)> =
-    detail.reports.iter().map(|report| (report.filename.as_str(), report.size_bytes)).collect();
-  assert_eq!(reports, vec![("remote-plan.md", 12)]);
+  assert_eq!(detail.reports.len(), 1);
+  assert_eq!(detail.reports[0].size_bytes, 12);
+  assert!(is_reserved_report_alias(&detail.reports[0].filename), "遠隔レポートは予約別名で公開します");
   assert_eq!(detail.summary, "実装の run", "summary は従来どおり状態ストアの run の値です");
   assert_eq!(detail.task_text, "リモートのタスク本文", "task_text は takt_get_run の view task の値です");
   assert_eq!(

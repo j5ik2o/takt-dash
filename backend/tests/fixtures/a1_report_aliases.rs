@@ -296,15 +296,7 @@ async fn a1_live_report_filename_collision_retires_the_issued_alias() {
   let original = detail(&mut c, "run-1").await;
   let issued = listed_name(&original, body().len());
   assert!(reads(&mut c, "run-1", issued, &body()).await);
-  let reserved = |name: &str| {
-    let hex32 = |part: &str| part.len() == 32 && part.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    name
-      .strip_prefix("td-report-")
-      .and_then(|s| s.strip_suffix(".md"))
-      .and_then(|s| s.split_once('-'))
-      .is_some_and(|(boot, item)| hex32(boot) && hex32(item))
-  };
-  assert!(reserved(issued), "衝突を作る前に公開一覧から平坦な予約別名を取得できる");
+  assert!(is_reserved_report_alias(issued), "衝突を作る前に公開一覧から平坦な予約別名を取得できる");
 
   let collision_body = "later physical report";
   files.write_report("run-1", issued, collision_body);
@@ -313,7 +305,7 @@ async fn a1_live_report_filename_collision_retires_the_issued_alias() {
   assert!(fixed_absence(&mut c, "run-1", issued).await, "衝突を検出した旧別名は固定不在");
   let replacement = listed_name(&refreshed, body().len());
   let added = listed_name(&refreshed, collision_body.len());
-  assert!(reserved(replacement) && reserved(added));
+  assert!(is_reserved_report_alias(replacement) && is_reserved_report_alias(added));
   assert!(replacement != issued && added != issued && replacement != added && public(&refreshed.encode_to_vec()));
   assert!(reads(&mut c, "run-1", replacement, &body()).await);
   assert!(reads(&mut c, "run-1", added, collision_body).await);

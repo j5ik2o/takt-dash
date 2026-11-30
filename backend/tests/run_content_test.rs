@@ -378,19 +378,43 @@ async fn get_run_content_reads_a_remote_report_larger_than_one_page_in_full() {
 }
 
 #[tokio::test]
-async fn get_run_content_keeps_unavailable_when_neither_the_task_table_nor_takt_get_run_can_be_read() {
-  // ローカルの tasks.yaml を読めず、takt_get_run も失敗する run のレポートは、従来どおり
-  // Unavailable です。
-  let mut state = remote_report_state("remote-plan.md", "リモートの計画本文");
-  state["isError"] = json!(["takt_get_run"]);
-  let harness = remote_harness(state);
+async fn get_run_content_returns_fixed_not_found_without_calling_upstream_for_an_unlisted_name() {
+  // 上流には実在する合成レポートでも、一覧で公開されていない元名からは解決しない。
+  let harness = remote_harness(remote_report_state("remote-plan.md", "リモートの計画本文"));
+  let status = request_content(&harness, report_request("run-1", "remote-plan.md")).await.expect_err("未登録名");
 
-  let status = request_content(&harness, report_request("run-1", "remote-plan.md"))
-    .await
-    .expect_err("どちらでも読めない run のレポートは返しません");
+  assert_eq!(status.code(), tonic::Code::NotFound);
+  assert_eq!(status.message(), "レポートが見つかりません。");
+  assert!(harness.recorded_calls().is_empty(), "未登録名を上流で探さない");
+}
 
-  assert_eq!(status.code(), tonic::Code::Unavailable, "読めない run は Unavailable です: {status:?}");
-  assert!(!takt_get_run_calls(&harness).is_empty(), "ローカルで読めない run は takt_get_run を試します");
+#[tokio::test]
+async fn get_run_content_classifies_transport_failure_for_a_listed_remote_report() {
+  let filename = "remote-plan.md";
+  let body = "リモートの計画本文";
+  let mut state = remote_report_state(filename, body);
+  let harness = remote_harness(state.clone());
+  let server = start_server(&harness).await;
+  let mut c = client(server.address).await;
+  let list = detail(&mut c, "run-1").await;
+  let published = listed_name(&list, body.len());
+  assert!(is_reserved_report_alias(published));
+  let before = takt_get_run_calls(&harness).len();
+
+  state["transportErrors"] = json!(["takt_get_run"]);
+  harness.rewrite_state(state);
+  let status = c.get_run_content(report_request("run-1", published)).await.expect_err("一覧取得後の上流切断");
+  server.stop().await;
+
+  let calls = takt_get_run_calls(&harness);
+  assert_read_through_takt_get_run(&calls[before..], filename);
+  let kind = status.metadata().get("x-takt-dash-failure").and_then(|value| value.to_str().ok());
+  let fixed_summary = status.message() == "takt-mcp から取得できませんでした。";
+  assert_eq!(
+    (status.code(), kind, fixed_summary),
+    (tonic::Code::Unavailable, Some("upstream-failed"), true),
+    "一覧から選んだ遠隔レポートの輸送失敗は固定の上流分類と要約を返す"
+  );
 }
 
 #[tokio::test]
