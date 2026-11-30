@@ -228,7 +228,15 @@ enum Reduction {
 /// 触れる印は、比較予定の行にも及ぶものとして扱います。
 fn reduction_of(value: &Value) -> Reduction {
   match value.get("truncated") {
-    | None | Some(Value::Bool(false)) => Reduction::None,
+    | None | Some(Value::Bool(false)) => {
+      // 既知の通常形は、3項目とも無い応答だけです。印の一部だけが
+      // ある応答は矛盾として、同一性と変化の証拠に使いません。
+      if value.get("omissions").is_some() || value.get("omittedDetails").is_some() {
+        Reduction::Unknown
+      } else {
+        Reduction::None
+      }
+    },
     | Some(Value::Bool(true)) => {
       let Some(omissions) = value.get("omissions").and_then(Value::as_array) else {
         return Reduction::Unknown;
@@ -244,9 +252,12 @@ fn reduction_of(value: &Value) -> Reduction {
         let Some(path) = omission.get("path").and_then(Value::as_str) else {
           return Reduction::Unknown;
         };
-        if omission.get("totalBytes").is_some_and(|bytes| bytes.as_u64().is_none())
-          || omission.get("returnedBytes").is_some_and(|bytes| bytes.as_u64().is_none())
-        {
+        let (Some(total_bytes), Some(returned_bytes)) =
+          (omission.get("totalBytes").and_then(Value::as_u64), omission.get("returnedBytes").and_then(Value::as_u64))
+        else {
+          return Reduction::Unknown;
+        };
+        if returned_bytes > total_bytes {
           return Reduction::Unknown;
         }
         affects = affects
@@ -401,6 +412,13 @@ pub(super) async fn fetch_remote_v1(
             // 末尾の表示値が一致しても、どちらかの時点で識別値に縮約が
             // かかっていれば同一行とは確定できません。窓と位置と鮮度を
             // 保って、未確認としてこの組を終えます。
+            let outcome = state.mark_unconfirmed((clock)());
+            return (state, Ok(outcome));
+          }
+          if page.total == confirmed.total && page.rows.len() == 1 && !identity_usable(&page) {
+            // 総数は同じで、末尾の差は縮約された表示値の範囲でしか
+            // 観測できていません。同一性も変化も証明できないため、
+            // 新しい世代にはせず、窓と位置と鮮度を保ちます。
             let outcome = state.mark_unconfirmed((clock)());
             return (state, Ok(outcome));
           }
@@ -646,6 +664,12 @@ async fn fetch_remote_v1_hint(
         return Ok(state.confirm(adopted));
       }
       // 表示値が一致しても、縮約のため同一行とは確定できません。
+      return Ok(state.mark_unconfirmed(now));
+    }
+  }
+  if let Some(confirmed) = &state.confirmed {
+    if confirmed.total == hint && !identity_usable(&page) {
+      // ヒントの再照会でも、縮約された値の差だけでは変化を確定しません。
       return Ok(state.mark_unconfirmed(now));
     }
   }
