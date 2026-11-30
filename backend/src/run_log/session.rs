@@ -212,6 +212,7 @@ impl RunLogReader {
         modified:   None,
         discarding: false,
         partial:    Vec::new(),
+        seek:       None,
       };
       let mut state = match self.sessions.remove(&path) {
         | Some(state)
@@ -436,9 +437,10 @@ fn read_session_file(
     return;
   };
   if first && state.offset == 0 && !state.discarding && state.partial.is_empty() && size > ACTIVITY_TAIL_BYTES {
-    // 境界の探索の途中で最後の待ち手が離れたら、探索を打ち切ります。開始位置を
-    // 確定していない状態のまま返し、次の読みで探索からやり直します。
-    let Some((start, discarding)) = tail_start(&mut file, size, budget, &stop) else {
+    // 境界の探索が終わるまでは開始位置を確定せず、読みを始めません。探索の
+    // 途中経過は状態に残し、次の読みでは続きから探索します。探索の途中で
+    // 最後の待ち手が離れた場合も、途中経過を保ったまま返します。
+    let Some((start, discarding)) = tail_start(&mut file, size, budget, &stop, &mut state.seek) else {
       return;
     };
     state.offset = start;
@@ -465,33 +467,44 @@ fn read_session_file(
 }
 
 /// 末尾64 KiBから読み始めるときの開始位置を返す。境界の直前にある改行まで最大
-/// 1 MiBさかのぼり、その改行の直後を返します。改行が無ければ、境界の位置と
-/// 読み捨ての印を返します。さかのぼりの読みも予算から差し引きます。待ち手の
-/// 印が消えたら、チャンクの境界で探索を打ち切り、開始位置を返しません。
+/// 1 MiBさかのぼり、その改行の直後を返します。範囲をすべて探索しても改行が
+/// 無ければ、境界の位置と読み捨ての印を返します。さかのぼりの読みも予算から
+/// 差し引きます。予算を使い切るか待ち手の印が消えたら、探索の途中経過を
+/// `progress` へ残して開始位置を返しません。途中経過のまま確定せず、次回は
+/// 続きから探索します。
 fn tail_start(
   file: &mut File,
   size: u64,
   budget: &mut u64,
   stop: &Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+  progress: &mut Option<(u64, Option<u64>)>,
 ) -> Option<(u64, bool)> {
   let boundary = size - ACTIVITY_TAIL_BYTES;
   let from = boundary.saturating_sub(LINE_MAX_BYTES as u64);
-  let mut last_newline: Option<u64> = None;
-  let mut position = from;
+  let (mut position, mut last_newline) = match progress {
+    | Some((position, last_newline)) if *position >= from && *position <= boundary => (*position, *last_newline),
+    | _ => (from, None),
+  };
   let mut chunk = vec![0u8; READ_CHUNK_BYTES];
   while position < boundary {
     if stop.as_ref().is_some_and(|active| !active.load(std::sync::atomic::Ordering::SeqCst)) {
+      *progress = Some((position, last_newline));
       return None;
     }
     if *budget == 0 {
-      break;
+      *progress = Some((position, last_newline));
+      return None;
     }
     let want = usize::try_from((boundary - position).min(READ_CHUNK_BYTES as u64).min(*budget)).unwrap_or(0);
     if want == 0 || file.seek(SeekFrom::Start(position)).is_err() {
-      break;
+      *progress = Some((position, last_newline));
+      return None;
     }
     match file.read(&mut chunk[..want]) {
-      | Ok(0) => break,
+      | Ok(0) => {
+        *progress = Some((position, last_newline));
+        return None;
+      },
       | Ok(read) => {
         *budget -= read as u64;
         for (index, byte) in chunk[..read].iter().enumerate() {
@@ -501,9 +514,13 @@ fn tail_start(
         }
         position += read as u64;
       },
-      | Err(_) => break,
+      | Err(_) => {
+        *progress = Some((position, last_newline));
+        return None;
+      },
     }
   }
+  *progress = None;
   match last_newline {
     | Some(newline) => Some((newline + 1, false)),
     | None => Some((boundary, true)),

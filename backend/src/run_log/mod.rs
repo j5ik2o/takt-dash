@@ -213,6 +213,10 @@ struct SessionFileState {
   discarding: bool,
   /// 組み立て中の未終端の行のバイト列。予算を使い切って止まった場合に残します。
   partial:    Vec<u8>,
+  /// 末尾から読み始めるときの境界の探索の途中経過（探索済みの位置と、そこまで
+  /// で最後に見た改行の位置）。探索が終わるまでは開始位置を確定せず、通常の
+  /// 読み捨てとは分けます。予算を使い切っても、次回はここから探索を続けます。
+  seek:       Option<(u64, Option<u64>)>,
 }
 
 /// ログ用ディレクトリの巡回の状態。1バッチでは最大で [`DIR_PAGE_ENTRIES`] 件を
@@ -665,12 +669,19 @@ impl RunLogReader {
           if !pump.prefix_done() {
             // 末尾の範囲に改行が無く、部分行の読み捨てが終わりませんでした。読み捨ての
             // 続きから再開できるよう位置を残し、変わらない末尾を読み直さないように
-            // します。改行を見た時点で、読み捨てた行は欠落として数えます。
+            // します。範囲の先頭が部分行の途中であることと、範囲より前を読んで
+            // いないことは、この時点で確定しているため、欠落として数えます。
+            skipped_head = true;
             let partial = pump.take_partial();
             let offset = read_from + pump.consumed();
             self.cursors.insert(path, Cursor { offset, inode, discarding: true, partial });
             continue;
           }
+          skipped_head = true;
+        }
+        if discarding && !pump.discarding() && matches!(self.initial_read, InitialRead::Tail(_)) {
+          // 前回までの読みで始めた先頭の読み捨てが、この読みで終わりました。
+          // 範囲より前を読んでいない欠落は、この読みで確定します。
           skipped_head = true;
         }
         let partial = pump.take_partial();
