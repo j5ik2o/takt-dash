@@ -599,6 +599,41 @@ async fn compacted_terminal_row_does_not_reconfirm_the_existing_remote_window() 
 }
 
 #[tokio::test]
+async fn a_shorter_preview_alone_does_not_replace_the_existing_remote_window() {
+  let harness = seeded_remote_harness();
+  let mut original = terminal_preview_state(1);
+  mark_terminal_preview_compacted(&mut original, 0);
+  harness.rewrite_state(original);
+  let tick = Arc::new(AtomicI64::new(time("2026-11-30T09:00:00Z").timestamp()));
+  let server = clocked_tail_server(&harness, &tick).await;
+  let confirmed = poll(server.address).await.unwrap();
+  assert!(confirmed.reset && !confirmed.tail_unconfirmed && confirmed.records.len() == 1);
+
+  // The same source row can have a shorter preview when other parts of
+  // the response grow. Its returned prefix is not a new row identity.
+  let mut shorter = terminal_preview_state(1);
+  shorter["runs"][RUN]["stepLogs"][0]["step"] = json!("s".repeat(2048));
+  shorter["boundedStepLogs"]["atOffset"]["0"] = json!({
+    "omissions": [{ "path": "stepLogs[].step", "totalBytes": 80_001, "returnedBytes": 2048 }],
+  });
+  harness.rewrite_state(shorter);
+  next_cycle(&tick).await;
+  let held = poll_run(server.address, RUN, Some((confirmed.epoch, confirmed.next))).await.unwrap();
+  server.stop().await;
+  assert_eq!(positions(&harness), [(0, 50), (0, 50)]);
+  assert_eq!(
+    (
+      held.tail_unconfirmed,
+      held.records == confirmed.records,
+      (held.epoch, held.oldest, held.next) == (confirmed.epoch, confirmed.oldest, confirmed.next),
+      held.last_success_at == confirmed.last_success_at,
+    ),
+    (true, true, true, true),
+    "preview length alone is not a confirmed change of the terminal row"
+  );
+}
+
+#[tokio::test]
 async fn compacted_remote_terminal_row_with_valid_position_is_usable_on_first_read() {
   let harness = seeded_remote_harness();
   let mut state = terminal_preview_state(1);
