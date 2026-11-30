@@ -649,3 +649,75 @@ async fn unleased_admission_after_unconfirmed_tail() {
 async fn unleased_admission_after_last_reader_cancels() {
   check_unleased_admission(ColdPoll::Cancelled).await;
 }
+
+#[tokio::test]
+async fn published_failure_survives_waiter_departure_after_the_success_lease_expires() {
+  use std::task::{Context, Wake, Waker};
+
+  use takt_dash_backend::takt_dash::v1::takt_dash_service_server::TaktDashService;
+
+  struct Published(tokio::sync::Notify);
+  impl Wake for Published {
+    fn wake(self: Arc<Self>) {
+      self.0.notify_one();
+    }
+  }
+  let remotes = vec!["remote".to_owned()];
+  let locals: Vec<_> = (0..32).map(|n| format!("local-{n}")).collect();
+  let at = time("2026-11-30T09:00:00Z");
+  let harness = mixed_project_harness(&remotes, &locals, at);
+  let tick = Arc::new(AtomicI64::new(at.timestamp()));
+  let clock = tick.clone();
+  let (_stop, shutdown) = tokio::sync::watch::channel(false);
+  let svc = grpc_harness::service_with_clock(
+    &harness,
+    Arc::new(move || DateTime::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap()),
+    shutdown,
+  );
+  let read = |slug: &str| svc.get_run_updates(tonic::Request::new(super::a1_updates_wire::v1_request(slug)));
+  assert_eq!(read("remote").await.unwrap().get_ref().records.len(), 1);
+  tick.fetch_add(61, Ordering::SeqCst);
+  for slug in &locals[..31] {
+    assert!(read(slug).await.unwrap().get_ref().reset);
+  }
+
+  let dir = tempfile::tempdir().unwrap();
+  let trace = dir.path().join("pages.jsonl");
+  let mut state = healthy_remote_runs(&remotes);
+  state["timeline"] = json!(trace);
+  state["holdPage"] = json!({"name":"takt_get_run","offset":0});
+  harness.rewrite_state(state.clone());
+  let mut pending = read("remote");
+  tokio::select! {
+    _ = &mut pending => panic!("the upstream page is held"),
+    _ = super::a1_remote_tail::wait_for_page(&trace,0,&["start"]) => {}
+  }
+  // Replace the waiter's waker while the upstream reply is still held. Once the
+  // job publishes its result, drop the waiter without polling it to completion.
+  let published = Arc::new(Published(tokio::sync::Notify::new()));
+  let waker = Waker::from(published.clone());
+  assert!(pending.as_mut().poll(&mut Context::from_waker(&waker)).is_pending());
+  state.as_object_mut().unwrap().remove("holdPage");
+  state["isError"] = json!(["takt_get_run"]);
+  harness.rewrite_state(state);
+  tokio::time::timeout(std::time::Duration::from_secs(4), published.0.notified())
+    .await
+    .expect("published upstream result");
+  drop(pending);
+
+  let calls = || harness.http_recorded_calls().iter().filter(|c| c["name"] == "takt_get_run").count();
+  assert_eq!(calls(), 2);
+  harness.rewrite_state(healthy_remote_runs(&remotes));
+  tick.fetch_add(9, Ordering::SeqCst);
+  let shared = read("remote").await.unwrap_err();
+  assert_eq!(shared.metadata().get("x-takt-dash-failure").unwrap(), "upstream-failed");
+  assert_eq!(calls(), 2, "the confirmed failure is still shared");
+  let during = read(&locals[31]).await;
+  tick.fetch_add(1, Ordering::SeqCst);
+  let after = read(&locals[31]).await.unwrap();
+  assert!(after.get_ref().reset);
+  assert!(
+    during.is_err_and(|s| s.code() == tonic::Code::ResourceExhausted),
+    "the only expired success lease is protected for ten seconds after failure"
+  );
+}
