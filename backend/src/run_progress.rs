@@ -969,6 +969,12 @@ impl ProjectRunLogs {
     result
   }
 
+  /// run の v1 の集計を捨てる。入場で退避が決まった窓の、次の読みを新しい世代で
+  /// 始めさせるために使います。v0 と詳細の集計には触れません。
+  pub fn forget_v1(&mut self, run_slug: &RunSlug) {
+    self.v1_runs.remove(run_slug);
+  }
+
   /// run の集計を取り出すか作り、最後に読んだ順を記録して `read` を呼ぶ。呼んだ後に、保持する
   /// run の上限を超えた分を、最後に読んだのが古い順に捨てる。
   fn with_progress<T>(&mut self, run_slug: &RunSlug, read: impl FnOnce(&mut RunProgress) -> T) -> T {
@@ -1018,6 +1024,6 @@ impl ProjectRunLogs {
 }
 
 pub use crate::run_log_handles::{
-  read_instruction_body, read_report_content, read_run, read_run_instructions, read_run_updates, read_run_updates_v1,
-  retain_runs, run_log_handle, RunLogHandle, RunLogHandles,
+  forget_run_updates_v1, read_instruction_body, read_report_content, read_run, read_run_instructions, read_run_updates,
+  read_run_updates_v1, retain_runs, run_log_handle, RunLogHandle, RunLogHandles,
 };

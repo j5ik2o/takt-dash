@@ -170,6 +170,9 @@ pub struct TaktDashServiceImpl {
   /// 入場の整理で lease が切れて外れた遠隔窓の鍵（issue #80 A1）。入場と一体で
   /// 遠隔の状態も退避させるため、遠隔の取得側が受け取って状態を捨てます。
   remote_v1_retired: run_updates::V1RetiredKeys,
+  /// 入場で退避が決まったローカル窓の鍵（issue #80 A1）。その窓の次の読みが、
+  /// 集計を捨ててから読み直します。
+  local_v1_retired:  run_updates::V1RetiredKeys,
 }
 
 /// 状態の組み立てで run の一覧を作る関数の型（設計の「組み立てを差し替える口」）。
@@ -237,6 +240,7 @@ impl TaktDashServiceImpl {
       v1_leases: Arc::new(Mutex::new(std::collections::HashMap::new())),
       v1_protected: Arc::new(Mutex::new(std::collections::HashMap::new())),
       remote_v1_retired: Arc::new(Mutex::new(std::collections::HashSet::new())),
+      local_v1_retired: Arc::new(Mutex::new(std::collections::HashSet::new())),
     }
   }
 

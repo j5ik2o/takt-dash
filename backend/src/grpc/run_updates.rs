@@ -32,7 +32,8 @@ use crate::{
   domain::RunSlug,
   run_log::SessionActivity,
   run_progress::{
-    read_run_updates, read_run_updates_v1, LogCursor, PublicRecord, RunLogHandle, RunReadFailure, RunUpdates,
+    forget_run_updates_v1, read_run_updates, read_run_updates_v1, LogCursor, PublicRecord, RunLogHandle,
+    RunReadFailure, RunUpdates,
   },
   takt_dash::v1::{GetRunUpdatesResponse, RunLogLine, RunLogRecord, RunSessionActivity},
 };
@@ -230,7 +231,12 @@ fn activity_proto(activity: &SessionActivity) -> RunSessionActivity {
 pub(super) struct V1Lease {
   refs:  usize,
   until: Option<DateTime<Utc>>,
+  /// 入場した順序。退避の候補が同点のときに、古い方を選ぶために使います。
+  order: u64,
 }
+
+/// 入場の順序の採番。
+static NEXT_V1_LEASE_ORDER: AtomicU64 = AtomicU64::new(1);
 
 /// v1 の入場を保持するガード。落ちると参照だけを外します。
 pub(super) struct V1Admission {
@@ -242,9 +248,10 @@ pub(super) struct V1Admission {
 /// 共有し、入場・lease がある run の窓を追い出しと整理から守ります。
 pub(super) type V1ProtectedSets = Arc<Mutex<HashMap<String, Arc<Mutex<HashSet<RunSlug>>>>>>;
 
-/// 入場の整理で lease が切れて外れた窓の鍵の集合。入場側が積み、遠隔の取得側が
-/// 受け取って、対応する遠隔の状態を入場と一体で退避させます。lease を更新した
-/// ことがない窓（取得の失敗の共有が残る窓）は積みません。
+/// 入場で退避が決まった窓の鍵の集合。入場側が積み、遠隔の取得側とローカルの
+/// 読み側がそれぞれ受け取って、対応する状態を入場と一体で退避させます。
+/// 退避は新しい窓1件の入場につき、期限切れの候補1件だけです。lease を更新した
+/// ことがない窓（取得の失敗の共有が残る窓）は候補にしません。
 pub(super) type V1RetiredKeys = Arc<Mutex<HashSet<(String, String)>>>;
 
 impl Drop for V1Admission {
@@ -566,40 +573,49 @@ impl TaktDashServiceImpl {
 
   /// v1 の窓の入場を取る。プロジェクトごとに 32 枠で、参照か lease がある枠は保護します。
   /// 保護の対象は集計と共有する集合へも反映し、窓の追い出しと整理でも守ります。
+  ///
+  /// 既にある窓の再入場では、ほかの窓を退避させません。新しい窓の入場で枠が
+  /// 埋まっている場合は、参照が無く lease が切れた候補のうち最も古い1件だけを、
+  /// 入場と一体で退避させます（遠隔の状態とローカルの集計の両方へ退避の鍵を積み
+  /// ます）。枠に空きがある入場では退避しません。lease を更新したことがない窓は、
+  /// 取得の失敗の共有が残る間は状態を残すため候補にしません。候補が無ければ
+  /// 上限のエラーを返し、保護中の窓は追い出しません。
   pub(super) fn admit_v1(&self, project: &str, run_slug: &RunSlug) -> Result<V1Admission, Status> {
     let key = (project.to_owned(), run_slug.as_str().to_owned());
     let now = self.now();
     let mut leases = self.v1_leases.lock().map_err(|_| Status::internal("v1 の入場記録を取得できませんでした。"))?;
-    // 参照が無く lease が切れた窓を整理します。プロジェクトの枠が埋まっていて、
-    // 新しい窓の入場がこの整理で空いた枠を使う場合は、選ばれた期限切れの窓の
-    // 遠隔の状態も入場と一体で退避させるため、退避の鍵へ積みます。自分の窓の
-    // 再入場と、枠に空きがある入場では退避しません。lease を更新したことがない
-    // 窓は、取得の失敗の共有が残る間は状態を残すため積みません。
-    let project_before = leases.keys().filter(|(name, _)| name == project).count();
-    let mut retired: Vec<(String, String)> = Vec::new();
-    leases.retain(|candidate, lease| {
-      let keep = lease.refs > 0 || lease.until.is_some_and(|until| until > now);
-      if !keep && candidate.0 == project && candidate != &key && project_before >= 32 && lease.until.is_some() {
-        retired.push(candidate.clone());
-      }
-      keep
-    });
-    if !retired.is_empty() {
-      if let Ok(mut keys) = self.remote_v1_retired.lock() {
-        keys.extend(retired);
-      }
-    }
     if let Some(lease) = leases.get_mut(&key) {
       lease.refs += 1;
       self.rebuild_v1_protected(project, &leases);
       return Ok(V1Admission { leases: self.v1_leases.clone(), key });
     }
-    let protected = leases.keys().filter(|(name, _)| name == project).count();
-    if protected >= 32 {
-      self.rebuild_v1_protected(project, &leases);
-      return Err(Status::resource_exhausted("同時に開ける記録の窓が上限に達しています。"));
+    let count = leases.keys().filter(|(name, _)| name == project).count();
+    if count >= 32 {
+      let victim = leases
+        .iter()
+        .filter(|(candidate, lease)| {
+          candidate.0 == project && lease.refs == 0 && lease.until.is_some_and(|until| until <= now)
+        })
+        .min_by_key(|(candidate, lease)| (lease.until, lease.order, (*candidate).clone()))
+        .map(|(candidate, _)| candidate.clone());
+      match victim {
+        | Some(victim) => {
+          leases.remove(&victim);
+          if let Ok(mut keys) = self.remote_v1_retired.lock() {
+            keys.insert(victim.clone());
+          }
+          if let Ok(mut keys) = self.local_v1_retired.lock() {
+            keys.insert(victim);
+          }
+        },
+        | None => {
+          self.rebuild_v1_protected(project, &leases);
+          return Err(Status::resource_exhausted("同時に開ける記録の窓が上限に達しています。"));
+        },
+      }
     }
-    leases.insert(key.clone(), V1Lease { refs: 1, until: None });
+    let order = NEXT_V1_LEASE_ORDER.fetch_add(1, Ordering::Relaxed);
+    leases.insert(key.clone(), V1Lease { refs: 1, until: None, order });
     self.rebuild_v1_protected(project, &leases);
     Ok(V1Admission { leases: self.v1_leases.clone(), key })
   }
@@ -626,6 +642,16 @@ impl TaktDashServiceImpl {
   ) -> Result<GetRunUpdatesResponse, Status> {
     let project = target.resolved.project.as_str();
     let _admission = self.admit_v1(project, &run_slug)?;
+    // 入場でこの窓の退避が決まっていたら、集計を捨ててから読み直します。
+    // 退避の鍵はこの読みでだけ受け取ります。
+    let retired = self
+      .local_v1_retired
+      .lock()
+      .map(|mut keys| keys.remove(&(project.to_owned(), run_slug.as_str().to_owned())))
+      .unwrap_or(false);
+    if retired {
+      forget_run_updates_v1(run_logs, run_slug.clone()).await;
+    }
     let local = read_run_updates_v1(run_logs, run_slug.clone(), after, Some(self.v1_protected_set(project))).await;
     match local {
       | Ok(updates) => {

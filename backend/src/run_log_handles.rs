@@ -124,6 +124,23 @@ pub async fn read_run_updates_v1(
   .map_err(|error| RunReadFailure::Unreadable(format!("読み取りのスレッドが終了しました: {error}")))?
 }
 
+/// 別スレッドで、指定した run の v1 の集計を捨てる。入場で退避が決まった窓の
+/// 次の読みを、新しい世代で始めさせるために使います。
+pub async fn forget_run_updates_v1(handle: &RunLogHandle, run_slug: RunSlug) {
+  let handle = handle.clone();
+  let result = tokio::task::spawn_blocking(move || {
+    let mut logs = handle.lock().map_err(|error| format!("集計を取得できません: {error}"))?;
+    logs.forget_v1(&run_slug);
+    Ok::<(), String>(())
+  })
+  .await
+  .map_err(|error| format!("整理のスレッドが終了しました: {error}"))
+  .and_then(|result| result);
+  if let Err(error) = result {
+    tracing::warn!(error = %error, "run の v1 集計の破棄を完了できませんでした。");
+  }
+}
+
 /// 別スレッドで、指定した run 以外の集計を捨てる。
 pub async fn retain_runs(handle: &RunLogHandle, run_slugs: Vec<RunSlug>) {
   let handle = handle.clone();
