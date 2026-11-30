@@ -183,14 +183,16 @@ impl ReportRegistry {
         })
         .collect();
     }
-    // 未検証の保存状態は表示候補だけを返し、取得権は登録しません。状態だけでは
-    // 別名も許可名も解決できず、本文の解決は詳細の検証済み一覧（`publish`）が
-    // 担います（issue #80 A1）。表示用の別名は毎回新しく作り、登録はしません。
+    // 未検証の保存状態は表示候補だけを返し、取得権は登録しません。許可表の名前は
+    // そのまま表示し、それ以外の候補は取得できない固定表示（空の名前）で返します。
+    // 照会のたびに新しい別名は作りません。本文の解決は詳細の検証済み一覧
+    // （`publish`）が担い、検証済み一覧を経るまで本文は固定の不在です
+    // （issue #80 A1）。
     valid
       .iter()
       .map(|report| {
         let published =
-          if publishes_as_itself(report.filename.as_str()) { report.filename.clone() } else { self.fresh_alias() };
+          if publishes_as_itself(report.filename.as_str()) { report.filename.clone() } else { String::new() };
         ReportEntry { filename: published, size_bytes: report.size_bytes }
       })
       .collect()
