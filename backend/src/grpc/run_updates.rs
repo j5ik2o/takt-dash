@@ -11,7 +11,7 @@
 use std::{
   collections::{HashMap, HashSet},
   sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex,
   },
   time::{Duration, SystemTime, UNIX_EPOCH},
@@ -242,6 +242,16 @@ static NEXT_V1_LEASE_ORDER: AtomicU64 = AtomicU64::new(1);
 pub(super) struct V1Admission {
   leases: Arc<Mutex<HashMap<(String, String), V1Lease>>>,
   key:    (String, String),
+  /// 待ち手の生存を表す印。ガードが落ちたら消え、実行待ちの読みと進行中の
+  /// 読みへ、最後の待ち手が離れたことを知らせます。
+  active: Arc<AtomicBool>,
+}
+
+impl V1Admission {
+  /// 待ち手の生存を表す印の写しを返す。読み取り側が離脱の判定に使います。
+  fn guard(&self) -> Arc<AtomicBool> {
+    self.active.clone()
+  }
 }
 
 /// プロジェクトごとの v1 閲覧保護の集合の表。集計（[`crate::run_progress::ProjectRunLogs`]）と
@@ -256,6 +266,7 @@ pub(super) type V1RetiredKeys = Arc<Mutex<HashSet<(String, String)>>>;
 
 impl Drop for V1Admission {
   fn drop(&mut self) {
+    self.active.store(false, Ordering::SeqCst);
     if let Ok(mut leases) = self.leases.lock() {
       if let Some(lease) = leases.get_mut(&self.key) {
         lease.refs = lease.refs.saturating_sub(1);
@@ -587,7 +598,7 @@ impl TaktDashServiceImpl {
     if let Some(lease) = leases.get_mut(&key) {
       lease.refs += 1;
       self.rebuild_v1_protected(project, &leases);
-      return Ok(V1Admission { leases: self.v1_leases.clone(), key });
+      return Ok(V1Admission { leases: self.v1_leases.clone(), key, active: Arc::new(AtomicBool::new(true)) });
     }
     let count = leases.keys().filter(|(name, _)| name == project).count();
     if count >= 32 {
@@ -617,7 +628,7 @@ impl TaktDashServiceImpl {
     let order = NEXT_V1_LEASE_ORDER.fetch_add(1, Ordering::Relaxed);
     leases.insert(key.clone(), V1Lease { refs: 1, until: None, order });
     self.rebuild_v1_protected(project, &leases);
-    Ok(V1Admission { leases: self.v1_leases.clone(), key })
+    Ok(V1Admission { leases: self.v1_leases.clone(), key, active: Arc::new(AtomicBool::new(true)) })
   }
 
   /// v1 の poll の成功を記録し、完了時点から 60 秒の lease を付けます。
@@ -641,7 +652,7 @@ impl TaktDashServiceImpl {
     client_timeout: Option<Duration>,
   ) -> Result<GetRunUpdatesResponse, Status> {
     let project = target.resolved.project.as_str();
-    let _admission = self.admit_v1(project, &run_slug)?;
+    let admission = self.admit_v1(project, &run_slug)?;
     // 入場でこの窓の退避が決まっていたら、集計を捨ててから読み直します。
     // 退避の鍵はこの読みでだけ受け取ります。
     let retired = self
@@ -652,7 +663,14 @@ impl TaktDashServiceImpl {
     if retired {
       forget_run_updates_v1(run_logs, run_slug.clone()).await;
     }
-    let local = read_run_updates_v1(run_logs, run_slug.clone(), after, Some(self.v1_protected_set(project))).await;
+    let local = read_run_updates_v1(
+      run_logs,
+      run_slug.clone(),
+      after,
+      Some(self.v1_protected_set(project)),
+      Some(admission.guard()),
+    )
+    .await;
     match local {
       | Ok(updates) => {
         self.renew_v1_lease(project, &run_slug);

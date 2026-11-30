@@ -8,10 +8,15 @@
 //! 活動集計は、reader が持つ1バッチ分の入力予算（合計1 MiB）を分け合います。
 //! ディレクトリの列挙はログ専用の巡回を使い、1バッチでは上限までのエントリだけを
 //! 処理して、残りは次のバッチへ持ち越します。
+//!
+//! phase1-execution のファイルは、1バッチに最大3件まで読みます。初回は更新時刻が
+//! 新しい異なる3ステップを優先し、各ステップ1ファイルだけを選びます。以後は
+//! ステップ間で巡回し、未導入のファイルから再開します。活動の読みでは、初めて
+//! 読むファイルだけ末尾64 KiBから読み、1ファイルあたり50行までを数えます。
 
 use std::{
   fs::{self, File},
-  io::{Seek, SeekFrom},
+  io::{Read, Seek, SeekFrom},
   os::unix::fs::MetadataExt,
   path::{Path, PathBuf},
 };
@@ -20,8 +25,9 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::{
-  contained_dir, public_tool_name, sanitize, Cursor, DirKind, LinePump, PumpedLine, RunLogReader, SessionActivity,
-  SessionFileState, LOGS_DIRECTORY, PHASE1_DIRECTORY, SESSION_LOG_SIDECAR_SUFFIXES, TOOL_USE_MARKER,
+  contained_dir, public_tool_name, sanitize, Cursor, LinePump, PumpedLine, RunLogReader, SessionActivity,
+  SessionFileState, LINE_MAX_BYTES, LOGS_DIRECTORY, PHASE1_DIRECTORY, READ_CHUNK_BYTES, SESSION_LOG_SIDECAR_SUFFIXES,
+  TOOL_USE_MARKER,
 };
 
 /// 付随・セッションの入口から読んだ公開記録1件（issue #80 A1）。
@@ -44,31 +50,139 @@ pub struct SessionRecordBatch {
   pub skipped: usize,
 }
 
+/// 1バッチに読む phase1-execution のファイルの上限（issue #80 A1）。
+const PHASE1_FILES_PER_BATCH: usize = 3;
+/// 活動の初回読みで末尾から読む大きさ（issue #80 A1）。
+const ACTIVITY_TAIL_BYTES: u64 = 64 * 1024;
+/// 活動で1ファイルから1バッチに読む行の上限（issue #80 A1）。
+const ACTIVITY_LINES_PER_FILE: usize = 50;
+
+/// phase1-execution のファイル名からステップの鍵を作る。実物の名前は右から
+/// 「ステップ名-整数-UUID.jsonl」に分解でき、ハイフン入りのステップ名も右から
+/// 分解します。その形でなければ、ファイル名全体をそのファイルだけの鍵とします。
+fn phase1_step_key(path: &Path) -> String {
+  let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default();
+  let stem = name.strip_suffix(".jsonl").unwrap_or(name);
+  let segments: Vec<&str> = stem.split('-').collect();
+  if segments.len() >= 7 {
+    let uuid = &segments[segments.len() - 5..];
+    let uuid_shaped = uuid[0].len() == 8
+      && uuid[1].len() == 4
+      && uuid[2].len() == 4
+      && uuid[3].len() == 4
+      && uuid[4].len() == 12
+      && uuid.iter().all(|part| part.chars().all(|character| character.is_ascii_hexdigit()));
+    let iteration = segments[segments.len() - 6];
+    if uuid_shaped && !iteration.is_empty() && iteration.chars().all(|character| character.is_ascii_digit()) {
+      return segments[..segments.len() - 6].join("-");
+    }
+  }
+  name.to_owned()
+}
+
 impl RunLogReader {
+  /// このバッチで読む phase1-execution のファイル（最大で
+  /// [`PHASE1_FILES_PER_BATCH`] 件）を返す。記録と活動で同じ選択を分け合います。
+  ///
+  /// 初回は更新時刻が新しい異なるステップを優先し、各ステップ1ファイルだけを
+  /// 選びます（同時刻は相対名順）。以後はステップ間で巡回し、前回選んだステップ
+  /// の次から再開して、未導入のファイルを優先します。
+  pub(super) fn phase1_selection(&mut self, run_dir: &Path) -> Vec<PathBuf> {
+    if let Some(selection) = &self.phase1_batch {
+      return selection.clone();
+    }
+    let selection = self.compute_phase1_selection(run_dir);
+    self.phase1_batch = Some(selection.clone());
+    selection
+  }
+
+  fn compute_phase1_selection(&mut self, run_dir: &Path) -> Vec<PathBuf> {
+    let Some(dir) = contained_dir(run_dir, &Path::new(LOGS_DIRECTORY).join(PHASE1_DIRECTORY)) else {
+      return Vec::new();
+    };
+    let page = self.log_dir_page(&dir);
+    if page.is_empty() {
+      return Vec::new();
+    }
+    let mut files: Vec<(PathBuf, String, Option<std::time::SystemTime>)> = page
+      .iter()
+      .map(|path| {
+        let modified = fs::metadata(path).and_then(|metadata| metadata.modified()).ok();
+        (path.clone(), phase1_step_key(path), modified)
+      })
+      .collect();
+    let mut picked: Vec<PathBuf> = Vec::new();
+    if !self.phase1_started {
+      self.phase1_started = true;
+      files.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+      let mut steps = std::collections::HashSet::new();
+      for (path, step, _) in &files {
+        if picked.len() >= PHASE1_FILES_PER_BATCH {
+          break;
+        }
+        if steps.insert(step.clone()) {
+          picked.push(path.clone());
+        }
+      }
+    } else {
+      let mut step_names: Vec<String> =
+        files.iter().map(|(_, step, _)| step.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
+      if let Some(last) = &self.phase1_last_step {
+        if let Some(position) = step_names.iter().position(|step| step == last) {
+          step_names.rotate_left(position + 1);
+        }
+      }
+      for step in &step_names {
+        if picked.len() >= PHASE1_FILES_PER_BATCH {
+          break;
+        }
+        let mut candidates: Vec<&(PathBuf, String, Option<std::time::SystemTime>)> =
+          files.iter().filter(|(_, candidate_step, _)| candidate_step == step).collect();
+        candidates.sort_by(|a, b| {
+          let a_new = !self.phase1_introduced.contains(&a.0);
+          let b_new = !self.phase1_introduced.contains(&b.0);
+          b_new.cmp(&a_new).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0))
+        });
+        if let Some((path, _, _)) = candidates.first() {
+          picked.push((*path).clone());
+        }
+      }
+    }
+    if let Some(last) = picked.last() {
+      self.phase1_last_step = Some(phase1_step_key(last));
+    }
+    for path in &picked {
+      self.phase1_introduced.insert(path.clone());
+    }
+    picked
+  }
+
   /// `logs/phase1-execution/` のセッションログを追記読みし、活動の印を返す。
   ///
   /// ファイルごとに読んだ位置と件数を持ち、追記分だけを数えます。書きかけの最終行は数えず、
   /// 置き換わったか縮小したファイルは先頭から数え直します。消えたファイルの件数は捨てます。
   /// 本体ログの読み位置には触れません。
   ///
-  /// 列挙は巡回を使うため、ファイルが多い場合は1回で全ファイルを読まないことが
-  /// あります。その場合も、今回読まなかったファイルの件数と印は前回までの保持値が
-  /// そのまま残り、活動の印が後戻りすることはありません。
+  /// 読むファイルは記録と分け合う選択（1バッチに最大3件）に従います。今回
+  /// 読まなかったファイルの件数と印は前回までの保持値がそのまま残り、活動の印が
+  /// 後戻りすることはありません。初めて読むファイルは末尾64 KiBから読み、
+  /// 1ファイルあたり50行までを数えます。再び選ばれたファイルは確定した位置から
+  /// 続きを読みます。
   pub fn read_session_activity(&mut self, run_dir: &Path) -> SessionActivity {
-    let phase1_dir = contained_dir(run_dir, &Path::new(LOGS_DIRECTORY).join(PHASE1_DIRECTORY));
-    // 活動の読みは、バッチの中では付随・セッションの記録読みの後で呼ばれるため、
-    // 巡回ページはここで新しいページへ進めます。
-    if let Some(dir) = &phase1_dir {
-      self.batch_pages.remove(&(dir.clone(), DirKind::Regular));
-    }
-    let files = phase1_dir.as_deref().map(|dir| self.log_dir_page(dir, DirKind::Regular)).unwrap_or_default();
+    let files = self.phase1_selection(run_dir);
     if let Ok(root) = fs::canonicalize(run_dir) {
-      if let Some(full) = phase1_dir.as_deref().and_then(|dir| self.dir_full_set(dir, DirKind::Regular)) {
-        self.sessions.retain(|path, _| !path.starts_with(&root) || full.contains(path));
-      }
+      // 消えたファイルの件数は、その場で捨てます。巡回が1周する前でも、また
+      // バッチの外の読みでも、現存するファイルの合計を返します。
+      self.sessions.retain(|path, _| {
+        !path.starts_with(&root)
+          || !matches!(fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+      });
     }
 
     for path in files {
+      if !self.batch_active() {
+        break;
+      }
       let Ok(metadata) = fs::metadata(&path) else {
         continue;
       };
@@ -82,11 +196,16 @@ impl RunLogReader {
           last_tool:  None,
           modified:   None,
           discarding: false,
+          partial:    Vec::new(),
         },
       };
       state.modified = modified;
+      let first = !self.phase1_activity_started.contains(&path);
       if self.input_budget > 0 {
-        read_session_file(&path, &mut state, &mut self.input_budget);
+        read_session_file(&path, &mut state, &mut self.input_budget, self.batch_guard.clone(), first, metadata.len());
+      }
+      if state.offset > 0 {
+        self.phase1_activity_started.insert(path.clone());
       }
       self.sessions.insert(path, state);
     }
@@ -122,7 +241,8 @@ impl RunLogReader {
   /// 活動の読み取り（[`RunLogReader::read_session_activity`]）とは別の読み位置を持ち、
   /// 互いの読み進みには影響しません。書きかけの最終行は次回へ残し、置き換わったか
   /// 縮小したファイルは先頭から読み直します。消えたファイルの読み位置は、巡回が
-  /// 1周して全ファイルを確認できた時点で捨てます。
+  /// 1周して全ファイルを確認できた時点で捨てます。phase1-execution のファイルは
+  /// 活動と分け合う選択（1バッチに最大3件）に従います。
   /// 読みは1バッチの入力予算（本体ログと活動集計とで共有する合計1 MiB）の範囲で
   /// 行い、予算を使い切った分は読み位置を残して次回へ回します。解釈できない行と
   /// 上限より長い行は、飛ばした件数として数えます。
@@ -131,7 +251,7 @@ impl RunLogReader {
     let mut logs_dir = None;
     let mut phase1_dir = None;
     if let Some(dir) = contained_dir(run_dir, Path::new(LOGS_DIRECTORY)) {
-      for path in self.log_dir_page(&dir, DirKind::Regular) {
+      for path in self.log_dir_page(&dir) {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
           continue;
         };
@@ -143,20 +263,20 @@ impl RunLogReader {
         }
       }
       logs_dir = Some(dir);
-      if let Some(inner) = contained_dir(run_dir, &Path::new(LOGS_DIRECTORY).join(PHASE1_DIRECTORY)) {
-        for path in self.log_dir_page(&inner, DirKind::Regular) {
+      if contained_dir(run_dir, &Path::new(LOGS_DIRECTORY).join(PHASE1_DIRECTORY)).is_some() {
+        for path in self.phase1_selection(run_dir) {
           targets.push((path, "session"));
         }
-        phase1_dir = Some(inner);
+        phase1_dir = contained_dir(run_dir, &Path::new(LOGS_DIRECTORY).join(PHASE1_DIRECTORY));
       }
     }
     if let Ok(root) = fs::canonicalize(run_dir) {
       let full_logs = match &logs_dir {
-        | Some(dir) => self.dir_full_set(dir, DirKind::Regular),
+        | Some(dir) => self.dir_full_set(dir),
         | None => Some(Default::default()),
       };
       let full_phase1 = match &phase1_dir {
-        | Some(dir) => self.dir_full_set(dir, DirKind::Regular),
+        | Some(dir) => self.dir_full_set(dir),
         | None => Some(Default::default()),
       };
       if let (Some(full_logs), Some(full_phase1)) = (full_logs, full_phase1) {
@@ -167,7 +287,7 @@ impl RunLogReader {
     let mut records = Vec::new();
     let mut skipped = 0usize;
     for (path, source) in targets {
-      if self.input_budget == 0 {
+      if self.input_budget == 0 || !self.batch_active() {
         break;
       }
       let Ok(metadata) = fs::metadata(&path) else {
@@ -175,20 +295,22 @@ impl RunLogReader {
       };
       let inode = metadata.ino();
       let mut cursor = match self.session_record_cursors.get(&path) {
-        | Some(cursor) if cursor.inode == inode && metadata.len() >= cursor.offset => *cursor,
-        | _ => Cursor { offset: 0, inode, discarding: false },
+        | Some(cursor) if cursor.inode == inode && metadata.len() >= cursor.offset => cursor.clone(),
+        | _ => Cursor { offset: 0, inode, discarding: false, partial: Vec::new() },
       };
       let Ok(mut file) = File::open(&path) else {
         continue;
       };
-      if file.seek(SeekFrom::Start(cursor.offset)).is_err() {
+      let read_from = cursor.offset + if cursor.discarding { 0 } else { cursor.partial.len() as u64 };
+      if file.seek(SeekFrom::Start(read_from)).is_err() {
         continue;
       }
       let filename = path
         .strip_prefix(run_dir)
         .map(|relative| relative.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
-      let mut pump = LinePump::new(file, cursor.discarding);
+      let base = LinePump::new(file, std::mem::take(&mut cursor.partial), cursor.discarding);
+      let mut pump = base.with_stop(self.batch_guard.clone());
       pump.run(&mut self.input_budget, &mut |line| match line {
         | PumpedLine::Oversized => skipped += 1,
         | PumpedLine::Complete(line) => {
@@ -206,6 +328,7 @@ impl RunLogReader {
       });
       cursor.offset += pump.consumed();
       cursor.discarding = pump.discarding();
+      cursor.partial = pump.take_partial();
       self.session_record_cursors.insert(path, cursor);
     }
     SessionRecordBatch { records, skipped }
@@ -214,15 +337,32 @@ impl RunLogReader {
 
 /// セッションログの1ファイルを、前回の位置から最後の改行まで読み、道具の呼び出しを数える。
 /// 開けない・読めない場合は、前回までの結果を保ったまま返します。予算を使い切った
-/// 場合は、完結した行の直後で止め、残りは次回へ回します。
-fn read_session_file(path: &Path, state: &mut SessionFileState, budget: &mut u64) {
+/// 場合は、完結した行の直後で止め、残りは次回へ回します。初めて読むファイルで
+/// 末尾の範囲より大きい場合は、末尾64 KiBの直前の改行まで最大1 MiBさかのぼって
+/// 読み始めます。直前の改行が無ければ、境界から改行までを読み捨てます。
+fn read_session_file(
+  path: &Path,
+  state: &mut SessionFileState,
+  budget: &mut u64,
+  stop: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+  first: bool,
+  size: u64,
+) {
   let Ok(mut file) = File::open(path) else {
     return;
   };
-  if file.seek(SeekFrom::Start(state.offset)).is_err() {
+  if first && state.offset == 0 && !state.discarding && state.partial.is_empty() && size > ACTIVITY_TAIL_BYTES {
+    let (start, discarding) = tail_start(&mut file, size, budget);
+    state.offset = start;
+    state.discarding = discarding;
+  }
+  let read_from = state.offset + if state.discarding { 0 } else { state.partial.len() as u64 };
+  if file.seek(SeekFrom::Start(read_from)).is_err() {
     return;
   }
-  let mut pump = LinePump::new(file, state.discarding);
+  let base =
+    LinePump::new(file, std::mem::take(&mut state.partial), state.discarding).with_max_lines(ACTIVITY_LINES_PER_FILE);
+  let mut pump = base.with_stop(stop);
   pump.run(budget, &mut |line| {
     if let PumpedLine::Complete(line) = line {
       if let Some(tool) = tool_use_name(line) {
@@ -233,6 +373,44 @@ fn read_session_file(path: &Path, state: &mut SessionFileState, budget: &mut u64
   });
   state.offset += pump.consumed();
   state.discarding = pump.discarding();
+  state.partial = pump.take_partial();
+}
+
+/// 末尾64 KiBから読み始めるときの開始位置を返す。境界の直前にある改行まで最大
+/// 1 MiBさかのぼり、その改行の直後を返します。改行が無ければ、境界の位置と
+/// 読み捨ての印を返します。さかのぼりの読みも予算から差し引きます。
+fn tail_start(file: &mut File, size: u64, budget: &mut u64) -> (u64, bool) {
+  let boundary = size - ACTIVITY_TAIL_BYTES;
+  let from = boundary.saturating_sub(LINE_MAX_BYTES as u64);
+  let mut last_newline: Option<u64> = None;
+  let mut position = from;
+  let mut chunk = vec![0u8; READ_CHUNK_BYTES];
+  while position < boundary {
+    if *budget == 0 {
+      break;
+    }
+    let want = usize::try_from((boundary - position).min(READ_CHUNK_BYTES as u64).min(*budget)).unwrap_or(0);
+    if want == 0 || file.seek(SeekFrom::Start(position)).is_err() {
+      break;
+    }
+    match file.read(&mut chunk[..want]) {
+      | Ok(0) => break,
+      | Ok(read) => {
+        *budget -= read as u64;
+        for (index, byte) in chunk[..read].iter().enumerate() {
+          if *byte == b'\n' {
+            last_newline = Some(position + index as u64);
+          }
+        }
+        position += read as u64;
+      },
+      | Err(_) => break,
+    }
+  }
+  match last_newline {
+    | Some(newline) => (newline + 1, false),
+    | None => (boundary, true),
+  }
 }
 
 /// セッションログの1行が道具の呼び出し（`provider_event` の `tool_use`）なら、上限で切り詰めた

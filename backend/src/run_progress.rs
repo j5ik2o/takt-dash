@@ -20,7 +20,7 @@ use std::{
   collections::{BTreeMap, HashSet, VecDeque},
   path::{Path, PathBuf},
   sync::{
-    atomic::{AtomicU64, Ordering},
+    atomic::{AtomicBool, AtomicU64, Ordering},
     Arc, Mutex, OnceLock,
   },
   time::{SystemTime, UNIX_EPOCH},
@@ -415,6 +415,8 @@ struct RunProgress {
   v1_next:       u64,
   /// v1 の記録を先頭から落としたか、読み飛ばしがあったか。
   v1_omitted:    bool,
+  /// 入力バッチの通し回数。入力種別（記録と活動）の読み順をバッチごとに巡回させます。
+  input_batches: u64,
 }
 
 impl RunProgress {
@@ -434,6 +436,7 @@ impl RunProgress {
       v1_epoch: fresh_epoch(),
       v1_next: 1,
       v1_omitted: false,
+      input_batches: 0,
     }
   }
 
@@ -616,12 +619,28 @@ impl RunProgress {
 
   /// v1 の窓を読む。`after` が同じ世代の範囲内にあれば差分を、無ければ現在の窓全体を
   /// reset として返します。窓は 508 KiB と 200 件の両方に収まる最大の連続した末尾です。
-  fn read_updates_v1(&mut self, run_slug: &RunSlug, after: Option<LogCursor>) -> Result<RunUpdatesV1, RunReadFailure> {
+  fn read_updates_v1(
+    &mut self,
+    run_slug: &RunSlug,
+    after: Option<LogCursor>,
+    guard: Option<Arc<AtomicBool>>,
+  ) -> Result<RunUpdatesV1, RunReadFailure> {
     let run_dir = self.resolve(run_slug)?;
     // 追記読み1バッチの入力予算（本体・付随・セッション・活動の合算1 MiB）を始めます。
-    self.reader.begin_input_batch();
-    self.ingest_body_log(&run_dir);
-    let activity = self.reader.read_session_activity(&run_dir);
+    // 入力種別の読み順はバッチごとに巡回させ、予算が逼迫したときに同じ種別だけが
+    // 毎回後回しにならないようにします。待ち手の印は、最後の待ち手が離れた後に
+    // 新しい読みを始めないために reader へ渡します。
+    self.reader.begin_input_batch(guard);
+    let activity_first = self.input_batches % 2 == 1;
+    self.input_batches += 1;
+    let activity = if activity_first {
+      let activity = self.reader.read_session_activity(&run_dir);
+      self.ingest_body_log(&run_dir);
+      activity
+    } else {
+      self.ingest_body_log(&run_dir);
+      self.reader.read_session_activity(&run_dir)
+    };
     // 窓は、protobuf と BFF の JSON の両方で記録の予算（508 KiB）に収まる最大の連続した
     // 末尾です。JSON 側は配列の括弧の分を差し引いて判定します。
     let mut window: Vec<PublicRecord> = Vec::new();
@@ -649,7 +668,7 @@ impl RunProgress {
           .front()
           .is_none_or(|first| cursor.sequence + 1 >= first.sequence || cursor.sequence >= latest)
     });
-    match continued {
+    let result = match continued {
       | Some(cursor) => {
         let diff: Vec<PublicRecord> =
           self.v1_records.iter().filter(|record| record.sequence > cursor.sequence).cloned().collect();
@@ -687,7 +706,9 @@ impl RunProgress {
         records: window,
         activity,
       }),
-    }
+    };
+    self.reader.end_input_batch();
+    result
   }
 
   /// 本体ログの追記分を取り込み、`after` の続きの行とセッションログの活動の印を返す。
@@ -697,15 +718,26 @@ impl RunProgress {
   fn read_updates(&mut self, run_slug: &RunSlug, after: Option<LogCursor>) -> Result<RunUpdates, RunReadFailure> {
     let run_dir = self.resolve(run_slug)?;
     // 追記読み1バッチの入力予算（本体・付随・セッション・活動の合算1 MiB）を始めます。
-    self.reader.begin_input_batch();
-    self.ingest_body_log(&run_dir);
-    let activity = self.reader.read_session_activity(&run_dir);
+    // 入力種別の読み順はバッチごとに巡回させます。
+    self.reader.begin_input_batch(None);
+    let activity_first = self.input_batches % 2 == 1;
+    self.input_batches += 1;
+    let activity = if activity_first {
+      let activity = self.reader.read_session_activity(&run_dir);
+      self.ingest_body_log(&run_dir);
+      activity
+    } else {
+      self.ingest_body_log(&run_dir);
+      self.reader.read_session_activity(&run_dir)
+    };
     let continued = after.filter(|cursor| self.continues_from(*cursor));
     let lines = match continued {
       | Some(cursor) => self.lines.iter().filter(|line| line.sequence > cursor.sequence).cloned().collect(),
       | None => self.lines.iter().skip(self.lines.len().saturating_sub(LOG_TAIL_RECORDS)).cloned().collect(),
     };
-    Ok(RunUpdates { epoch: self.epoch, reset: continued.is_none(), lines, activity })
+    let result = Ok(RunUpdates { epoch: self.epoch, reset: continued.is_none(), lines, activity });
+    self.reader.end_input_batch();
+    result
   }
 
   /// `cursor` の後の行を、取りこぼしなく今の行から選べるか。
@@ -960,11 +992,12 @@ impl ProjectRunLogs {
     &mut self,
     run_slug: &RunSlug,
     after: Option<LogCursor>,
+    guard: Option<Arc<AtomicBool>>,
   ) -> Result<RunUpdatesV1, RunReadFailure> {
     let protected = self.v1_protected_snapshot();
     let runs = std::mem::take(&mut self.v1_runs);
     let (result, runs) =
-      self.with_progress_in(runs, run_slug, &protected, |progress| progress.read_updates_v1(run_slug, after));
+      self.with_progress_in(runs, run_slug, &protected, |progress| progress.read_updates_v1(run_slug, after, guard));
     self.v1_runs = runs;
     result
   }

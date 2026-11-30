@@ -104,21 +104,27 @@ pub async fn read_run_updates(
 }
 
 /// 読み取り層を別スレッドで呼び、run の v1 の窓を読む。閲覧保護の集合があれば、
-/// 集計へ取り付けてから読みます。
+/// 集計へ取り付けてから読みます。待ち手の印が渡され、それが消えていたら、読みは
+/// 実行の順番が来ても集計へ触れずに終わります（最後の待ち手が離れた後の読みと
+/// 採用を抑止します）。
 pub async fn read_run_updates_v1(
   handle: &RunLogHandle,
   run_slug: RunSlug,
   after: Option<LogCursor>,
   protected: Option<Arc<Mutex<HashSet<RunSlug>>>>,
+  guard: Option<Arc<std::sync::atomic::AtomicBool>>,
 ) -> Result<RunUpdatesV1, RunReadFailure> {
   let handle = handle.clone();
   tokio::task::spawn_blocking(move || {
+    if guard.as_ref().is_some_and(|active| !active.load(std::sync::atomic::Ordering::SeqCst)) {
+      return Err(RunReadFailure::Unreadable("待ち手が離れたため読みを取りやめました".to_owned()));
+    }
     let mut logs =
       handle.lock().map_err(|error| RunReadFailure::Unreadable(format!("集計を取得できません: {error}")))?;
     if let Some(protected) = protected {
       logs.install_v1_protected(protected);
     }
-    logs.read_updates_v1(&run_slug, after)
+    logs.read_updates_v1(&run_slug, after, guard)
   })
   .await
   .map_err(|error| RunReadFailure::Unreadable(format!("読み取りのスレッドが終了しました: {error}")))?
