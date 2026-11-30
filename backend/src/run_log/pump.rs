@@ -147,6 +147,11 @@ impl LinePump {
       if self.stop.as_ref().is_some_and(|active| !active.load(Ordering::SeqCst)) {
         return;
       }
+      // 作業領域の上限も、実読取の前に確かめます。上限へ達した印が付いた後は、
+      // 次のファイルでも実読取を始めません。
+      if self.cap.as_ref().is_some_and(|within| !within.load(Ordering::SeqCst)) {
+        return;
+      }
       let want = usize::try_from((*budget).min(READ_CHUNK_BYTES as u64)).unwrap_or(READ_CHUNK_BYTES);
       match self.file.read(&mut chunk[..want]) {
         | Ok(0) => return,
