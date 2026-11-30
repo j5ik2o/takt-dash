@@ -197,8 +197,9 @@ const legacyActivity = {
 };
 const legacyPosition = ["0", "11", "20"];
 const positionlessV1 = ["1", null, null];
+const legacyReset = { reset: true, lines: [{ sequence: 20, text: "confirmed legacy row" }] };
 
-async function openLegacyStream(page: Page, webUrl: string) {
+async function openLegacyStream(page: Page, webUrl: string, initialWindow: Partial<typeof legacyReset> = legacyReset) {
   const pending: Route[] = [];
   await page.clock.install();
   await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
@@ -214,23 +215,22 @@ async function openLegacyStream(page: Page, webUrl: string) {
   await page.goto(`${webUrl}/runs/${RUN_SLUG}`);
   const first = await next();
   expect(position(first)).toEqual(positionlessV1);
-  await reply(first, {
-    epoch: 11, reset: true, lines: [{ sequence: 20, text: "confirmed legacy row" }],
-    activity: legacyActivity,
-  });
+  await reply(first, { epoch: 11, activity: legacyActivity, ...initialWindow });
   const log = page.getByRole("region", { name: /ログ/ });
   const rows = log.getByRole("list", { name: "ログの行" }).getByRole("listitem");
-  await expect(rows).toHaveText(["confirmed legacy row"]);
+  if (initialWindow.lines !== undefined) {
+    await expect(rows).toHaveText(initialWindow.lines.map(line => line.text));
+  }
   await expect(log.getByText(/道具の呼び出しは 20 件/)).toBeVisible();
   return { next, log, rows };
 }
 
-async function waitForV1Probe(next: () => Promise<Route>) {
+async function waitForV1Probe(next: () => Promise<Route>, ordinaryPosition: (string | null)[] = legacyPosition) {
   let request = await next();
-  expect(position(request)).toEqual(legacyPosition);
+  expect(position(request)).toEqual(ordinaryPosition);
   // v1 を探る周期は契約に含まれないため、旧版の通常取得に応答しながら探りを待つ。
   while (position(request)[0] === "0") {
-    expect(position(request)).toEqual(legacyPosition);
+    expect(position(request)).toEqual(ordinaryPosition);
     await reply(request, { epoch: 11, activity: legacyActivity });
     request = await next();
   }
@@ -267,6 +267,19 @@ for (const duringProbe of [false, true]) {
     await expectNoMoreUpdates(page);
   });
 }
+
+test("A1 v0 の位置が未確定のときも差分行より版なし logsRemoved を優先して表示と取得を止める", async ({ page, stack }) => {
+  // 空の v0 応答で旧版を確定する。初期表示の行は残るが、続きの位置は得られない。
+  const { next, log, rows } = await openLegacyStream(page, stack.webUrl, {});
+  const probe = await waitForV1Probe(next, ["0", null, null]);
+  await expect(rows.first()).toBeVisible();
+  await reply(probe, {
+    epoch: 11, logsRemoved: true, lines: [{ sequence: 21, text: "unapplied legacy delta" }],
+  });
+  await expect.soft(log.getByText(/ログは残っていません/)).toBeVisible({ timeout: 2000 });
+  expect.soft(await rows.count(), "削除後に残る行").toBe(0);
+  await expectNoMoreUpdates(page);
+});
 
 test("A1 v1 切替待ちで未知版を受けたら位置なし v0 を一度だけ試し、再度未知なら確定表示を保って止まる", async ({ page, stack }) => {
   const { next, log, rows } = await openLegacyStream(page, stack.webUrl);
