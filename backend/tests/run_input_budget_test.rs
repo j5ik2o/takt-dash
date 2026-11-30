@@ -321,3 +321,77 @@ async fn adding_a_body_file_does_not_reset_the_confirmed_generation() {
   assert_eq!(snapshot.epoch, confirmed.epoch);
   assert!(has_step(&snapshot, "confirmed") && has_step(&snapshot, "from-new-file"));
 }
+
+#[test]
+fn a_previous_directory_walk_does_not_drop_new_sidecar_cursors() {
+  let (harness, files) = fixture();
+  let run = files.run_dir(SLUG);
+  let logs = run.join("logs");
+  let mut reader = RunLogReader::new(harness.project_dir().into(), harness.home().into());
+  let mut read_page = || {
+    reader.begin_input_batch(None);
+    let batch = reader.read_session_records(&run);
+    reader.end_input_batch();
+    batch.records
+  };
+  let baseline = json!({"type":"step_start","step":"baseline"});
+  std::fs::write(logs.join("baseline-provider-events.jsonl"), format!("{baseline}\n")).unwrap();
+  assert_eq!(read_page().len(), 1, "establish the old complete directory walk");
+
+  // More than two pages, so there is an intermediate page before the new walk completes.
+  let new_files = 130;
+  for index in 0..new_files {
+    let row = json!({"type":"step_start", "step":format!("fixture-{index}")});
+    std::fs::write(logs.join(format!("fixture-{index:03}-provider-events.jsonl")), format!("{row}\n")).unwrap();
+  }
+  let mut seen = std::collections::BTreeSet::new();
+  let mut duplicates = 0;
+  for _ in 0..6 {
+    for row in read_page() {
+      let step = row.record["step"].as_str().unwrap();
+      if !seen.insert(step.to_owned()) {
+        duplicates += 1;
+      }
+    }
+  }
+  assert_eq!(seen.len(), new_files, "all new sidecars advance");
+  assert_eq!(duplicates, 0, "a previously complete walk cannot invalidate an already-read live file");
+}
+
+#[test]
+fn an_older_file_of_the_same_step_can_advance_after_both_files_were_read() {
+  use std::{
+    fs::FileTimes,
+    time::{Duration, UNIX_EPOCH},
+  };
+
+  let (harness, files) = fixture();
+  let run = files.run_dir(SLUG);
+  let phase = run.join("logs/phase1-execution");
+  std::fs::create_dir(&phase).unwrap();
+  let older = phase.join("plan-1-550e8400-e29b-41d4-a716-446655440001.jsonl");
+  let newer = phase.join("plan-2-550e8400-e29b-41d4-a716-446655440002.jsonl");
+  let time = UNIX_EPOCH + Duration::from_secs(1_800_000_000);
+  for (path, step, modified) in [(&older, "first-older", time), (&newer, "first-newer", time + Duration::from_secs(60))]
+  {
+    let mut file = std::fs::File::create(path).unwrap();
+    let row = json!({"type":"step_start","step":step});
+    writeln!(file, "{row}").unwrap();
+    file.set_times(FileTimes::new().set_modified(modified)).unwrap();
+  }
+  let mut reader = RunLogReader::new(harness.project_dir().into(), harness.home().into());
+  let mut read_page = || {
+    reader.begin_input_batch(None);
+    let batch = reader.read_session_records(&run);
+    reader.end_input_batch();
+    batch.records
+  };
+  let initial: Vec<_> = (0..2).flat_map(|_| read_page()).map(|row| row.record["step"].clone()).collect();
+  assert_eq!(initial, [json!("first-newer"), json!("first-older")], "both files have been selected");
+
+  let mut file = std::fs::OpenOptions::new().append(true).open(&older).unwrap();
+  writeln!(file, "{}", json!({"type":"step_complete","step":"older-append"})).unwrap();
+  file.set_times(FileTimes::new().set_modified(time + Duration::from_secs(1))).unwrap();
+  let observed = (0..6).flat_map(|_| read_page()).filter(|row| row.record["step"] == "older-append").count();
+  assert_eq!(observed, 1, "the other file cannot permanently monopolize this step");
+}
