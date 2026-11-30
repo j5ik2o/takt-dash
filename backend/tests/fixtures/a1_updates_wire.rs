@@ -20,19 +20,23 @@ struct UpdatesV1 {
 #[derive(Clone, PartialEq, Message)]
 pub(super) struct Window {
   #[prost(int64, tag = "2")]
-  pub(super) epoch:   i64,
+  pub(super) epoch:            i64,
   #[prost(bool, tag = "3")]
-  pub(super) reset:   bool,
+  pub(super) reset:            bool,
   #[prost(bytes = "vec", repeated, tag = "7")]
-  pub(super) records: Vec<Vec<u8>>,
+  pub(super) records:          Vec<Vec<u8>>,
   #[prost(uint32, tag = "8")]
-  pub(super) version: u32,
+  pub(super) version:          u32,
   #[prost(int64, tag = "9")]
-  pub(super) oldest:  i64,
+  pub(super) oldest:           i64,
   #[prost(int64, tag = "10")]
-  pub(super) next:    i64,
+  pub(super) next:             i64,
   #[prost(bool, tag = "11")]
-  pub(super) omitted: bool,
+  pub(super) omitted:          bool,
+  #[prost(message, optional, tag = "13")]
+  pub(super) last_success_at:  Option<prost_types::Timestamp>,
+  #[prost(bool, tag = "14")]
+  pub(super) tail_unconfirmed: bool,
 }
 
 pub(super) fn v1_request(slug: &str) -> super::GetRunUpdatesRequest {

@@ -81,3 +81,81 @@ async fn full_v1_project_preserves_admitted_cursors_and_legacy_reads() {
   assert!(expired.reset && expired.version == 1 && expired.records.len() == 2);
   assert!(changed.is_empty(), "protected v1 runs that lost their cursor after legacy reads: {changed:?}");
 }
+
+#[tokio::test]
+async fn remote_and_local_readers_use_the_same_project_admission_limit() {
+  let mut state = remote_run_state();
+  state["boundedStepLogs"] = json!({});
+  state["runs"]["run-1"]["stepLogs"] = json!([{"index":0,"step":"plan","iteration":1,"status":"done"}]);
+  let harness =
+    GrpcHarness::builder().single_project(project("first", project_dir()), server_meta(), state).http_read().build();
+  let locals: Vec<_> = (1..=32).map(|n| format!("local-{n}")).collect();
+  local_runs(&harness, "first", &locals);
+  let at = time("2026-11-30T09:00:00Z");
+  let runs = locals.iter().map(String::as_str).chain(["run-1"]).map(|slug| run(slug, "plan", at)).collect();
+  harness.store.record_success("first", ProjectSnapshot { runs, ..ProjectSnapshot::empty() }, at);
+  let tick = Arc::new(AtomicI64::new(at.timestamp()));
+  let clock = tick.clone();
+  let server = grpc_harness::start_server_at(
+    &harness,
+    Arc::new(move || DateTime::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap()),
+  )
+  .await;
+  for slug in &locals[..31] {
+    assert_eq!(poll_run(server.address, slug, None).await.unwrap().records.len(), 1);
+  }
+  let remote = poll_run(server.address, "run-1", None).await.unwrap();
+  assert_eq!(remote.records.len(), 1);
+  let overflow = poll_run(server.address, &locals[31], None).await.unwrap_err();
+  assert_eq!(overflow.code(), tonic::Code::ResourceExhausted);
+
+  // Renew the remote lease alone. After the earlier local leases expire a
+  // local run can enter, and the remote viewer can continue on its old epoch.
+  tick.fetch_add(50, Ordering::SeqCst);
+  let cursor = Some((remote.epoch, remote.next));
+  let renewed = poll_run(server.address, "run-1", cursor).await.unwrap();
+  assert!(!renewed.reset && renewed.records.is_empty());
+  tick.fetch_add(11, Ordering::SeqCst);
+  assert_eq!(poll_run(server.address, &locals[31], None).await.unwrap().records.len(), 1);
+  let protected = poll_run(server.address, "run-1", cursor).await.unwrap();
+  assert!(!protected.reset && protected.records.is_empty());
+  assert_eq!((protected.epoch, protected.next), (remote.epoch, remote.next));
+  server.stop().await;
+}
+
+#[tokio::test]
+async fn admitting_a_local_window_replaces_the_oldest_unprotected_remote_window() {
+  let slugs: Vec<_> = (0..32).map(|n| format!("remote-{n}")).collect();
+  let mut state = json!({"runs": {}});
+  for slug in &slugs {
+    state["runs"][slug] = json!({"runSlug":slug,"stepLogs":[{"index":0,"step":"plan","iteration":1}]});
+  }
+  let harness =
+    GrpcHarness::builder().single_project(project("first", project_dir()), server_meta(), state).http_read().build();
+  let at = time("2026-11-30T09:00:00Z");
+  local_runs(&harness, "first", &["local-1".into()]);
+  let runs = slugs.iter().map(String::as_str).chain(["local-1"]).map(|slug| run(slug, "plan", at)).collect();
+  harness.store.record_success("first", ProjectSnapshot { runs, ..ProjectSnapshot::empty() }, at);
+  let tick = Arc::new(AtomicI64::new(at.timestamp()));
+  let clock = tick.clone();
+  let server = grpc_harness::start_server_at(
+    &harness,
+    Arc::new(move || DateTime::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap()),
+  )
+  .await;
+  let oldest = poll_run(server.address, &slugs[0], None).await.unwrap();
+  assert_eq!(oldest.records.len(), 1);
+  tick.fetch_add(10, Ordering::SeqCst);
+  for slug in &slugs[1..] {
+    assert_eq!(poll_run(server.address, slug, None).await.unwrap().records.len(), 1);
+  }
+
+  // Exactly one lease has expired. The local window must occupy that slot.
+  tick.fetch_add(51, Ordering::SeqCst);
+  assert_eq!(poll_run(server.address, "local-1", None).await.unwrap().records.len(), 1);
+  tick.fetch_add(61, Ordering::SeqCst);
+  let reread = poll_run(server.address, &slugs[0], Some((oldest.epoch, oldest.next))).await.unwrap();
+  server.stop().await;
+  assert_ne!(reread.epoch, oldest.epoch, "the local admission must retire the sole eligible remote generation");
+  assert!(reread.reset && reread.records.len() == 1);
+}

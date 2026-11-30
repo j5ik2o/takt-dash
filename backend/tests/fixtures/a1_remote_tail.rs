@@ -345,3 +345,112 @@ async fn last_reader_leaving_on_the_first_page_does_not_start_the_next_page() {
 async fn last_reader_leaving_on_the_terminal_page_does_not_publish_its_window() {
   cancel_last_reader(119).await;
 }
+
+#[tokio::test]
+async fn transport_failure_is_shared_for_ten_seconds_without_replacing_the_last_success() {
+  let valid = page_state(1, false);
+  let harness = GrpcHarness::builder()
+    .single_project(project("takt-dash", project_dir()), server_meta(), valid.clone())
+    .http_read()
+    .build();
+  let at = time("2026-11-30T09:00:00Z");
+  harness.store.record_success(
+    "takt-dash",
+    ProjectSnapshot { runs: vec![run(RUN, "plan", at)], ..ProjectSnapshot::empty() },
+    at,
+  );
+  let tick = Arc::new(AtomicI64::new(at.timestamp()));
+  let clock = tick.clone();
+  let server = grpc_harness::start_server_at(
+    &harness,
+    Arc::new(move || DateTime::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap()),
+  )
+  .await;
+  let calls = || harness.http_recorded_calls().iter().filter(|call| call["name"] == "takt_get_run").count();
+  let success = poll(server.address).await.unwrap();
+  assert!(!success.tail_unconfirmed && success.records.len() == 1);
+  assert_eq!(success.last_success_at, Some(proto_timestamp(at)));
+  tick.fetch_add(11, Ordering::SeqCst);
+  let mut fault = valid.clone();
+  fault["httpStatus"] = json!({"takt_get_run": 503});
+  harness.rewrite_state(fault);
+  let first = poll(server.address).await.unwrap_err();
+  assert_eq!(first.code(), tonic::Code::Unavailable);
+  assert_eq!(first.metadata().get("x-takt-dash-failure").unwrap(), "upstream-failed");
+  assert_eq!(calls(), 2);
+
+  // The next real page cannot confirm the tail. Seeing the transport error
+  // while this page is installed distinguishes reuse from another upstream call.
+  let mut invalid = valid;
+  invalid["runs"][RUN]["stepLogs"][0]["index"] = json!(7);
+  harness.rewrite_state(invalid);
+  tick.fetch_add(9, Ordering::SeqCst);
+  let shared = poll(server.address).await.unwrap_err();
+  assert_eq!((shared.code(), shared.message()), (first.code(), first.message()));
+  assert_eq!(shared.metadata().get("x-takt-dash-failure"), first.metadata().get("x-takt-dash-failure"));
+  assert_eq!(calls(), 2);
+
+  tick.fetch_add(1, Ordering::SeqCst);
+  let held = poll(server.address).await.unwrap();
+  assert_eq!(calls(), 3);
+  assert!(held.tail_unconfirmed);
+  assert_eq!((held.epoch, held.next), (success.epoch, success.next));
+  assert_eq!(held.records, success.records);
+  assert_eq!(held.last_success_at, success.last_success_at);
+  server.stop().await;
+}
+
+#[tokio::test]
+async fn remote_eviction_skips_the_oldest_page_in_flight() {
+  use takt_dash_backend::takt_dash::v1::takt_dash_service_server::TaktDashService;
+
+  let trace_dir = tempfile::tempdir().unwrap();
+  let trace = trace_dir.path().join("pages.jsonl");
+  let slugs: Vec<_> = (0..32).map(|n| format!("remote-{n}")).collect();
+  let mut state = page_state(120, false);
+  state["timeline"] = json!(trace);
+  state["holdPage"] = json!({"name":"takt_get_run","offset":119});
+  for slug in &slugs {
+    state["runs"][slug] = json!({"runSlug":slug,"stepLogs":rows(1, false)});
+  }
+  let harness = GrpcHarness::builder()
+    .single_project(project("first", project_dir()), server_meta(), state.clone())
+    .http_read()
+    .build();
+  let at = time("2026-11-30T09:00:00Z");
+  let runs = slugs.iter().map(String::as_str).chain([RUN]).map(|slug| run(slug, "plan", at)).collect();
+  harness.store.record_success("first", ProjectSnapshot { runs, ..ProjectSnapshot::empty() }, at);
+  let tick = Arc::new(AtomicI64::new(at.timestamp()));
+  let clock = tick.clone();
+  let (_stop, shutdown) = tokio::sync::watch::channel(false);
+  let service = grpc_harness::service_with_clock(
+    &harness,
+    Arc::new(move || DateTime::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap()),
+    shutdown,
+  );
+  let read = |slug: &str| service.get_run_updates(tonic::Request::new(super::a1_updates_wire::v1_request(slug)));
+  let mut pending = read(RUN);
+  tokio::select! {
+    _ = &mut pending => panic!("terminal page completed before release"),
+    _ = wait_for_page(&trace, 119, &["start"]) => {}
+  }
+  tick.fetch_add(1, Ordering::SeqCst);
+  let victim_epoch = read(&slugs[0]).await.unwrap().into_inner().epoch;
+  tick.fetch_add(1, Ordering::SeqCst);
+  for slug in &slugs[1..31] {
+    assert!(read(slug).await.unwrap().into_inner().epoch > 0);
+  }
+  assert_eq!(read(&slugs[31]).await.unwrap_err().code(), tonic::Code::ResourceExhausted);
+  tick.fetch_add(61, Ordering::SeqCst);
+  assert!(read(&slugs[31]).await.unwrap().into_inner().epoch > 0);
+  state.as_object_mut().unwrap().remove("holdPage");
+  harness.rewrite_state(state);
+
+  let confirmed = pending.await.unwrap().into_inner();
+  let again = read(RUN).await.unwrap().into_inner();
+  assert!(confirmed.epoch > 0);
+  assert_eq!(again, confirmed);
+  let fetched = harness.http_recorded_calls();
+  assert_eq!(fetched.iter().filter(|call| call["arguments"]["runSlug"] == RUN).count(), 2);
+  assert_ne!(read(&slugs[0]).await.unwrap().into_inner().epoch, victim_epoch);
+}
