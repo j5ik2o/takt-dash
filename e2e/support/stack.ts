@@ -35,6 +35,8 @@ export type Stack = {
   lanWebUrl: string | undefined;
   projectDir: string;
   readCalls: () => Promise<ToolCall[]>;
+  // Inspect only this fixture's process output, without exposing log text in test failures.
+  diagnosticsContainAny: (markers: readonly string[]) => Promise<boolean>;
   updateState: (mutate: (state: Record<string, unknown>) => Record<string, unknown>) => Promise<void>;
   // 実行中の run（RUN_SLUG）の本体ログの末尾へ、レコードを1行ずつ追記する。
   // run のファイルを書く既定の状態（mockState を渡さない起動）でだけ使える。
@@ -611,6 +613,10 @@ export async function startStack(options: StartStackOptions = {}): Promise<Stack
     lanWebUrl,
     projectDir,
     readCalls,
+    diagnosticsContainAny: async (markers) => {
+      const logs = await Promise.all([backendLog, webLog].map((file) => readFile(file, "utf8")));
+      return logs.some((log) => markers.some((marker) => log.includes(marker)));
+    },
     updateState,
     appendRunLog,
     setMockDelay,

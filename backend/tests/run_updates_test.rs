@@ -10,6 +10,9 @@
 mod common;
 mod grpc_harness;
 
+#[path = "fixtures/a1_regression.rs"]
+mod a1_regression;
+
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
