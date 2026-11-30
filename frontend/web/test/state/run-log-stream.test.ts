@@ -13,6 +13,7 @@ import * as runLog from "../../src/state/run-log-stream.ts";
 const {
   MAX_RUN_LOG_LINES,
   applyRunUpdates,
+  degradeUnguaranteedUpdates,
   initialRunLogView,
   restoreRunUpdates,
   runUpdatesUrl,
@@ -661,4 +662,24 @@ test("番号が飛んだ差分では活動と取得成功時刻を表示に反�
   assert.deepEqual(retry.lines, base.lines);
   assert.equal(retry.lastSuccessAt, base.lastSuccessAt);
   assert.deepEqual(retry.activity, base.activity);
+});
+
+test("ブラウザー側の保証拒否では既知v1の空resetを確定しない", () => {
+  const confirmedAt = "2026-11-13T09:01:00Z";
+  const newerAt = "2026-11-13T09:02:00Z";
+  const initial = initialRunLogView("", false);
+  const confirmed = applyRunUpdates(initial, v1({
+    reset: true, oldestSequence: 1, nextSequence: 1, records: [bodyRecord(1)], lastSuccessAt: confirmedAt,
+  }));
+  assert.deepEqual(texts(confirmed), ["step_complete plan"]);
+  const empty = v1({ epoch: 8, reset: true, oldestSequence: 1, nextSequence: 0, lastSuccessAt: newerAt });
+  const allowed = applyRunUpdates(confirmed, empty);
+  assert.deepEqual(allowed.cursor, { epoch: 8, sequence: 0 });
+  assert.deepEqual(allowed.lastSuccessAt, new Date(newerAt));
+
+  const refused = applyRunUpdates(confirmed, degradeUnguaranteedUpdates(empty));
+  assert.deepEqual(
+    { adoptedEpoch: refused.cursor?.epoch === 8, lastSuccessAt: refused.lastSuccessAt, lines: refused.lines },
+    { adoptedEpoch: false, lastSuccessAt: confirmed.lastSuccessAt, lines: confirmed.lines },
+  );
 });

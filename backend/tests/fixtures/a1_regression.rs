@@ -624,3 +624,48 @@ async fn v1_remote_record_omits_an_unparseable_timestamp() {
   assert!(valid_json["timestamp"].is_string());
   assert!(invalid.at.is_none() && invalid_json.get("timestamp").is_none());
 }
+
+#[tokio::test]
+async fn a_future_event_uses_the_same_fixed_class_as_an_unidentified_event() {
+  let harness = seeded_harness();
+  let fixture = running_run_files(&harness);
+  let time_without_kind = "2026-11-13T09:30:00Z";
+  let time_with_future_kind = "2026-11-13T09:31:00Z";
+  fixture.append_records("run-1", &[
+    json!({"timestamp": time_without_kind, "step": "fixture-step"}),
+    json!({"timestamp": time_with_future_kind, "step": "fixture-step", "type": "fixture_future_event"}),
+  ]);
+  let mut findings = Findings::default();
+  let rows = projected_rows(&harness, &[], &mut findings).await;
+  findings.finish();
+  let by_time = |stamp| {
+    let at = proto_timestamp(time(stamp));
+    rows.iter().find(|row| row.at.as_ref() == Some(&at)).expect("public record with a typed timestamp")
+  };
+  let default = by_time(time_without_kind);
+  let unknown = by_time(time_with_future_kind);
+  assert!(unknown.kind == default.kind && unknown.kind == "unknown", "the source cannot add a public event class");
+  assert!(unknown.step.is_empty(), "an unidentified event does not publish a step");
+  let public: Value = serde_json::from_str(&unknown.json).unwrap();
+  assert!(public
+    .as_object()
+    .unwrap()
+    .keys()
+    .all(|key| matches!(key.as_str(), "type" | "kind" | "timestamp" | "sequence")));
+}
+
+#[tokio::test]
+async fn public_usage_keeps_zero_without_exposing_an_unsafe_integer() {
+  let harness = seeded_harness();
+  let fixture = running_run_files(&harness);
+  fixture.append_records("run-1", &[json!({
+    "type":"usage", "usage": { "input_tokens": 0, "output_tokens": 12, "total_tokens": (1_u64 << 53) }
+  })]);
+  let mut findings = Findings::default();
+  let rows = projected_rows(&harness, &[], &mut findings).await;
+  findings.finish();
+  let usage = rows.iter().find(|row| row.kind == "usage").expect("known usage record");
+  let public: Value = serde_json::from_str(&usage.json).unwrap();
+  assert!(public["usage"]["input_tokens"] == 0 && public["usage"]["output_tokens"] == 12);
+  assert!(public["usage"].get("total_tokens").is_none(), "a count outside the safe integer range is omitted");
+}
