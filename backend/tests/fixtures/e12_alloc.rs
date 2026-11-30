@@ -189,10 +189,10 @@ fn body_and_sidecar_decoding_share_one_worker_budget() {
       assert_eq!(reply.next, last_sequence);
       continue;
     }
-    saw_body |= reply.records.iter().any(|row| row.source == "body" && row.step.as_deref() == Some("plan"));
-    saw_sidecar |= reply.records.iter().any(|row| row.step.as_deref() == Some("side-control"));
+    saw_body |= reply.records.iter().any(|row| row.source() == "body" && row.step() == Some("plan"));
+    saw_sidecar |= reply.records.iter().any(|row| row.step() == Some("side-control"));
     assert!(reply.next > last_sequence && reply.next <= 8000);
-    assert_eq!(reply.records.last().unwrap().sequence, reply.next);
+    assert_eq!(reply.records.last().unwrap().sequence(), reply.next);
     last_sequence = reply.next;
     if last_sequence == 8000 {
       break;
@@ -208,7 +208,7 @@ fn body_and_sidecar_decoding_share_one_worker_budget() {
   while steps.len() < 2 {
     let (delta, _) = measured_update(&mut logs, &mut cursor);
     assert!(!delta.reset && delta.epoch == epoch && !delta.records.is_empty());
-    steps.extend(delta.records.into_iter().map(|record| record.step.unwrap()));
+    steps.extend(delta.records.iter().map(|record| record.step().unwrap().to_owned()));
   }
   steps.sort();
   assert_eq!(steps, ["plan", "side-control"]);
@@ -243,8 +243,8 @@ fn one_append_to_a_confirmed_history_fits_the_worker_budget() {
   let (delta, work) = measured_update(&mut logs, &mut cursor);
   assert!(!delta.reset && delta.epoch == initial.epoch && delta.next == 24_002);
   assert_eq!(delta.records.len(), 1);
-  assert_eq!(delta.records[0].sequence, delta.next);
-  assert_eq!(delta.records[0].step.as_deref(), Some("plan"));
+  assert_eq!(delta.records[0].sequence(), delta.next);
+  assert_eq!(delta.records[0].step(), Some("plan"));
   let (quiet, _) = measured_update(&mut logs, &mut cursor);
   assert!(!quiet.reset && quiet.records.is_empty());
   assert_eq!((quiet.epoch, quiet.next), (delta.epoch, delta.next));
