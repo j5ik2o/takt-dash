@@ -342,7 +342,11 @@ impl RunLogReader {
   /// 前のバッチの印で止まらないようにします。巡回の頁は、このバッチが確定
   /// する場合（待ち手が残っている場合）だけ消費します。待ち手が離れて確定
   /// しなかったバッチの頁は残し、次のバッチが同じ頁を再生できるようにします。
-  pub fn end_input_batch(&mut self) {
+  ///
+  /// バッチが確定したかを返します。集計の採用は、この値で判断します。頁の
+  /// 消費と集計の採用が別々の生存確認で分かれると、集計だけが戻って列挙の
+  /// 位置だけが進むことがあるため、判断はここで1回だけ行います。
+  pub fn end_input_batch(&mut self) -> bool {
     let committed = self.batch_active();
     self.input_budget = u64::MAX;
     self.phase1_batch = None;
@@ -354,6 +358,7 @@ impl RunLogReader {
         walk.lock().unwrap_or_else(|error| error.into_inner()).page = None;
       }
     }
+    committed
   }
 
   /// 消費済みの入力ファイルが置き換わるか縮小したかを返し、印を消します。

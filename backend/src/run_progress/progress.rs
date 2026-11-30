@@ -447,9 +447,11 @@ impl RunProgress {
         activity,
       }),
     };
-    self.reader.end_input_batch();
-    if let (Some(snapshot), Some(guard)) = (snapshot, guard) {
-      if !guard.load(std::sync::atomic::Ordering::SeqCst) {
+    // 頁の消費と集計の採用は、バッチ終了時の判断を共用します。ここで改めて
+    // 生存を確認すると、頁だけが消費されて集計だけが戻ることがあります。
+    let committed = self.reader.end_input_batch();
+    if let Some(snapshot) = snapshot {
+      if !committed {
         // 最後の待ち手が読みの途中で離れました。控えへ戻し、確定済みの窓を
         // そのまま保ちます。この応答自体は、離れた待ち手へは届きません。
         *self = snapshot;
