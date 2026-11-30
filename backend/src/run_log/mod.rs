@@ -50,7 +50,7 @@ pub use content::{
   read_instruction_content, read_instructions, read_report, ContentRead, Instruction, InstructionState,
   InstructionsRead, RunContent,
 };
-pub(crate) use projection::{mask_text, project_known_fields, public_text, public_tool_name, sanitize};
+pub(crate) use projection::{mask_text, project_known_fields, public_kind, public_text, public_tool_name, sanitize};
 use pump::{Cursor, LinePump, PumpedLine, LINE_MAX_BYTES, READ_CHUNK_BYTES};
 pub use session::{SessionRecord, SessionRecordBatch};
 

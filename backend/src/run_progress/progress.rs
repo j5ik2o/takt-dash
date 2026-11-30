@@ -303,7 +303,7 @@ impl RunProgress {
   /// 記録を v1 の窓の記録として足す。本体は `ingest` の後に呼び、世代の初期化
   /// （workflow_start）を受けた直後の記録から新しい世代に入ります。
   pub(super) fn push_v1_record(&mut self, record: &Value, _filename: &str, source: &str) {
-    let kind = record
+    let raw_kind = record
       .get("type")
       .and_then(Value::as_str)
       .or_else(|| record.get("event").and_then(|event| event.get("type")).and_then(Value::as_str))
@@ -313,13 +313,27 @@ impl RunProgress {
         // 使用量の行は種類の項目を持たないため、使用量の項目から判定します。
         (record.get("usage").is_some() || record.get("usage_missing").is_some()).then_some("usage")
       })
-      .unwrap_or("unknown")
-      .to_owned();
+      .unwrap_or("unknown");
+    // 公開する種類は承認設計の固定集合だけです。表に無い種類は、元の文字列を
+    // 出さず、固定の分類にします（issue #80 A1）。
+    let kind = crate::run_log::public_kind(raw_kind).to_owned();
     let recorded_at = record_time(record);
     // 公開記録の JSON は、既知のキーだけで組み直してから文字列にします（issue #80 A1）。
-    let mut projected = record.clone();
-    crate::run_log::project_known_fields(&mut projected);
-    let mut json = serde_json::to_string(&projected).unwrap_or_else(|_| "{}".to_owned());
+    // 種類を特定できない記録の公開 JSON は、固定の分類と型付きの時刻だけに
+    // します。元の step や項目は出しません。
+    let mut json = if kind == "unknown" {
+      let mut minimal = serde_json::Map::new();
+      minimal.insert("type".to_owned(), Value::String("unknown".to_owned()));
+      minimal.insert("kind".to_owned(), Value::String("unknown".to_owned()));
+      if let Some(at) = recorded_at {
+        minimal.insert("timestamp".to_owned(), Value::String(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)));
+      }
+      Value::Object(minimal).to_string()
+    } else {
+      let mut projected = record.clone();
+      crate::run_log::project_known_fields(&mut projected);
+      serde_json::to_string(&projected).unwrap_or_else(|_| "{}".to_owned())
+    };
     // 切詰め注記は、解析済みの型付き時刻と固定欄だけで組み立てます。型の無い
     // 時刻の値は注記へ写しません。
     let truncation_note = |kind: &str| {
@@ -338,6 +352,7 @@ impl RunProgress {
     }
     let sequence = self.v1_next;
     self.v1_next += 1;
+    let is_unknown = kind == "unknown";
     let mut public = PublicRecord {
       sequence,
       source: source.to_owned(),
@@ -348,7 +363,8 @@ impl RunProgress {
       kind,
       recorded_at,
       time_approximate: recorded_at.is_none(),
-      step: record.get("step").and_then(Value::as_str).map(str::to_owned),
+      // 種類を特定できない記録では、未確認の step を公開しません。
+      step: if is_unknown { None } else { record.get("step").and_then(Value::as_str).map(str::to_owned) },
       iteration: record.get("iteration").and_then(Value::as_i64).and_then(|iteration| i32::try_from(iteration).ok()),
       json,
       truncated,

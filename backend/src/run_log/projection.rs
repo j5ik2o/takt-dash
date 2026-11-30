@@ -31,6 +31,61 @@ const SENSITIVE_KEY_PARTS: [&str; 10] = [
 ];
 /// プロンプト本文のキー（名前を正規化した形）。すべての種類で除去します。
 const PROMPT_KEY_NAMES: [&str; 3] = ["systemprompt", "userinstruction", "instruction"];
+/// 公開する記録の種類の固定集合（承認設計の分類表）。表に無い種類は、固定の
+/// 分類 `unknown` として公開します。元の文字列をそのまま種類にはしません。
+const PUBLIC_KINDS: [&str; 30] = [
+  "workflow_start",
+  "workflow_complete",
+  "workflow_abort",
+  "workflow_call_start",
+  "workflow_call_complete",
+  "step_start",
+  "step_complete",
+  "phase_start",
+  "phase_complete",
+  "phase_judge_stage",
+  "companion_review_round",
+  "companion_call",
+  "companion_review_skipped",
+  "companion_queue_coalesced",
+  "interactive_start",
+  "interactive_end",
+  "init",
+  "text",
+  "thinking",
+  "result",
+  "context_compacted",
+  "tool_use",
+  "tool_result",
+  "tool_output",
+  "permission_asked",
+  "permission_summary",
+  "error",
+  "assistant_error",
+  "rate_limit",
+  "usage",
+];
+
+/// 元の種類の文字列を、公開する固定の分類へ写します。固定集合に無い種類は
+/// `unknown` です。
+pub(crate) fn public_kind(raw: &str) -> &str {
+  if PUBLIC_KINDS.contains(&raw) {
+    raw
+  } else {
+    "unknown"
+  }
+}
+
+/// usage の数値として残せる上限。JavaScript の安全整数の最大値です。これを
+/// 超える件数は、公開先で正確に表せないため欄ごと省きます。
+const SAFE_COUNT_MAX: u64 = 9_007_199_254_740_991;
+
+/// usage の直下の値が、負でない安全整数の件数として公開できるか。
+fn is_safe_count(item: &Value) -> bool {
+  item.as_u64().is_some_and(|number| number <= SAFE_COUNT_MAX)
+    || item.as_i64().is_some_and(|number| number >= 0 && number <= SAFE_COUNT_MAX as i64)
+}
+
 /// usage の直下で数値として残せる6つのキー（issue #80 A1 の使用量の例外）。
 const USAGE_KEYS: [&str; 6] = [
   "input_tokens",
@@ -121,8 +176,7 @@ fn project_known_fields_at(value: &mut Value, parent_key: Option<&str>) {
     | Value::Object(map) => {
       map.retain(|key, item| {
         if parent_key == Some("usage") {
-          return USAGE_KEYS.contains(&key.as_str())
-            && (item.as_u64().is_some() || item.as_i64().is_some_and(|number| number >= 0));
+          return USAGE_KEYS.contains(&key.as_str()) && is_safe_count(item);
         }
         KNOWN_KEYS.contains(&key.as_str())
       });
@@ -234,9 +288,8 @@ fn sanitize_value(value: &mut Value, depth: usize, root: bool, root_kind: Option
           return false;
         }
         if parent_key == Some("usage") {
-          // 使用量の例外は、6つのキーの負でない整数の数値だけを残します。
-          return USAGE_KEYS.contains(&key.as_str())
-            && (item.as_u64().is_some() || item.as_i64().is_some_and(|number| number >= 0));
+          // 使用量の例外は、6つのキーの負でない安全整数の数値だけを残します。
+          return USAGE_KEYS.contains(&key.as_str()) && is_safe_count(item);
         }
         if is_sensitive_name(&normalized) {
           return false;
