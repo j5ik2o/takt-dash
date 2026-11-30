@@ -196,6 +196,7 @@ impl RemoteV1State {
 }
 
 /// takt_get_run のページ応答の検証結果。
+#[derive(Clone)]
 struct Page {
   total: u64,
   rows:  Vec<Value>,
@@ -331,16 +332,17 @@ pub(super) async fn fetch_remote_v1(
     let result = fetch_remote_v1_hint(&mut state, &mut source, &cwd, &run_slug, local_failure, &clock).await;
     return (state, result);
   }
-  // 確認済みの窓が1頁で収まる履歴の場合は、全体を読み直す前に、確認済みの
-  // 末尾の位置から照合します。末尾の1件と総数が前回と同じなら、窓は変わって
-  // いないため、成功時刻だけを完了時点へ進めて同じ窓を採用します。照合が
-  // 先頭からの場合は、その頁が全体確認の先頭の頁を兼ねます（読み直しません）。
-  // 照合の頁が合わない場合は、その判定だけでは確定せず、全体確認へ進みます。
-  // 履歴が1頁を超える窓は、先頭の頁と末尾の頁で確かめる従来の全体確認のまま
-  // にします（末尾だけでは先頭側の不整合を見落とすためです）。
+  // 確認済みの窓がある場合は、全体を読み直す前に、確認済みの末尾の位置から
+  // 照合します（設計657856cの77–82行）。末尾の1件と総数が前回と同じなら、窓は
+  // 変わっていないため、成功時刻だけを完了時点へ進めて同じ窓を採用します。
+  // 総数が変わっていたら、照合の頁（前回の末尾から最大50件）と、新しい総数
+  // から求めた末尾の1件の、最大で2回の呼び出しだけで新しい窓を確定します。
+  // 照合が先頭からの場合は、その頁が全体確認の先頭の頁を兼ねます（読み直し
+  // ません）。総数が同じで末尾だけが違う場合と、照合の頁が検証を通らない
+  // 場合は、その判定だけでは確定せず、全体確認へ進みます。
   let mut probed_first: Option<Page> = None;
   if let Some(confirmed) = &state.confirmed {
-    if confirmed.total >= 1 && confirmed.total <= 50 {
+    if confirmed.total >= 1 {
       let offset = confirmed.total - 1;
       let value = match source.read_remote_run_page(&cwd, &run_slug, offset, 50).await {
         | Ok(value) => value,
@@ -358,7 +360,38 @@ pub(super) async fn fetch_remote_v1(
             return (state, Ok(outcome));
           }
           if offset == 0 {
-            probed_first = Some(page);
+            probed_first = Some(page.clone());
+          }
+          if page.total != confirmed.total && page.total >= 1 && !page.rows.is_empty() {
+            // 総数が変わった窓の確定。全体確認と同じく、窓は末尾の1件だけを
+            // 持ちます。照合の頁が新しい末尾まで届いていればその最後の行が
+            // 末尾であり、届いていなければ末尾の1件だけをもう1回で取り直します。
+            let new_total = page.total;
+            let reached_tail = offset + page.rows.len() as u64 == new_total;
+            let (records, last_row_json) = if reached_tail {
+              let last = page.rows.last().expect("照合の頁に行があります");
+              (vec![remote_record(last, new_total - 1)], last.to_string())
+            } else {
+              let tail_value = match source.read_remote_run_page(&cwd, &run_slug, new_total - 1, 1).await {
+                | Ok(value) => value,
+                | Err(error) => return (state, Err(remote_failure_status(local_failure, &error))),
+              };
+              let mut tail_hint = Some(new_total);
+              let Some(tail_page) = validate_page(&tail_value, &run_slug, new_total - 1, 1, &mut tail_hint) else {
+                state.hint_total = tail_hint.or(state.hint_total);
+                let outcome = state.mark_unconfirmed((clock)());
+                return (state, Ok(outcome));
+              };
+              if tail_page.total != new_total || tail_page.rows.len() != 1 {
+                state.hint_total = Some(tail_page.total);
+                let outcome = state.mark_unconfirmed((clock)());
+                return (state, Ok(outcome));
+              }
+              (vec![remote_record(&tail_page.rows[0], new_total - 1)], tail_page.rows[0].to_string())
+            };
+            state.hint_total = Some(new_total);
+            let outcome = confirm_remote(&mut state, records, new_total, last_row_json, (clock)());
+            return (state, Ok(outcome));
           }
         },
         | None => {
