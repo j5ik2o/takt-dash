@@ -123,12 +123,17 @@ async fn remote_and_local_readers_use_the_same_project_admission_limit() {
   server.stop().await;
 }
 
-async fn mixed_project(count: usize) -> (GrpcHarness, grpc_harness::RunningServer, Arc<AtomicI64>, Vec<String>) {
-  let slugs: Vec<_> = (0..count).map(|n| format!("remote-{n}")).collect();
+fn healthy_remote_runs(slugs: &[String]) -> Value {
   let mut state = json!({"runs": {}});
-  for slug in &slugs {
+  for slug in slugs {
     state["runs"][slug] = json!({"runSlug":slug,"stepLogs":[{"index":0,"step":"plan","iteration":1}]});
   }
+  state
+}
+
+async fn mixed_project(count: usize) -> (GrpcHarness, grpc_harness::RunningServer, Arc<AtomicI64>, Vec<String>) {
+  let slugs: Vec<_> = (0..count).map(|n| format!("remote-{n}")).collect();
+  let state = healthy_remote_runs(&slugs);
   let harness =
     GrpcHarness::builder().single_project(project("first", project_dir()), server_meta(), state).http_read().build();
   let at = time("2026-11-30T09:00:00Z");
@@ -277,4 +282,121 @@ async fn eight_full_remote_projects_admit_a_ninth_without_evicting_a_protected_w
     assert_eq!((kept.epoch, kept.next), cursor);
   }
   server.stop().await;
+}
+
+#[tokio::test]
+async fn a_cold_failure_shares_its_error_then_yields_the_only_unleased_slot() {
+  let (harness, server, tick, slugs) = mixed_project(32).await;
+  let mut confirmed = Vec::new();
+  for slug in &slugs[..31] {
+    let window = poll_run(server.address, slug, None).await.unwrap();
+    assert!(window.reset && window.records.len() == 1);
+    confirmed.push((window.epoch, window.next));
+  }
+  let cold = &slugs[31];
+  let calls = || {
+    harness
+      .http_recorded_calls()
+      .iter()
+      .filter(|call| call["name"] == "takt_get_run" && call["arguments"]["runSlug"] == *cold)
+      .count()
+  };
+  harness.rewrite_state(json!({"httpStatus":{"takt_get_run":503}}));
+  let failure = poll_run(server.address, cold, None).await.unwrap_err();
+  assert_eq!(failure.code(), tonic::Code::Unavailable);
+  assert_eq!(failure.metadata().get("x-takt-dash-failure").unwrap(), "upstream-failed");
+  assert_eq!(calls(), 1);
+  tick.fetch_add(9, Ordering::SeqCst);
+  harness.rewrite_state(healthy_remote_runs(&slugs));
+  let shared = poll_run(server.address, cold, None).await.unwrap_err();
+  assert_eq!((shared.code(), shared.message()), (failure.code(), failure.message()));
+  assert_eq!(shared.metadata().get("x-takt-dash-failure"), failure.metadata().get("x-takt-dash-failure"));
+  assert_eq!(calls(), 1);
+  tick.fetch_add(2, Ordering::SeqCst);
+  let admission = poll_run(server.address, "local-1", None).await;
+  for (slug, cursor) in slugs.iter().zip(confirmed) {
+    let kept = poll_run(server.address, slug, Some(cursor)).await.unwrap();
+    assert_eq!((kept.reset, kept.epoch, kept.next, kept.records.len()), (false, cursor.0, cursor.1, 0));
+  }
+  server.stop().await;
+  let newcomer = admission.expect("the first failure has no successful lease and its 10-second share has expired");
+  assert!(newcomer.reset && newcomer.records.len() == 1);
+}
+
+async fn poll_once<F: std::future::Future + Unpin>(request: &mut F) -> Option<F::Output> {
+  tokio::select! {
+    biased;
+    reply = request => Some(reply),
+    _ = std::future::ready(()) => None,
+  }
+}
+
+#[test]
+fn concurrent_reentry_after_eviction_resets_both_readers_to_one_new_epoch() {
+  use takt_dash_backend::takt_dash::v1::takt_dash_service_server::TaktDashService;
+
+  // Each executor has one blocking worker. Hold the first reader's worker and
+  // fence the second worker's queued file operations before releasing the first.
+  let executor = || tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap();
+  let first_executor = executor();
+  let other_executor = executor();
+  let harness = GrpcHarness::builder().project(project("first", project_dir())).build();
+  let slugs: Vec<_> = (0..33).map(|i| format!("local-{i}")).collect();
+  local_runs(&harness, "first", &slugs);
+  let tick = Arc::new(AtomicI64::new(time("2026-11-30T09:00:00Z").timestamp()));
+  let clock = tick.clone();
+  let (_stop, shutdown) = tokio::sync::watch::channel(false);
+  let service = grpc_harness::service_with_clock(
+    &harness,
+    Arc::new(move || DateTime::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap()),
+    shutdown,
+  );
+  let read = |slug: &str, cursor: Option<(i64, i64)>| {
+    let mut req = super::a1_updates_wire::v1_request(slug);
+    (req.epoch, req.after_sequence) = cursor.unzip();
+    service.get_run_updates(tonic::Request::new(req))
+  };
+  let retired = other_executor.block_on(async {
+    use prost::Message;
+    let local = read(&slugs[0], None).await.unwrap().into_inner();
+    let original = super::a1_updates_wire::Window::decode(local.encode_to_vec().as_slice()).unwrap();
+    assert!(original.reset && original.records.len() == 1);
+    tick.fetch_add(10, Ordering::SeqCst);
+    for slug in &slugs[1..32] {
+      assert!(read(slug, None).await.unwrap().into_inner().reset);
+    }
+    tick.fetch_add(51, Ordering::SeqCst);
+    // Only the first run is eligible when this replacement completes.
+    assert!(read(&slugs[32], None).await.unwrap().into_inner().reset);
+    tick.fetch_add(61, Ordering::SeqCst);
+    (original.epoch, original.next)
+  });
+  let (release, hold) = std::sync::mpsc::channel();
+  let (started, ready) = tokio::sync::oneshot::channel();
+  let blocker = first_executor.block_on(async {
+    let task = tokio::task::spawn_blocking(move || {
+      started.send(()).unwrap();
+      let _ = hold.recv();
+    });
+    ready.await.unwrap();
+    task
+  });
+  let mut first = read(&slugs[0], Some(retired));
+  let first_reply = first_executor.block_on(poll_once(&mut first));
+  let mut second = read(&slugs[0], Some(retired));
+  let early = other_executor.block_on(async {
+    let early = poll_once(&mut second).await;
+    tokio::task::spawn_blocking(|| ()).await.unwrap();
+    early
+  });
+  release.send(()).unwrap();
+  let (first, second) = std::thread::scope(|scope| {
+    let first = scope.spawn(|| first_reply.unwrap_or_else(|| first_executor.block_on(first)).unwrap().into_inner());
+    let second = early.unwrap_or_else(|| other_executor.block_on(second)).unwrap().into_inner();
+    (first.join().unwrap(), second)
+  });
+  first_executor.block_on(blocker).unwrap();
+  assert!(first.reset && first.epoch != retired.0, "first tab resumed the retired generation");
+  assert!(second.reset && second.epoch != retired.0, "second tab resumed the retired generation");
+  assert_eq!(first.epoch, second.epoch, "both tabs read the same unchanged run after its single eviction");
 }
