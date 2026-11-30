@@ -229,6 +229,9 @@ struct DirWalk {
   page:      Option<Vec<PathBuf>>,
   /// 今の周回の列挙が終わったか。
   exhausted: bool,
+  /// 今の周回で列挙のエラーがあったか。エラーのある周回は正常完了とは
+  /// 区別し、消失の確定には使いません。
+  errored:   bool,
   /// 今の周回で処理したファイル。周回が終わるまで保持します。
   seen:      std::collections::BTreeSet<PathBuf>,
   /// 最後に完了した周回のファイル全部。消えたファイルの状態を捨てる判定に使います。
@@ -397,7 +400,10 @@ impl RunLogReader {
     if walk.pending.is_none() && !walk.exhausted {
       match fs::read_dir(dir) {
         | Ok(entries) => walk.pending = Some(std::sync::Arc::new(std::sync::Mutex::new(entries))),
-        | Err(_) => walk.exhausted = true,
+        | Err(_) => {
+          walk.exhausted = true;
+          walk.errored = true;
+        },
       }
     }
     let mut files: Vec<PathBuf> = Vec::new();
@@ -413,6 +419,7 @@ impl RunLogReader {
           },
           | Some(Err(_)) => {
             self.enum_left -= 1;
+            walk.errored = true;
           },
           | None => {
             walk.exhausted = true;
@@ -427,8 +434,17 @@ impl RunLogReader {
     files.sort();
     walk.seen.extend(files.iter().cloned());
     if walk.exhausted {
-      walk.full = Some(std::mem::take(&mut walk.seen));
-      walk.rounds += 1;
+      if walk.errored {
+        // エラーのある周回は正常完了として扱いません。完了した周回の集合と
+        // 番号は前の正常な周回のまま保ち、今の周回の途中経過は捨てて、次の
+        // 読みで列挙をやり直します。取り出した頁そのものは通常どおり返し、
+        // 記録の読みは続けます。
+        walk.seen.clear();
+        walk.errored = false;
+      } else {
+        walk.full = Some(std::mem::take(&mut walk.seen));
+        walk.rounds += 1;
+      }
       walk.exhausted = false;
     }
     walk.page = Some(files.clone());
