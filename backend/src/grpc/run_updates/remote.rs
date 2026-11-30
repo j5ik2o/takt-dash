@@ -39,6 +39,9 @@ struct ConfirmedWindow {
   omitted:         bool,
   total:           u64,
   last_row_json:   String,
+  /// 確定した時点で、末尾行の識別値に縮約がかかっていたか。縮約された値は
+  /// 同一行の証明に使えません。
+  tail_reduced:    bool,
   last_success_at: DateTime<Utc>,
 }
 
@@ -198,8 +201,77 @@ impl RemoteV1State {
 /// takt_get_run のページ応答の検証結果。
 #[derive(Clone)]
 struct Page {
-  total: u64,
-  rows:  Vec<Value>,
+  total:     u64,
+  rows:      Vec<Value>,
+  reduction: Reduction,
+}
+
+/// MCP 応答の縮約の状態。TAKT 0.77.0 が応答全体の64 KiB上限で値を短くした
+/// ときだけ、ルートに `truncated`・`omissions`・`omittedDetails` が付きます。
+/// ページ側の `stepLogPage.truncated` は「全件を含むか」の印であり、位置と
+/// 同一性の判断には使いません（issue #80 A1）。
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Reduction {
+  /// ルートに縮約の印が無い通常の応答。
+  None,
+  /// 縮約はあるが、比較する行には及ばないことを全件確認できた。
+  Clear,
+  /// 縮約が、比較する行に及ぶ可能性がある。
+  RowAffected,
+  /// 縮約の情報が欠落・型不正・詳細不明で、影響を絞れない。
+  Unknown,
+}
+
+/// 応答ルートの縮約情報を判定する。印がある場合は、省略の一覧が型どおりに
+/// 全件読め、詳細の欠落が0の場合だけ影響を判定します。配列の位置は `[]` に
+/// 正規化されるため行別の印にはならず、`stepLogs` の行やページそのものに
+/// 触れる印は、比較予定の行にも及ぶものとして扱います。
+fn reduction_of(value: &Value) -> Reduction {
+  match value.get("truncated") {
+    | None | Some(Value::Bool(false)) => Reduction::None,
+    | Some(Value::Bool(true)) => {
+      let Some(omissions) = value.get("omissions").and_then(Value::as_array) else {
+        return Reduction::Unknown;
+      };
+      let Some(details) = value.get("omittedDetails").and_then(Value::as_u64) else {
+        return Reduction::Unknown;
+      };
+      if details > 0 || details >= (1 << 53) {
+        return Reduction::Unknown;
+      }
+      let mut affects = false;
+      for omission in omissions {
+        let Some(path) = omission.get("path").and_then(Value::as_str) else {
+          return Reduction::Unknown;
+        };
+        if omission.get("totalBytes").is_some_and(|bytes| bytes.as_u64().is_none())
+          || omission.get("returnedBytes").is_some_and(|bytes| bytes.as_u64().is_none())
+        {
+          return Reduction::Unknown;
+        }
+        affects = affects
+          || path.is_empty()
+          || path == "stepLogs"
+          || path.starts_with("stepLogs[")
+          || path.starts_with("stepLogs.")
+          || path == "stepLogPage"
+          || path.starts_with("stepLogPage.")
+          || path.starts_with("stepLogPage[");
+      }
+      if affects {
+        Reduction::RowAffected
+      } else {
+        Reduction::Clear
+      }
+    },
+    | Some(_) => Reduction::Unknown,
+  }
+}
+
+/// このページの末尾行を、同一行の証明に使えるか。証明には、比較する両方の
+/// 時点で縮約のない識別値が必要です。
+fn identity_usable(page: &Page) -> bool {
+  matches!(page.reduction, Reduction::None | Reduction::Clear)
 }
 
 /// ページ応答を検証する。要約の runSlug、集合名、offset、総件数、返却件数、各行の
@@ -255,7 +327,7 @@ fn validate_page(value: &Value, run_slug: &RunSlug, offset: u64, limit: u64, hin
   }
   // 検証を通った応答の総数だけをヒントとして採用します。
   *hint = Some(total);
-  Some(Page { total, rows })
+  Some(Page { total, rows, reduction: reduction_of(value) })
 }
 
 /// 遠隔の stepLogs の1行から公開記録を作る。共通の型付き射影
@@ -320,9 +392,16 @@ pub(super) async fn fetch_remote_v1(
           state.hint_total = seen_total.or(state.hint_total);
           let row_json = if page.rows.len() == 1 { page.rows[0].to_string() } else { String::new() };
           if page.total == confirmed.total && page.rows.len() == 1 && row_json == confirmed.last_row_json {
-            let mut adopted = confirmed.clone();
-            adopted.last_success_at = (clock)();
-            let outcome = state.confirm(adopted);
+            if identity_usable(&page) && !confirmed.tail_reduced {
+              let mut adopted = confirmed.clone();
+              adopted.last_success_at = (clock)();
+              let outcome = state.confirm(adopted);
+              return (state, Ok(outcome));
+            }
+            // 末尾の表示値が一致しても、どちらかの時点で識別値に縮約が
+            // かかっていれば同一行とは確定できません。窓と位置と鮮度を
+            // 保って、未確認としてこの組を終えます。
+            let outcome = state.mark_unconfirmed((clock)());
             return (state, Ok(outcome));
           }
           if page.total == confirmed.total && page.rows.len() == 1 && confirmed.total > 50 {
@@ -333,7 +412,7 @@ pub(super) async fn fetch_remote_v1(
             // 従来どおり全体確認へ進みます。
             let records = vec![remote_record(&page.rows[0], page.total - 1)];
             state.hint_total = Some(page.total);
-            let outcome = confirm_remote(&mut state, records, page.total, row_json, (clock)());
+            let outcome = confirm_remote(&mut state, records, page.total, row_json, !identity_usable(&page), (clock)());
             return (state, Ok(outcome));
           }
           if page.total == confirmed.total && page.rows.len() == 1 {
@@ -345,7 +424,8 @@ pub(super) async fn fetch_remote_v1(
             if offset == 0 {
               let records = vec![remote_record(&page.rows[0], 0)];
               state.hint_total = Some(page.total);
-              let outcome = confirm_remote(&mut state, records, page.total, row_json, (clock)());
+              let outcome =
+                confirm_remote(&mut state, records, page.total, row_json, !identity_usable(&page), (clock)());
               return (state, Ok(outcome));
             }
             let first_value = match source.read_remote_run_page(&cwd, &run_slug, 0, 50).await {
@@ -360,7 +440,8 @@ pub(super) async fn fetch_remote_v1(
                   first.rows.iter().enumerate().map(|(index, row)| remote_record(row, index as u64)).collect();
                 let last_row_json = first.rows.last().map(Value::to_string).unwrap_or_default();
                 state.hint_total = Some(first.total);
-                let outcome = confirm_remote(&mut state, records, first.total, last_row_json, (clock)());
+                let outcome =
+                  confirm_remote(&mut state, records, first.total, last_row_json, !identity_usable(&first), (clock)());
                 return (state, Ok(outcome));
               },
               | Some(first) if first.total == page.total => {
@@ -370,7 +451,8 @@ pub(super) async fn fetch_remote_v1(
                 // します（設計657856cの77–82行）。
                 let records = vec![remote_record(&page.rows[0], page.total - 1)];
                 state.hint_total = Some(page.total);
-                let outcome = confirm_remote(&mut state, records, page.total, row_json, (clock)());
+                let outcome =
+                  confirm_remote(&mut state, records, page.total, row_json, !identity_usable(&page), (clock)());
                 return (state, Ok(outcome));
               },
               | _ => {
@@ -416,9 +498,9 @@ pub(super) async fn fetch_remote_v1(
             // ます（縮小で照合の位置が範囲外になった場合です）。
             let new_total = page.total;
             let reached_tail = !page.rows.is_empty() && offset + page.rows.len() as u64 == new_total;
-            let (records, last_row_json) = if reached_tail {
+            let (records, last_row_json, tail_reduced) = if reached_tail {
               let last = page.rows.last().expect("照合の頁に行があります");
-              (vec![remote_record(last, new_total - 1)], last.to_string())
+              (vec![remote_record(last, new_total - 1)], last.to_string(), !identity_usable(&page))
             } else {
               let tail_value = match source.read_remote_run_page(&cwd, &run_slug, new_total - 1, 1).await {
                 | Ok(value) => value,
@@ -435,10 +517,14 @@ pub(super) async fn fetch_remote_v1(
                 let outcome = state.mark_unconfirmed((clock)());
                 return (state, Ok(outcome));
               }
-              (vec![remote_record(&tail_page.rows[0], new_total - 1)], tail_page.rows[0].to_string())
+              (
+                vec![remote_record(&tail_page.rows[0], new_total - 1)],
+                tail_page.rows[0].to_string(),
+                !identity_usable(&tail_page),
+              )
             };
             state.hint_total = Some(new_total);
-            let outcome = confirm_remote(&mut state, records, new_total, last_row_json, (clock)());
+            let outcome = confirm_remote(&mut state, records, new_total, last_row_json, tail_reduced, (clock)());
             return (state, Ok(outcome));
           }
           // 総数は同じでも、照合の頁の形（行が無い、または検証できた総数を
@@ -485,7 +571,7 @@ pub(super) async fn fetch_remote_v1(
     let records: Vec<RunLogRecord> =
       first.rows.iter().enumerate().map(|(index, row)| remote_record(row, index as u64)).collect();
     let last_row_json = first.rows.last().map(Value::to_string).unwrap_or_default();
-    let outcome = confirm_remote(&mut state, records, first.total, last_row_json, (clock)());
+    let outcome = confirm_remote(&mut state, records, first.total, last_row_json, !identity_usable(&first), (clock)());
     return (state, Ok(outcome));
   }
   if end > first.total {
@@ -510,7 +596,7 @@ pub(super) async fn fetch_remote_v1(
   let records = vec![remote_record(&second.rows[0], first.total - 1)];
   let last_row_json = second.rows[0].to_string();
   {
-    let outcome = confirm_remote(&mut state, records, first.total, last_row_json, (clock)());
+    let outcome = confirm_remote(&mut state, records, first.total, last_row_json, !identity_usable(&second), (clock)());
     (state, Ok(outcome))
   }
 }
@@ -554,13 +640,17 @@ async fn fetch_remote_v1_hint(
   let row_json = page.rows[0].to_string();
   if let Some(confirmed) = &state.confirmed {
     if confirmed.total == hint && confirmed.last_row_json == row_json {
-      let mut adopted = confirmed.clone();
-      adopted.last_success_at = now;
-      return Ok(state.confirm(adopted));
+      if identity_usable(&page) && !confirmed.tail_reduced {
+        let mut adopted = confirmed.clone();
+        adopted.last_success_at = now;
+        return Ok(state.confirm(adopted));
+      }
+      // 表示値が一致しても、縮約のため同一行とは確定できません。
+      return Ok(state.mark_unconfirmed(now));
     }
   }
   let records = vec![remote_record(&page.rows[0], hint - 1)];
-  Ok(confirm_remote(state, records, hint, row_json, now))
+  Ok(confirm_remote(state, records, hint, row_json, !identity_usable(&page), now))
 }
 
 /// 空の窓を記録する。空から空への確認は世代を保ち、記録がある窓から
@@ -578,17 +668,21 @@ fn confirm_empty(state: &mut RemoteV1State, now: DateTime<Utc>) -> V1Outcome {
     omitted: false,
     total: 0,
     last_row_json: String::new(),
+    tail_reduced: false,
     last_success_at: now,
   };
   state.confirm(window)
 }
 
-/// 確認できた窓を記録する。前回と同じ履歴なら世代を保ちます。
+/// 確認できた窓を記録する。前回と同じ履歴なら世代を保ちます。ただし、
+/// どちらかの時点で末尾の識別値に縮約がかかっていた場合は、同じ履歴とは
+/// 証明できないため世代を保ちません。
 fn confirm_remote(
   state: &mut RemoteV1State,
   records: Vec<RunLogRecord>,
   total: u64,
   last_row_json: String,
+  tail_reduced: bool,
   now: DateTime<Utc>,
 ) -> V1Outcome {
   let (records, trimmed) = trim_window(records);
@@ -597,12 +691,17 @@ fn confirm_remote(
   let omitted = trimmed || oldest > 1;
   let epoch = match &state.confirmed {
     | Some(previous)
-      if previous.total == total && previous.last_row_json == last_row_json && previous.records == records =>
+      if previous.total == total
+        && previous.last_row_json == last_row_json
+        && previous.records == records
+        && !tail_reduced
+        && !previous.tail_reduced =>
     {
       previous.epoch
     },
     | _ => fresh_v1_epoch(),
   };
-  let window = ConfirmedWindow { epoch, records, oldest, next, omitted, total, last_row_json, last_success_at: now };
+  let window =
+    ConfirmedWindow { epoch, records, oldest, next, omitted, total, last_row_json, tail_reduced, last_success_at: now };
   state.confirm(window)
 }
