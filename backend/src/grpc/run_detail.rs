@@ -343,6 +343,8 @@ fn run_reports(reports: &[ReportEntry]) -> Vec<RunReport> {
 
 #[cfg(test)]
 mod tests {
+  use std::time::Duration;
+
   use proptest::prelude::*;
 
   use super::*;
@@ -366,7 +368,7 @@ mod tests {
       let runtime = tokio::runtime::Builder::new_current_thread().enable_time().start_paused(true).build().unwrap();
       runtime.block_on(async move {
         let started = tokio::time::Instant::now();
-        let result = within_budget(Duration::from_secs(budget), &run_slug(), async move {
+        let result = within_budget(started + Duration::from_secs(budget), &run_slug(), async move {
           match work {
             | Some(work) => tokio::time::sleep(Duration::from_secs(work)).await,
             | None => std::future::pending::<()>().await,
@@ -383,7 +385,7 @@ mod tests {
           | _ => {
             let status = result.expect_err("上限を超える仕事は打ち切ります");
             assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
-            assert!(status.message().contains("run-1"), "説明に run を書きます: {}", status.message());
+            assert!(status.message().contains("run-1"), "説明に対象の run を書きます: {}", status.message());
             assert_eq!(elapsed, Duration::from_secs(budget));
           },
         }
