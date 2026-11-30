@@ -313,7 +313,7 @@ fn assemble_runs(
           })
           .collect(),
         current_step_started_at:   optional_timestamp(run.current_step_started_at),
-        current_step_name:         run.current_step.as_deref().map(crate::run_log::public_text),
+        current_step_name:         None,
         last_log_at:               optional_timestamp(run.last_log_at),
         reports:                   report_registry
           .publish_merging(&view.name, &run.run_slug, &run.reports)

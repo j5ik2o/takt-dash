@@ -82,8 +82,9 @@ pub struct PublicRecord {
 /// 詳細のステップ記録の公開形（issue #80 A1）。
 ///
 /// 項目は全て非公開です。生成は共通射影の2つの入口（集計済みの完了記録と、
-/// 遠隔の解析済み項目）だけに限り、どちらも表示名・ペルソナ・状態へ共通の
-/// 公開射影を通します。読み取りはアクセサを通します。
+/// 遠隔の解析済み項目）だけに限ります。step の名前と状態は未確認の主張の
+/// ため公開せず、欄は空にします（承認設計101行）。ペルソナへは共通の公開
+/// 射影を通します。読み取りはアクセサを通します。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicStepLog {
   step_name: String,
@@ -97,9 +98,9 @@ impl PublicStepLog {
   /// 集計済みの完了記録から公開形を作る。
   pub(super) fn from_completion(completion: &StepCompletion) -> Self {
     Self {
-      step_name: public_text(&completion.step),
+      step_name: String::new(),
       persona:   public_text(&completion.persona),
-      status:    public_text(&completion.status),
+      status:    String::new(),
       timestamp: completion.timestamp.unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
       iteration: completion.iteration,
     }
@@ -109,9 +110,9 @@ impl PublicStepLog {
   /// 射影をもう一度通します（射影は冪等です）。
   pub fn from_entry(entry: &StepLogEntry) -> Self {
     Self {
-      step_name: public_text(&entry.step_name),
+      step_name: String::new(),
       persona:   public_text(&entry.persona),
-      status:    public_text(&entry.status),
+      status:    String::new(),
       timestamp: entry.timestamp,
       iteration: entry.iteration,
     }
@@ -508,7 +509,9 @@ impl RunLogView {
       // するためです。
       summary: self.task_text.as_deref().map(|text| public_text(&task_summary(&mask_text(text)))).unwrap_or_default(),
       status: self.status,
-      current_step: self.current_step.as_deref().map(public_text),
+      // 現在の step の名前は未確認の主張のため、公開形には出しません
+      // （承認設計101行）。内部の集計用の値は保持します。
+      current_step: None,
       current_step_number: None,
       total_steps: None,
       current_iteration: self.current_iteration,

@@ -175,8 +175,9 @@ impl TaktDashServiceImpl {
         response.status =
           stored_run.as_ref().map_or(v1::RunStatus::Unspecified as i32, |run| run_status(run.status) as i32);
         response.started_at = optional_timestamp(started_at);
-        response.current_step =
-          stored_run.as_ref().and_then(|run| run.current_step.as_deref().map(crate::run_log::public_text));
+        // 現在の step の名前は未確認の主張のため、公開形には出しません
+        // （承認設計101行）。
+        response.current_step = None;
         response.current_iteration = stored_run.as_ref().and_then(|run| run.current_iteration);
         response.current_step_started_at =
           optional_timestamp(stored_run.as_ref().and_then(|run| run.current_step_started_at));
