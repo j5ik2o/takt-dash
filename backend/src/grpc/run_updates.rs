@@ -444,7 +444,8 @@ fn remote_record(row: &Value, index: u64) -> RunLogRecord {
     "type": "step_complete",
     "step": crate::run_log::public_text(step),
     "status": crate::run_log::public_text(row.get("status").and_then(Value::as_str).unwrap_or_default()),
-    "iteration": row.get("iteration").cloned().unwrap_or(Value::Null),
+    // 型が合う値だけを固定キーへ入れます。数値でない反復回数は入れません。
+    "iteration": row.get("iteration").and_then(Value::as_i64).map(Value::from).unwrap_or(Value::Null),
   });
   if let Some(timestamp) = timestamp {
     public["timestamp"] = Value::String(timestamp.to_owned());

@@ -4,19 +4,22 @@ import type { DashboardState, GetRunDetailResponse, GetRunUpdatesResponse, Run }
  * 公開射影の保証が無い詳細を、最小表示へ縮退させる（issue #80 A1）。
  *
  * 状態の列挙・件数・時刻だけを残し、自由文（タスク本文・要約・ログ末尾）、名前
- * （レポート名・ステップ名・現在ステップ）、ステップ本文は写さない。タスク名は
- * 固定の表示にする。レポートは件数と大きさだけを残し、名前は空にする
- * （画面は取得できない旨を出す）。
+ * （レポート名・ステップ名・現在ステップ）、ステップ本文は写さない。タスク名と
+ * ワークフローは固定の表示にする。ステップの状態と指示書の状態も、未保証の値を
+ * そのまま描かないよう空にする。レポートは件数と大きさだけを残し、名前は空に
+ * する（画面は取得できない旨を出す）。
  */
 export const toPublicDetail = (detail: GetRunDetailResponse): GetRunDetailResponse => ({
   ...detail,
   taskName: "タスク",
   taskText: "",
   summary: "",
+  workflow: "ワークフロー",
   currentStep: undefined,
   logTail: "",
-  stepLogs: detail.stepLogs.map((log) => ({ ...log, stepName: "ステップ", persona: "", content: "" })),
+  stepLogs: detail.stepLogs.map((log) => ({ ...log, stepName: "ステップ", persona: "", status: "", content: "" })),
   reports: detail.reports.map((report) => ({ ...report, filename: "" })),
+  instructions: detail.instructions.map((instruction) => ({ ...instruction, state: "" })),
 });
 
 /**

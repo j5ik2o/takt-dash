@@ -262,7 +262,7 @@ pub(super) fn fill_from_run_log(
   let started_at = view.started_at(task);
   let last_log_at = view.resolve_last_log_at(started_at);
   response.task_text = view.task_text.as_deref().map(crate::run_log::public_text).unwrap_or_default();
-  response.workflow = view.workflow.clone().unwrap_or_default();
+  response.workflow = view.workflow.as_deref().map(crate::run_log::public_text).unwrap_or_default();
   response.status = run_status(view.status) as i32;
   response.started_at = optional_timestamp(started_at);
   response.current_step = view.current_step.as_deref().map(crate::run_log::public_text);

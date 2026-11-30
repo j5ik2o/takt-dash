@@ -335,6 +335,7 @@ const toRecord = (value: unknown, what: string): Record<string, unknown> => {
  * 公開射影の保証が無い追記分を、最小表示へ縮退させる（issue #80 A1）。
  *
  * 旧 BFF の応答では、行の本文と直近の道具名と記録の JSON を表示へ出しません。
+ * v1 風の応答の記録の種類とステップも、未保証のため表示へ出しません。
  * 行数・位置・活動件数・版交渉の項目は保ちます。復元そのもの（restoreRunUpdates）は
  * 検証だけを行い、この縮退は取得側の境界で別に行います。
  */
@@ -342,7 +343,9 @@ export function degradeUnguaranteedUpdates(updates: RunUpdates): RunUpdates {
   return {
     ...updates,
     lines: updates.lines.map((line) => ({ ...line, text: "" })),
-    records: updates.records?.map((record) => ({ ...record, json: "" })),
+    // v1 風の応答でも、未保証の記録の種類（kind）とステップは描画しません。位置と
+    // 大きさだけを残し、種類は表示側の固定の「記録」へ、ステップは省略へ落とします。
+    records: updates.records?.map((record) => ({ ...record, json: "", kind: "", step: "" })),
     activity: { ...updates.activity, latestTool: undefined },
   };
 }

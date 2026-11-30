@@ -141,7 +141,9 @@ pub(super) fn parse_remote_run(
     session_id: optional_string(value, "sessionId").unwrap_or_default(),
     summary,
     task_text,
-    workflow: optional_string(value, "workflow").filter(|workflow| !workflow.is_empty()),
+    workflow: optional_string(value, "workflow")
+      .map(|workflow| public_text(&workflow))
+      .filter(|workflow| !workflow.is_empty()),
     status: parse_run_status(value.get("status"))?,
     current_step: optional_string(value, "currentStep").map(|step| public_text(&step)),
     current_iteration: optional_i32(value, "currentIteration"),
@@ -410,7 +412,8 @@ impl ToolSetCore<'_> {
   /// 要約の応答はタスク本文を含まない（taskOmission だけを返す）ため、詳細の読み取りは
   /// この view で本文を取り直します。応答は `{ task: {content, nextOffset} }` で、nextOffset を
   /// たどって連結します。nextOffset が進まない場合は解析エラーにし、追従がページ数の上限に
-  /// 達したら、そこまでの本文を返します。
+  /// 達したら、そこまでの本文を返します。返す本文は、要約の応答の taskText と同じ公開
+  /// 射影（置換）を通したものだけにします（issue #80 A1）。
   pub async fn read_remote_task_text(&mut self, run_slug: &RunSlug) -> Result<String, ToolError> {
     let mut content = String::new();
     let mut offset = 0_u64;
@@ -429,14 +432,14 @@ impl ToolSetCore<'_> {
         | Some(next) if next > offset => {
           pages_taken += 1;
           if pages_taken >= super::MAX_PAGES {
-            return Ok(content);
+            return Ok(public_text(&content));
           }
           offset = next;
         },
         | Some(_) => {
           return Err(ToolError::Parse("takt_get_run の task の nextOffset が進みません".to_owned()));
         },
-        | None => return Ok(content),
+        | None => return Ok(public_text(&content)),
       }
     }
   }
