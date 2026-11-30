@@ -14,6 +14,10 @@ mod grpc_harness;
 mod a1_regression;
 #[path = "fixtures/a1_remote_tail.rs"]
 mod a1_remote_tail;
+#[path = "fixtures/a1_updates_wire.rs"]
+mod a1_updates_wire;
+#[path = "fixtures/a1_window_capacity.rs"]
+mod a1_window_capacity;
 
 use std::path::{Path, PathBuf};
 

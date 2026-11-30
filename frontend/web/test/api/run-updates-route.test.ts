@@ -186,3 +186,19 @@ test("backend に接続できないとき Route Handler は 503 を返す", asyn
     assert.deepEqual(await response.json(), { error: "backend に接続できません。" });
   });
 });
+
+test("v1 の保護枠が満杯なら BFF が 429 と再試行時刻を返す", async () => {
+  const server = await startTaktDashServer({ runUpdates: { code: grpc.status.RESOURCE_EXHAUSTED, details: "fixture full" } });
+  try {
+    await withServerEnv(server.address, async () => {
+      const response = await getRunUpdates(new NextRequest("http://localhost/api/runs/run-aaa/updates?record_version=1"), runContext("run-aaa"));
+      assert.equal(response.status, 429);
+      assert.ok(response.headers.get("retry-after"), "Retry-After を受け取れる");
+      const body = await response.json();
+      assert.equal(body.failure, "capacity");
+      assert.ok(typeof body.error === "string" && body.error.length > 0 && !body.error.includes("fixture full"));
+    });
+  } finally {
+    await server.shutdown();
+  }
+});

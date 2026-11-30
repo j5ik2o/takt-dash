@@ -8,9 +8,10 @@ use std::{
   time::Duration,
 };
 
-use prost::Message;
-
-use super::*;
+use super::{
+  a1_updates_wire::{poll_run, Window},
+  *,
+};
 
 const RUN: &str = "run-1";
 
@@ -74,41 +75,8 @@ async fn mock_matches_count_and_byte_limited_pages() {
   upstream.shutdown().await;
 }
 
-// Only fields with assigned tags in the adopted design. Keep records as bytes so
-// the test compiles with the old generated client without assigning record field numbers.
-#[derive(Clone, PartialEq, Message)]
-struct UpdatesV1 {
-  #[prost(string, tag = "1")]
-  slug:    String,
-  #[prost(uint32, tag = "4")]
-  version: u32,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct Window {
-  #[prost(int64, tag = "2")]
-  epoch:   i64,
-  #[prost(bool, tag = "3")]
-  reset:   bool,
-  #[prost(bytes = "vec", repeated, tag = "7")]
-  records: Vec<Vec<u8>>,
-  #[prost(uint32, tag = "8")]
-  version: u32,
-  #[prost(int64, tag = "9")]
-  oldest:  i64,
-  #[prost(int64, tag = "10")]
-  next:    i64,
-  #[prost(bool, tag = "11")]
-  omitted: bool,
-}
-
 async fn poll(address: SocketAddr) -> Result<Window, tonic::Status> {
-  let channel = Channel::from_shared(format!("http://{address}")).unwrap().connect().await.unwrap();
-  let mut rpc = tonic::client::Grpc::new(channel);
-  rpc.ready().await.expect("GetRunUpdates ready");
-  let path = tonic::codegen::http::uri::PathAndQuery::from_static("/takt_dash.v1.TaktDashService/GetRunUpdates");
-  let request = tonic::Request::new(UpdatesV1 { slug: RUN.into(), version: 1 });
-  rpc.unary(request, path, tonic_prost::ProstCodec::default()).await.map(tonic::Response::into_inner)
+  poll_run(address, RUN, None).await
 }
 
 fn positions(harness: &GrpcHarness) -> Vec<(u64, u64)> {
