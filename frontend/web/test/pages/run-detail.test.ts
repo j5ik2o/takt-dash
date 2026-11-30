@@ -8,7 +8,8 @@ import assert from "node:assert/strict";
 import { renderToStaticMarkup } from "react-dom/server";
 import * as grpc from "@grpc/grpc-js";
 import { createRunDetailResponse } from "../support/fixtures.ts";
-import { startTaktDashServer } from "../support/grpc-server.ts";
+import { startTaktDashServer, type ServerBehavior } from "../support/grpc-server.ts";
+import { GetRunDetailResponse } from "../../src/proto/taktdash.ts";
 import { closeBackendClient } from "../../src/grpc/client.ts";
 import RunDetailPage from "../../app/runs/[slug]/page.tsx";
 import { RunDetailLoader } from "../../src/components/run-detail-loader.tsx";
@@ -41,6 +42,37 @@ const renderViaPage = async (slug: string): Promise<string> => {
   const loaderElement = await RunDetailLoader({ params: Promise.resolve({ slug }) });
   return renderToStaticMarkup(loaderElement);
 };
+
+for (const version of [undefined, 2147483647]) {
+  test(`A1 保証版が${version === undefined ? "欠落" : "未知"}の旧詳細控えに元のレポート名を残さない`, async () => {
+    const slug = version === undefined ? "unversioned-report" : "unknown-version-report";
+    const mark = ["Unverified", "ReportName", "578"].join("");
+    const calls: string[] = [];
+    const fixture = GetRunDetailResponse.toJSON(createRunDetailResponse(slug)) as Record<string, unknown>;
+    const behavior: ServerBehavior = {
+      runDetail: GetRunDetailResponse.fromJSON({
+        ...fixture,
+        reports: [{ filename: `review-${mark}.md`, sizeBytes: 41 }],
+        publicProjectionVersion: version,
+      }),
+      calls,
+    };
+    const server = await startTaktDashServer(behavior);
+    try {
+      await withServerEnv(server.address, async () => {
+        const initial = await renderViaPage(slug);
+        behavior.runDetail = { code: grpc.status.UNAVAILABLE, details: "fixture disconnected" };
+        const fallback = await renderViaPage(slug);
+        assert.ok(fallback.includes('role="alert"'), "失敗後の表示を通る");
+        assert.ok(!calls.includes("GetRunContent"), "自動取得では本文を開かない");
+        const exposures = [initial.includes(mark), fallback.includes(mark)];
+        assert.deepEqual(exposures, [false, false], "初回と切断後に表示した元名の有無");
+      });
+    } finally {
+      await server.shutdown();
+    }
+  });
+}
 
 test("run 詳細ページは slug 付き params で本番経路を通り、メタデータ・ステップ・ログ末尾・レポート・指示書・今のステップを描画する", async () => {
   const server = await startTaktDashServer({ runDetail: createRunDetailResponse("run-aaa") });

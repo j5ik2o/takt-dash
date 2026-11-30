@@ -9,6 +9,8 @@
 
 mod common;
 mod grpc_harness;
+#[path = "fixtures/a1_report_aliases.rs"]
+mod a1_report_aliases;
 
 use std::path::Path;
 
