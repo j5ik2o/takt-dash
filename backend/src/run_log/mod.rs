@@ -537,7 +537,14 @@ impl RunLogReader {
           (cursor.offset, false, cursor.discarding, cursor.partial.clone())
         },
         | _ => {
-          restarted = true;
+          // 読み直しになるのは、読み位置を持つファイルが置き換わったか
+          // 縮んだときと、読み位置がまだ無い（すべて捨てた直後を含む）とき
+          // だけです。ほかのファイルの読み位置が残っている状態で前回まで
+          // 無かったファイルが現れた場合は、既存の窓の世代と読み位置を
+          // 保ったまま、そのファイルを新しい追記として読みます（issue #80 A1）。
+          if self.cursors.contains_key(&path) || self.cursors.is_empty() {
+            restarted = true;
+          }
           match self.initial_read {
             | InitialRead::Tail(limit) if size > limit => (size - limit, true, false, Vec::new()),
             | InitialRead::Tail(_) | InitialRead::Start => (0, false, false, Vec::new()),
