@@ -255,7 +255,7 @@ fn add_read_spans(seen: &mut Vec<std::ops::Range<u64>>, spans: impl IntoIterator
 fn prior_read_spans_are_stored_as_a_union() {
   let mut seen = Vec::new();
   add_read_spans(&mut seen, [7..16, 1..8, 3..4, 20..25, 16..17]);
-  add_read_spans(&mut seen, [23..29]);
+  add_read_spans(&mut seen, std::iter::once(23..29));
   assert_eq!(seen, [1..17, 20..29]);
 }
 
