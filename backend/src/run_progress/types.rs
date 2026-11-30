@@ -509,9 +509,7 @@ impl RunLogView {
       // するためです。
       summary: self.task_text.as_deref().map(|text| public_text(&task_summary(&mask_text(text)))).unwrap_or_default(),
       status: self.status,
-      // 現在の step の名前は未確認の主張のため、公開形には出しません
-      // （承認設計101行）。内部の集計用の値は保持します。
-      current_step: None,
+      current_step: self.current_step.as_deref().map(public_text),
       current_step_number: None,
       total_steps: None,
       current_iteration: self.current_iteration,

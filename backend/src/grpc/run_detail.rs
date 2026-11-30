@@ -246,7 +246,9 @@ pub(super) fn fill_from_run_log(
   response.workflow = view.workflow.as_deref().map(crate::run_log::public_text).unwrap_or_default();
   response.status = run_status(view.status) as i32;
   response.started_at = optional_timestamp(started_at);
-  response.current_step = view.current_step.as_deref().map(crate::run_log::public_text);
+  // 現在の step の名前は未確認の主張のため、詳細の公開形には出しません
+  // （承認設計101行）。集計側の内部の値は保持します。
+  response.current_step = None;
   response.current_iteration = view.current_iteration;
   response.current_step_started_at = optional_timestamp(view.current_step_started_at);
   response.current_step_execution_count = view.current_step_execution_count;
@@ -287,7 +289,9 @@ pub(super) async fn fill_from_takt_get_run(
   response.workflow = remote.workflow.clone().unwrap_or_default();
   response.status = run_status(remote.status) as i32;
   response.started_at = optional_timestamp(started_at);
-  response.current_step = remote.current_step.clone();
+  // 遠隔の現在の step の名前も未確認の主張のため、詳細の公開形には
+  // 出しません（承認設計101行）。
+  response.current_step = None;
   response.current_iteration = remote.current_iteration;
   response.current_step_started_at = optional_timestamp(remote.current_step_started_at);
   response.current_step_execution_count = remote.current_step_execution_count;
