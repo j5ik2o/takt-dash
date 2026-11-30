@@ -25,6 +25,7 @@ use std::{
   time::Duration,
 };
 
+pub(crate) use admission::RetiredKeys;
 use admission::{V1Admission, NEXT_V1_LEASE_ORDER};
 pub(super) use admission::{V1Lease, V1ProtectedSets, V1RetiredKeys};
 use chrono::{DateTime, Utc};
@@ -39,7 +40,7 @@ use tonic::Status;
 use super::{mapping::optional_timestamp, resolve::RunTarget, run_read_failure_status, TaktDashServiceImpl};
 use crate::{
   domain::RunSlug,
-  run_progress::{forget_run_updates_v1, read_run_updates_v1, LogCursor, RunLogHandle, RunReadFailure},
+  run_progress::{read_run_updates_v1, LogCursor, RunLogHandle, RunReadFailure},
   takt_dash::v1::GetRunUpdatesResponse,
 };
 
@@ -134,22 +135,19 @@ impl TaktDashServiceImpl {
   ) -> Result<GetRunUpdatesResponse, Status> {
     let project = target.resolved.project.as_str();
     let admission = self.admit_v1(project, &run_slug)?;
-    // 入場でこの窓の退避が決まっていたら、集計を捨ててから読み直します。
-    // 退避の鍵はこの読みでだけ受け取ります。
-    let retired = self
-      .local_v1_retired
-      .lock()
-      .map(|mut keys| keys.remove(&(project.to_owned(), run_slug.as_str().to_owned())))
-      .unwrap_or(false);
-    if retired {
-      forget_run_updates_v1(run_logs, run_slug.clone()).await;
-    }
+    // 入場でこの窓の退避が決まっていたら、集計を捨ててから読み直します。退避の
+    // 鍵の受け取りと破棄は、読みと同じ集計の鍵の中で行います。同時に再入場した
+    // 読みが、退避前の集計と退避後の集計に分かれて別々の世代を返さないためです。
+    let retired_keys = self.local_v1_retired.clone();
+    let retired_key = (project.to_owned(), run_slug.as_str().to_owned());
+    let retirement = Box::new(move || retired_keys.lock().map(|mut keys| keys.remove(&retired_key)).unwrap_or(false));
     let local = read_run_updates_v1(
       run_logs,
       run_slug.clone(),
       after,
       Some(self.v1_protected_set(project)),
       Some(admission.guard()),
+      Some(retirement),
     )
     .await;
     match local {
@@ -338,7 +336,29 @@ impl TaktDashServiceImpl {
     drop(waiter);
     match &*result {
       | Ok(outcome) => Ok(outcome.clone()),
-      | Err(shared) => Err(shared.to_status()),
+      | Err(shared) => {
+        // 確定した輸送の失敗は、失敗の時刻に10秒を足した期限を lease に残します。
+        // 共有が生きている間は枠を守り、切れた後は、成功したことがない窓でも
+        // 入場の候補に戻します。成功後の lease（60秒）の方が長い場合はそちらを
+        // 保ちます。
+        let failed_at = state
+          .lock()
+          .unwrap_or_else(|error| error.into_inner())
+          .last_failure
+          .as_ref()
+          .map(|(failed_at, _)| *failed_at);
+        if let Some(failed_at) = failed_at {
+          let until = failed_at + chrono::Duration::seconds(10);
+          if let Ok(mut leases) = self.v1_leases.lock() {
+            if let Some(lease) = leases.get_mut(&key) {
+              if lease.until.is_none_or(|current| current < until) {
+                lease.until = Some(until);
+              }
+            }
+          }
+        }
+        Err(shared.to_status())
+      },
     }
   }
 }

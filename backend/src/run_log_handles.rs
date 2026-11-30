@@ -106,13 +106,16 @@ pub async fn read_run_updates(
 /// 読み取り層を別スレッドで呼び、run の v1 の窓を読む。閲覧保護の集合があれば、
 /// 集計へ取り付けてから読みます。待ち手の印が渡され、それが消えていたら、読みは
 /// 実行の順番が来ても集計へ触れずに終わります（最後の待ち手が離れた後の読みと
-/// 採用を抑止します）。
+/// 採用を抑止します）。退避の判定が渡されたら、集計の鍵の中で、読み始める前に
+/// 退避の鍵を受け取り、退避が決まっていた集計を捨ててから読みます。同時に再入場
+/// した読みは、退避後の同じ集計を共有します。
 pub async fn read_run_updates_v1(
   handle: &RunLogHandle,
   run_slug: RunSlug,
   after: Option<LogCursor>,
   protected: Option<Arc<Mutex<HashSet<RunSlug>>>>,
   guard: Option<Arc<std::sync::atomic::AtomicBool>>,
+  retirement: Option<Box<dyn FnOnce() -> bool + Send>>,
 ) -> Result<RunUpdatesV1, RunReadFailure> {
   let handle = handle.clone();
   tokio::task::spawn_blocking(move || {
@@ -121,6 +124,9 @@ pub async fn read_run_updates_v1(
     }
     let mut logs =
       handle.lock().map_err(|error| RunReadFailure::Unreadable(format!("集計を取得できません: {error}")))?;
+    if retirement.is_some_and(|take| take()) {
+      logs.forget_v1(&run_slug);
+    }
     if let Some(protected) = protected {
       logs.install_v1_protected(protected);
     }

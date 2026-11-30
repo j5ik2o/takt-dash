@@ -239,8 +239,8 @@ impl TaktDashServiceImpl {
       remote_v1_jobs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
       v1_leases: Arc::new(Mutex::new(std::collections::HashMap::new())),
       v1_protected: Arc::new(Mutex::new(std::collections::HashMap::new())),
-      remote_v1_retired: Arc::new(Mutex::new(std::collections::HashSet::new())),
-      local_v1_retired: Arc::new(Mutex::new(std::collections::HashSet::new())),
+      remote_v1_retired: Arc::new(Mutex::new(run_updates::RetiredKeys::default())),
+      local_v1_retired: Arc::new(Mutex::new(run_updates::RetiredKeys::default())),
     }
   }
 

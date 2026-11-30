@@ -49,9 +49,56 @@ pub(in crate::grpc) type V1ProtectedSets = Arc<Mutex<HashMap<String, Arc<Mutex<H
 
 /// 入場で退避が決まった窓の鍵の集合。入場側が積み、遠隔の取得側とローカルの
 /// 読み側がそれぞれ受け取って、対応する状態を入場と一体で退避させます。
-/// 退避は新しい窓1件の入場につき、期限切れの候補1件だけです。lease を更新した
-/// ことがない窓（取得の失敗の共有が残る窓）は候補にしません。
-pub(in crate::grpc) type V1RetiredKeys = Arc<Mutex<HashSet<(String, String)>>>;
+/// 退避は新しい窓1件の入場につき、期限切れの候補1件だけです。成功したことが
+/// ない窓は、取得の失敗の共有が切れるまでは候補にしません（失敗の時刻に10秒を
+/// 足した期限が lease に残り、その期限が切れて初めて候補になります）。
+pub(in crate::grpc) type V1RetiredKeys = Arc<Mutex<RetiredKeys>>;
+
+/// プロジェクトごとに保持する退避記録の上限。保持枠の数に合わせた32件です。
+const MAX_RETIRED_KEYS_PER_PROJECT: usize = 32;
+
+/// 退避が決まった窓の鍵を、積んだ順序と一緒に持つ記録。再入場しない窓の記録が
+/// 積み上がり続けないよう、プロジェクトごとに上限を保ちます。落とした記録の
+/// 窓は、状態側の保持上限（32枠）でも古いものから追い出されます。
+#[derive(Default)]
+pub(crate) struct RetiredKeys {
+  marks: HashMap<(String, String), u64>,
+  next:  u64,
+}
+
+impl RetiredKeys {
+  /// 退避の鍵を積みます。同じプロジェクトの記録が上限を超えたら、古いものから
+  /// 落とします。
+  pub(crate) fn insert(&mut self, key: (String, String)) {
+    let order = self.next;
+    self.next = self.next.saturating_add(1);
+    self.marks.insert(key.clone(), order);
+    while self.marks.keys().filter(|(project, _)| project == &key.0).count() > MAX_RETIRED_KEYS_PER_PROJECT {
+      let oldest = self
+        .marks
+        .iter()
+        .filter(|((project, _), _)| project == &key.0)
+        .min_by_key(|(_, order)| **order)
+        .map(|(candidate, _)| candidate.clone());
+      match oldest {
+        | Some(candidate) => {
+          self.marks.remove(&candidate);
+        },
+        | None => break,
+      }
+    }
+  }
+
+  /// 退避の鍵を1件受け取ります。記録があれば true を返します。
+  pub(crate) fn remove(&mut self, key: &(String, String)) -> bool {
+    self.marks.remove(key).is_some()
+  }
+
+  /// 退避の鍵をすべて受け取ります。
+  pub(crate) fn drain(&mut self) -> Vec<(String, String)> {
+    self.marks.drain().map(|(key, _)| key).collect()
+  }
+}
 
 impl Drop for V1Admission {
   fn drop(&mut self) {
