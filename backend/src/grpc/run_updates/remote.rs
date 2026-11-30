@@ -12,7 +12,7 @@ use std::{
 
 use chrono::{DateTime, Utc};
 use prost::Message as _;
-use serde_json::{json, Value};
+use serde_json::Value;
 use tonic::Status;
 
 use super::{
@@ -258,42 +258,10 @@ fn validate_page(value: &Value, run_slug: &RunSlug, offset: u64, limit: u64, hin
   Some(Page { total, rows })
 }
 
-/// 遠隔の stepLogs の1行から公開記録を作る。番号は上流の行番号 + 1 です。
+/// 遠隔の stepLogs の1行から公開記録を作る。共通の型付き射影
+/// （`PublicRecord::remote_completion`）だけを通します。
 fn remote_record(row: &Value, index: u64) -> RunLogRecord {
-  let step = row.get("step").and_then(Value::as_str).unwrap_or_default();
-  let timestamp = row.get("timestamp").and_then(Value::as_str);
-  let recorded_at =
-    timestamp.and_then(|text| DateTime::parse_from_rfc3339(text).ok()).map(|time| time.with_timezone(&Utc));
-  // 上流の persona は未確認の識別子のため、遠隔の公開記録には引き継ぎません。
-  let mut public = json!({
-    "type": "step_complete",
-    "step": crate::run_log::public_text(step),
-    "status": crate::run_log::public_text(row.get("status").and_then(Value::as_str).unwrap_or_default()),
-    // 型が合う値だけを固定キーへ入れます。数値でない反復回数は入れません。
-    "iteration": row.get("iteration").and_then(Value::as_i64).map(Value::from).unwrap_or(Value::Null),
-  });
-  // 公開 JSON の時刻は、記録時刻として解析できた値だけを入れます。解析できない
-  // 文字列は、時刻が無い記録として扱います。
-  if let Some(timestamp) = timestamp.filter(|_| recorded_at.is_some()) {
-    public["timestamp"] = Value::String(timestamp.to_owned());
-  }
-  crate::run_log::sanitize(&mut public);
-  to_record(&PublicRecord {
-    sequence: index + 1,
-    source: "remote".to_owned(),
-    filename: String::new(),
-    kind: "step_complete".to_owned(),
-    recorded_at,
-    time_approximate: recorded_at.is_none(),
-    step: (!step.is_empty()).then(|| crate::run_log::public_text(step)),
-    iteration: row
-      .get("iteration")
-      .and_then(Value::as_i64)
-      .and_then(|iteration| i32::try_from(iteration).ok())
-      .or_else(|| i32::try_from(index + 1).ok()),
-    json: public.to_string(),
-    truncated: false,
-  })
+  to_record(&PublicRecord::remote_completion(row, index))
 }
 
 /// 窓のバイト予算（508 KiB）と件数（200）に収まる最大の連続した末尾を取り出す。

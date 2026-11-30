@@ -189,16 +189,16 @@ pub(super) fn record_json_len(record: &RunLogRecord) -> usize {
 /// （区切りを含む）の大きい側で、自身の桁で変わるため安定するまで繰り返して決めます。
 pub(super) fn to_record(record: &PublicRecord) -> RunLogRecord {
   let mut proto = RunLogRecord {
-    source:           record.source.clone(),
-    filename:         record.filename.clone(),
-    kind:             record.kind.clone(),
-    recorded_at:      optional_timestamp(record.recorded_at),
-    time_approximate: record.time_approximate,
-    step:             record.step.clone().unwrap_or_default(),
-    iteration:        record.iteration,
-    sequence:         i64::try_from(record.sequence).unwrap_or(i64::MAX),
-    redacted_json:    record.json.clone(),
-    truncated:        record.truncated,
+    source:           record.source().to_owned(),
+    filename:         record.filename().to_owned(),
+    kind:             record.kind().to_owned(),
+    recorded_at:      optional_timestamp(record.recorded_at()),
+    time_approximate: record.time_approximate(),
+    step:             record.step().unwrap_or_default().to_owned(),
+    iteration:        record.iteration(),
+    sequence:         i64::try_from(record.sequence()).unwrap_or(i64::MAX),
+    redacted_json:    record.json().to_owned(),
+    truncated:        record.truncated(),
     wire_size:        0,
   };
   let mut size = 0i64;

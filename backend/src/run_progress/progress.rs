@@ -13,9 +13,8 @@ use serde_json::Value;
 use super::{
   fresh_epoch,
   types::{
-    meta_i32, record_time, LogCursor, LogLine, PublicRecord, RunLogView, RunReadFailure, RunUpdates, RunUpdatesV1,
-    StepCompletion, StepStart, V1_KEPT_RECORDS, V1_RECORD_JSON_BYTES, V1_RECORD_MAX_BYTES, V1_WINDOW_BYTES,
-    V1_WINDOW_RECORDS,
+    meta_i32, record_time, LogCursor, LogLine, PublicRecord, PublicSource, RunLogView, RunReadFailure, RunUpdates,
+    RunUpdatesV1, StepCompletion, StepStart, V1_KEPT_RECORDS, V1_WINDOW_BYTES, V1_WINDOW_RECORDS,
   },
   LOG_TAIL_RECORDS, LOG_UPDATE_BUFFER_RECORDS,
 };
@@ -242,7 +241,7 @@ impl RunProgress {
     }
     for (record, filename) in body_log.records.iter().zip(body_log.record_files.iter()) {
       self.ingest(record);
-      self.push_v1_record(record, filename, "body");
+      self.push_v1_record(record, filename, PublicSource::Body);
     }
     // この読みで最後の workflow_start より後で飛ばした行の欠落は、取り込んだ
     // 後の世代へ帰属させます。世代の初期化より前に印を立てると、初期化で
@@ -256,7 +255,9 @@ impl RunProgress {
       self.v1_omitted = true;
     }
     for record in &session.records {
-      self.push_v1_record(&record.record, &record.filename, record.source);
+      // 入口の印は読み手が付けた固定のリテラル（body か session）だけです。
+      let source = if record.source == "session" { PublicSource::Session } else { PublicSource::Body };
+      self.push_v1_record(&record.record, &record.filename, source);
     }
     body_log.bytes_read
   }
@@ -301,80 +302,12 @@ impl RunProgress {
   }
 
   /// 記録を v1 の窓の記録として足す。本体は `ingest` の後に呼び、世代の初期化
-  /// （workflow_start）を受けた直後の記録から新しい世代に入ります。
-  pub(super) fn push_v1_record(&mut self, record: &Value, _filename: &str, source: &str) {
-    let raw_kind = record
-      .get("type")
-      .and_then(Value::as_str)
-      .or_else(|| record.get("event").and_then(|event| event.get("type")).and_then(Value::as_str))
-      .or_else(|| record.get("event_type").and_then(Value::as_str))
-      .or_else(|| record.get("kind").and_then(Value::as_str))
-      .or_else(|| {
-        // 使用量の行は種類の項目を持たないため、使用量の項目から判定します。
-        (record.get("usage").is_some() || record.get("usage_missing").is_some()).then_some("usage")
-      })
-      .unwrap_or("unknown");
-    // 公開する種類は承認設計の固定集合だけです。表に無い種類は、元の文字列を
-    // 出さず、固定の分類にします（issue #80 A1）。
-    let kind = crate::run_log::public_kind(raw_kind).to_owned();
-    let recorded_at = record_time(record);
-    // 公開記録の JSON は、既知のキーだけで組み直してから文字列にします（issue #80 A1）。
-    // 種類を特定できない記録の公開 JSON は、固定の分類と型付きの時刻だけに
-    // します。元の step や項目は出しません。
-    let mut json = if kind == "unknown" {
-      let mut minimal = serde_json::Map::new();
-      minimal.insert("type".to_owned(), Value::String("unknown".to_owned()));
-      minimal.insert("kind".to_owned(), Value::String("unknown".to_owned()));
-      if let Some(at) = recorded_at {
-        minimal.insert("timestamp".to_owned(), Value::String(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)));
-      }
-      Value::Object(minimal).to_string()
-    } else {
-      let mut projected = record.clone();
-      crate::run_log::project_known_fields(&mut projected);
-      serde_json::to_string(&projected).unwrap_or_else(|_| "{}".to_owned())
-    };
-    // 切詰め注記は、解析済みの型付き時刻と固定欄だけで組み立てます。型の無い
-    // 時刻の値は注記へ写しません。
-    let truncation_note = |kind: &str| {
-      let mut note = serde_json::Map::new();
-      note.insert("type".to_owned(), Value::String(kind.to_owned()));
-      if let Some(at) = recorded_at {
-        note.insert("timestamp".to_owned(), Value::String(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)));
-      }
-      note.insert("note".to_owned(), Value::String("記録が大きいため省略しました".to_owned()));
-      Value::Object(note).to_string()
-    };
-    let mut truncated = false;
-    if json.len() > V1_RECORD_JSON_BYTES {
-      json = truncation_note(&kind);
-      truncated = true;
-    }
+  /// （workflow_start）を受けた直後の記録から新しい世代に入ります。公開射影は
+  /// 共通の型付き射影（`PublicRecord::projected`）だけを通します。
+  pub(super) fn push_v1_record(&mut self, record: &Value, _filename: &str, source: PublicSource) {
     let sequence = self.v1_next;
     self.v1_next += 1;
-    let is_unknown = kind == "unknown";
-    let mut public = PublicRecord {
-      sequence,
-      source: source.to_owned(),
-      // 包みのファイル名は、保存場所の相対名をそのまま写しません。公開してよい
-      // 固定名が製品の語彙に無いため、遠隔の記録と同じく空にします。分類は
-      // source と kind が担います（承認設計の公開射影の項）。
-      filename: String::new(),
-      kind,
-      recorded_at,
-      time_approximate: recorded_at.is_none(),
-      // 種類を特定できない記録では、未確認の step を公開しません。
-      step: if is_unknown { None } else { record.get("step").and_then(Value::as_str).map(str::to_owned) },
-      iteration: record.get("iteration").and_then(Value::as_i64).and_then(|iteration| i32::try_from(iteration).ok()),
-      json,
-      truncated,
-    };
-    // 包みを含めた符号化が1件の上限（16 KiB）を超える記録は、固定の切詰め注記だけにします。
-    if public.wire_size() > V1_RECORD_MAX_BYTES {
-      public.json = truncation_note(&public.kind);
-      public.truncated = true;
-    }
-    self.v1_records.push_back(public);
+    self.v1_records.push_back(PublicRecord::projected(sequence, source, record));
     while self.v1_records.len() > V1_KEPT_RECORDS {
       self.v1_records.pop_front();
       self.v1_omitted = true;
@@ -425,20 +358,20 @@ impl RunProgress {
         && self
           .v1_records
           .front()
-          .is_none_or(|first| cursor.sequence + 1 >= first.sequence || cursor.sequence >= latest)
+          .is_none_or(|first| cursor.sequence + 1 >= first.sequence() || cursor.sequence >= latest)
     });
     let result = match continued {
       | Some(cursor) => {
         let diff: Vec<PublicRecord> =
-          self.v1_records.iter().filter(|record| record.sequence > cursor.sequence).cloned().collect();
+          self.v1_records.iter().filter(|record| record.sequence() > cursor.sequence).cloned().collect();
         let diff_json: usize = diff.iter().map(|record| record.json_cost()).sum();
         let diff_proto: usize = diff.iter().map(|record| record.proto_cost()).sum();
         if diff.len() > V1_WINDOW_RECORDS || diff_json > V1_WINDOW_BYTES - 1 || diff_proto > V1_WINDOW_BYTES {
           Ok(RunUpdatesV1 {
             epoch: self.v1_epoch,
             reset: true,
-            oldest: window.first().map_or(1, |record| record.sequence),
-            next: window.last().map_or(0, |record| record.sequence),
+            oldest: window.first().map_or(1, |record| record.sequence()),
+            next: window.last().map_or(0, |record| record.sequence()),
             omitted: self.v1_omitted || trimmed,
             records: window,
             activity,
@@ -447,8 +380,8 @@ impl RunProgress {
           Ok(RunUpdatesV1 {
             epoch: self.v1_epoch,
             reset: false,
-            oldest: diff.first().map_or(cursor.sequence + 1, |record| record.sequence),
-            next: diff.last().map_or(cursor.sequence, |record| record.sequence),
+            oldest: diff.first().map_or(cursor.sequence + 1, |record| record.sequence()),
+            next: diff.last().map_or(cursor.sequence, |record| record.sequence()),
             // 同じ世代の欠落注記は、空差分でも取り消しません。
             omitted: self.v1_omitted || trimmed,
             records: diff,
@@ -459,8 +392,8 @@ impl RunProgress {
       | None => Ok(RunUpdatesV1 {
         epoch: self.v1_epoch,
         reset: true,
-        oldest: window.first().map_or(1, |record| record.sequence),
-        next: window.last().map_or(0, |record| record.sequence),
+        oldest: window.first().map_or(1, |record| record.sequence()),
+        next: window.last().map_or(0, |record| record.sequence()),
         omitted: self.v1_omitted || trimmed,
         records: window,
         activity,
@@ -566,17 +499,17 @@ impl RunProgress {
   }
 
   /// 記録を「時刻 種類 ステップ」の1行にしてログの末尾へ足す。無い部分は省き、種類の無い記録は
-  /// 足しません。
+  /// 足しません。種類は共通射影の固定分類へ寄せ、時刻は記録時刻として解析できた
+  /// 値だけを出し、種類を特定できない記録では未確認の step を出しません
+  /// （承認設計の公開射影の項）。
   pub(super) fn push_log_tail(&mut self, record: &Value) {
-    let Some(kind) = record.get("type").and_then(Value::as_str) else {
+    let Some(raw_kind) = record.get("type").and_then(Value::as_str) else {
       return;
     };
-    let line =
-      [record.get("timestamp").and_then(Value::as_str), Some(kind), record.get("step").and_then(Value::as_str)]
-        .into_iter()
-        .flatten()
-        .collect::<Vec<_>>()
-        .join(" ");
+    let kind = crate::run_log::public_kind(raw_kind);
+    let timestamp = record.get("timestamp").and_then(Value::as_str).filter(|_| record_time(record).is_some());
+    let step = if kind == "unknown" { None } else { record.get("step").and_then(Value::as_str) };
+    let line = [timestamp, Some(kind), step].into_iter().flatten().collect::<Vec<_>>().join(" ");
     if self.log_tail.len() == LOG_TAIL_RECORDS {
       self.log_tail.pop_front();
     }

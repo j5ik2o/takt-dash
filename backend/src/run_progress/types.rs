@@ -8,7 +8,7 @@ use super::TASK_SUMMARY_CHARS;
 use crate::{
   domain::RunSlug,
   model::{ReportEntry, RunEntry, RunStatus, RunStepEntry, StepLogEntry, TaskEntry},
-  run_log::{mask_text, public_text, SessionActivity},
+  run_log::{mask_text, project_known_fields, public_kind, public_text, sanitize, SessionActivity},
 };
 
 /// 利用者が前回受け取った行の位置（世代と最後の行の番号）。
@@ -36,7 +36,39 @@ pub struct RunUpdates {
   pub activity: SessionActivity,
 }
 
+/// 公開記録の入口。値はこの3つだけで、任意の文字列からは作りません
+/// （承認設計の公開射影の項。issue #80 A1）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PublicSource {
+  /// 本体ログ。
+  Body,
+  /// 付随・セッションの入口。
+  Session,
+  /// 遠隔の要約。
+  Remote,
+}
+
+impl PublicSource {
+  /// 応答へ出す固定の入口名。
+  pub fn as_str(&self) -> &'static str {
+    match self {
+      | PublicSource::Body => "body",
+      | PublicSource::Session => "session",
+      | PublicSource::Remote => "remote",
+    }
+  }
+}
+
+/// 公開記録の生成を共通射影だけに限るための封印。非公開の項目を持つため、
+/// この型はモジュールの外から組み立てられません。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct PublicRecordSeal;
+
 /// 公開射影済みの本体ログの記録（issue #80 A1 の v1 窓の1件）。
+///
+/// 読み取りのために項目は公開しますが、封印の項目があるため、生成は共通
+/// 射影の2つの入口だけに限ります。任意の文字列や値から組み立てることは
+/// できません（承認設計の101–106行）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicRecord {
   pub sequence:         u64,
@@ -50,6 +82,7 @@ pub struct PublicRecord {
   /// 伏せ済みの記録の JSON 文字列。
   pub json:             String,
   pub truncated:        bool,
+  sealed:               PublicRecordSeal,
 }
 
 /// run 詳細の追記分（v1。記録の窓）。
@@ -86,6 +119,175 @@ pub(crate) fn varint_len(mut value: u64) -> usize {
 }
 
 impl PublicRecord {
+  /// 本体・付随の入口の記録を共通射影で公開記録にする。種類は承認設計の固定
+  /// 集合へ寄せ、特定できない記録は固定の分類と型付きの時刻だけの最小形に
+  /// します。公開 JSON は既知のキーだけで組み直し、1件の上限を超える記録は
+  /// 固定の切詰め注記だけにします。
+  pub fn projected(sequence: u64, source: PublicSource, record: &Value) -> PublicRecord {
+    let raw_kind = record
+      .get("type")
+      .and_then(Value::as_str)
+      .or_else(|| record.get("event").and_then(|event| event.get("type")).and_then(Value::as_str))
+      .or_else(|| record.get("event_type").and_then(Value::as_str))
+      .or_else(|| record.get("kind").and_then(Value::as_str))
+      .or_else(|| {
+        // 使用量の行は種類の項目を持たないため、使用量の項目から判定します。
+        (record.get("usage").is_some() || record.get("usage_missing").is_some()).then_some("usage")
+      })
+      .unwrap_or("unknown");
+    // 公開する種類は承認設計の固定集合だけです。表に無い種類は、元の文字列を
+    // 出さず、固定の分類にします（issue #80 A1）。
+    let kind = public_kind(raw_kind).to_owned();
+    let recorded_at = record_time(record);
+    // 公開記録の JSON は、既知のキーだけで組み直してから文字列にします（issue #80 A1）。
+    // 種類を特定できない記録の公開 JSON は、固定の分類と型付きの時刻だけに
+    // します。元の step や項目は出しません。
+    let mut json = if kind == "unknown" {
+      let mut minimal = serde_json::Map::new();
+      minimal.insert("type".to_owned(), Value::String("unknown".to_owned()));
+      minimal.insert("kind".to_owned(), Value::String("unknown".to_owned()));
+      if let Some(at) = recorded_at {
+        minimal.insert("timestamp".to_owned(), Value::String(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)));
+      }
+      Value::Object(minimal).to_string()
+    } else {
+      let mut projected = record.clone();
+      project_known_fields(&mut projected);
+      serde_json::to_string(&projected).unwrap_or_else(|_| "{}".to_owned())
+    };
+    // 切詰め注記は、解析済みの型付き時刻と固定欄だけで組み立てます。型の無い
+    // 時刻の値は注記へ写しません。
+    let truncation_note = |kind: &str| {
+      let mut note = serde_json::Map::new();
+      note.insert("type".to_owned(), Value::String(kind.to_owned()));
+      if let Some(at) = recorded_at {
+        note.insert("timestamp".to_owned(), Value::String(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)));
+      }
+      note.insert("note".to_owned(), Value::String("記録が大きいため省略しました".to_owned()));
+      Value::Object(note).to_string()
+    };
+    let mut truncated = false;
+    if json.len() > V1_RECORD_JSON_BYTES {
+      json = truncation_note(&kind);
+      truncated = true;
+    }
+    let is_unknown = kind == "unknown";
+    let mut public = PublicRecord {
+      sequence,
+      source: source.as_str().to_owned(),
+      // 包みのファイル名は、保存場所の相対名をそのまま写しません。公開してよい
+      // 固定名が製品の語彙に無いため、遠隔の記録と同じく空にします。分類は
+      // source と kind が担います（承認設計の公開射影の項）。
+      filename: String::new(),
+      kind,
+      recorded_at,
+      time_approximate: recorded_at.is_none(),
+      // 種類を特定できない記録では、未確認の step を公開しません。
+      step: if is_unknown { None } else { record.get("step").and_then(Value::as_str).map(str::to_owned) },
+      iteration: record.get("iteration").and_then(Value::as_i64).and_then(|iteration| i32::try_from(iteration).ok()),
+      json,
+      truncated,
+      sealed: PublicRecordSeal,
+    };
+    // 包みを含めた符号化が1件の上限（16 KiB）を超える記録は、固定の切詰め注記だけにします。
+    if public.wire_size() > V1_RECORD_MAX_BYTES {
+      public.json = truncation_note(&public.kind);
+      public.truncated = true;
+    }
+    public
+  }
+
+  /// 遠隔の stepLogs の1行を共通射影で公開記録にする。種類は固定の
+  /// step_complete で、番号は上流の行番号 + 1 です。時刻は記録時刻として
+  /// 解析できた値だけを入れます。
+  pub fn remote_completion(row: &Value, index: u64) -> PublicRecord {
+    let step = row.get("step").and_then(Value::as_str).unwrap_or_default();
+    let timestamp = row.get("timestamp").and_then(Value::as_str);
+    let recorded_at =
+      timestamp.and_then(|text| DateTime::parse_from_rfc3339(text).ok()).map(|time| time.with_timezone(&Utc));
+    // 上流の persona は未確認の識別子のため、遠隔の公開記録には引き継ぎません。
+    let mut public = serde_json::json!({
+      "type": "step_complete",
+      "step": public_text(step),
+      "status": public_text(row.get("status").and_then(Value::as_str).unwrap_or_default()),
+      // 型が合う値だけを固定キーへ入れます。数値でない反復回数は入れません。
+      "iteration": row.get("iteration").and_then(Value::as_i64).map(Value::from).unwrap_or(Value::Null),
+    });
+    // 公開 JSON の時刻は、記録時刻として解析できた値だけを入れます。解析できない
+    // 文字列は、時刻が無い記録として扱います。
+    if let Some(timestamp) = timestamp.filter(|_| recorded_at.is_some()) {
+      public["timestamp"] = Value::String(timestamp.to_owned());
+    }
+    sanitize(&mut public);
+    PublicRecord {
+      sequence: index + 1,
+      source: PublicSource::Remote.as_str().to_owned(),
+      filename: String::new(),
+      kind: "step_complete".to_owned(),
+      recorded_at,
+      time_approximate: recorded_at.is_none(),
+      step: (!step.is_empty()).then(|| public_text(step)),
+      iteration: row
+        .get("iteration")
+        .and_then(Value::as_i64)
+        .and_then(|iteration| i32::try_from(iteration).ok())
+        .or_else(|| i32::try_from(index + 1).ok()),
+      json: public.to_string(),
+      truncated: false,
+      sealed: PublicRecordSeal,
+    }
+  }
+
+  /// 記録の番号。
+  pub fn sequence(&self) -> u64 {
+    self.sequence
+  }
+
+  /// 記録の入口の固定名。
+  pub fn source(&self) -> &str {
+    &self.source
+  }
+
+  /// 包みの公開名。現在の語彙では常に空です。
+  pub fn filename(&self) -> &str {
+    &self.filename
+  }
+
+  /// 公開する種類（固定集合のいずれか）。
+  pub fn kind(&self) -> &str {
+    &self.kind
+  }
+
+  /// 型付きの記録時刻。解析できない時刻は持ちません。
+  pub fn recorded_at(&self) -> Option<DateTime<Utc>> {
+    self.recorded_at
+  }
+
+  /// 時刻が近似かどうか。
+  pub fn time_approximate(&self) -> bool {
+    self.time_approximate
+  }
+
+  /// 公開する step。種類を特定できない記録では持ちません。
+  pub fn step(&self) -> Option<&str> {
+    self.step.as_deref()
+  }
+
+  /// 反復回数。
+  pub fn iteration(&self) -> Option<i32> {
+    self.iteration
+  }
+
+  /// 伏せ済みの記録の JSON 文字列。
+  pub fn json(&self) -> &str {
+    &self.json
+  }
+
+  /// 切詰め注記だけの記録かどうか。
+  pub fn truncated(&self) -> bool {
+    self.truncated
+  }
+
   /// BFF が返す JSON での、この記録1件のバイト数。生成コードの toJSON と同じ項目だけを
   /// 同じ値で出し、`wire_size` の桁も含めて数えます（並びは長さに影響しません）。
   fn json_len(&self, wire_size: usize) -> usize {
