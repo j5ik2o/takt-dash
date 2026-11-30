@@ -125,7 +125,7 @@ impl TaktDashServiceImpl {
       .as_ref()
       .map(|run| run.task_name.clone())
       .or_else(|| stored_task.as_ref().map(|task| task.name.clone()))
-      .map(|task_name| task_name.as_str().to_owned())
+      .map(|task_name| crate::run_log::public_text(task_name.as_str()))
       .unwrap_or_default();
     let mut response = GetRunDetailResponse {
       run_slug: run_slug.as_str().to_owned(),
@@ -164,7 +164,8 @@ impl TaktDashServiceImpl {
         response.status =
           stored_run.as_ref().map_or(v1::RunStatus::Unspecified as i32, |run| run_status(run.status) as i32);
         response.started_at = optional_timestamp(started_at);
-        response.current_step = stored_run.as_ref().and_then(|run| run.current_step.clone());
+        response.current_step =
+          stored_run.as_ref().and_then(|run| run.current_step.as_deref().map(crate::run_log::public_text));
         response.current_iteration = stored_run.as_ref().and_then(|run| run.current_iteration);
         response.current_step_started_at =
           optional_timestamp(stored_run.as_ref().and_then(|run| run.current_step_started_at));

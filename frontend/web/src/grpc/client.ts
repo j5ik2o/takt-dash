@@ -23,6 +23,7 @@ import {
   type GetTaskDetailResponse,
   type RejectGoalRegistrationRequest,
   type RejectGoalRegistrationResponse,
+  type Run,
   WatchStateRequest,
 } from "../proto/taktdash";
 import type { TimingSink } from "../telemetry/timing";
@@ -163,17 +164,54 @@ export const RUN_DETAIL_DEADLINE_MS = 50_000;
  * 公開射影の保証が無い詳細を、最小表示へ縮退させる（issue #80 A1）。
  *
  * 状態の列挙・件数・時刻だけを残し、自由文（タスク本文・要約・ログ末尾）、名前
- * （レポート名・ステップ名・現在ステップ）、ステップ本文は写さない。レポートは
- * 件数と大きさだけを残し、名前は空にする（画面は取得できない旨を出す）。
+ * （レポート名・ステップ名・現在ステップ）、ステップ本文は写さない。タスク名は
+ * 固定の表示にする。レポートは件数と大きさだけを残し、名前は空にする
+ * （画面は取得できない旨を出す）。
  */
 export const toPublicDetail = (detail: GetRunDetailResponse): GetRunDetailResponse => ({
   ...detail,
+  taskName: "タスク",
   taskText: "",
   summary: "",
   currentStep: undefined,
   logTail: "",
   stepLogs: detail.stepLogs.map((log) => ({ ...log, stepName: "ステップ", persona: "", content: "" })),
   reports: detail.reports.map((report) => ({ ...report, filename: "" })),
+});
+
+/**
+ * 公開射影の保証が無い run を、最小表示へ縮退させる（issue #80 A1）。
+ *
+ * 状態・件数・時刻だけを残し、要約・ステップ名・モデル・現在ステップ・レポート名は
+ * 写さない。タスク名は固定の表示にする。保証版 1 の run はそのまま残す。
+ */
+const toPublicRun = (run: Run): Run => ({
+  ...run,
+  taskName: "タスク",
+  summary: "",
+  currentStepName: undefined,
+  steps: run.steps.map((step) => ({ ...step, stepName: "ステップ", model: "" })),
+  reports: run.reports.map((report) => ({ ...report, filename: "" })),
+});
+
+/** 状態 snapshot の run を、保証の有無で振り分ける。保証を捏造はしない。 */
+const toPublicState = (state: DashboardState): DashboardState => ({
+  ...state,
+  runs: state.runs.map((run) => (run.publicProjectionVersion === 1 ? run : toPublicRun(run))),
+});
+
+/**
+ * 公開射影の保証が無い追記分を、最小表示へ縮退させる（issue #80 A1）。
+ *
+ * 行の存在と順番と位置は保ち、行の本文と道具名は写さない。記録は保証が無いため
+ * 採らず、版は 0 として扱う。
+ */
+const toPublicUpdates = (updates: GetRunUpdatesResponse): GetRunUpdatesResponse => ({
+  ...updates,
+  lines: updates.lines.map((line) => ({ ...line, text: "" })),
+  records: [],
+  recordVersion: 0,
+  activity: updates.activity === undefined ? undefined : { ...updates.activity, latestTool: undefined },
 });
 
 // run を対象にする RPC の結果から「run が見つからない」を作る。
@@ -186,22 +224,27 @@ const expectRun = <Response extends { runSlug: string }>(
 
 function createReadOperations(client: TaktDashServiceClient, readOptions: CallOptionsFactory): ReadOperations {
   return {
-    getOverview: (timing) =>
-      timedUnary(timing, "GetOverview", () =>
-        unary<object, DashboardState>(
-          (request, metadata, callOptions, callback) => client.getOverview(request, metadata, callOptions, callback),
-          {},
-          readOptions(),
+    getOverview: async (timing) =>
+      toPublicState(
+        await timedUnary(timing, "GetOverview", () =>
+          unary<object, DashboardState>(
+            (request, metadata, callOptions, callback) =>
+              client.getOverview(request, metadata, callOptions, callback),
+            {},
+            readOptions(),
+          ),
         ),
       ),
-    getProjects: (timing) =>
-      timedUnary(timing, "GetProjects", () =>
+    getProjects: async (timing) => {
+      const response = await timedUnary(timing, "GetProjects", () =>
         unary<object, GetProjectsResponse>(
           (request, metadata, callOptions, callback) => client.getProjects(request, metadata, callOptions, callback),
           {},
           readOptions(),
         ),
-      ),
+      );
+      return response.state === undefined ? response : { ...response, state: toPublicState(response.state) };
+    },
     getPendingDecisions: async (timing) => {
       const response = await timedUnary(timing, "GetPendingDecisions", () =>
         unary<object, { state: DashboardState | undefined }>(
@@ -214,7 +257,7 @@ function createReadOperations(client: TaktDashServiceClient, readOptions: CallOp
       if (response.state === undefined) {
         throw new Error("GetPendingDecisions の応答に state がありません。");
       }
-      return response.state;
+      return toPublicState(response.state);
     },
     getActivity: (timing) =>
       timedUnary(timing, "GetActivity", () =>
@@ -278,13 +321,13 @@ function createRunOperations(
         (content) => content.runSlug === runSlug,
       );
     },
-    getRunUpdates: (runSlug, cursor, recordVersion = 0) => {
+    getRunUpdates: async (runSlug, cursor, recordVersion = 0) => {
       const request: GetRunUpdatesRequest = {
         runSlug,
         recordVersion,
         ...(cursor === undefined ? {} : { epoch: cursor.epoch, afterSequence: cursor.sequence }),
       };
-      return expectRun(runSlug, () =>
+      const updates = await expectRun(runSlug, () =>
         unary<GetRunUpdatesRequest, GetRunUpdatesResponse>(
           (unaryRequest, metadata, callOptions, callback) =>
             client.getRunUpdates(unaryRequest, metadata, callOptions, callback),
@@ -293,6 +336,9 @@ function createRunOperations(
           runDetailOptions(),
         ),
       );
+      // 公開射影の保証が無い（旧 backend の）追記分は、行の本文を写さない最小表示へ
+      // 縮退してから返す（issue #80 A1）。保証版 1 の追記分はそのまま返す。
+      return updates.publicProjectionVersion === 1 ? updates : toPublicUpdates(updates);
     },
   };
 }

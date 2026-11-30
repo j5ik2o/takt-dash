@@ -46,6 +46,24 @@ pub enum TransportError {
   ProcessExited,
 }
 
+impl TransportError {
+  /// 診断へ出してよい固定の分類名。応答の本文や輸送の理由は含めません。
+  pub fn class(&self) -> &'static str {
+    match self {
+      | TransportError::Spawn(_) => "transport_spawn",
+      | TransportError::Io(_) => "transport_io",
+      | TransportError::NotSent(_) => "transport_not_sent",
+      | TransportError::Timeout(_) => "transport_timeout",
+      | TransportError::Backoff(_) => "transport_backoff",
+      | TransportError::InvalidJson(_) => "transport_invalid_json",
+      | TransportError::Http(_) => "transport_http",
+      | TransportError::Protocol(_) => "transport_protocol",
+      | TransportError::Rpc { .. } => "transport_rpc",
+      | TransportError::ProcessExited => "transport_process_exited",
+    }
+  }
+}
+
 /// tools/call の結果のうち、道具自体が isError を返した失敗。子プロセスは生存しているため
 /// 輸送エラーとは区別します。
 #[derive(Debug, thiserror::Error)]
@@ -369,7 +387,7 @@ impl McpClient {
           self.consecutive_spawn_failures = self.consecutive_spawn_failures.saturating_add(1);
           self.next_spawn_at = Some(Instant::now() + spawn_backoff(self.consecutive_spawn_failures));
         }
-        tracing::warn!(lane = %self.lane, error = %error, "takt-mcp の子プロセスを起動できませんでした。");
+        tracing::warn!(lane = %self.lane, error = error.class(), "takt-mcp の子プロセスを起動できませんでした。");
         Err(error)
       },
     }
@@ -429,7 +447,7 @@ impl McpClient {
         Ok(result)
       },
       | Err(error) => {
-        tracing::warn!(lane = %self.lane, error = %error, "takt-mcp との通信に失敗したため、子プロセスを破棄します。");
+        tracing::warn!(lane = %self.lane, error = error.class(), "takt-mcp との通信に失敗したため、子プロセスを破棄します。");
         Err(error)
       },
     }

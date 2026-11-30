@@ -16,9 +16,9 @@ use crate::{
 
 /// 一覧で公開したレポート名を、本文を読むための元の相対名へ解決する。
 ///
-/// 現在の一覧に載っている名前だけが解決できます。予約済みの別名の綴りで一覧に無い名前は、
-/// 期限切れ・衝突・他 run の別名なので、探さずに固定の不在を返します。一覧に無い通常の名前は
-/// 従来どおり保存場所の読み取りへ渡します。
+/// 同じ run の現在の検証済み一覧に載っている名前だけが解決できます。期限切れ・衝突・
+/// 他 run の別名と、別名で公開した元の名前と、一覧に無い名前は、保存場所も takt-mcp も
+/// 探さずに固定の不在を返します。元の名前へのフォールバックは行いません（issue #80 A1）。
 pub(super) fn resolve_report_name(
   registry: &ReportRegistry,
   resolved: &ResolvedProject,
@@ -29,13 +29,7 @@ pub(super) fn resolve_report_name(
     | Some(original) => {
       ReportFilename::try_from(original.as_str()).map_err(|_| Status::not_found("レポートが見つかりません。"))
     },
-    | None if super::reports::is_reserved_alias(filename.as_str()) => {
-      Err(Status::not_found("レポートが見つかりません。"))
-    },
-    | None if registry.is_listed_original(resolved.project.as_str(), run_slug.as_str(), filename.as_str()) => {
-      Err(Status::not_found("レポートが見つかりません。"))
-    },
-    | None => Ok(filename),
+    | None => Err(Status::not_found("レポートが見つかりません。")),
   }
 }
 

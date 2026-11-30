@@ -32,38 +32,35 @@ fn hex32(seed: u64, counter: u64) -> String {
   format!("{:016x}{:016x}", next(), next())
 }
 
-/// 名前が予約済みの別名の綴り（`td-report-<32桁>-<32桁>.md`）かどうか。
-pub(super) fn is_reserved_alias(name: &str) -> bool {
-  let Some(rest) = name.strip_prefix(ALIAS_PREFIX).and_then(|rest| rest.strip_suffix(".md")) else {
-    return false;
-  };
-  let Some((boot, item)) = rest.split_once('-') else {
-    return false;
-  };
-  let hex =
-    |part: &str| part.len() == 32 && part.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
-  hex(boot) && hex(item)
-}
-
 /// 公開してよい相対名か。検証済みのドメイン型を通る名前だけを一覧へ載せます。
 fn is_publishable(name: &str) -> bool {
   crate::domain::ReportFilename::try_from(name).is_ok()
 }
 
-/// そのまま公開できる名前か。単一要素で、予約済みの綴りでない名前だけです。
+/// そのまま公開できる名前を定める固定の許可表。親ディレクトリを含む完全な相対名が
+/// 一項目と完全一致した場合だけ、その名前を公開します。パターンは使いません。
+/// 予約接頭辞の名前は許可表に登録しません。初期の許可表は plan.md の1件です。
+const SELF_PUBLISHED_NAMES: [&str; 1] = ["plan.md"];
+
+/// そのまま公開できる名前か。固定の許可表に完全一致する名前だけです。
 fn publishes_as_itself(name: &str) -> bool {
-  !name.contains('/') && !is_reserved_alias(name)
+  SELF_PUBLISHED_NAMES.contains(&name)
 }
 
 /// 1つの run の現在の公開一覧と、退役済みの名前。
 #[derive(Default)]
 struct RunReports {
   /// 公開名 → 元の相対名。
-  current:     HashMap<String, String>,
+  current:            HashMap<String, String>,
   /// 元の相対名 → 公開名（安定した別名の再利用に使う）。
-  by_original: HashMap<String, String>,
+  by_original:        HashMap<String, String>,
   /// 二度と割り当てない名前（過去に発行した別名と衝突した綴り）。
-  retired:     HashSet<String>,
+  retired:            HashSet<String>,
+  /// 直近の検証済み一覧に載っていた元の相対名。検証済み一覧を受けた run では、
+  /// 保存状態の候補はこの集合にあるものだけを現在の⼀覧へ反映します。
+  verified_originals: HashSet<String>,
+  /// 検証済み一覧を一度でも受けたか。
+  has_verified:       bool,
 }
 
 /// サービスの間だけ生きる公開レジストリ。再起動すると一覧も別名も消えます。
@@ -132,6 +129,8 @@ impl ReportRegistry {
     }
     entry.current = current;
     entry.by_original = by_original;
+    entry.has_verified = true;
+    entry.verified_originals = entry.by_original.keys().cloned().collect();
     valid
       .iter()
       .map(|report| ReportEntry {
@@ -151,6 +150,21 @@ impl ReportRegistry {
     let mut runs = self.runs.lock().unwrap_or_else(|error| error.into_inner());
     let entry = runs.entry(key).or_default();
     let valid: Vec<&ReportEntry> = candidates.iter().filter(|report| is_publishable(&report.filename)).collect();
+    // 検証済み一覧を受けた run では、保存状態（失効した旧 snapshot）の候補で現在の
+    // 一覧や解決権を復活させません。検証済み一覧に載っている候補だけを、現在の
+    // 公開名で返します。一覧の確定は詳細側の `publish` だけが担います。
+    if entry.has_verified {
+      return valid
+        .iter()
+        .filter(|report| entry.verified_originals.contains(report.filename.as_str()))
+        .filter_map(|report| {
+          entry
+            .by_original
+            .get(report.filename.as_str())
+            .map(|published| ReportEntry { filename: published.clone(), size_bytes: report.size_bytes })
+        })
+        .collect();
+    }
     let real_names: HashSet<&str> = valid.iter().map(|report| report.filename.as_str()).collect();
     // 実ファイルと衝突した別名は、統合でも退役させます。
     let colliding: Vec<String> = entry
@@ -199,14 +213,5 @@ impl ReportRegistry {
   pub(super) fn resolve(&self, project: &str, run_slug: &str, published: &str) -> Option<String> {
     let runs = self.runs.lock().unwrap_or_else(|error| error.into_inner());
     runs.get(&(project.to_owned(), run_slug.to_owned()))?.current.get(published).cloned()
-  }
-
-  /// その名前が現在の⼀覧の元の相対名かどうか。別名で公開した元の名前は、元の綴りのまま
-  /// では取得できません（公開した名前だけが使えます）。
-  pub(super) fn is_listed_original(&self, project: &str, run_slug: &str, name: &str) -> bool {
-    let runs = self.runs.lock().unwrap_or_else(|error| error.into_inner());
-    runs
-      .get(&(project.to_owned(), run_slug.to_owned()))
-      .is_some_and(|entry| entry.current.values().any(|original| original == name))
   }
 }

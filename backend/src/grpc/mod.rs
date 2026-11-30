@@ -282,7 +282,7 @@ fn assemble_runs(
         server_id:                 view.server_id.clone(),
         project:                   view.name.clone(),
         goal_id:                   run.goal_id.as_ref().map(|goal_id| goal_id.as_str().to_owned()).unwrap_or_default(),
-        task_name:                 run.task_name.as_str().to_owned(),
+        task_name:                 crate::run_log::public_text(run.task_name.as_str()),
         summary:                   crate::run_log::public_text(&run.summary),
         started_at:                optional_timestamp(run.started_at),
         steps:                     run
@@ -526,7 +526,7 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
     };
     let resolved = self.resolve_run_target(&run_slug)?.resolved;
     let mut source = self.read_source(&resolved);
-    // 一覧で公開した名前は元の相対名へ戻してから読みます。予約済みの綴りで一覧に無い名前は、
+    // 一覧で公開した名前は元の相対名へ戻してから読みます。一覧に無い名前は、
     // 保存場所も takt-mcp も探さずに固定の不在を返します（issue #80 A1）。
     let target = match target {
       | ContentTarget::Report(filename) => {
