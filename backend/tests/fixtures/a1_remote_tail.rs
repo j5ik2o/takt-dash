@@ -221,20 +221,13 @@ async fn preserve_then_recover(change: Change) {
   let before = positions(&harness).len();
   let held = poll(server.address).await;
   assert_eq!(&positions(&harness)[before..], [(0, 50), (119, 1)]);
-  // A positionless reader receives the last confirmed window, including its times.
-  // With a failed RPC, the client retains its previous window. The E2E test
-  // checks the visible records, failure notice and acquisition time in that case too.
-  match held {
-    | Ok(held) => {
-      assert_eq!(held.version, 1);
-      assert!(held.reset && held.records == confirmed.records, "confirmed records and their timestamps are retained");
-      assert_eq!(
-        (held.epoch, held.oldest, held.next, held.omitted),
-        (confirmed.epoch, confirmed.oldest, confirmed.next, confirmed.omitted)
-      );
-    },
-    | Err(status) => assert_eq!(status.code(), tonic::Code::Unavailable),
-  }
+  let held = held.expect("a mismatched page returns the previously confirmed window");
+  assert!(held.reset && held.tail_unconfirmed && held.records == confirmed.records);
+  assert_eq!(held.last_success_at, confirmed.last_success_at);
+  assert_eq!(
+    (held.version, held.epoch, held.oldest, held.next, held.omitted),
+    (confirmed.version, confirmed.epoch, confirmed.oldest, confirmed.next, confirmed.omitted)
+  );
   let final_count = change.final_count();
   harness.rewrite_state(page_state(final_count, true));
   next_cycle(&clock).await;
@@ -511,4 +504,111 @@ async fn empty_terminal_page_requires_an_explicit_null_next_offset() {
     .collect();
   assert_eq!(limits, [50, 50], "a malformed empty page supplies no total for a one-row retry");
   server.stop().await;
+}
+
+async fn clocked_tail_server(harness: &GrpcHarness, tick: &Arc<AtomicI64>) -> grpc_harness::RunningServer {
+  let clock = tick.clone();
+  grpc_harness::start_server_at(
+    harness,
+    Arc::new(move || DateTime::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap()),
+  )
+  .await
+}
+
+#[tokio::test]
+async fn confirmed_tail_rechecks_the_previous_terminal_index_first() {
+  let harness = seeded_remote_harness();
+  harness.rewrite_state(page_state(3, false));
+  let tick = Arc::new(AtomicI64::new(time("2026-11-30T09:00:00Z").timestamp()));
+  let server = clocked_tail_server(&harness, &tick).await;
+  let first = poll(server.address).await.unwrap();
+  assert!(first.reset && !first.tail_unconfirmed && first.records.len() == 3);
+  assert_eq!(positions(&harness), [(0, 50)]);
+  next_cycle(&tick).await;
+  let next = poll_run(server.address, RUN, Some((first.epoch, first.next))).await.unwrap();
+  server.stop().await;
+  assert!(!next.reset && !next.tail_unconfirmed && next.records.is_empty());
+  assert_eq!((next.epoch, next.next), (first.epoch, first.next));
+  assert_eq!(positions(&harness), [(0, 50), (2, 50)]);
+}
+
+#[tokio::test]
+async fn a_confirmed_empty_tail_changes_epoch_only_when_the_history_changes() {
+  let harness = seeded_remote_harness();
+  harness.rewrite_state(page_state(1, false));
+  let tick = Arc::new(AtomicI64::new(time("2026-11-30T09:00:00Z").timestamp()));
+  let server = clocked_tail_server(&harness, &tick).await;
+  let original = poll(server.address).await.unwrap();
+  assert_tail(&original, 0, false);
+  next_cycle(&tick).await;
+  harness.rewrite_state(page_state(0, false));
+  let empty = poll_run(server.address, RUN, Some((original.epoch, original.next))).await.unwrap();
+  assert!(empty.reset && !empty.tail_unconfirmed && empty.records.is_empty() && empty.epoch != original.epoch);
+  assert_eq!((empty.oldest, empty.next), (1, 0));
+  next_cycle(&tick).await;
+  let again = poll_run(server.address, RUN, Some((empty.epoch, empty.next))).await.unwrap();
+  server.stop().await;
+  assert!(!again.tail_unconfirmed && again.records.is_empty() && again.next == 0);
+  assert!(again.last_success_at.unwrap().seconds > empty.last_success_at.unwrap().seconds);
+  assert_eq!((again.reset, again.epoch), (false, empty.epoch));
+}
+
+#[tokio::test]
+async fn revalidated_hint_preserves_the_confirmed_window_and_starts_sharing_at_completion() {
+  let mut state = page_state(3, false);
+  let harness = GrpcHarness::builder()
+    .single_project(project("first", project_dir()), server_meta(), state.clone())
+    .http_read()
+    .build();
+  let at = time("2026-11-30T09:00:00Z");
+  harness.store.record_success(
+    "first",
+    ProjectSnapshot { runs: vec![run(RUN, "plan", at)], ..ProjectSnapshot::empty() },
+    at,
+  );
+  let tick = Arc::new(AtomicI64::new(at.timestamp()));
+  let server = clocked_tail_server(&harness, &tick).await;
+  let confirmed = poll(server.address).await.unwrap();
+  assert_eq!(confirmed.records.len(), 3);
+  assert_eq!(confirmed.last_success_at, Some(proto_timestamp(at)));
+  next_cycle(&tick).await;
+  let mut inconsistent = state.clone();
+  inconsistent["runs"][RUN]["stepLogs"][2]["index"] = json!(9);
+  harness.rewrite_state(inconsistent);
+  let held = poll(server.address).await.unwrap();
+  assert!(
+    held.tail_unconfirmed && held.records == confirmed.records && held.last_success_at == confirmed.last_success_at
+  );
+
+  next_cycle(&tick).await;
+  let dir = tempfile::tempdir().unwrap();
+  let trace = dir.path().join("pages.jsonl");
+  // The one-row hint sees the original terminal row, never the changed prefix.
+  state["runs"][RUN]["stepLogs"][0]["step"] = json!("unseen");
+  state["timeline"] = json!(trace);
+  state["holdPage"] = json!({"name":"takt_get_run","offset":2});
+  harness.rewrite_state(state.clone());
+  let pending = poll(server.address);
+  tokio::pin!(pending);
+  tokio::select! {
+    _ = &mut pending => panic!("the one-row hint returned before release"),
+    _ = wait_for_page(&trace, 2, &["start"]) => {}
+  }
+  tick.fetch_add(7, Ordering::SeqCst);
+  let completed = tick.load(Ordering::SeqCst);
+  state.as_object_mut().unwrap().remove("holdPage");
+  harness.rewrite_state(state);
+  let renewed = pending.await.unwrap();
+  assert!(!renewed.tail_unconfirmed && renewed.records == confirmed.records);
+  assert_eq!(
+    (renewed.epoch, renewed.oldest, renewed.next, renewed.omitted),
+    (confirmed.epoch, confirmed.oldest, confirmed.next, confirmed.omitted)
+  );
+  let calls = || harness.http_recorded_calls().iter().filter(|call| call["name"] == "takt_get_run").count();
+  let before = calls();
+  tick.fetch_add(9, Ordering::SeqCst);
+  let shared = poll(server.address).await.unwrap();
+  server.stop().await;
+  assert_eq!((renewed.last_success_at.unwrap().seconds, calls() - before), (completed, 0));
+  assert_eq!(shared, renewed);
 }
