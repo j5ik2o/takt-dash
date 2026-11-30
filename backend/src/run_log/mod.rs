@@ -477,6 +477,18 @@ impl RunLogReader {
   /// 先頭が行の途中なら、その書きかけの行を解釈せずに捨てます。範囲の先頭が行頭なら捨てません。
   pub fn read_body_log(&mut self, run_dir: &Path) -> BodyLogRead {
     let logs_dir = contained_dir(run_dir, Path::new(LOGS_DIRECTORY));
+    // バッチの外の集計読みでは、巡回の頁を持ち越さず、この読みで新しい頁を
+    // 引きます（後続の付随・セッション入口は同じ頁を分け合います）。バッチの
+    // 中では頁を確定まで残し、取り消されたバッチが同じ頁を再生できるように
+    // します。バッチの判定は batch_cap で行います（入力予算は読みで減るため、
+    // 予算の値そのものは区別に使えません）。
+    if self.batch_cap.is_none() {
+      if let Some(dir) = &logs_dir {
+        if let Some(walk) = self.dir_walks.get(dir) {
+          walk.lock().unwrap_or_else(|error| error.into_inner()).page = None;
+        }
+      }
+    }
     let missing = logs_dir.is_none();
     let mut records = Vec::new();
     let mut record_files = Vec::new();
