@@ -379,8 +379,7 @@ fn an_older_file_of_the_same_step_can_advance_after_both_files_were_read() {
   for (path, step, modified) in [(&older, "first-older", time), (&newer, "first-newer", time + Duration::from_secs(60))]
   {
     let mut file = std::fs::File::create(path).unwrap();
-    let row = json!({"type":"step_start","step":step});
-    writeln!(file, "{row}").unwrap();
+    file.write_all(session_row(step, 1).as_bytes()).unwrap();
     file.set_times(FileTimes::new().set_modified(modified)).unwrap();
   }
   let mut reader = RunLogReader::new(harness.project_dir().into(), harness.home().into());
@@ -394,7 +393,7 @@ fn an_older_file_of_the_same_step_can_advance_after_both_files_were_read() {
   assert_eq!(initial, [json!("first-newer"), json!("first-older")], "both files have been selected");
 
   let mut file = std::fs::OpenOptions::new().append(true).open(&older).unwrap();
-  writeln!(file, "{}", json!({"type":"step_complete","step":"older-append"})).unwrap();
+  file.write_all(session_row("older-append", 2).as_bytes()).unwrap();
   file.set_times(FileTimes::new().set_modified(time + Duration::from_secs(1))).unwrap();
   let observed = (0..6).flat_map(|_| read_page()).filter(|row| row.record["step"] == "older-append").count();
   assert_eq!(observed, 1, "the other file cannot permanently monopolize this step");

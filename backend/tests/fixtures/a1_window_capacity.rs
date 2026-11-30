@@ -709,15 +709,17 @@ async fn published_failure_survives_waiter_departure_after_the_success_lease_exp
   assert_eq!(calls(), 2);
   harness.rewrite_state(healthy_remote_runs(&remotes));
   tick.fetch_add(9, Ordering::SeqCst);
-  let shared = read("remote").await.unwrap_err();
-  assert_eq!(shared.metadata().get("x-takt-dash-failure").unwrap(), "upstream-failed");
-  assert_eq!(calls(), 2, "the confirmed failure is still shared");
+  // A later reader must not have to collect the failure to protect this slot.
   let during = read(&locals[31]).await;
-  tick.fetch_add(1, Ordering::SeqCst);
-  let after = read(&locals[31]).await.unwrap();
-  assert!(after.get_ref().reset);
   assert!(
     during.is_err_and(|s| s.code() == tonic::Code::ResourceExhausted),
     "the only expired success lease is protected for ten seconds after failure"
   );
+
+  let shared = read("remote").await.unwrap_err();
+  assert_eq!(shared.metadata().get("x-takt-dash-failure").unwrap(), "upstream-failed");
+  assert_eq!(calls(), 2, "the confirmed failure is still shared");
+  tick.fetch_add(1, Ordering::SeqCst);
+  let after = read(&locals[31]).await.unwrap();
+  assert!(after.get_ref().reset);
 }
