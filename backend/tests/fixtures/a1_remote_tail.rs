@@ -660,3 +660,30 @@ async fn a_confirmed_short_tail_that_grew_uses_at_most_two_calls_in_the_next_gro
     "the previous terminal probe and the verified total determine the two calls"
   );
 }
+
+#[tokio::test]
+async fn regenerated_long_tail_adopts_its_valid_terminal_page_without_a_third_call() {
+  let harness = seeded_remote_harness();
+  let mut fixture = page_state(120, true);
+  harness.rewrite_state(fixture.clone());
+  let tick = Arc::new(AtomicI64::new(time("2026-11-30T09:00:00Z").timestamp()));
+  let server = clocked_tail_server(&harness, &tick).await;
+  let confirmed = poll(server.address).await.unwrap();
+  assert_tail(&confirmed, 119, true);
+
+  fixture["runs"][RUN]["stepLogs"][119]["step"] = json!("changed-terminal-step");
+  harness.rewrite_state(fixture);
+  next_cycle(&tick).await;
+  let before = positions(&harness).len();
+  let changed = poll_run(server.address, RUN, Some((confirmed.epoch, confirmed.next))).await.unwrap();
+  server.stop().await;
+  assert!(!changed.tail_unconfirmed);
+  assert_ne!(changed.epoch, confirmed.epoch);
+  assert_ne!(changed.records, confirmed.records);
+  assert_tail(&changed, 119, true);
+  assert_eq!(
+    &positions(&harness)[before..],
+    [(119, 50)],
+    "the first validated terminal page is enough for a reset from the new history"
+  );
+}
