@@ -258,6 +258,27 @@ impl RunProgress {
     body_log.bytes_read
   }
 
+  /// 入力の入口を巡回させながら1バッチを取り込み、活動の印を返す。
+  ///
+  /// 先頭になる入口は、バッチごとに本体、活動、付随・セッションの順で巡回
+  /// します。二つの二者択一（活動が先か、付随・セッションが先か）を組み合わせ
+  /// ると、本体が先頭になる順が無くなり、ほかの入口が予算を使い切るバッチでは
+  /// 本体が進まなくなります。3つの入口それぞれに、予算が残っている先頭の
+  /// 機会を持たせます。
+  fn ingest_batch_in_rotation(&mut self, run_dir: &Path) -> SessionActivity {
+    let mode = self.input_batches % 3;
+    self.input_batches += 1;
+    self.ingest_session_first = mode == 2;
+    if mode == 1 {
+      let activity = self.reader.read_session_activity(run_dir);
+      self.ingest_body_log(run_dir);
+      activity
+    } else {
+      self.ingest_body_log(run_dir);
+      self.reader.read_session_activity(run_dir)
+    }
+  }
+
   /// 本体ログを読む。末尾から読む集計で、読み位置があったのに読み直しになった
   /// ときは、全ファイルの読み位置を捨てて同じ呼び出しの中で読み直します。
   pub(super) fn read_body_log_with_restart(
@@ -359,17 +380,7 @@ impl RunProgress {
     // 毎回後回しにならないようにします。待ち手の印は、最後の待ち手が離れた後に
     // 新しい読みを始めないために reader へ渡します。
     self.reader.begin_input_batch(guard.clone());
-    let activity_first = self.input_batches % 2 == 1;
-    self.input_batches += 1;
-    self.ingest_session_first = !activity_first;
-    let activity = if activity_first {
-      let activity = self.reader.read_session_activity(&run_dir);
-      self.ingest_body_log(&run_dir);
-      activity
-    } else {
-      self.ingest_body_log(&run_dir);
-      self.reader.read_session_activity(&run_dir)
-    };
+    let activity = self.ingest_batch_in_rotation(&run_dir);
     // 窓は、protobuf と BFF の JSON の両方で記録の予算（508 KiB）に収まる最大の連続した
     // 末尾です。JSON 側は配列の括弧の分を差し引いて判定します。
     let mut window: Vec<PublicRecord> = Vec::new();
@@ -469,17 +480,7 @@ impl RunProgress {
     // 追記読み1バッチの入力予算（本体・付随・セッション・活動の合算1 MiB）を始めます。
     // 入力種別の読み順はバッチごとに巡回させます。
     self.reader.begin_input_batch(None);
-    let activity_first = self.input_batches % 2 == 1;
-    self.input_batches += 1;
-    self.ingest_session_first = !activity_first;
-    let activity = if activity_first {
-      let activity = self.reader.read_session_activity(&run_dir);
-      self.ingest_body_log(&run_dir);
-      activity
-    } else {
-      self.ingest_body_log(&run_dir);
-      self.reader.read_session_activity(&run_dir)
-    };
+    let activity = self.ingest_batch_in_rotation(&run_dir);
     let continued = after.filter(|cursor| self.continues_from(*cursor));
     let lines = match continued {
       | Some(cursor) => self.lines.iter().filter(|line| line.sequence > cursor.sequence).cloned().collect(),
