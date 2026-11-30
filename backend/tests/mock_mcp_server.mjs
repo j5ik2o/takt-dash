@@ -365,6 +365,11 @@ const boundedStepLogPage = (run, args, options) => {
       truncated: window.length < rows.length,
       ...override.page,
     },
+    ...(override.omissions === undefined ? {} : {
+      truncated: true,
+      omissions: override.omissions,
+      omittedDetails: 0,
+    }),
   };
 };
 

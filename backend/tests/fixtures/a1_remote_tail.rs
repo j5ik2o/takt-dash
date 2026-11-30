@@ -39,6 +39,20 @@ fn page_state(count: usize, long: bool) -> Value {
   state
 }
 
+fn terminal_preview_state(count: usize) -> Value {
+  let mut state = page_state(count, false);
+  state["runs"][RUN]["stepLogs"][count - 1]["step"] = json!("s".repeat(4096));
+  state
+}
+
+fn mark_terminal_preview_compacted(state: &mut Value, offset: usize) {
+  // TAKT 0.77.0 groups the actual shortened fields by path at the root.
+  // The fixture carries the already-shortened row and leaves the page metadata intact.
+  state["boundedStepLogs"]["atOffset"][offset.to_string()] = json!({
+    "omissions": [{ "path": "stepLogs[].step", "totalBytes": 80_001, "returnedBytes": 4096 }],
+  });
+}
+
 async fn mock_page(client: &mut takt_dash_backend::mcp::McpClient, offset: usize, limit: usize) -> Value {
   let text = client
     .call_tool(
@@ -70,8 +84,21 @@ async fn mock_matches_count_and_byte_limited_pages() {
       assert_eq!(logs.last().unwrap()["index"], offset + n - 1);
       assert_eq!(page["nextOffset"], if offset + n == 120 { Value::Null } else { json!(offset + n) });
       assert_eq!(page["truncated"], true);
+      assert!(response.get("truncated").is_none(), "ordinary pagination has no root compaction");
     }
   }
+  let mut compact = terminal_preview_state(1);
+  mark_terminal_preview_compacted(&mut compact, 0);
+  std::fs::write(&path, compact.to_string()).unwrap();
+  let response = mock_page(&mut upstream, 0, 50).await;
+  assert!(response["stepLogPage"]["truncated"] == false && response["stepLogPage"]["nextOffset"].is_null());
+  assert_eq!(response["stepLogs"][0]["step"].as_str().unwrap().len(), 4096);
+  assert_eq!(response["truncated"], true);
+  assert_eq!(response["omittedDetails"], 0);
+  assert_eq!(
+    response["omissions"],
+    json!([{ "path": "stepLogs[].step", "totalBytes": 80_001, "returnedBytes": 4096 }])
+  );
   upstream.shutdown().await;
 }
 
@@ -530,6 +557,63 @@ async fn confirmed_tail_rechecks_the_previous_terminal_index_first() {
   assert!(!next.reset && !next.tail_unconfirmed && next.records.is_empty());
   assert_eq!((next.epoch, next.next), (first.epoch, first.next));
   assert_eq!(positions(&harness), [(0, 50), (2, 50)]);
+}
+
+#[tokio::test]
+async fn compacted_terminal_row_does_not_reconfirm_the_existing_remote_window() {
+  let harness = seeded_remote_harness();
+  let mut state = terminal_preview_state(3);
+  harness.rewrite_state(state.clone());
+  let tick = Arc::new(AtomicI64::new(time("2026-11-30T09:00:00Z").timestamp()));
+  let server = clocked_tail_server(&harness, &tick).await;
+  let first = poll(server.address).await.unwrap();
+  assert!(first.version == 1 && first.reset && first.records.len() == 3 && !first.tail_unconfirmed);
+
+  // At offset 2 the normal response has stepLogPage.truncated=true because it
+  // contains one of three records. That does not prevent a same-tail confirmation.
+  next_cycle(&tick).await;
+  let confirmed = poll(server.address).await.unwrap();
+  assert!(!confirmed.tail_unconfirmed && confirmed.records == first.records);
+  assert_eq!((confirmed.epoch, confirmed.oldest, confirmed.next), (first.epoch, first.oldest, first.next));
+  assert!(confirmed.last_success_at.as_ref().unwrap().seconds > first.last_success_at.as_ref().unwrap().seconds);
+
+  // The wire row now represents only a preview, though it looks exactly like
+  // the previously confirmed row. Only the root compaction metadata changes.
+  mark_terminal_preview_compacted(&mut state, 2);
+  harness.rewrite_state(state);
+  next_cycle(&tick).await;
+  let held = poll_run(server.address, RUN, Some((confirmed.epoch, confirmed.next))).await.unwrap();
+  server.stop().await;
+  assert_eq!(positions(&harness), [(0, 50), (2, 50), (2, 50)]);
+  assert_eq!(
+    (
+      held.tail_unconfirmed,
+      held.records == confirmed.records,
+      (held.epoch, held.oldest, held.next, held.omitted)
+        == (confirmed.epoch, confirmed.oldest, confirmed.next, confirmed.omitted),
+      held.last_success_at == confirmed.last_success_at,
+    ),
+    (true, true, true, true),
+    "compacted recheck indicates unconfirmed, retains records and position, and preserves freshness"
+  );
+}
+
+#[tokio::test]
+async fn compacted_remote_terminal_row_with_valid_position_is_usable_on_first_read() {
+  let harness = seeded_remote_harness();
+  let mut state = terminal_preview_state(1);
+  mark_terminal_preview_compacted(&mut state, 0);
+  harness.rewrite_state(state);
+  let tick = Arc::new(AtomicI64::new(time("2026-11-30T09:00:00Z").timestamp()));
+  let server = clocked_tail_server(&harness, &tick).await;
+  let reply = poll(server.address).await.unwrap();
+  server.stop().await;
+
+  assert_eq!(positions(&harness), [(0, 50)]);
+  assert!(reply.version == 1 && reply.reset && !reply.tail_unconfirmed && reply.epoch > 0);
+  assert_eq!((reply.oldest, reply.next, reply.records.len()), (1, 1, 1));
+  assert!(reply.records[0].len() <= 16 * 1024, "publish only a bounded record");
+  assert!(reply.last_success_at.is_some());
 }
 
 #[tokio::test]
