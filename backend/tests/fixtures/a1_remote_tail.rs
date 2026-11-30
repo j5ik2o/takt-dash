@@ -141,6 +141,7 @@ async fn byte_limited_120_confirms_index_119_in_two_calls() {
 enum Change {
   Offset,
   ReturnedCount,
+  Index,
   Grow,
   Shrink,
 }
@@ -148,8 +149,13 @@ enum Change {
 impl Change {
   fn at_second_page(self) -> Value {
     match self {
-      | Self::Offset => json!({"page": {"offset": 118}}),
-      | Self::ReturnedCount => json!({"page": {"returnedCount": 2}}),
+      | Self::Offset => json!({"page": {"offset": 118, "totalCount": 121, "nextOffset": 120}}),
+      | Self::ReturnedCount => json!({"page": {"returnedCount": 2, "totalCount": 121, "nextOffset": 120}}),
+      | Self::Index => {
+        let mut records = rows(121, true);
+        records[119]["index"] = json!(118);
+        json!({"stepLogs": records})
+      },
       | Self::Grow | Self::Shrink => json!({"stepLogs": rows(self.final_count(), true)}),
     }
   }
@@ -168,7 +174,7 @@ async fn mock_supplies_inconsistent_and_out_of_range_terminal_pages() {
   let dir = tempfile::tempdir().unwrap();
   let path = dir.path().join("state.json");
   let mut upstream = mock_client(mock_config(dir.path(), &path, None));
-  for change in [Change::Offset, Change::ReturnedCount, Change::Grow, Change::Shrink] {
+  for change in [Change::Offset, Change::ReturnedCount, Change::Index, Change::Grow, Change::Shrink] {
     let mut state = page_state(120, true);
     state["boundedStepLogs"]["atOffset"]["119"] = change.at_second_page();
     std::fs::write(&path, state.to_string()).unwrap();
@@ -177,8 +183,9 @@ async fn mock_supplies_inconsistent_and_out_of_range_terminal_pages() {
     let page = &second["stepLogPage"];
     let rows = second["stepLogs"].as_array().unwrap();
     match change {
-      | Change::Offset => assert!(page["offset"] == 118 && rows[0]["index"] == 119),
-      | Change::ReturnedCount => assert!(page["returnedCount"] == 2 && rows.len() == 1),
+      | Change::Offset => assert!(page["offset"] == 118 && rows[0]["index"] == 119 && page["totalCount"] == 121),
+      | Change::ReturnedCount => assert!(page["returnedCount"] == 2 && rows.len() == 1 && page["totalCount"] == 121),
+      | Change::Index => assert!(page["totalCount"] == 121 && rows[0]["index"] == 118),
       | Change::Grow => assert!(page["totalCount"] == 122 && page["nextOffset"] == 120 && rows[0]["index"] == 119),
       | Change::Shrink => assert!(page["totalCount"] == 117 && page["nextOffset"].is_null() && rows.is_empty()),
     }
@@ -254,6 +261,11 @@ async fn offset_mismatch_holds_the_window_until_recovery() {
 #[tokio::test]
 async fn count_mismatch_holds_the_window_until_recovery() {
   preserve_then_recover(Change::ReturnedCount).await;
+}
+
+#[tokio::test]
+async fn index_mismatch_does_not_replace_the_valid_total_hint() {
+  preserve_then_recover(Change::Index).await;
 }
 
 #[tokio::test]
@@ -453,4 +465,50 @@ async fn remote_eviction_skips_the_oldest_page_in_flight() {
   let fetched = harness.http_recorded_calls();
   assert_eq!(fetched.iter().filter(|call| call["arguments"]["runSlug"] == RUN).count(), 2);
   assert_ne!(read(&slugs[0]).await.unwrap().into_inner().epoch, victim_epoch);
+}
+
+#[tokio::test]
+async fn empty_terminal_page_requires_an_explicit_null_next_offset() {
+  let page = json!({"runSlug": RUN, "stepLogs": [], "stepLogPage": {
+    "collection":"stepLogs", "offset":0, "totalCount":0, "returnedCount":0
+  }});
+  let state = |page: &Value| {
+    json!({"rpcReplies":{"takt_get_run":{"result":{
+      "content":[{"type":"text","text":page.to_string()}]
+    }}}})
+  };
+  let harness = GrpcHarness::builder()
+    .single_project(project("first", project_dir()), server_meta(), state(&page))
+    .http_read()
+    .build();
+  let at = time("2026-11-30T09:00:00Z");
+  harness.store.record_success(
+    "first",
+    ProjectSnapshot { runs: vec![run(RUN, "plan", at)], ..ProjectSnapshot::empty() },
+    at,
+  );
+  let tick = Arc::new(AtomicI64::new(at.timestamp()));
+  let clock = tick.clone();
+  let server = grpc_harness::start_server_at(
+    &harness,
+    Arc::new(move || DateTime::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap()),
+  )
+  .await;
+  let missing = poll(server.address).await.unwrap();
+  assert!(missing.tail_unconfirmed && missing.last_success_at.is_none());
+  let mut explicit = page;
+  explicit["stepLogPage"]["nextOffset"] = Value::Null;
+  harness.rewrite_state(state(&explicit));
+  next_cycle(&tick).await;
+  let empty = poll(server.address).await.unwrap();
+  assert!(!empty.tail_unconfirmed && empty.reset && empty.records.is_empty() && empty.last_success_at.is_some());
+  assert_eq!((empty.oldest, empty.next), (1, 0));
+  let limits: Vec<_> = harness
+    .http_recorded_calls()
+    .into_iter()
+    .filter(|c| c["name"] == "takt_get_run")
+    .map(|c| c["arguments"]["limit"].as_u64().unwrap())
+    .collect();
+  assert_eq!(limits, [50, 50], "a malformed empty page supplies no total for a one-row retry");
+  server.stop().await;
 }

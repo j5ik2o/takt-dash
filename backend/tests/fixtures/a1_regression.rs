@@ -427,3 +427,120 @@ async fn a1_remote_v1_omits_unlisted_fields_and_preserves_a_known_step() {
   findings.scan("unlisted remote persona", row.json.as_bytes(), &[persona]);
   findings.finish();
 }
+
+#[tokio::test]
+async fn first_session_batch_prioritizes_one_file_for_each_of_the_three_newest_steps() {
+  let harness = seeded_harness();
+  let files = running_run_files(&harness);
+  let dir = phase1_dir(&files, "run-1");
+  let at = time("2026-11-30T09:00:00Z");
+  for (i, step) in ["review", "test", "plan", "implement", "plan"].into_iter().enumerate() {
+    let file = dir.join(format!("{step}-1-550e8400-e29b-41d4-a716-44665544000{i}.jsonl"));
+    let row = json!({"step":step, "kind":"provider_event", "event":{"type":"tool_use", "data":{"tool":"Read"}}});
+    append_text(&file, &format!("{row}\n"));
+    set_modified(&file, at + chrono::Duration::seconds(i as i64));
+  }
+  let mut findings = Findings::default();
+  let rows = projected_rows(&harness, &[], &mut findings).await;
+  let mut steps: Vec<_> = rows.iter().filter(|row| row.kind == "tool_use").map(|row| row.step.as_str()).collect();
+  steps.sort();
+  assert_eq!(steps, ["implement", "plan", "test"]);
+}
+
+#[test]
+fn a_local_read_queued_before_last_reader_departure_does_not_commit() {
+  use takt_dash_backend::takt_dash::v1::takt_dash_service_server::TaktDashService;
+
+  tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap().block_on(async {
+    let harness = seeded_harness();
+    let files = running_run_files(&harness);
+    let now = time("2026-11-30T09:00:00Z");
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    let service = grpc_harness::service_with_clock(&harness, std::sync::Arc::new(move || now), shutdown);
+    let read = |req| service.get_run_updates(tonic::Request::new(req));
+    let initial = read(a1_updates_wire::v1_request("run-1")).await.unwrap().into_inner();
+    let window = a1_updates_wire::Window::decode(initial.encode_to_vec().as_slice()).unwrap();
+    let mut req = a1_updates_wire::v1_request("run-1");
+    req.epoch = Some(window.epoch);
+    req.after_sequence = Some(window.next);
+    files.append_records("run-1", &[step_complete_record("pending", "coder", 2, "2026-11-30T09:01:00Z")]);
+
+    // Occupy the sole blocking thread before polling the public handler. No file
+    // read can start until after its only waiter has been dropped.
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let block = tokio::task::spawn_blocking(move || {
+      started.send(()).unwrap();
+      held.recv().unwrap();
+    });
+    ready.await.unwrap();
+    let mut abandoned = read(req.clone());
+    tokio::select! { biased;
+      _ = &mut abandoned => panic!("read completed while the blocking thread was occupied"),
+      _ = std::future::ready(()) => {}
+    }
+    drop(abandoned);
+    release.send(()).unwrap();
+    block.await.unwrap();
+    tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+    // Same inode and length: a fresh read will see 'applied'. Reusing a window
+    // populated by the abandoned read would return the earlier 'pending' row.
+    files.overwrite_body_log_in_place("run-1", "pending", "applied");
+    let reply = read(req).await.unwrap().into_inner();
+    let fresh = a1_updates_wire::Window::decode(reply.encode_to_vec().as_slice()).unwrap();
+    assert!(!fresh.reset && fresh.epoch == window.epoch);
+    assert_eq!(fresh.records.len(), 1);
+    assert_eq!(ProjectedRow::decode(fresh.records[0].as_slice()).unwrap().step, "applied");
+  });
+}
+
+#[tokio::test]
+async fn a_cold_batch_cannot_discover_more_than_64_body_and_sidecar_files() {
+  let harness = seeded_harness();
+  let files = running_run_files(&harness);
+  std::fs::write(files.body_log("run-1"), []).unwrap();
+  let logs = files.run_dir("run-1").join("logs");
+  for i in 0..40 {
+    // One complete record per new file; no previous poll has discovered a name.
+    append_text(&logs.join(format!("body-{i:02}.jsonl")), "{\"type\":\"step_start\",\"step\":\"plan\"}\n");
+    append_text(
+      &logs.join(format!("aux-{i:02}-provider-events.jsonl")),
+      "{\"event_type\":\"tool_use\",\"step\":\"plan\"}\n",
+    );
+  }
+  let server = start_server(&harness).await;
+  let first = a1_updates_wire::poll_run(server.address, "run-1", None).await.unwrap();
+  server.stop().await;
+  assert!(first.reset && first.version == 1);
+  assert!(first.records.len() <= 64, "first batch returned records from {} separate files", first.records.len());
+}
+
+#[tokio::test]
+async fn an_oversized_body_line_does_not_hide_the_record_after_its_newline() {
+  let harness = seeded_harness();
+  let files = running_run_files(&harness);
+  let server = start_server(&harness).await;
+  let first = a1_updates_wire::poll_run(server.address, "run-1", None).await.unwrap();
+  assert!(first.version == 1 && first.next > 0);
+  let cursor = Some((first.epoch, first.next));
+  append_text(&files.body_log("run-1"), &"x".repeat(2 * 1024 * 1024 + 37));
+  let partial = a1_updates_wire::poll_run(server.address, "run-1", cursor).await.unwrap();
+  assert!(partial.records.is_empty() && partial.epoch == first.epoch && partial.next == first.next);
+
+  append_text(&files.body_log("run-1"), "\n");
+  files.append_records("run-1", &[step_complete_record("review", "coder", 2, "2026-11-30T09:01:00Z")]);
+  // Only one input file remains. Allow many polls so the test does not prescribe
+  // a particular share of the per-batch budget for the pending line.
+  for _ in 0..128 {
+    let next = a1_updates_wire::poll_run(server.address, "run-1", cursor).await.unwrap();
+    let rows = next.records.iter().map(|r| ProjectedRow::decode(r.as_slice()).unwrap());
+    if rows.into_iter().any(|r| r.kind == "step_complete" && r.step == "review") {
+      assert!(next.omitted);
+      server.stop().await;
+      return;
+    }
+  }
+  server.stop().await;
+  panic!("no record after the terminated oversized line despite 128 polls of an unchanged body");
+}
