@@ -292,32 +292,36 @@ impl TaktDashServiceImpl {
       }
       states.entry(key.clone()).or_insert_with(|| Arc::new(Mutex::new(RemoteV1State::new()))).clone()
     };
-    let snapshot = {
-      let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
-      state.last_touched = self.now();
-      // 確定した輸送の失敗は、完了から10秒の間だけ共有します。確認済みの窓や
-      // 成功時刻とは別に持つため、成功の共有より先に判定します。
-      if let Some((failed_at, failure)) = &state.last_failure {
-        if self.now() - *failed_at < chrono::Duration::seconds(10) {
-          return Err(failure.to_status());
-        }
-      }
-      // 完了から 10 秒以内の結果は、同じ窓を待つ全員で共有します。時刻はサービスの
-      // 時計（注入された壁時計）で測ります。
-      if let Some((done, outcome)) = &state.last_outcome {
-        if self.now() - *done < chrono::Duration::seconds(10) {
-          return Ok(outcome.clone());
-        }
-      }
-      if state.backoff_until.is_some_and(|until| until > self.now()) {
-        return Ok(state.held_outcome());
-      }
-      state.clone()
-    };
-    // 実行中の組があれば参加し、無ければ状態の写しを使って新しい組を作ります。
+    // 直近の結果の再確認・状態の写しの取得・組への参加と登録は、組の表から
+    // 状態の順で1つの区間にまとめます。写しと登録の間に別の組が完了して
+    // 状態を進めていた場合、古い写しで新しい組を作ると、確定した窓が古い
+    // 取得で戻ってしまいます。外部の取得はこの区間に入れません。
     let (waiter, mut outcome_rx) = {
       let mut jobs =
         self.remote_v1_jobs.lock().map_err(|_| Status::internal("共有取得の表を取得できませんでした。"))?;
+      let snapshot = {
+        let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
+        state.last_touched = self.now();
+        // 確定した輸送の失敗は、完了から10秒の間だけ共有します。確認済みの窓や
+        // 成功時刻とは別に持つため、成功の共有より先に判定します。
+        if let Some((failed_at, failure)) = &state.last_failure {
+          if self.now() - *failed_at < chrono::Duration::seconds(10) {
+            return Err(failure.to_status());
+          }
+        }
+        // 完了から 10 秒以内の結果は、同じ窓を待つ全員で共有します。時刻はサービスの
+        // 時計（注入された壁時計）で測ります。
+        if let Some((done, outcome)) = &state.last_outcome {
+          if self.now() - *done < chrono::Duration::seconds(10) {
+            return Ok(outcome.clone());
+          }
+        }
+        if state.backoff_until.is_some_and(|until| until > self.now()) {
+          return Ok(state.held_outcome());
+        }
+        state.clone()
+      };
+      // 実行中の組があれば参加し、無ければ状態の写しを使って新しい組を作ります。
       if let Some(entry) = jobs.get_mut(&key) {
         entry.waiters = entry.waiters.saturating_add(1);
         let waiter =

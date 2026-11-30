@@ -329,16 +329,62 @@ pub(super) async fn fetch_remote_v1(
     let result = fetch_remote_v1_hint(&mut state, &mut source, &cwd, &run_slug, local_failure, &clock).await;
     return (state, result);
   }
+  // 確認済みの窓が1頁で収まる履歴の場合は、全体を読み直す前に、確認済みの
+  // 末尾の位置から照合します。末尾の1件と総数が前回と同じなら、窓は変わって
+  // いないため、成功時刻だけを完了時点へ進めて同じ窓を採用します。照合が
+  // 先頭からの場合は、その頁が全体確認の先頭の頁を兼ねます（読み直しません）。
+  // 照合の頁が合わない場合は、その判定だけでは確定せず、全体確認へ進みます。
+  // 履歴が1頁を超える窓は、先頭の頁と末尾の頁で確かめる従来の全体確認のまま
+  // にします（末尾だけでは先頭側の不整合を見落とすためです）。
+  let mut probed_first: Option<Page> = None;
+  if let Some(confirmed) = &state.confirmed {
+    if confirmed.total >= 1 && confirmed.total <= 50 {
+      let offset = confirmed.total - 1;
+      let value = match source.read_remote_run_page(&cwd, &run_slug, offset, 50).await {
+        | Ok(value) => value,
+        | Err(error) => return (state, Err(remote_failure_status(local_failure, &error))),
+      };
+      let mut seen_total = state.hint_total;
+      match validate_page(&value, &run_slug, offset, 50, &mut seen_total) {
+        | Some(page) => {
+          state.hint_total = seen_total.or(state.hint_total);
+          let row_json = if page.rows.len() == 1 { page.rows[0].to_string() } else { String::new() };
+          if page.total == confirmed.total && page.rows.len() == 1 && row_json == confirmed.last_row_json {
+            let mut adopted = confirmed.clone();
+            adopted.last_success_at = (clock)();
+            let outcome = state.confirm(adopted);
+            return (state, Ok(outcome));
+          }
+          if offset == 0 {
+            probed_first = Some(page);
+          }
+        },
+        | None => {
+          if offset == 0 {
+            state.hint_total = seen_total.or(state.hint_total);
+            let outcome = state.mark_unconfirmed((clock)());
+            return (state, Ok(outcome));
+          }
+        },
+      }
+    }
+  }
   // 全体確認: まず先頭ページを読み、末尾へ届かなければ末尾の1件だけを取り直します。
   let mut hint = state.hint_total;
-  let first = match source.read_remote_run_page(&cwd, &run_slug, 0, 50).await {
-    | Ok(value) => value,
-    | Err(error) => return (state, Err(remote_failure_status(local_failure, &error))),
-  };
-  let Some(first) = validate_page(&first, &run_slug, 0, 50, &mut hint) else {
-    state.hint_total = hint.or(state.hint_total);
-    let outcome = state.mark_unconfirmed((clock)());
-    return (state, Ok(outcome));
+  let first = match probed_first {
+    | Some(page) => page,
+    | None => {
+      let value = match source.read_remote_run_page(&cwd, &run_slug, 0, 50).await {
+        | Ok(value) => value,
+        | Err(error) => return (state, Err(remote_failure_status(local_failure, &error))),
+      };
+      let Some(page) = validate_page(&value, &run_slug, 0, 50, &mut hint) else {
+        state.hint_total = hint.or(state.hint_total);
+        let outcome = state.mark_unconfirmed((clock)());
+        return (state, Ok(outcome));
+      };
+      page
+    },
   };
   state.hint_total = Some(first.total);
   if first.total == 0 {
@@ -346,17 +392,7 @@ pub(super) async fn fetch_remote_v1(
       let outcome = state.mark_unconfirmed((clock)());
       return (state, Ok(outcome));
     }
-    let window = ConfirmedWindow {
-      epoch:           fresh_v1_epoch(),
-      records:         Vec::new(),
-      oldest:          1,
-      next:            0,
-      omitted:         false,
-      total:           0,
-      last_row_json:   String::new(),
-      last_success_at: (clock)(),
-    };
-    let outcome = state.confirm(window);
+    let outcome = confirm_empty(&mut state, (clock)());
     return (state, Ok(outcome));
   }
   let end = first.rows.len() as u64;
@@ -403,13 +439,15 @@ async fn fetch_remote_v1_hint(
   local_failure: RunReadFailure,
   clock: &crate::grpc::Clock,
 ) -> Result<V1Outcome, Status> {
-  let now = (clock)();
   let hint = state.hint_total.expect("ヒントの総件数があります");
   let offset = hint.saturating_sub(1);
   let value = match source.read_remote_run_page(cwd, run_slug, offset, 1).await {
     | Ok(value) => value,
     | Err(error) => return Err(remote_failure_status(local_failure, &error)),
   };
+  // 成功時刻・共有・未確認の戻しは、取得が完了した時点の時刻で測ります。
+  // 開始時点の時刻を使うと、遅い取得ほど共有が早く切れてしまいます。
+  let now = (clock)();
   let mut seen_total = state.hint_total;
   let page = validate_page(&value, run_slug, offset, 1, &mut seen_total);
   state.hint_total = seen_total.or(state.hint_total);
@@ -423,17 +461,7 @@ async fn fetch_remote_v1_hint(
     if !page.rows.is_empty() {
       return Ok(state.mark_unconfirmed(now));
     }
-    let window = ConfirmedWindow {
-      epoch:           fresh_v1_epoch(),
-      records:         Vec::new(),
-      oldest:          1,
-      next:            0,
-      omitted:         false,
-      total:           0,
-      last_row_json:   String::new(),
-      last_success_at: now,
-    };
-    return Ok(state.confirm(window));
+    return Ok(confirm_empty(state, now));
   }
   if page.rows.len() != 1 {
     return Ok(state.mark_unconfirmed(now));
@@ -448,6 +476,26 @@ async fn fetch_remote_v1_hint(
   }
   let records = vec![remote_record(&page.rows[0], hint - 1)];
   Ok(confirm_remote(state, records, hint, row_json, now))
+}
+
+/// 空の窓を記録する。空から空への確認は世代を保ち、記録がある窓から
+/// 空への変化は新しい世代で reset します。
+fn confirm_empty(state: &mut RemoteV1State, now: DateTime<Utc>) -> V1Outcome {
+  let epoch = match &state.confirmed {
+    | Some(previous) if previous.total == 0 => previous.epoch,
+    | _ => fresh_v1_epoch(),
+  };
+  let window = ConfirmedWindow {
+    epoch,
+    records: Vec::new(),
+    oldest: 1,
+    next: 0,
+    omitted: false,
+    total: 0,
+    last_row_json: String::new(),
+    last_success_at: now,
+  };
+  state.confirm(window)
 }
 
 /// 確認できた窓を記録する。前回と同じ履歴なら世代を保ちます。
