@@ -395,3 +395,32 @@ fn an_older_file_of_the_same_step_can_advance_after_both_files_were_read() {
   let observed = (0..6).flat_map(|_| read_page()).filter(|row| row.record["step"] == "older-append").count();
   assert_eq!(observed, 1, "the other file cannot permanently monopolize this step");
 }
+
+#[tokio::test]
+async fn sustained_session_and_activity_reads_allow_the_body_to_advance() {
+  let (harness, files) = fixture();
+  let service = service(&harness);
+  let phase = files.run_dir(SLUG).join("logs/phase1-execution");
+  std::fs::create_dir(&phase).unwrap();
+  let mut session = std::fs::File::create(phase.join("plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl")).unwrap();
+  session.write_all(session_row("first-session").as_bytes()).unwrap();
+  let (mut cursor, initial_activity) = read(&service, None).await;
+  assert_eq!(initial_activity, 1, "establish both session cursors before appending");
+
+  files.append_records(SLUG, &[step_complete_record("body-append", "coder", 1, "2026-11-30T09:01:00Z")]);
+  let line = session_row("busy-session");
+  let stride = 64 * 1024;
+  let padded = format!("{}{line}", " ".repeat(stride - line.len()));
+  let batch = padded.repeat(MIB / stride);
+  let mut body_seen = false;
+  let mut last_activity = initial_activity;
+  for _ in 0..6 {
+    session.write_all(batch.as_bytes()).unwrap();
+    let (next, activity) = read(&service, Some(&cursor)).await;
+    body_seen |= has_step(&next, "body-append");
+    last_activity = activity;
+    cursor = next;
+  }
+  assert!(last_activity > initial_activity, "session activity itself made progress");
+  assert!(body_seen, "the body must advance while session and activity reads can each fill a batch");
+}
