@@ -191,3 +191,123 @@ test("A1 旧 BFF の未保証 v0 応答を受けたブラウザーは行数・�
   const rendered = await log.textContent() ?? "";
   expect(marks.map(mark => rendered.includes(mark)), "未保証の行と道具名の表示").toEqual([false, false, false]);
 });
+
+const legacyActivity = {
+  latestTool: "Read", toolUseCount: 20, updatedAt: "2026-11-13T09:12:00Z",
+};
+const legacyPosition = ["0", "11", "20"];
+const positionlessV1 = ["1", null, null];
+
+async function openLegacyStream(page: Page, webUrl: string) {
+  const pending: Route[] = [];
+  await page.clock.install();
+  await page.clock.pauseAt(await page.evaluate(() => Date.now() + 1000));
+  await page.route(url => url.pathname === `/api/runs/${RUN_SLUG}/updates`, route => { pending.push(route); });
+
+  const next = async () => {
+    await expect.poll(async () => {
+      if (pending.length === 0) await page.clock.runFor(1000);
+      return pending.length;
+    }, { message: "次の updates 要求" }).toBeGreaterThan(0);
+    return pending.shift()!;
+  };
+  await page.goto(`${webUrl}/runs/${RUN_SLUG}`);
+  const first = await next();
+  expect(position(first)).toEqual(positionlessV1);
+  await reply(first, {
+    epoch: 11, reset: true, lines: [{ sequence: 20, text: "confirmed legacy row" }],
+    activity: legacyActivity,
+  });
+  const log = page.getByRole("region", { name: /ログ/ });
+  const rows = log.getByRole("list", { name: "ログの行" }).getByRole("listitem");
+  await expect(rows).toHaveText(["confirmed legacy row"]);
+  await expect(log.getByText(/道具の呼び出しは 20 件/)).toBeVisible();
+  return { next, log, rows };
+}
+
+async function waitForV1Probe(next: () => Promise<Route>) {
+  let request = await next();
+  expect(position(request)).toEqual(legacyPosition);
+  // v1 を探る周期は契約に含まれないため、旧版の通常取得に応答しながら探りを待つ。
+  while (position(request)[0] === "0") {
+    expect(position(request)).toEqual(legacyPosition);
+    await reply(request, { epoch: 11, activity: legacyActivity });
+    request = await next();
+  }
+  expect(position(request)).toEqual(positionlessV1);
+  return request;
+}
+
+async function waitForV1ResetRequest(next: () => Promise<Route>) {
+  const probe = await waitForV1Probe(next);
+  await reply(probe, { recordVersion: 1, epoch: 17, tailUnconfirmed: true });
+  const request = await next();
+  expect(position(request)).toEqual(positionlessV1);
+  return request;
+}
+
+async function expectNoMoreUpdates(page: Page) {
+  const another = page.waitForRequest(
+    request => new URL(request.url()).pathname === `/api/runs/${RUN_SLUG}/updates`,
+    { timeout: 1000 },
+  ).then(() => true, () => false);
+  await page.clock.runFor(3000);
+  expect.soft(await another, "確定後は自動取得を停止する").toBe(false);
+}
+
+for (const duringProbe of [false, true]) {
+  test(`A1 ${duringProbe ? "v1 探索中" : "v0 通常取得中"}の版なし logsRemoved で行を消して取得を止める`, async ({ page, stack }) => {
+    const { next, log, rows } = await openLegacyStream(page, stack.webUrl);
+    const request = duringProbe ? await waitForV1Probe(next) : await next();
+    const expectedPosition = duringProbe ? positionlessV1 : legacyPosition;
+    expect(position(request)).toEqual(expectedPosition);
+    await reply(request, { logsRemoved: true });
+    await expect.soft(log.getByText(/ログは残っていません/)).toBeVisible({ timeout: 2000 });
+    expect.soft(await rows.count(), "削除後に残る行").toBe(0);
+    await expectNoMoreUpdates(page);
+  });
+}
+
+test("A1 v1 切替待ちで未知版を受けたら位置なし v0 を一度だけ試し、再度未知なら確定表示を保って止まる", async ({ page, stack }) => {
+  const { next, log, rows } = await openLegacyStream(page, stack.webUrl);
+  const request = await waitForV1ResetRequest(next);
+  const unknown = { recordVersion: 9, epoch: 17, activity: { latestTool: "Write", toolUseCount: 99 } };
+  await reply(request, unknown);
+
+  const fallback = await next();
+  expect.soft(position(fallback), "未知版の次は位置なし v0").toEqual(["0", null, null]);
+  await expect(rows).toHaveText(["confirmed legacy row"]);
+  await expect(log.getByText(/道具の呼び出しは 20 件/)).toBeVisible();
+
+  await reply(fallback, unknown);
+  await expect(log.getByText(/対応していません/)).toBeVisible();
+  await expect(rows).toHaveText(["confirmed legacy row"]);
+  await expect(log.getByText(/道具の呼び出しは 20 件/)).toBeVisible();
+  await expectNoMoreUpdates(page);
+});
+
+test("A1 v1 切替待ちの不正な空 reset は確定表示を変えず、正規 reset だけを採用する", async ({ page, stack }) => {
+  const { next, log, rows } = await openLegacyStream(page, stack.webUrl);
+  const request = await waitForV1ResetRequest(next);
+  const confirmedText = await log.innerText();
+  const lastSuccessAt = "2026-11-13T09:14:00Z";
+  await reply(request, {
+    recordVersion: 1, epoch: 17, reset: true, oldestSequence: 1, nextSequence: 9,
+    activity: { latestTool: "Write", toolUseCount: 99 }, historyOmitted: true, lastSuccessAt,
+  });
+
+  const retry = await next();
+  expect(position(retry)).toEqual(positionlessV1);
+  expect.soft(await log.innerText(), "不正な空 reset 後の行・活動・鮮度・省略表示").toBe(confirmedText);
+
+  await reply(retry, {
+    recordVersion: 1, epoch: 17, reset: true, oldestSequence: 1, nextSequence: 1,
+    records: [record(1, "confirmed-new-record")],
+    activity: { latestTool: "Write", toolUseCount: 8 }, lastSuccessAt,
+  });
+  expect(position(await next())).toEqual(["1", "17", "1"]);
+  await expect(rows).toHaveCount(1);
+  await expect(rows.first()).toContainText("confirmed-new-record");
+  await expect(log.getByText(/道具の呼び出しは 8 件/)).toBeVisible();
+  await expect(log.getByText(/最後に取得できたのは/)).toBeVisible();
+});
