@@ -65,6 +65,8 @@ export type BackendUnavailableSituation = {
   failure: BackendFailure;
   respondedBefore: boolean;
   durationMs?: number;
+  /** backend が明示した失敗の分類（issue #80 A1）。通知の文面の選択にだけ使う。 */
+  failureClass?: string;
 };
 
 export function backendUnavailableSituation(
@@ -75,5 +77,6 @@ export function backendUnavailableSituation(
     failure: error.failure,
     respondedBefore: hasBackendResponded(),
     ...(durationMs !== undefined ? { durationMs } : {}),
+    ...(error.failureClass !== undefined ? { failureClass: error.failureClass } : {}),
   };
 }
