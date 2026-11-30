@@ -46,14 +46,16 @@ use crate::{
 /// するので、期限ちょうどに終わった仕事は結果を返します。
 pub(super) async fn within_budget<T>(
   deadline: tokio::time::Instant,
-  run_slug: &RunSlug,
+  // 対象は呼び出し側の計測のためだけに受け取り、公開文にも失敗の診断にも
+  // 使いません（承認設計の固定診断）。
+  _run_slug: &RunSlug,
   work: impl Future<Output = Result<T, Status>>,
 ) -> Result<T, Status> {
   let budget = deadline.saturating_duration_since(tokio::time::Instant::now());
   match tokio::time::timeout_at(deadline, work).await {
     | Ok(result) => result,
     | Err(_) => {
-      tracing::warn!(run_slug = %run_slug.as_str(), budget_ms = budget.as_millis() as u64, "run 詳細の読み取りが総上限に達しました。");
+      tracing::warn!(budget_ms = budget.as_millis() as u64, "run 詳細の読み取りが総上限に達しました。");
       Err(Status::deadline_exceeded("詳細の取得に時間がかかっています。"))
     },
   }
@@ -186,17 +188,24 @@ impl TaktDashServiceImpl {
       // 読み取りの失敗を返します。
       | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
         let mut source = self.read_source(&target.resolved);
-        // 総上限は外側の within_budget が担います。道具自体の時間切れは
-        // remote_failure_status が固定分類へ寄せます。
-        let last_log_at = fill_from_takt_get_run(
-          &mut response,
-          &mut source,
-          &target.resolved.cwd,
-          &run_slug,
-          stored_task.as_ref(),
-          failure,
+        // 遠隔の段にも同じ絶対期限を渡します。遠隔の段で総期限へ達したら、
+        // 段階を区別して固定分類の期限切れを返します（issue #80 A1）。
+        let last_log_at = match tokio::time::timeout_at(
+          deadline,
+          fill_from_takt_get_run(
+            &mut response,
+            &mut source,
+            &target.resolved.cwd,
+            &run_slug,
+            stored_task.as_ref(),
+            failure,
+          ),
         )
-        .await?;
+        .await
+        {
+          | Ok(result) => result?,
+          | Err(_) => return Err(remote_timeout_status()),
+        };
         response.log_silent = self.store.is_log_silent_at(last_log_at, self.now());
       },
       | Err(failure) => return Err(run_read_failure_status(failure)),
@@ -258,7 +267,11 @@ pub(super) async fn fill_from_takt_get_run(
   let remote = match source.read_remote_run_detail(cwd, run_slug).await {
     | Ok(remote) => remote,
     | Err(error) => {
-      tracing::warn!(run_slug = %run_slug.as_str(), local = failure.class(), error = error.class(), "run 詳細を保存場所からも takt_get_run からも読めませんでした。");
+      tracing::warn!(
+        local = failure.class(),
+        error = error.class(),
+        "run 詳細を保存場所からも takt_get_run からも読めませんでした。"
+      );
       return Err(remote_failure_status(failure, &error));
     },
   };
@@ -302,7 +315,11 @@ pub(super) async fn remote_run_updates(
   let remote = match tokio::time::timeout_at(deadline, source.read_remote_run(cwd, run_slug)).await {
     | Ok(Ok(remote)) => remote,
     | Ok(Err(error)) => {
-      tracing::warn!(run_slug = %run_slug.as_str(), local = failure.class(), error = error.class(), "run の追記分を保存場所からも takt_get_run からも読めませんでした。");
+      tracing::warn!(
+        local = failure.class(),
+        error = error.class(),
+        "run の追記分を保存場所からも takt_get_run からも読めませんでした。"
+      );
       return Err(remote_failure_status(failure, &error));
     },
     | Err(_) => return Err(remote_timeout_status()),
