@@ -320,3 +320,110 @@ async fn a1_local_legacy_detail_keeps_completion_body_empty() {
   }
   server.stop().await;
 }
+
+// Read only the public fields under test, including on the test branch before
+// its generated client acquires the v1 record type.
+#[derive(Clone, PartialEq, Message)]
+struct ProjectedRow {
+  #[prost(string, tag = "3")]
+  kind: String,
+  #[prost(message, optional, tag = "4")]
+  at:   Option<prost_types::Timestamp>,
+  #[prost(string, tag = "6")]
+  step: String,
+  #[prost(string, tag = "9")]
+  json: String,
+}
+
+async fn projected_rows(harness: &GrpcHarness, marks: &[String], findings: &mut Findings) -> Vec<ProjectedRow> {
+  let server = start_server(harness).await;
+  let window = a1_updates_wire::poll_run(server.address, "run-1", None).await.expect("v1 projection");
+  server.stop().await;
+  assert!(window.version == 1 && window.reset);
+  window
+    .records
+    .iter()
+    .map(|bytes| {
+      findings.scan("public v1 wire", bytes, marks);
+      ProjectedRow::decode(bytes.as_slice()).expect("RunLogRecord")
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn a1_local_v1_projects_only_known_fields_and_retains_usage() {
+  let harness = seeded_harness();
+  let files = running_run_files(&harness);
+  let logs = files.run_dir("run-1").join("logs");
+  let key = ["fixture", "Annotation"].concat();
+  let value = ["local", "Annotation"].concat();
+  let body_at = "2026-11-13T09:11:00Z";
+  let provider_at = "2026-11-13T09:12:00Z";
+  let usage_at = "2026-11-13T09:13:00Z";
+  let session_at = "2026-11-13T09:14:00Z";
+  let mut body = step_complete_record("plan", "architect", 3, body_at);
+  body["content"] = json!("plan complete");
+  body[&key] = json!(value);
+  files.append_records("run-1", &[body]);
+  let usage = json!({"input_tokens":12,"output_tokens":3,"total_tokens":15,"cached_input_tokens":0,
+    "cache_creation_input_tokens":2,"cache_read_input_tokens":1});
+  let mut with_extra = usage.clone();
+  with_extra[&key] = json!(value);
+  let usage_row = json!({"step":"plan","timestamp":usage_at,"success":true,"usage_missing":false,"usage":with_extra});
+  append_text(&logs.join("session-usage-events.jsonl"), &format!("{usage_row}\n"));
+  let data = json!({"tool":"Read",(key.clone()):value});
+  let provider = json!({"event_type":"tool_use","step":"plan","timestamp":provider_at,"data":data});
+  append_text(&logs.join("session-provider-events.jsonl"), &format!("{provider}\n"));
+  let session = json!({"kind":"provider_event","timestamp":session_at,"event":{"type":"tool_use","timestamp":session_at,"data":data}});
+  append_text(
+    &phase1_dir(&files, "run-1").join("plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl"),
+    &format!("{session}\n"),
+  );
+
+  let mut findings = Findings::default();
+  let rows = projected_rows(&harness, &[key, value], &mut findings).await;
+  let at = |stamp: &str| rows.iter().find(|r| r.at == Some(proto_timestamp(time(stamp))));
+  let json_of = |r: &ProjectedRow| serde_json::from_str::<Value>(&r.json).expect("public JSON");
+  findings.check(
+    "body completion",
+    at(body_at)
+      .is_some_and(|r| r.kind == "step_complete" && r.step == "plan" && json_of(r)["content"] == "plan complete"),
+  );
+  for (stamp, missing) in [(provider_at, "missing provider record"), (session_at, "missing session record")] {
+    match at(stamp) {
+      | Some(row) => findings.check("known tool", row.kind == "tool_use" && row.json.contains(r#""Read""#)),
+      | None => findings.check(missing, false),
+    }
+  }
+  match at(usage_at) {
+    | Some(row) => findings.check("six usage counters including zero", json_of(row)["usage"] == usage),
+    | None => findings.check("missing usage record", false),
+  }
+  findings.finish();
+}
+
+#[tokio::test]
+async fn a1_remote_v1_omits_unlisted_fields_and_preserves_a_known_step() {
+  let harness = seeded_remote_harness();
+  let mut state = remote_run_state();
+  let key = ["fixture", "Annotation"].concat();
+  let value = ["remote", "Annotation"].concat();
+  let persona = ["Unlisted", "Reviewer"].concat();
+  let at = "2026-11-13T09:11:00Z";
+  state["runs"]["run-1"]["stepLogs"] = json!([{"index":0,"step":"plan","status":"done","iteration":3,
+    "persona":persona,"timestamp":at,(key.clone()):value}]);
+  state["boundedStepLogs"] = json!({});
+  harness.rewrite_state(state);
+  let mut findings = Findings::default();
+  let rows = projected_rows(&harness, &[key, value], &mut findings).await;
+  assert_eq!(rows.len(), 1);
+  let row = &rows[0];
+  findings.check(
+    "known remote step",
+    row.kind == "step_complete" && row.step == "plan" && row.at == Some(proto_timestamp(time(at))),
+  );
+  let public: Value = serde_json::from_str(&row.json).expect("public remote JSON");
+  findings.check("remote status and iteration", public["status"] == "done" && public["iteration"] == 3);
+  findings.scan("unlisted remote persona", row.json.as_bytes(), &[persona]);
+  findings.finish();
+}

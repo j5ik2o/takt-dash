@@ -470,6 +470,22 @@ export function createConversationResponse(
   };
 }
 
+// 同じ状態値を持つ run に、未保証・未知版・保証済みで異なる表示用データを載せる。
+export function createMixedProjectionState() {
+  const state = createDashboardState();
+  const original = state.runs[0]!;
+  const marks = ["Old", "Unknown", "Verified"].map(part => ["Display", part, "Sample"].join(""));
+  state.runs = marks.map((mark, i) => ({
+    ...original,
+    runSlug: `projection-${i}`,
+    publicProjectionVersion: [0, 7, 1][i]!,
+    taskName: mark, summary: mark, currentStepName: mark,
+    steps: [{ ...original.steps[0]!, model: mark, stepName: mark }],
+    reports: [{ filename: `${mark}.md`, sizeBytes: 123 }],
+  }));
+  return { state, marks };
+}
+
 // 通常の成功応答を返す合成 backend が付ける公開保証。版混在の試験はこの値を上書きする。
 export const verifiedRunProjection = { publicProjectionVersion: 1 };
 

@@ -132,3 +132,26 @@ test("A1 未知版は位置なし v0 で一度問い合わせ、再度未知な�
   expect.soft((await rows.allInnerTexts()).join(" ")).toContain("implement");
   expect.soft(await omitted.isVisible()).toBe(true);
 });
+
+test("A1 旧 BFF の未保証 v0 応答を受けたブラウザーは行数・位置・活動件数を保って固定表示する", async ({ page, stack }) => {
+  const marks = ["First", "Second", "Tool"].map(part => ["OldBff", part, "Sample"].join(""));
+  const calls: Route[] = [];
+  await page.route(url => url.pathname === `/api/runs/${RUN_SLUG}/updates`, async route => {
+    calls.push(route);
+    if (calls.length === 1) {
+      await route.fulfill({ json: {
+        runSlug: RUN_SLUG, reset: true, epoch: 9,
+        lines: [{ sequence: 11, text: marks[0] }, { sequence: 12, text: marks[1] }],
+        activity: { latestTool: marks[2], toolUseCount: 17, updatedAt: "2026-11-13T09:12:00Z" },
+      } });
+    }
+  });
+  await page.goto(`${stack.webUrl}/runs/${RUN_SLUG}`);
+  await expect.poll(() => calls.length).toBeGreaterThanOrEqual(2);
+  expect(position(calls[1]!).slice(1)).toEqual(["9", "12"]);
+  const log = page.getByRole("region", { name: /ログ/ });
+  await expect(log.getByRole("list", { name: "ログの行" }).getByRole("listitem")).toHaveCount(2);
+  await expect(log).toContainText("17 件");
+  const rendered = await log.textContent() ?? "";
+  expect(marks.map(mark => rendered.includes(mark)), "未保証の行と道具名の表示").toEqual([false, false, false]);
+});

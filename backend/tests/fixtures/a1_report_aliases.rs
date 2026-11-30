@@ -168,8 +168,10 @@ async fn a1_listed_report_respects_the_existing_explicit_content_limit() {
 async fn a1_automatic_run_state_and_detail_project_report_names() {
   let (harness, fixture) = seeded_harness();
   fixture.write_report("run-1", &source_name(), &body());
+  fixture.write_report("run-1", "plan.md", "plan");
   let mut stored = run("run-1", "implement", time("2026-11-13T09:06:00Z"));
   stored.reports.push(ReportEntry { filename: source_name(), size_bytes: body().len() as i64 });
+  stored.reports.push(ReportEntry { filename: "plan.md".into(), size_bytes: 4 });
   harness.store.record_success(
     "takt-dash",
     ProjectSnapshot { runs: vec![stored], ..ProjectSnapshot::empty() },
@@ -180,7 +182,10 @@ async fn a1_automatic_run_state_and_detail_project_report_names() {
   let mut c = client(server.address).await;
   let overview = c.get_overview(GetOverviewRequest {}).await.unwrap_or_else(|_| panic!("overview RPC")).into_inner();
   let state_run = overview.runs.iter().find(|r| r.run_slug == "run-1").expect("stored run");
-  assert!(state_run.reports.iter().any(|r| r.size_bytes == body().len() as i64));
+  let candidate = state_run.reports.iter().find(|r| r.size_bytes == body().len() as i64).expect("state report");
+  // 概要が表示候補を返しても、同じファイルの本文は詳細一覧の検証が終わってから解決する。
+  let before_verification = candidate.filename.is_empty() || fixed_absence(&mut c, "run-1", &candidate.filename).await;
+  let root_before_verification = fixed_absence(&mut c, "run-1", "plan.md").await;
   let first = detail(&mut c, "run-1").await;
   let second = detail(&mut c, "run-1").await;
   let updates = c
@@ -191,6 +196,8 @@ async fn a1_automatic_run_state_and_detail_project_report_names() {
   let alias = listed_name(&first, body().len());
   assert!(alias == listed_name(&second, body().len()), "stable while listed");
   assert!(reads(&mut c, "run-1", alias, &body()).await, "listed alias opens the requested file");
+  assert_eq!(listed_name(&first, 4), "plan.md");
+  assert!(reads(&mut c, "run-1", listed_name(&first, 4), "plan").await);
   server.stop().await;
   let failed: Vec<_> = [
     ("overview", overview.encode_to_vec()),
@@ -202,6 +209,7 @@ async fn a1_automatic_run_state_and_detail_project_report_names() {
   .into_iter()
   .filter_map(|(label, bytes)| (!public(&bytes)).then_some(label))
   .collect();
+  assert_eq!((before_verification, root_before_verification), (true, true), "状態だけでは別名も許可名も解決できない");
   assert!(failed.is_empty(), "public outputs {failed:?}");
 }
 
