@@ -424,3 +424,42 @@ async fn sustained_session_and_activity_reads_allow_the_body_to_advance() {
   assert!(last_activity > initial_activity, "session activity itself made progress");
   assert!(body_seen, "the body must advance while session and activity reads can each fill a batch");
 }
+
+#[tokio::test]
+async fn a_single_legacy_detail_reaches_body_records_on_later_directory_pages() {
+  use takt_dash_backend::takt_dash::v1::GetRunDetailRequest;
+
+  let (harness, files) = fixture();
+  let service = service(&harness);
+  let detail = || service.get_run_detail(tonic::Request::new(GetRunDetailRequest { run_slug: SLUG.into() }));
+  let initial = detail().await.unwrap().into_inner();
+  assert!(initial.step_logs.is_empty(), "the initial workflow start has no completion");
+
+  let logs = files.run_dir(SLUG).join("logs");
+  let count = 65;
+  for index in 0..count {
+    let completion = step_complete_record(&format!("fixture-step-{index}"), "coder", 1, "2026-11-30T09:01:00Z");
+    std::fs::write(logs.join(format!("fixture-{index:02}.jsonl")), format!("{completion}\n")).unwrap();
+  }
+  let reply = detail().await.unwrap().into_inner();
+  let steps: std::collections::BTreeSet<_> = reply
+    .step_logs
+    .iter()
+    .filter(|step| step.step_name.starts_with("fixture-step-"))
+    .map(|step| &step.step_name)
+    .collect();
+  assert_eq!(steps.len(), count, "one detail read reaches the later page without a second client poll");
+}
+
+#[tokio::test]
+async fn a_broken_line_after_workflow_start_marks_the_adopted_epoch_as_incomplete() {
+  let (harness, files) = fixture();
+  let service = service(&harness);
+  let mut body = std::fs::OpenOptions::new().append(true).open(files.body_log(SLUG)).unwrap();
+  writeln!(body, "ordinary invalid fixture line").unwrap();
+  files.append_records(SLUG, &[step_complete_record("after-gap", "coder", 1, "2026-11-30T09:01:00Z")]);
+
+  let (window, _) = read(&service, None).await;
+  assert!(window.reset && has_step(&window, "after-gap"));
+  assert!(window.omitted, "a gap after workflow_start belongs to the adopted epoch");
+}
