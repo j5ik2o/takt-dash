@@ -206,6 +206,15 @@ impl PublicRecord {
     } else {
       let mut projected = record.clone();
       project_known_fields(&mut projected);
+      // 公開 JSON の時刻は、型付きの時刻として解析できる値だけにします。
+      // 解析できない文字列は、時刻の欄ごと省きます。
+      if let Some(map) = projected.as_object_mut() {
+        let untyped =
+          map.get("timestamp").and_then(Value::as_str).is_some_and(|text| DateTime::parse_from_rfc3339(text).is_err());
+        if untyped {
+          map.remove("timestamp");
+        }
+      }
       serde_json::to_string(&projected).unwrap_or_else(|_| "{}".to_owned())
     };
     // 切詰め注記は、解析済みの型付き時刻と固定欄だけで組み立てます。型の無い
@@ -268,8 +277,10 @@ impl PublicRecord {
       "status": public_text(row.get("status").and_then(Value::as_str).unwrap_or_default()),
     });
     // 反復回数は、型の合う値だけを入れます。null や行の位置からの代替値は
-    // 作りません。
-    if let Some(iteration) = row.get("iteration").and_then(Value::as_i64) {
+    // 作りません。公開 JSON と包みで同じ値を使うため、包みの i32 に収まる
+    // 値だけを採用します。
+    let iteration = row.get("iteration").and_then(Value::as_i64).and_then(|value| i32::try_from(value).ok());
+    if let Some(iteration) = iteration {
       public["iteration"] = Value::from(iteration);
     }
     // 公開 JSON の時刻は、記録時刻として解析できた値だけを入れます。解析できない
@@ -286,7 +297,7 @@ impl PublicRecord {
       recorded_at,
       time_approximate: recorded_at.is_none(),
       step: (!step.is_empty()).then(|| public_text(step)),
-      iteration: row.get("iteration").and_then(Value::as_i64).and_then(|iteration| i32::try_from(iteration).ok()),
+      iteration,
       json: public.to_string(),
       truncated: false,
     }
