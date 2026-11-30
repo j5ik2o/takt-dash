@@ -191,16 +191,37 @@ async fn a_batch_enumerates_at_most_64_actual_entries_across_both_log_directorie
   assert!(enumerated <= 64, "first batch enumerated {enumerated} entries");
 }
 
+fn write_nine_mib_body(path: &Path) {
+  let mut row = [b' '; 4096];
+  let json = br#"{"type":"step_start","step":"plan"}"#;
+  row[..json.len()].copy_from_slice(json);
+  row[4095] = b'\n';
+  std::fs::write(path, row.repeat(9 * MIB / row.len())).unwrap();
+}
+
+#[tokio::test]
+async fn first_detail_of_a_nine_mib_body_reads_at_most_one_mib() {
+  use takt_dash_backend::takt_dash::v1::GetRunDetailRequest;
+
+  let (harness, files) = fixture();
+  let svc = service(&harness);
+  let body = files.body_log(SLUG);
+  write_nine_mib_body(&body);
+  let meter = Observer::start(&body, &[], false);
+  let detail = svc.get_run_detail(tonic::Request::new(GetRunDetailRequest { run_slug: SLUG.into() })).await.unwrap();
+  assert_eq!(detail.get_ref().run_slug, SLUG);
+  assert!(!detail.get_ref().log_tail.is_empty());
+  assert!(harness.recorded_calls().is_empty());
+  let bytes = meter.counts().0;
+  assert!((1..=MIB).contains(&bytes), "first detail read {bytes} bytes from the body");
+}
+
 #[tokio::test]
 async fn first_updates_of_a_nine_mib_body_stay_within_one_mib() {
   let (harness, files) = fixture();
   let svc = service(&harness);
   let body = files.body_log(SLUG);
-  let mut row = [b' '; 4096];
-  let json = br#"{"type":"step_start","step":"plan"}"#;
-  row[..json.len()].copy_from_slice(json);
-  row[4095] = b'\n';
-  std::fs::write(&body, row.repeat(9 * MIB / row.len())).unwrap();
+  write_nine_mib_body(&body);
   let meter = Observer::start(&body, &[], false);
   for req in [GetRunUpdatesRequest { run_slug: SLUG.into(), ..Default::default() }, v1_request(SLUG)] {
     let before = meter.counts().0;
@@ -266,5 +287,62 @@ fn last_waiter_leaving_during_a_chunk_does_not_publish_the_abandoned_record() {
     assert!(!next.reset && next.epoch == before.epoch, "abandoning the read discarded the confirmed window");
     assert!(!has_step(&next, "pending"), "the abandoned read advanced the published window");
     assert!(has_step(&next, "applied"));
+  });
+}
+
+#[test]
+fn leaving_during_the_activity_tail_search_stops_before_the_next_chunk() {
+  tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap().block_on(async {
+    const OTHER: &str = "other-run";
+    let (harness, files) = fixture_with_runs(&[SLUG, OTHER]);
+    let svc = service(&harness);
+    let (before, _) = read(&svc, None).await;
+    let (other, _) = read_for(&svc, OTHER, None).await;
+    let dir = files.run_dir(SLUG).join("logs/phase1-execution");
+    std::fs::create_dir(&dir).unwrap();
+    let path = dir.join("plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl");
+    let size = 256 * 1024;
+    let mut data = vec![b' '; size];
+    let row = session_row("pending");
+    data[size - 64 * 1024 - 1] = b'\n';
+    data[size - row.len() - 1] = b'\n';
+    data[size - row.len()..].copy_from_slice(row.as_bytes());
+    std::fs::write(&path, &data).unwrap();
+
+    let meter = Observer::start(&path, &[], true);
+    let mut abandoned = svc.get_run_updates(request(Some(&before)));
+    tokio::select! { biased;
+      _ = &mut abandoned => panic!("completed while the first session read was held"),
+      _ = std::future::ready(()) => {}
+    }
+    let reached = meter.wait_for_read();
+    drop(abandoned);
+    let at_drop = meter.counts().0;
+    meter.resume();
+    tokio::task::spawn_blocking(|| ()).await.unwrap();
+    let after = meter.counts().0;
+    drop(meter);
+    assert!(reached && at_drop > 0 && at_drop < size - 64 * 1024, "expected a read inside the boundary search");
+
+    // Keep the inode, size and record boundary. A consumed pending row must
+    // neither be published nor hide the replacement from the next reader.
+    use std::io::{Seek, SeekFrom};
+    let replacement = session_row_with_tool("applied", "Edit");
+    assert_eq!(row.len(), replacement.len());
+    let mut file = File::options().write(true).open(&path).unwrap();
+    file.seek(SeekFrom::End(-(row.len() as i64))).unwrap();
+    file.write_all(replacement.as_bytes()).unwrap();
+    let reply = svc.get_run_updates(request(Some(&before))).await.unwrap().into_inner();
+    let next = Window::decode(reply.encode_to_vec().as_slice()).unwrap();
+    let activity = reply.activity.expect("recovered activity");
+    assert!(!next.reset && next.epoch == before.epoch);
+    assert!(!has_step(&next, "pending") && has_step(&next, "applied"));
+    assert_eq!(activity.tool_use_count, 1);
+    assert_eq!(activity.latest_tool.as_deref(), Some("Edit"));
+
+    files.append_records(OTHER, &[step_complete_record("control", "coder", 1, "2026-11-30T09:01:00Z")]);
+    let (kept, _) = read_for(&svc, OTHER, Some(&other)).await;
+    assert!(!kept.reset && kept.epoch == other.epoch && kept.next == other.next + 1 && has_step(&kept, "control"));
+    assert_eq!(after - at_drop, 0, "activity tail search read more bytes after the last waiter left");
   });
 }

@@ -2,6 +2,9 @@
 mod common;
 mod grpc_harness;
 
+#[path = "fixtures/e12_alloc.rs"]
+mod e12_alloc;
+
 #[path = "fixtures/a1_updates_wire.rs"]
 mod a1_updates_wire;
 #[cfg(all(
@@ -28,22 +31,33 @@ const MIB: usize = 1024 * 1024;
 const SLUG: &str = "budget-fixture";
 
 fn fixture() -> (GrpcHarness, RunFixture) {
+  fixture_with_runs(&[SLUG])
+}
+
+fn fixture_with_runs(slugs: &[&str]) -> (GrpcHarness, RunFixture) {
   let harness = GrpcHarness::builder().project(project("fixture", Path::new("/fixture"))).build();
   let at = time("2026-11-30T09:00:00Z");
   harness.store.record_success(
     "fixture",
-    ProjectSnapshot { runs: vec![run(SLUG, "plan", at)], ..ProjectSnapshot::empty() },
+    ProjectSnapshot { runs: slugs.iter().map(|slug| run(slug, "plan", at)).collect(), ..ProjectSnapshot::empty() },
     at,
   );
   let files = RunFixture::new(harness.project_dir());
-  files.write_tasks(&[RunTaskLine { run_slug: Some(SLUG), source_run_slug: None }]);
-  files.write_meta(SLUG, &running_meta("plan", 1, "workflow", "2026-11-30T09:00:00Z"));
-  files.append_records(SLUG, &[workflow_start_record("workflow")]);
+  let tasks: Vec<_> = slugs.iter().map(|&slug| RunTaskLine { run_slug: Some(slug), source_run_slug: None }).collect();
+  files.write_tasks(&tasks);
+  for slug in slugs {
+    files.write_meta(slug, &running_meta("plan", 1, "workflow", "2026-11-30T09:00:00Z"));
+    files.append_records(slug, &[workflow_start_record("workflow")]);
+  }
   (harness, files)
 }
 
 fn request(cursor: Option<&Window>) -> tonic::Request<GetRunUpdatesRequest> {
-  let mut req = v1_request(SLUG);
+  request_for(SLUG, cursor)
+}
+
+fn request_for(slug: &str, cursor: Option<&Window>) -> tonic::Request<GetRunUpdatesRequest> {
+  let mut req = v1_request(slug);
   if let Some(window) = cursor {
     req.epoch = Some(window.epoch);
     req.after_sequence = Some(window.next);
@@ -57,7 +71,11 @@ fn service(harness: &GrpcHarness) -> takt_dash_backend::grpc::TaktDashServiceImp
 }
 
 async fn read(svc: &impl TaktDashService, cursor: Option<&Window>) -> (Window, i64) {
-  let reply = svc.get_run_updates(request(cursor)).await.unwrap().into_inner();
+  read_for(svc, SLUG, cursor).await
+}
+
+async fn read_for(svc: &impl TaktDashService, slug: &str, cursor: Option<&Window>) -> (Window, i64) {
+  let reply = svc.get_run_updates(request_for(slug, cursor)).await.unwrap().into_inner();
   let activity = reply.activity.as_ref().map_or(0, |a| a.tool_use_count);
   let window = Window::decode(reply.encode_to_vec().as_slice()).unwrap();
   assert_eq!(window.version, 1);
@@ -75,7 +93,11 @@ fn has_step(window: &Window, expected: &str) -> bool {
 }
 
 fn session_row(step: &str) -> String {
-  format!("{}\n", json!({"step":step,"kind":"provider_event","event":{"type":"tool_use","data":{"tool":"Read"}}}))
+  session_row_with_tool(step, "Read")
+}
+
+fn session_row_with_tool(step: &str, tool: &str) -> String {
+  format!("{}\n", json!({"step":step,"kind":"provider_event","event":{"type":"tool_use","data":{"tool":tool}}}))
 }
 
 #[tokio::test]
