@@ -7,13 +7,14 @@
 //! 本文は、レポートは takt_get_run の report 指定、指示書は instructions 指定（instructionId）
 //! で返し、それでも読めなければ従来のステータスで返す。
 
-mod common;
-mod grpc_harness;
 #[path = "fixtures/a1_report_aliases.rs"]
 mod a1_report_aliases;
+mod common;
+mod grpc_harness;
 
 use std::path::Path;
 
+use a1_report_aliases::{detail, listed_name};
 use common::*;
 use grpc_harness::{client, start_server, GrpcHarness};
 use serde_json::json;
@@ -71,14 +72,31 @@ async fn request_content(
   result.map(tonic::Response::into_inner)
 }
 
+/// 公開一覧と本文取得を同じサービスに送り、本文の取得が呼んだ MCP 操作だけを返す。
+async fn request_listed_report(harness: &GrpcHarness, size: usize) -> (GetRunContentResponse, Vec<serde_json::Value>) {
+  let server = start_server(harness).await;
+  let mut c = client(server.address).await;
+  let list = detail(&mut c, "run-1").await;
+  let listing_calls = takt_get_run_calls(harness);
+  assert!(listing_calls.iter().all(|call| call["view"] != "report"), "一覧取得でレポート本文を読まない");
+  let before = listing_calls.len();
+  let response = c
+    .get_run_content(report_request("run-1", listed_name(&list, size)))
+    .await
+    .unwrap_or_else(|_| panic!("公開一覧から選んだ本文を取得できます"))
+    .into_inner();
+  let calls = takt_get_run_calls(harness).split_off(before);
+  server.stop().await;
+  (response, calls)
+}
+
 #[tokio::test]
 async fn get_run_content_returns_only_the_requested_nested_report() {
   let (harness, fixture) = seeded_harness();
   fixture.write_report("run-1", "plan.md", "計画の本文");
   fixture.write_report("run-1", "sub/review.md", "レビュー本文");
 
-  let content =
-    request_content(&harness, report_request("run-1", "sub/review.md")).await.expect("入れ子のレポートを取得できます");
+  let (content, _) = request_listed_report(&harness, "レビュー本文".len()).await;
 
   assert_eq!(content.run_slug, "run-1");
   assert_eq!(content.content, "レビュー本文", "指定したレポートの本文だけを返します");
@@ -130,6 +148,31 @@ async fn get_run_content_does_not_read_outside_the_reports_directory() {
 }
 
 #[tokio::test]
+async fn get_run_content_rechecks_a_listed_nested_report_after_replacement() {
+  let (harness, files) = seeded_harness();
+  let relative = "private/review.md";
+  let inside = "inside the listed report";
+  files.write_report("run-1", relative, inside);
+  let outside = harness.project_dir().join("outside.md");
+  std::fs::write(&outside, "outside fixture").unwrap();
+  let server = start_server(&harness).await;
+  let mut c = client(server.address).await;
+  let list = detail(&mut c, "run-1").await;
+  let name = listed_name(&list, inside.len());
+  let req = report_request("run-1", name);
+  assert!(c.get_run_content(req.clone()).await.is_ok_and(|reply| reply.into_inner().content == inside));
+  let original = files.run_dir("run-1").join("reports").join(relative);
+  std::fs::remove_file(&original).unwrap();
+  std::os::unix::fs::symlink(outside, original).unwrap();
+  let result = c.get_run_content(req).await;
+  server.stop().await;
+  assert!(
+    result.is_err_and(|status| matches!(status.code(), tonic::Code::InvalidArgument | tonic::Code::NotFound)),
+    "公開済みの名前を解決した後も reports の外への読取を拒否する"
+  );
+}
+
+#[tokio::test]
 async fn get_run_content_returns_not_found_for_a_missing_report() {
   let (harness, fixture) = seeded_harness();
   fixture.write_report("run-1", "plan.md", "計画の本文");
@@ -147,7 +190,7 @@ async fn get_run_content_truncates_a_report_larger_than_the_limit() {
   let large = "a".repeat(CONTENT_LIMIT_BYTES + 10);
   fixture.write_report("run-1", "large.md", &large);
 
-  let content = request_content(&harness, report_request("run-1", "large.md")).await.expect("大きなレポートも返します");
+  let (content, _) = request_listed_report(&harness, large.len()).await;
 
   assert!(content.truncated, "上限を超えた本文は truncated です");
   assert!(content.content.len() <= CONTENT_LIMIT_BYTES, "本文は上限以内です: {}", content.content.len());
@@ -227,13 +270,15 @@ async fn get_run_content_neither_starts_nor_calls_takt_mcp() {
   let server = start_server(&harness).await;
   let mut client = client(server.address).await;
 
-  client.get_run_content(report_request("run-1", "plan.md")).await.expect("レポートを取得できます");
+  let list = detail(&mut client, "run-1").await;
+  let name = listed_name(&list, "計画の本文".len());
+  client.get_run_content(report_request("run-1", name)).await.expect("レポートを取得できます");
   client.get_run_content(instruction_request("run-1", 1)).await.expect("指示書を取得できます");
   server.stop().await;
 
   let processes = harness.recorded_processes();
   let calls = harness.recorded_calls();
-  assert!(processes.is_empty(), "GetRunContent は takt-mcp を起動しません: {processes:?}");
+  assert!(processes.is_empty(), "GetRunContent は takt-mcp を起動しません");
   assert!(calls.is_empty(), "GetRunContent は takt-mcp の道具を呼びません: {calls:?}");
 }
 
@@ -274,10 +319,9 @@ fn takt_get_run_calls(harness: &GrpcHarness) -> Vec<serde_json::Value> {
 }
 
 /// takt_get_run の report 指定でレポート本文を読んだことを確かめる。
-fn assert_read_through_takt_get_run(harness: &GrpcHarness, filename: &str) {
-  let calls = takt_get_run_calls(harness);
+fn assert_read_through_takt_get_run(calls: &[serde_json::Value], filename: &str) {
   assert!(!calls.is_empty(), "ローカルで読めない run のレポートは takt_get_run で読みます: {calls:?}");
-  for call in &calls {
+  for call in calls {
     assert_eq!(call["runSlug"], json!("run-1"));
     assert_eq!(call["view"], json!("report"), "本文は view report で読みます: {call:?}");
     assert_eq!(call["report"], json!(filename), "対象のレポートを指定します: {call:?}");
@@ -291,15 +335,13 @@ async fn get_run_content_reads_a_report_of_a_run_without_a_local_task_table_from
   // Unavailable で落ちる。
   let harness = remote_harness(remote_report_state("remote-plan.md", "リモートの計画本文"));
 
-  let content = request_content(&harness, report_request("run-1", "remote-plan.md"))
-    .await
-    .expect("ローカルで読めない run のレポートも取得できます");
+  let (content, calls) = request_listed_report(&harness, "リモートの計画本文".len()).await;
 
   assert_eq!(content.run_slug, "run-1");
   assert_eq!(content.content, "リモートの計画本文", "本文は takt_get_run の値です");
   assert_eq!(content.size_bytes, "リモートの計画本文".len() as i64);
   assert!(!content.truncated);
-  assert_read_through_takt_get_run(&harness, "remote-plan.md");
+  assert_read_through_takt_get_run(&calls, "remote-plan.md");
 }
 
 #[tokio::test]
@@ -310,13 +352,11 @@ async fn get_run_content_reads_a_report_of_a_run_missing_from_the_task_table_fro
   let fixture = RunFixture::new(harness.project_dir());
   fixture.write_tasks(&[RunTaskLine { run_slug: Some("other-run"), source_run_slug: None }]);
 
-  let content = request_content(&harness, report_request("run-1", "remote-plan.md"))
-    .await
-    .expect("対応表に無い run のレポートも取得できます");
+  let (content, calls) = request_listed_report(&harness, "リモートの計画本文".len()).await;
 
   assert_eq!(content.content, "リモートの計画本文", "本文は takt_get_run の値です");
   assert!(!content.truncated);
-  assert_read_through_takt_get_run(&harness, "remote-plan.md");
+  assert_read_through_takt_get_run(&calls, "remote-plan.md");
 }
 
 #[tokio::test]
@@ -327,16 +367,14 @@ async fn get_run_content_reads_a_remote_report_larger_than_one_page_in_full() {
   let large = "あ".repeat(3000);
   let harness = remote_harness(remote_report_state("large.md", &large));
 
-  let content =
-    request_content(&harness, report_request("run-1", "large.md")).await.expect("大きなリモートのレポートも返します");
+  let (content, calls) = request_listed_report(&harness, large.len()).await;
 
   assert_eq!(content.content.len(), large.len(), "本文の全体を返します");
   assert!(content.content == large, "本文をページの境界で壊さずにつなぎます");
   assert_eq!(content.size_bytes, large.len() as i64, "size_bytes はレポート全体の大きさです");
   assert!(!content.truncated, "全体を返した本文は truncated ではありません");
-  let calls = takt_get_run_calls(&harness);
   assert!(calls.len() >= 3, "4096 バイトを超える本文はページをたどって読みます: {calls:?}");
-  assert_read_through_takt_get_run(&harness, "large.md");
+  assert_read_through_takt_get_run(&calls, "large.md");
 }
 
 #[tokio::test]

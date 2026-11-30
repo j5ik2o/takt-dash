@@ -337,6 +337,37 @@ const runTaskResponse = (state, args) => {
   return asText({ runSlug: args.runSlug, task: textPage(run.taskText ?? "", args.offset, args.maxBytes) });
 };
 
+// TAKT 0.77.0 summary fixture. A later request at a selected offset can see a
+// different snapshot or inconsistent page metadata without racing a file rewrite.
+const boundedStepLogPage = (run, args, options) => {
+  const offset = Number(args.offset ?? 0);
+  const limit = Number(args.limit ?? PAGE_SIZE);
+  const override = options.atOffset?.[offset] ?? {};
+  const rows = override.stepLogs ?? run.stepLogs;
+  const window = [];
+  let bytes = 0;
+  for (const row of rows.slice(offset, offset + limit)) {
+    const size = Buffer.byteLength(JSON.stringify(row), "utf8");
+    if (window.length && bytes + size > 12 * 1024) break;
+    window.push(row);
+    bytes += size;
+  }
+  const end = offset + window.length;
+  return {
+    stepLogs: window,
+    stepLogPage: {
+      collection: "stepLogs",
+      totalCount: rows.length,
+      returnedCount: window.length,
+      omittedCount: rows.length - window.length,
+      offset,
+      nextOffset: end < rows.length ? end : null,
+      truncated: window.length < rows.length,
+      ...override.page,
+    },
+  };
+};
+
 // takt_get_run の応答。stepLogs を PAGE_SIZE 件ずつ窓切りし、stepLogPage.nextOffset を返す。
 // instructionId 引数が来たら、その本文だけを取り出して返す。
 const runResponse = (state, args) => {
@@ -354,6 +385,9 @@ const runResponse = (state, args) => {
   const nextOffset = offset + window.length < stepLogs.length ? offset + window.length : null;
   // 実 takt-mcp の要約は、指示書の一覧とタスク本文を含まない（どちらも view で読む）。
   const { instructions: _instructions, taskText: _taskText, ...summary } = run;
+  if (state.boundedStepLogs) {
+    return { ...summary, ...boundedStepLogPage(run, args, state.boundedStepLogs) };
+  }
   return {
     ...summary,
     stepLogs: window,

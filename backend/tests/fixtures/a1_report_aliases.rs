@@ -26,7 +26,7 @@ fn body_mark() -> String {
   ["Explicit", "Report", "Payload"].concat()
 }
 
-async fn detail(client: &mut Client, slug: &str) -> GetRunDetailResponse {
+pub(super) async fn detail(client: &mut Client, slug: &str) -> GetRunDetailResponse {
   let response = client
     .get_run_detail(GetRunDetailRequest { run_slug: slug.into(), ..Default::default() })
     .await
@@ -35,7 +35,7 @@ async fn detail(client: &mut Client, slug: &str) -> GetRunDetailResponse {
   response.into_inner()
 }
 
-fn listed_name(detail: &GetRunDetailResponse, size: usize) -> &str {
+pub(super) fn listed_name(detail: &GetRunDetailResponse, size: usize) -> &str {
   let mut reports = detail.reports.iter().filter(|r| r.size_bytes == size as i64);
   let first = reports.next().expect("report of fixture size");
   assert!(reports.next().is_none() && !first.filename.is_empty(), "single report with usable name");
@@ -287,6 +287,39 @@ async fn a1_expired_report_alias_cannot_be_reused_as_a_filename() {
   let after_list = fixed_absence(&mut c, "run-1", stale).await;
   restarted.stop().await;
   assert!(before_list && after_list && current != stale, "expired alias");
+}
+
+#[tokio::test]
+async fn a1_live_report_filename_collision_retires_the_issued_alias() {
+  let (harness, files) = seeded_harness();
+  files.write_report("run-1", &source_name(), &body());
+  let server = start_server(&harness).await;
+  let mut c = client(server.address).await;
+  let original = detail(&mut c, "run-1").await;
+  let issued = listed_name(&original, body().len());
+  assert!(reads(&mut c, "run-1", issued, &body()).await);
+  let reserved = |name: &str| {
+    let hex32 = |part: &str| part.len() == 32 && part.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+    name
+      .strip_prefix("td-report-")
+      .and_then(|s| s.strip_suffix(".md"))
+      .and_then(|s| s.split_once('-'))
+      .is_some_and(|(boot, item)| hex32(boot) && hex32(item))
+  };
+  assert!(reserved(issued), "衝突を作る前に公開一覧から平坦な予約別名を取得できる");
+
+  let collision_body = "later physical report";
+  files.write_report("run-1", issued, collision_body);
+  let refreshed = detail(&mut c, "run-1").await;
+  assert_eq!(refreshed.reports.len(), 2);
+  assert!(fixed_absence(&mut c, "run-1", issued).await, "衝突を検出した旧別名は固定不在");
+  let replacement = listed_name(&refreshed, body().len());
+  let added = listed_name(&refreshed, collision_body.len());
+  assert!(reserved(replacement) && reserved(added));
+  assert!(replacement != issued && added != issued && replacement != added && public(&refreshed.encode_to_vec()));
+  assert!(reads(&mut c, "run-1", replacement, &body()).await);
+  assert!(reads(&mut c, "run-1", added, collision_body).await);
+  server.stop().await;
 }
 
 #[tokio::test]
