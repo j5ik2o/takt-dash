@@ -140,13 +140,8 @@ async fn mixed_project_with_locals(
   locals: &[String],
 ) -> (GrpcHarness, grpc_harness::RunningServer, Arc<AtomicI64>, Vec<String>) {
   let slugs: Vec<_> = (0..count).map(|n| format!("remote-{n}")).collect();
-  let state = healthy_remote_runs(&slugs);
-  let harness =
-    GrpcHarness::builder().single_project(project("first", project_dir()), server_meta(), state).http_read().build();
   let at = time("2026-11-30T09:00:00Z");
-  local_runs(&harness, "first", locals);
-  let runs = slugs.iter().chain(locals).map(|slug| run(slug, "plan", at)).collect();
-  harness.store.record_success("first", ProjectSnapshot { runs, ..ProjectSnapshot::empty() }, at);
+  let harness = mixed_project_harness(&slugs, locals, at);
   let tick = Arc::new(AtomicI64::new(at.timestamp()));
   let clock = tick.clone();
   let server = grpc_harness::start_server_at(
@@ -155,6 +150,16 @@ async fn mixed_project_with_locals(
   )
   .await;
   (harness, server, tick, slugs)
+}
+
+fn mixed_project_harness(remotes: &[String], locals: &[String], at: DateTime<Utc>) -> GrpcHarness {
+  let state = healthy_remote_runs(remotes);
+  let harness =
+    GrpcHarness::builder().single_project(project("first", project_dir()), server_meta(), state).http_read().build();
+  local_runs(&harness, "first", locals);
+  let runs = remotes.iter().chain(locals).map(|slug| run(slug, "plan", at)).collect();
+  harness.store.record_success("first", ProjectSnapshot { runs, ..ProjectSnapshot::empty() }, at);
+  harness
 }
 
 #[tokio::test]
@@ -217,6 +222,110 @@ async fn remote_reentry_after_32_local_admissions_resets_to_the_confirmed_row() 
 #[tokio::test]
 async fn remote_reentry_after_96_local_admissions_resets_to_the_confirmed_row() {
   assert_remote_reentry_after_local_admissions(96).await;
+}
+
+enum AdmissionAction {
+  Cancel,
+  FinishAfterReentryStarts,
+}
+
+#[tokio::test]
+async fn cancelling_an_admission_cannot_restore_a_retired_remote_epoch() {
+  tokio::spawn(check_retirement(AdmissionAction::Cancel)).await.unwrap();
+}
+
+#[tokio::test]
+async fn completing_an_admission_preserves_the_reentering_readers_new_epoch() {
+  tokio::spawn(check_retirement(AdmissionAction::FinishAfterReentryStarts)).await.unwrap();
+}
+
+async fn check_retirement(action: AdmissionAction) {
+  use std::{future::poll_fn, task::Poll};
+
+  use prost::Message;
+  use takt_dash_backend::takt_dash::v1::takt_dash_service_server::TaktDashService;
+
+  use super::a1_updates_wire::{v1_request, Window};
+
+  let remote = "remote-0".to_owned();
+  let locals: Vec<_> = (1..=64).map(|n| format!("local-{n}")).collect();
+  let at = time("2026-11-30T09:00:00Z");
+  let harness = mixed_project_harness(std::slice::from_ref(&remote), &locals, at);
+  let tick = Arc::new(AtomicI64::new(at.timestamp()));
+  let clock = tick.clone();
+  let (_stop, shutdown) = tokio::sync::watch::channel(false);
+  let service = grpc_harness::service_with_clock(
+    &harness,
+    Arc::new(move || DateTime::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap()),
+    shutdown,
+  );
+
+  let read = |slug: &str| service.get_run_updates(tonic::Request::new(v1_request(slug)));
+  let initial = read(&remote).await.unwrap().into_inner();
+  let initial = Window::decode(initial.encode_to_vec().as_slice()).unwrap();
+  super::a1_remote_tail::assert_tail(&initial, 0, false);
+
+  // The 32nd local admission retires the remote. All 63 completed admissions
+  // below must stand even if the next caller cancels.
+  tick.fetch_add(10, Ordering::SeqCst);
+  for (index, slug) in locals[..63].iter().enumerate() {
+    if index == 31 {
+      tick.fetch_add(51, Ordering::SeqCst);
+    }
+    let window = read(slug).await.unwrap().into_inner();
+    assert!(window.reset);
+    if index >= 31 {
+      tick.fetch_add(61, Ordering::SeqCst);
+    }
+  }
+
+  // A spawned task has a finite cooperative budget. At zero budget the first
+  // cooperative lock in this RPC yields even when uncontended. We own the
+  // future, so scheduling the task again cannot resume the RPC on its own.
+  let mut admission = read(&locals[63]);
+  while tokio::task::coop::has_budget_remaining() {
+    tokio::task::consume_budget().await;
+  }
+  assert!(poll_fn(|cx| Poll::Ready(admission.as_mut().poll(cx))).await.is_pending());
+  tokio::task::yield_now().await;
+
+  let mut request = v1_request(&remote);
+  request.epoch = Some(initial.epoch);
+  request.after_sequence = Some(initial.next);
+  let mut following = service.get_run_updates(tonic::Request::new(request));
+  let reopened = match action {
+    | AdmissionAction::Cancel => {
+      drop(admission);
+      following.await
+    },
+    | AdmissionAction::FinishAfterReentryStarts => {
+      // Start the follower while the first RPC is suspended. A correct
+      // implementation may serialize both requests or let the reader finish.
+      let reply = poll_once(&mut following).await;
+      let (admitted, follower) = tokio::join!(admission, async {
+        match reply {
+          | Some(result) => result,
+          | None => following.await,
+        }
+      });
+      assert!(admitted.unwrap().into_inner().reset);
+      follower
+    },
+  }
+  .unwrap()
+  .into_inner();
+  let reopened = Window::decode(reopened.encode_to_vec().as_slice()).unwrap();
+  assert_ne!(reopened.epoch, initial.epoch, "the remote was already retired by a completed admission");
+  assert!(!reopened.tail_unconfirmed);
+  super::a1_remote_tail::assert_tail(&reopened, 0, false);
+
+  let mut continuation = v1_request(&remote);
+  continuation.epoch = Some(reopened.epoch);
+  continuation.after_sequence = Some(reopened.next);
+  let next = service.get_run_updates(tonic::Request::new(continuation)).await.unwrap().into_inner();
+  let next = Window::decode(next.encode_to_vec().as_slice()).unwrap();
+  assert!(!next.reset && !next.tail_unconfirmed && next.records.is_empty());
+  assert_eq!((next.epoch, next.next), (reopened.epoch, reopened.next));
 }
 
 #[tokio::test]
