@@ -249,6 +249,7 @@ type ArrivalCandidate = {
 
 // 確定した観測だけを通過として数える。行き先は保存時の規則と照合し、
 // 規則番号だけの候補、ゲート失敗、行き先の異なる到着は数えない。
+// 出発と到着の実行番号が正の整数でない観測は確定に使わず、辺を未確定とする。
 // 集計は到達（到着 step と到着実行番号）ごとに全候補を照合してから行う。
 // 同じ出発 step・出発実行番号・規則番号の再送は1件にまとめ、異なる
 // 確定候補が一つの到達に残ればその到達からはどの辺にも加算せず、
@@ -265,6 +266,8 @@ function deriveTransitions(
   const history = records.history!;
   const nodeById = new Map(graph.nodes.map((node) => [node.id, node] as const));
 
+  const uncertainEdgeKeys = new Set<string>();
+  let hasUncertainty = false;
   const groups = new Map<string, Map<string, ArrivalCandidate>>();
   for (const observation of history.observations) {
     const result = observation.result;
@@ -274,6 +277,18 @@ function deriveTransitions(
     if (rule === undefined || rule.next === undefined || rule.next !== result.stepId) continue;
     const status = scopeStatus(observation, records);
     if (status === "out") continue;
+    // 実行番号は照合済みの正の整数だけを採用する。0や小数の観測は
+    // 確定通過にも今回の戻りにもせず、対象の辺を未確定とする。
+    if (
+      !Number.isInteger(observation.fromExecution) ||
+      observation.fromExecution <= 0 ||
+      !Number.isInteger(result.execution) ||
+      result.execution <= 0
+    ) {
+      uncertainEdgeKeys.add(JSON.stringify([observation.from, result.stepId, observation.ruleIndex]));
+      hasUncertainty = true;
+      continue;
+    }
     const arrivalKey = JSON.stringify([result.stepId, result.execution]);
     let group = groups.get(arrivalKey);
     if (group === undefined) {
@@ -297,9 +312,7 @@ function deriveTransitions(
 
   const passages: Passage[] = [];
   const passageByKey = new Map<string, Passage>();
-  const uncertainEdgeKeys = new Set<string>();
   const confirmedArrivals: ArrivalCandidate[] = [];
-  let hasUncertainty = false;
 
   for (const group of groups.values()) {
     const candidates = [...group.values()];
