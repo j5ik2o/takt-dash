@@ -35,6 +35,11 @@ pub(super) struct Window {
   pub(super) omitted: bool,
 }
 
+pub(super) fn v1_request(slug: &str) -> super::GetRunUpdatesRequest {
+  let wire = UpdatesV1 { slug: slug.into(), epoch: None, after: None, version: 1 };
+  super::GetRunUpdatesRequest::decode(wire.encode_to_vec().as_slice()).expect("v1 request")
+}
+
 pub(super) async fn poll_run(
   address: SocketAddr,
   slug: &str,

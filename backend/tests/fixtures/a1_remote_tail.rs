@@ -265,3 +265,83 @@ async fn growth_between_pages_holds_the_window_until_recovery() {
 async fn shrink_between_pages_holds_the_window_until_recovery() {
   preserve_then_recover(Change::Shrink).await;
 }
+
+// Observe the existing HTTP mock's page lifecycle. Its end/cancel event is the
+// release barrier; elapsed time never grants permission to advance the test.
+async fn wait_for_page(trace: &Path, offset: u64, phases: &[&str]) {
+  tokio::time::timeout(Duration::from_secs(4), async {
+    loop {
+      let log = std::fs::read_to_string(trace).unwrap_or_default();
+      if log
+        .split_terminator('\n')
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|e| e["name"] == "takt_get_run" && e["offset"] == offset && phases.iter().any(|p| e["phase"] == *p))
+      {
+        return;
+      }
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+  })
+  .await
+  .expect("HTTP mock page lifecycle event");
+}
+
+async fn cancel_last_reader(held_offset: u64) {
+  use prost::Message;
+  use takt_dash_backend::takt_dash::v1::takt_dash_service_server::TaktDashService;
+
+  let trace_dir = tempfile::tempdir().unwrap();
+  let trace = trace_dir.path().join("pages.jsonl");
+  let mut state = page_state(120, false);
+  state["timeline"] = json!(trace);
+  state["holdPage"] = json!({"name":"takt_get_run","offset":held_offset});
+  let harness = GrpcHarness::builder()
+    .single_project(project("takt-dash", project_dir()), server_meta(), state.clone())
+    .http_read()
+    .build();
+  let now = time("2026-11-30T09:00:00Z");
+  harness.store.record_success(
+    "takt-dash",
+    ProjectSnapshot { runs: vec![run(RUN, "plan", now)], ..ProjectSnapshot::empty() },
+    now,
+  );
+  let (_stop, shutdown) = tokio::sync::watch::channel(false);
+  let service = grpc_harness::service_with_clock(&harness, Arc::new(move || now), shutdown);
+  let poll = || service.get_run_updates(tonic::Request::new(super::a1_updates_wire::v1_request(RUN)));
+  let mut abandoned = poll();
+  tokio::select! {
+    _ = &mut abandoned => panic!("poll finished before the held page was released"),
+    _ = wait_for_page(&trace, held_offset, &["start"]) => {}
+  }
+  drop(abandoned);
+  state.as_object_mut().unwrap().remove("holdPage");
+  harness.rewrite_state(state);
+  wait_for_page(&trace, held_offset, &["end", "cancel"]).await;
+
+  // Same clock and run, different upstream tail. A cached late result or
+  // failure from the abandoned request would suppress this fresh acquisition.
+  harness.rewrite_state(page_state(1, false));
+  let reply = poll().await.expect("fresh poll after departure").into_inner();
+  let fresh = Window::decode(reply.encode_to_vec().as_slice()).unwrap();
+  assert_tail(&fresh, 0, false);
+  let reused = poll().await.expect("reuse the new success").into_inner();
+  assert!(Window::decode(reused.encode_to_vec().as_slice()).unwrap() == fresh);
+  let offsets: Vec<_> = harness
+    .http_recorded_calls()
+    .iter()
+    .filter(|call| call["name"] == "takt_get_run")
+    .map(|call| call["arguments"]["offset"].as_u64().unwrap_or(0))
+    .collect();
+  let expected = if held_offset == 0 { vec![0, 0] } else { vec![0, held_offset, 0] };
+  assert_eq!(offsets, expected, "only the interrupted pages and one fresh acquisition");
+}
+
+#[tokio::test]
+async fn last_reader_leaving_on_the_first_page_does_not_start_the_next_page() {
+  cancel_last_reader(0).await;
+}
+
+#[tokio::test]
+async fn last_reader_leaving_on_the_terminal_page_does_not_publish_its_window() {
+  cancel_last_reader(119).await;
+}
