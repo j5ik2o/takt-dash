@@ -84,11 +84,12 @@ async fn new_phase1_records_start_at_the_tail_boundary_used_by_activity() {
   assert_eq!(iterations(&first), [2, 3]);
 }
 
-fn record_page(reader: &mut RunLogReader, run: &Path) -> Vec<i64> {
+fn session_page(reader: &mut RunLogReader, run: &Path) -> (Vec<i64>, u64) {
   reader.begin_input_batch(None);
   let records = reader.read_session_records(run).records;
+  let activity = reader.read_session_activity(run).tool_use_count;
   assert!(reader.end_input_batch());
-  records.into_iter().map(|row| row.record["iteration"].as_i64().unwrap()).collect()
+  (records.into_iter().map(|row| row.record["iteration"].as_i64().unwrap()).collect(), activity)
 }
 
 #[test]
@@ -105,11 +106,12 @@ fn all_distinct_session_steps_make_progress_across_directory_pages() {
   let mut seen = BTreeSet::new();
   // Enough batches even for one new file per visit to each of the two pages.
   for _ in 0..count * 3 {
-    let rows = record_page(&mut reader, &run);
+    let (rows, activity) = session_page(&mut reader, &run);
     assert!(rows.len() <= 3);
     for n in rows {
       assert!(seen.insert(n), "a file's only event was returned twice");
     }
+    assert_eq!(activity, seen.len() as u64, "activity and records progress through the same files");
     if seen.len() == count as usize {
       break;
     }
@@ -136,7 +138,7 @@ fn already_introduced_files_progress_while_the_newest_two_trade_places() {
     modify(path, i as u64);
   }
   let mut reader = RunLogReader::new(harness.project_dir().into(), harness.home().into());
-  let initial: Vec<_> = (0..3).flat_map(|_| record_page(&mut reader, &run)).collect();
+  let initial: Vec<_> = (0..3).flat_map(|_| session_page(&mut reader, &run).0).collect();
   assert_eq!(initial, [3, 2, 1]);
   for (i, path) in paths.iter().enumerate() {
     fs::OpenOptions::new()
@@ -157,7 +159,9 @@ fn already_introduced_files_progress_while_the_newest_two_trade_places() {
       .write_all(session_row("plan", 20 + round as i32).as_bytes())
       .unwrap();
     modify(path, 20 + round as u64);
-    seen.extend(record_page(&mut reader, &run));
+    let (records, activity) = session_page(&mut reader, &run);
+    seen.extend(records);
+    assert_eq!(activity, 3 + seen.len() as u64, "activity and records see the same pending events");
   }
   assert!(seen.contains(&11) && seen.contains(&12));
   assert!(seen.contains(&13), "the third introduced file never delivered its pending event");

@@ -708,13 +708,15 @@ async fn public_known_record_keeps_an_object_event_and_omits_wrong_event_shapes(
   let mut findings = Findings::default();
   let rows = projected_rows(&harness, &[], &mut findings).await;
   findings.finish();
+  let mut visible = Vec::new();
   for i in 0..events.len() {
     let row = rows.iter().find(|row| row.iteration == Some(81 + i as i32)).expect("known record");
     let public: Value = serde_json::from_str(&row.json).unwrap();
     assert_eq!(row.kind, "step_start");
     assert_eq!(public["iteration"], 81 + i);
-    assert_eq!(public.get("event"), (i == 0).then_some(&events[0]), "event shape {i}");
+    visible.push(public.get("event").cloned());
   }
+  assert_eq!(visible, [Some(events[0].clone()), None, None, None]);
 }
 
 #[tokio::test]
@@ -729,12 +731,12 @@ async fn provider_event_envelopes_agree_with_the_nested_error_classification() {
   let mut findings = Findings::default();
   let rows = projected_rows(&harness, &[], &mut findings).await;
   findings.finish();
+  let mut observed = Vec::new();
   for (i, key) in keys.iter().enumerate() {
     let at = proto_timestamp(time(&format!("2026-11-13T09:40:0{i}Z")));
     let row = rows.iter().find(|row| row.at.as_ref() == Some(&at)).expect("known synthetic wrapper");
     let public: Value = serde_json::from_str(&row.json).unwrap();
-    assert_eq!(row.kind, "error", "nested {key}");
-    assert_eq!(public["event"][*key], "error");
-    assert_eq!(public["event"]["data"]["isError"], true);
+    observed.push((row.kind.as_str(), public["event"][*key].clone(), public["event"]["data"]["isError"].clone()));
   }
+  assert_eq!(observed, keys.map(|_| ("error", json!("error"), json!(true))));
 }
