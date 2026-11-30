@@ -161,6 +161,8 @@ pub struct TaktDashServiceImpl {
   report_registry:   Arc<reports::ReportRegistry>,
   /// 遠隔 run の v1 窓の状態（issue #80 A1）。(プロジェクト, run) ごとに持ちます。
   remote_v1:         run_updates::RemoteV1States,
+  /// 遠隔 run の v1 の共有取得（issue #80 A1）。(プロジェクト, run) ごとに1組だけ走ります。
+  remote_v1_jobs:    run_updates::V1Jobs,
   /// v1 窓の入場記録（issue #80 A1）。(プロジェクト, run) ごとの lease と参照数です。
   v1_leases:         Arc<Mutex<std::collections::HashMap<(String, String), run_updates::V1Lease>>>,
 }
@@ -226,6 +228,7 @@ impl TaktDashServiceImpl {
       runs_assembler: Arc::new(move |views, store, now| assemble_runs(views, store, now, &assembler_registry)),
       report_registry,
       remote_v1: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
+      remote_v1_jobs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
       v1_leases: Arc::new(Mutex::new(std::collections::HashMap::new())),
     }
   }
@@ -490,12 +493,12 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
     let target = self.resolve_run_target(&run_slug)?;
     // GetRunDetail と同じ取っ手を使い、本体ログを前回の読み位置の続きから読む。
     let run_logs = self.run_log_handle(&target.resolved.project, &target.resolved.cwd)?;
-    let mut source = self.read_source(&target.resolved);
     // 詳細と同じ総上限（45 秒）を、解決・待ち・読み取りのすべてに適用します（issue #80 A1）。
     let work = async {
       if request.record_version == 1 {
-        self.read_updates_v1(&target, &run_logs, &mut source, run_slug.clone(), after).await
+        self.read_updates_v1(&target, &run_logs, run_slug.clone(), after).await
       } else {
+        let mut source = self.read_source(&target.resolved);
         read_updates_response(&run_logs, &mut source, &target.resolved.cwd, run_slug.clone(), after).await
       }
     };

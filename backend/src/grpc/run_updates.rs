@@ -282,6 +282,7 @@ pub(super) type RemoteV1States =
   Arc<tokio::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<RemoteV1State>>>>>;
 
 /// 遠隔 run の v1 の状態。(プロジェクト, run) ごとにサービスが持ちます。
+#[derive(Clone)]
 pub(super) struct RemoteV1State {
   confirmed:     Option<ConfirmedWindow>,
   hint_total:    Option<u64>,
@@ -368,21 +369,24 @@ struct Page {
   rows:  Vec<Value>,
 }
 
-/// ページ応答を検証する。要約の runSlug、集合名、offset、総件数、返却件数、次ページの
-/// 位置がすべて一致したときだけ採用します。総件数だけは、検証に失敗した応答からも
-/// ヒントとして読みます（呼び出し側が `hint` へ反映します）。
+/// ページ応答を検証する。要約の runSlug、集合名、offset、総件数、返却件数、各行の
+/// index の連続と範囲、次ページの位置がすべて一致したときだけ採用します。
+/// 総件数のヒントは、この run の stepLogs を名乗る応答からだけ読みます（別の run や
+/// 別の集合の応答の総数は採用しません）。範囲外を表す0件の応答（offset が総数を超え、
+/// nextOffset が無い）は正当な応答として総数だけを返し、呼び出し側が未確認として
+/// 保持します。
 fn validate_page(value: &Value, run_slug: &RunSlug, offset: u64, limit: u64, hint: &mut Option<u64>) -> Option<Page> {
   let page = value.get("stepLogPage")?;
-  if let Some(total) = page.get("totalCount").and_then(Value::as_u64) {
-    if total < (1 << 53) {
-      *hint = Some(total);
-    }
-  }
   if value.get("runSlug").and_then(Value::as_str) != Some(run_slug.as_str()) {
     return None;
   }
   if page.get("collection").and_then(Value::as_str) != Some("stepLogs") {
     return None;
+  }
+  if let Some(total) = page.get("totalCount").and_then(Value::as_u64) {
+    if total < (1 << 53) {
+      *hint = Some(total);
+    }
   }
   if page.get("offset").and_then(Value::as_u64) != Some(offset) {
     return None;
@@ -398,6 +402,12 @@ fn validate_page(value: &Value, run_slug: &RunSlug, offset: u64, limit: u64, hin
   if rows.len() as u64 > limit {
     return None;
   }
+  for (position, row) in rows.iter().enumerate() {
+    let index = offset + position as u64;
+    if row.get("index").and_then(Value::as_u64) != Some(index) || index >= total {
+      return None;
+    }
+  }
   let end = offset + rows.len() as u64;
   let next_offset = page.get("nextOffset");
   if end < total {
@@ -408,7 +418,7 @@ fn validate_page(value: &Value, run_slug: &RunSlug, offset: u64, limit: u64, hin
     if next_offset.is_some_and(|next| !next.is_null()) {
       return None;
     }
-  } else {
+  } else if !rows.is_empty() || next_offset.is_some_and(|next| !next.is_null()) {
     return None;
   }
   Some(Page { total, rows })
@@ -507,7 +517,6 @@ impl TaktDashServiceImpl {
     &self,
     target: &RunTarget,
     run_logs: &RunLogHandle,
-    source: &mut ReadSource,
     run_slug: RunSlug,
     after: Option<LogCursor>,
   ) -> Result<GetRunUpdatesResponse, Status> {
@@ -543,7 +552,7 @@ impl TaktDashServiceImpl {
         ..Default::default()
       }),
       | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
-        let outcome = self.remote_v1_poll(target, source, &run_slug, failure).await?;
+        let outcome = self.remote_v1_poll(target, &run_slug, failure).await?;
         if !outcome.tail_unconfirmed {
           self.renew_v1_lease(project, &run_slug);
         }
@@ -553,166 +562,357 @@ impl TaktDashServiceImpl {
     }
   }
 
-  /// 遠隔 run の v1 の窓を、末尾確認の共有状態を使って取得する。
+  /// 遠隔 run の v1 の窓を取得する。取得そのものは共有取得の組（専用のタスク）が持ち、
+  /// 最初に来た要求が処理を所有しません。待ち手は組の結果を共有し、自分の離脱は
+  /// 自分の参照だけを外します。
   async fn remote_v1_poll(
     &self,
     target: &RunTarget,
-    source: &mut ReadSource,
     run_slug: &RunSlug,
     local_failure: RunReadFailure,
   ) -> Result<V1Outcome, Status> {
     let key = (target.resolved.project.as_str().to_owned(), run_slug.as_str().to_owned());
     let state = {
       let mut states = self.remote_v1.lock().await;
-      states.entry(key).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(RemoteV1State::new()))).clone()
+      states.entry(key.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(RemoteV1State::new()))).clone()
     };
-    let mut state = state.lock().await;
-    // 完了から 10 秒以内の結果は、同じ窓を待つ全員で共有します。時刻はサービスの時計
-    // （注入された壁時計）で測ります。
-    if let Some((done, outcome)) = &state.last_outcome {
-      if self.now() - *done < chrono::Duration::seconds(10) {
-        return Ok(outcome.clone());
+    let snapshot = {
+      let state = state.lock().await;
+      // 完了から 10 秒以内の結果は、同じ窓を待つ全員で共有します。時刻はサービスの
+      // 時計（注入された壁時計）で測ります。
+      if let Some((done, outcome)) = &state.last_outcome {
+        if self.now() - *done < chrono::Duration::seconds(10) {
+          return Ok(outcome.clone());
+        }
       }
-    }
-    if state.backoff_until.is_some_and(|until| until > self.now()) {
-      return Ok(state.held_outcome());
-    }
-    let cwd = target.resolved.cwd.clone();
-    if state.unconfirmed && state.hint_total.is_some() {
-      return self.remote_v1_hint(&mut state, source, &cwd, run_slug, local_failure).await;
-    }
-    // 全体確認: まず先頭ページを読み、末尾へ届かなければ末尾の1件だけを取り直します。
-    let mut hint = state.hint_total;
-    let first = match source.read_remote_run_page(&cwd, run_slug, 0, 50).await {
-      | Ok(value) => value,
-      | Err(error) => return Err(remote_failure_status(local_failure, &error)),
-    };
-    let Some(first) = validate_page(&first, run_slug, 0, 50, &mut hint) else {
-      state.hint_total = hint.or(state.hint_total);
-      return Ok(state.mark_unconfirmed(self.now()));
-    };
-    state.hint_total = Some(first.total);
-    if first.total == 0 {
-      if !first.rows.is_empty() {
-        return Ok(state.mark_unconfirmed(self.now()));
+      if state.backoff_until.is_some_and(|until| until > self.now()) {
+        return Ok(state.held_outcome());
       }
-      let window = ConfirmedWindow {
-        epoch:           fresh_v1_epoch(),
-        records:         Vec::new(),
-        oldest:          1,
-        next:            0,
-        omitted:         false,
-        total:           0,
-        last_row_json:   String::new(),
-        last_success_at: self.now(),
-      };
-      return Ok(state.confirm(window));
-    }
-    let end = first.rows.len() as u64;
-    if end == first.total {
-      let records: Vec<RunLogRecord> =
-        first.rows.iter().enumerate().map(|(index, row)| remote_record(row, index as u64)).collect();
-      let last_row_json = first.rows.last().map(Value::to_string).unwrap_or_default();
-      return Ok(self.confirm_remote(&mut state, records, first.total, last_row_json));
-    }
-    if end > first.total {
-      return Ok(state.mark_unconfirmed(self.now()));
-    }
-    let mut hint2 = Some(first.total);
-    let second = match source.read_remote_run_page(&cwd, run_slug, first.total - 1, 1).await {
-      | Ok(value) => value,
-      | Err(error) => return Err(remote_failure_status(local_failure, &error)),
+      state.clone()
     };
-    let Some(second) = validate_page(&second, run_slug, first.total - 1, 1, &mut hint2) else {
-      state.hint_total = hint2.or(state.hint_total);
-      return Ok(state.mark_unconfirmed(self.now()));
+    // 実行中の組があれば参加し、無ければ状態の写しを使って新しい組を作ります。
+    let (waiter, mut outcome_rx) = {
+      let mut jobs =
+        self.remote_v1_jobs.lock().map_err(|_| Status::internal("共有取得の表を取得できませんでした。"))?;
+      if let Some(entry) = jobs.get_mut(&key) {
+        entry.waiters = entry.waiters.saturating_add(1);
+        let waiter =
+          V1Waiter { jobs: self.remote_v1_jobs.clone(), key: key.clone(), generation: entry.generation };
+        (waiter, entry.outcome.clone())
+      } else {
+        let generation = NEXT_V1_JOB_GENERATION.fetch_add(1, Ordering::Relaxed);
+        let (sender, receiver) = tokio::sync::watch::channel(None);
+        jobs.insert(key.clone(), V1JobEntry { generation, waiters: 1, handle: None, outcome: receiver.clone() });
+        let waiter = V1Waiter { jobs: self.remote_v1_jobs.clone(), key: key.clone(), generation };
+        let handle = tokio::spawn(run_v1_job(V1Job {
+          jobs: self.remote_v1_jobs.clone(),
+          key: key.clone(),
+          generation,
+          state_slot: state.clone(),
+          snapshot,
+          source: self.read_source(&target.resolved),
+          cwd: target.resolved.cwd.clone(),
+          run_slug: run_slug.clone(),
+          local_failure,
+          clock: self.clock.clone(),
+          sender,
+        }));
+        if let Some(entry) = jobs.get_mut(&key) {
+          if entry.generation == generation {
+            entry.handle = Some(handle);
+          }
+        }
+        (waiter, receiver)
+      }
     };
-    if second.total != first.total || second.rows.len() != 1 {
-      state.hint_total = Some(second.total);
-      return Ok(state.mark_unconfirmed(self.now()));
+    // 組の結果を待ちます。自分の期限はハンドラ側の総上限が担い、future が落ちれば
+    // ガードが参照だけを外します（最後の待ち手なら組を片付けます）。
+    let result = loop {
+      if let Some(result) = outcome_rx.borrow().clone() {
+        break result;
+      }
+      if outcome_rx.changed().await.is_err() {
+        // 組が結果を残さずに終わった場合は、確認済みの窓を保持して返します。
+        let state = state.lock().await;
+        return Ok(state.held_outcome());
+      }
+    };
+    drop(waiter);
+    match &*result {
+      | Ok(outcome) => Ok(outcome.clone()),
+      | Err(shared) => Err(shared.to_status()),
     }
-    let records = vec![remote_record(&second.rows[0], first.total - 1)];
-    let last_row_json = second.rows[0].to_string();
-    Ok(self.confirm_remote(&mut state, records, first.total, last_row_json))
+  }
+}
+
+/// 共有取得の組の世代番号。
+static NEXT_V1_JOB_GENERATION: AtomicU64 = AtomicU64::new(1);
+
+/// 待ち手へ配るための、Status の写し。
+#[derive(Clone)]
+struct SharedStatus {
+  code:     tonic::Code,
+  message:  String,
+  metadata: tonic::metadata::MetadataMap,
+}
+
+impl SharedStatus {
+  fn capture(status: &Status) -> Self {
+    SharedStatus { code: status.code(), message: status.message().to_owned(), metadata: status.metadata().clone() }
   }
 
-  /// 未確認の次の取得グループ。ヒントの位置の1件だけで末尾を確かめます。
-  async fn remote_v1_hint(
-    &self,
-    state: &mut RemoteV1State,
-    source: &mut ReadSource,
-    cwd: &std::path::Path,
-    run_slug: &RunSlug,
-    local_failure: RunReadFailure,
-  ) -> Result<V1Outcome, Status> {
-    let hint = state.hint_total.expect("ヒントの総件数があります");
-    let offset = hint.saturating_sub(1);
-    let value = match source.read_remote_run_page(cwd, run_slug, offset, 1).await {
-      | Ok(value) => value,
-      | Err(error) => return Err(remote_failure_status(local_failure, &error)),
-    };
-    let mut seen_total = state.hint_total;
-    let page = validate_page(&value, run_slug, offset, 1, &mut seen_total);
-    state.hint_total = seen_total.or(state.hint_total);
-    let Some(page) = page else {
-      return Ok(state.mark_unconfirmed(self.now()));
-    };
-    if page.total != hint {
-      return Ok(state.mark_unconfirmed(self.now()));
-    }
-    if hint == 0 {
-      if !page.rows.is_empty() {
-        return Ok(state.mark_unconfirmed(self.now()));
-      }
-      let window = ConfirmedWindow {
-        epoch:           fresh_v1_epoch(),
-        records:         Vec::new(),
-        oldest:          1,
-        next:            0,
-        omitted:         false,
-        total:           0,
-        last_row_json:   String::new(),
-        last_success_at: self.now(),
-      };
-      return Ok(state.confirm(window));
-    }
-    if page.rows.len() != 1 {
-      return Ok(state.mark_unconfirmed(self.now()));
-    }
-    let row_json = page.rows[0].to_string();
-    if let Some(confirmed) = &state.confirmed {
-      if confirmed.total == hint && confirmed.last_row_json == row_json {
-        let mut adopted = confirmed.clone();
-        adopted.last_success_at = self.now();
-        return Ok(state.confirm(adopted));
-      }
-    }
-    let records = vec![remote_record(&page.rows[0], hint - 1)];
-    Ok(self.confirm_remote(state, records, hint, row_json))
+  fn to_status(&self) -> Status {
+    Status::with_metadata(self.code, self.message.clone(), self.metadata.clone())
   }
+}
 
-  /// 確認できた窓を記録する。前回と同じ履歴なら世代を保ちます。
-  fn confirm_remote(
-    &self,
-    state: &mut RemoteV1State,
-    records: Vec<RunLogRecord>,
-    total: u64,
-    last_row_json: String,
-  ) -> V1Outcome {
-    let (records, trimmed) = trim_window(records);
-    let oldest = records.first().map_or(1, |record| u64::try_from(record.sequence).unwrap_or(1));
-    let next = records.last().map_or(0, |record| u64::try_from(record.sequence).unwrap_or(0));
-    let omitted = trimmed || oldest > 1;
-    let epoch = match &state.confirmed {
-      | Some(previous)
-        if previous.total == total && previous.last_row_json == last_row_json && previous.records == records =>
-      {
-        previous.epoch
-      },
-      | _ => fresh_v1_epoch(),
-    };
-    let window =
-      ConfirmedWindow { epoch, records, oldest, next, omitted, total, last_row_json, last_success_at: self.now() };
-    state.confirm(window)
+/// 共有取得（1組）の結果。
+type V1JobResult = Result<V1Outcome, SharedStatus>;
+
+/// 実行中の共有取得。
+pub(super) struct V1JobEntry {
+  generation: u64,
+  waiters:    usize,
+  handle:     Option<tokio::task::JoinHandle<()>>,
+  outcome:    tokio::sync::watch::Receiver<Option<Arc<V1JobResult>>>,
+}
+
+/// 実行中の共有取得の表。(プロジェクト, run) ごとにサービスが持ちます。
+pub(super) type V1Jobs = Arc<Mutex<HashMap<(String, String), V1JobEntry>>>;
+
+/// 共有取得への参加を表すガード。落ちると自分の参照だけを外し、最後の待ち手が
+/// 離れたら実行中の取得を片付けます（後続ページも遅着結果の反映も行いません）。
+struct V1Waiter {
+  jobs:       V1Jobs,
+  key:        (String, String),
+  generation: u64,
+}
+
+impl Drop for V1Waiter {
+  fn drop(&mut self) {
+    let mut handle = None;
+    if let Ok(mut jobs) = self.jobs.lock() {
+      let is_current = jobs.get(&self.key).is_some_and(|entry| entry.generation == self.generation);
+      if is_current {
+        if let Some(entry) = jobs.get_mut(&self.key) {
+          entry.waiters = entry.waiters.saturating_sub(1);
+        }
+        if jobs.get(&self.key).is_some_and(|entry| entry.waiters == 0) {
+          handle = jobs.remove(&self.key).and_then(|mut entry| entry.handle.take());
+        }
+      }
+    }
+    if let Some(handle) = handle {
+      handle.abort();
+    }
   }
+}
+
+/// 共有取得の組1回分。開始から45秒の予算を持ち、遅い参加者は期限を延ばしません。
+struct V1Job {
+  jobs:          V1Jobs,
+  key:           (String, String),
+  generation:    u64,
+  state_slot:    Arc<tokio::sync::Mutex<RemoteV1State>>,
+  snapshot:      RemoteV1State,
+  source:        ReadSource,
+  cwd:           std::path::PathBuf,
+  run_slug:      RunSlug,
+  local_failure: RunReadFailure,
+  clock:         super::Clock,
+  sender:        tokio::sync::watch::Sender<Option<Arc<V1JobResult>>>,
+}
+
+/// 共有取得の組を実行する。完了時に自分がまだ登録されている組のときだけ、状態へ
+/// 反映して結果を待ち手へ配ります。全員が離脱した組の遅着結果は反映しません。
+async fn run_v1_job(job: V1Job) {
+  let V1Job { jobs, key, generation, state_slot, snapshot, source, cwd, run_slug, local_failure, clock, sender } = job;
+  let fetched = tokio::time::timeout(
+    std::time::Duration::from_secs(45),
+    fetch_remote_v1(snapshot, source, cwd, run_slug, local_failure, clock.clone()),
+  )
+  .await;
+  let registered = {
+    let Ok(mut jobs) = jobs.lock() else {
+      return;
+    };
+    let is_current = jobs.get(&key).is_some_and(|entry| entry.generation == generation);
+    if is_current {
+      jobs.remove(&key);
+    }
+    is_current
+  };
+  if !registered {
+    return;
+  }
+  let result: V1JobResult = match fetched {
+    | Ok((new_state, result)) => {
+      *state_slot.lock().await = new_state;
+      result.map_err(|status| SharedStatus::capture(&status))
+    },
+    | Err(_) => {
+      // 組の予算を使い切った場合は未確認として、確認済みの窓を保持します。
+      let mut state = state_slot.lock().await;
+      Ok(state.mark_unconfirmed((clock)()))
+    },
+  };
+  let _ = sender.send(Some(Arc::new(result)));
+}
+
+/// 状態の写しに対して末尾確認の取得を行い、更新後の状態と結果を返す。
+async fn fetch_remote_v1(
+  mut state: RemoteV1State,
+  mut source: ReadSource,
+  cwd: std::path::PathBuf,
+  run_slug: RunSlug,
+  local_failure: RunReadFailure,
+  clock: super::Clock,
+) -> (RemoteV1State, Result<V1Outcome, Status>) {
+  if state.unconfirmed && state.hint_total.is_some() {
+    let result = fetch_remote_v1_hint(&mut state, &mut source, &cwd, &run_slug, local_failure, &clock).await;
+    return (state, result);
+  }
+  // 全体確認: まず先頭ページを読み、末尾へ届かなければ末尾の1件だけを取り直します。
+  let mut hint = state.hint_total;
+  let first = match source.read_remote_run_page(&cwd, &run_slug, 0, 50).await {
+    | Ok(value) => value,
+    | Err(error) => return (state, Err(remote_failure_status(local_failure, &error))),
+  };
+  let Some(first) = validate_page(&first, &run_slug, 0, 50, &mut hint) else {
+    state.hint_total = hint.or(state.hint_total);
+    let outcome = state.mark_unconfirmed((clock)());
+    return (state, Ok(outcome));
+  };
+  state.hint_total = Some(first.total);
+  if first.total == 0 {
+    if !first.rows.is_empty() {
+      let outcome = state.mark_unconfirmed((clock)());
+      return (state, Ok(outcome));
+    }
+    let window = ConfirmedWindow {
+      epoch:           fresh_v1_epoch(),
+      records:         Vec::new(),
+      oldest:          1,
+      next:            0,
+      omitted:         false,
+      total:           0,
+      last_row_json:   String::new(),
+      last_success_at: (clock)(),
+    };
+    let outcome = state.confirm(window);
+    return (state, Ok(outcome));
+  }
+  let end = first.rows.len() as u64;
+  if end == first.total {
+    let records: Vec<RunLogRecord> =
+      first.rows.iter().enumerate().map(|(index, row)| remote_record(row, index as u64)).collect();
+    let last_row_json = first.rows.last().map(Value::to_string).unwrap_or_default();
+    let outcome = confirm_remote(&mut state, records, first.total, last_row_json, (clock)());
+    return (state, Ok(outcome));
+  }
+  if end > first.total {
+    let outcome = state.mark_unconfirmed((clock)());
+    return (state, Ok(outcome));
+  }
+  let mut hint2 = Some(first.total);
+  let second = match source.read_remote_run_page(&cwd, &run_slug, first.total - 1, 1).await {
+    | Ok(value) => value,
+    | Err(error) => return (state, Err(remote_failure_status(local_failure, &error))),
+  };
+  let Some(second) = validate_page(&second, &run_slug, first.total - 1, 1, &mut hint2) else {
+    state.hint_total = hint2.or(state.hint_total);
+    let outcome = state.mark_unconfirmed((clock)());
+    return (state, Ok(outcome));
+  };
+  if second.total != first.total || second.rows.len() != 1 {
+    state.hint_total = Some(second.total);
+    let outcome = state.mark_unconfirmed((clock)());
+    return (state, Ok(outcome));
+  }
+  let records = vec![remote_record(&second.rows[0], first.total - 1)];
+  let last_row_json = second.rows[0].to_string();
+  {
+    let outcome = confirm_remote(&mut state, records, first.total, last_row_json, (clock)());
+    (state, Ok(outcome))
+  }
+}
+
+/// 未確認の次の取得。ヒントの位置の1件だけで末尾を確かめます。
+async fn fetch_remote_v1_hint(
+  state: &mut RemoteV1State,
+  source: &mut ReadSource,
+  cwd: &std::path::Path,
+  run_slug: &RunSlug,
+  local_failure: RunReadFailure,
+  clock: &super::Clock,
+) -> Result<V1Outcome, Status> {
+  let now = (clock)();
+  let hint = state.hint_total.expect("ヒントの総件数があります");
+  let offset = hint.saturating_sub(1);
+  let value = match source.read_remote_run_page(cwd, run_slug, offset, 1).await {
+    | Ok(value) => value,
+    | Err(error) => return Err(remote_failure_status(local_failure, &error)),
+  };
+  let mut seen_total = state.hint_total;
+  let page = validate_page(&value, run_slug, offset, 1, &mut seen_total);
+  state.hint_total = seen_total.or(state.hint_total);
+  let Some(page) = page else {
+    return Ok(state.mark_unconfirmed(now));
+  };
+  if page.total != hint {
+    return Ok(state.mark_unconfirmed(now));
+  }
+  if hint == 0 {
+    if !page.rows.is_empty() {
+      return Ok(state.mark_unconfirmed(now));
+    }
+    let window = ConfirmedWindow {
+      epoch:           fresh_v1_epoch(),
+      records:         Vec::new(),
+      oldest:          1,
+      next:            0,
+      omitted:         false,
+      total:           0,
+      last_row_json:   String::new(),
+      last_success_at: now,
+    };
+    return Ok(state.confirm(window));
+  }
+  if page.rows.len() != 1 {
+    return Ok(state.mark_unconfirmed(now));
+  }
+  let row_json = page.rows[0].to_string();
+  if let Some(confirmed) = &state.confirmed {
+    if confirmed.total == hint && confirmed.last_row_json == row_json {
+      let mut adopted = confirmed.clone();
+      adopted.last_success_at = now;
+      return Ok(state.confirm(adopted));
+    }
+  }
+  let records = vec![remote_record(&page.rows[0], hint - 1)];
+  Ok(confirm_remote(state, records, hint, row_json, now))
+}
+
+/// 確認できた窓を記録する。前回と同じ履歴なら世代を保ちます。
+fn confirm_remote(
+  state: &mut RemoteV1State,
+  records: Vec<RunLogRecord>,
+  total: u64,
+  last_row_json: String,
+  now: DateTime<Utc>,
+) -> V1Outcome {
+  let (records, trimmed) = trim_window(records);
+  let oldest = records.first().map_or(1, |record| u64::try_from(record.sequence).unwrap_or(1));
+  let next = records.last().map_or(0, |record| u64::try_from(record.sequence).unwrap_or(0));
+  let omitted = trimmed || oldest > 1;
+  let epoch = match &state.confirmed {
+    | Some(previous)
+      if previous.total == total && previous.last_row_json == last_row_json && previous.records == records =>
+    {
+      previous.epoch
+    },
+    | _ => fresh_v1_epoch(),
+  };
+  let window = ConfirmedWindow { epoch, records, oldest, next, omitted, total, last_row_json, last_success_at: now };
+  state.confirm(window)
 }

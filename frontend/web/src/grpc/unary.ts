@@ -38,16 +38,31 @@ export const unary = <Request, Response>(
   ) => unknown,
   request: Request,
   options: grpc.CallOptions,
+  signal?: AbortSignal,
 ): Promise<Response> =>
   new Promise<Response>((resolve, reject) => {
-    invoke(request, new grpc.Metadata(), options, (error, response) => {
+    if (signal?.aborted === true) {
+      reject(new Error("要求が取り消されました。"));
+      return;
+    }
+    const call = invoke(request, new grpc.Metadata(), options, (error, response) => {
+      signal?.removeEventListener("abort", onAbort);
       if (error) {
         reject(isConnectionFailure(error) ? toBackendUnavailable(error) : error);
         return;
       }
       markBackendResponded();
       resolve(response);
-    });
+    }) as { cancel?: () => void } | undefined;
+    // 呼び出し側の中断（ブラウザーの切断など）を backend の呼び出しへ転送する。
+    const onAbort = () => {
+      try {
+        call?.cancel?.();
+      } catch {
+        // 取り消し自体の失敗は、応答側の結果で判断する。
+      }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 
 export const timedUnary = async <Response>(

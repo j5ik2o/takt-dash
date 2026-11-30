@@ -104,10 +104,12 @@ export type BackendClient = {
   getRunDetail(runSlug: string, timing?: TimingSink): Promise<GetRunDetailResponse>;
   getRunContent(runSlug: RunSlug, target: RunContentTarget): Promise<GetRunContentResponse>;
   // 位置を省くと、backend は全体を置き換える行を返す。recordVersion に 1 を渡すと記録の窓（v1）を要求する。
+  // signal を渡すと、その中断を backend の呼び出しへ転送する。
   getRunUpdates(
     runSlug: RunSlug,
     cursor: RunLogCursor | undefined,
     recordVersion?: number,
+    signal?: AbortSignal,
   ): Promise<GetRunUpdatesResponse>;
   getConversation(request: GetConversationRequest, timing?: TimingSink): Promise<GetConversationResponse>;
   getGoalDetail(goalId: string, timing?: TimingSink): Promise<GetGoalDetailResponse>;
@@ -321,7 +323,7 @@ function createRunOperations(
         (content) => content.runSlug === runSlug,
       );
     },
-    getRunUpdates: async (runSlug, cursor, recordVersion = 0) => {
+    getRunUpdates: async (runSlug, cursor, recordVersion = 0, signal?: AbortSignal) => {
       const request: GetRunUpdatesRequest = {
         runSlug,
         recordVersion,
@@ -334,6 +336,7 @@ function createRunOperations(
           request,
           // 追記分も backend の総上限（45 秒）に合わせ、Web は 50 秒まで待つ（issue #80 A1）。
           runDetailOptions(),
+          signal,
         ),
       );
       // 公開射影の保証が無い（旧 backend の）追記分は、行の本文を写さない最小表示へ

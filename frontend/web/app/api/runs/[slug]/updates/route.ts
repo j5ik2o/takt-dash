@@ -78,9 +78,13 @@ export async function GET(request: NextRequest, context: RunUpdatesRouteContext)
     return errorResponse("run と続きの位置（epoch と after の両方か、どちらも無し）を正しく指定してください。", 400);
   }
   try {
-    const updates = await getBackendClient().getRunUpdates(runSlug, cursor, recordVersion);
+    // ブラウザーの切断は backend の呼び出しへ転送し、backend 側の待ち手を離脱させる。
+    const updates = await getBackendClient().getRunUpdates(runSlug, cursor, recordVersion, request.signal);
     return Response.json(GetRunUpdatesResponse.toJSON(updates), { headers: NO_STORE });
   } catch (error) {
+    if (request.signal.aborted) {
+      return new Response(null, { status: 499, headers: NO_STORE });
+    }
     if (error instanceof RunNotFoundError) {
       return errorResponse("run が見つかりません。", 404);
     }
