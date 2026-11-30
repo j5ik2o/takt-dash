@@ -343,12 +343,12 @@ mod tests {
       });
     }
 
-    /// 設計の PBT 3：回り道の道具の時間切れは必ず DEADLINE_EXCEEDED。時間切れ以外の輸送の失敗は
-    /// UNAVAILABLE で、NOT_FOUND にはならない。takt-mcp が答えた失敗は保存場所の失敗の状態。
+    /// PBT 3：遠隔での期限切れには upstream-slow、その他の上流失敗には upstream-failed を返す。
+    /// ローカル未掲載でも、旧上流の診断文から対象の不在を判定しない。
     #[test]
     fn remote_failure_status_never_turns_a_transport_failure_into_not_found(
       local_kind in 0usize..2,
-      remote_kind in 0usize..12,
+      remote_kind in 0usize..13,
       seconds in any::<u64>(),
       code in any::<i64>(),
       text in ".{0,16}",
@@ -369,14 +369,17 @@ mod tests {
         | 8 => ToolError::Transport(TransportError::Protocol(text.clone())),
         | 9 => ToolError::Transport(TransportError::Rpc { code, message: text.clone() }),
         | 10 => ToolError::Tool(ToolCallError { tool: "takt_get_run".to_owned(), message: text.clone(), refused: true }),
-        | _ => ToolError::Parse(text.clone()),
+        | 11 => ToolError::Parse(text.clone()),
+        | _ => ToolError::Transport(TransportError::NotSentTimeout(seconds)),
       };
       let status = remote_failure_status(local(), &remote);
-      match remote_kind {
-        | 0 => prop_assert_eq!(status.code(), tonic::Code::DeadlineExceeded),
-        | 1..=8 => prop_assert_eq!(status.code(), tonic::Code::Unavailable),
-        | _ => prop_assert_eq!(status.code(), run_read_failure_status(local()).code()),
-      }
+      let (code, class, summary) = match remote_kind {
+        | 0 | 12 => (tonic::Code::DeadlineExceeded, "upstream-slow", "takt-mcp からの取得に時間がかかっています。"),
+        | _ => (tonic::Code::Unavailable, "upstream-failed", "takt-mcp から取得できませんでした。"),
+      };
+      prop_assert_eq!(status.code(), code);
+      prop_assert_eq!(status.metadata().get("x-takt-dash-failure").and_then(|v| v.to_str().ok()), Some(class));
+      prop_assert_eq!(status.message(), summary);
     }
   }
 }
