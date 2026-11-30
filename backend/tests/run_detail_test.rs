@@ -514,18 +514,26 @@ async fn get_run_detail_returns_not_found_for_an_unknown_run_slug() {
 }
 
 #[tokio::test]
-async fn get_run_detail_returns_not_found_for_a_run_missing_from_the_task_table() {
-  // 状態ストアにはあるが、tasks.yaml の対応表に載っておらず、takt_get_run でも読めない run は
-  // Not Found です。
+async fn legacy_run_not_found_text_for_a_locally_unlisted_run_is_upstream_failed() {
+  // 旧 TAKT は run 不在でも meta の読み取り失敗でもこの文面を返す。
   let mut state = mcp_state();
-  state["isError"] = json!(["takt_get_run"]);
+  state["toolErrors"] = json!({ "takt_get_run": "Run read failed: Run not found: run-1" });
   let harness = seeded_harness(state);
   let fixture = RunFixture::new(harness.project_dir());
   fixture.write_tasks(&[RunTaskLine { run_slug: Some("other-run"), source_run_slug: None }]);
 
   let status = request_detail(&harness, "run-1").await.expect_err("対応表に無い run は詳細を返しません");
 
-  assert_eq!(status.code(), tonic::Code::NotFound, "対応表に無い run は Not Found です: {status:?}");
+  assert!(harness
+    .recorded_calls()
+    .iter()
+    .any(|call| call.name == "takt_get_run" && call.arguments["runSlug"] == "run-1"));
+  assert_eq!(status.code(), tonic::Code::Unavailable);
+  assert_eq!(
+    status.metadata().get("x-takt-dash-failure").and_then(|value| value.to_str().ok()),
+    Some("upstream-failed")
+  );
+  assert_eq!(status.message(), "takt-mcp から取得できませんでした。");
 }
 
 /// takt_get_run が run-1 をリモートのサーバーの値で返す mock の状態。ローカルの保存場所の値と

@@ -486,15 +486,18 @@ async fn tool_error_for_a_locally_unlisted_run_is_upstream_failed() {
 }
 
 #[tokio::test]
+async fn legacy_report_absence_text_after_listing_is_upstream_failed() {
+  assert_unlisted_run_upstream_failure("toolErrors", json!("Run read failed: Selected report does not exist")).await;
+}
+
+#[tokio::test]
 async fn rpc_error_for_a_locally_unlisted_run_is_upstream_failed() {
   let error = json!({"code": -32603, "message": "synthetic internal error"});
   assert_unlisted_run_upstream_failure("rpcReplies", json!({ "error": error })).await;
 }
 
 #[tokio::test]
-async fn get_run_content_keeps_not_found_when_the_run_is_neither_listed_nor_readable_from_takt_get_run() {
-  // ローカルの tasks.yaml に載っておらず、takt_get_run でも読めない run のレポートは Not Found
-  // です。
+async fn an_unpublished_report_name_is_not_found_even_when_the_local_task_table_omits_the_run() {
   let mut state = remote_report_state("remote-plan.md", "リモートの計画本文");
   state["isError"] = json!(["takt_get_run"]);
   let harness = remote_harness(state);
@@ -503,9 +506,11 @@ async fn get_run_content_keeps_not_found_when_the_run_is_neither_listed_nor_read
 
   let status = request_content(&harness, report_request("run-1", "remote-plan.md"))
     .await
-    .expect_err("対応表に無く takt_get_run でも読めない run のレポートは返しません");
+    .expect_err("未登録の元名を直接指定しても本文を返さない");
 
-  assert_eq!(status.code(), tonic::Code::NotFound, "対応表に無い run は Not Found です: {status:?}");
+  assert_eq!(status.code(), tonic::Code::NotFound);
+  assert_eq!(status.message(), "レポートが見つかりません。");
+  assert!(harness.recorded_calls().is_empty(), "未登録名は上流への問い合わせ前に不在が確定する");
 }
 
 /// takt_get_run が run-1 の指示書として返す mock の状態。指示書は本文（content）まで含む。
@@ -594,13 +599,13 @@ async fn get_run_content_reads_a_remote_instruction_larger_than_one_page_in_full
 }
 
 #[tokio::test]
-async fn get_run_content_keeps_not_found_for_an_instruction_of_a_run_neither_listed_nor_readable() {
+async fn legacy_instruction_absence_text_for_a_locally_unlisted_run_is_upstream_failed() {
   // ローカルの tasks.yaml に載っておらず、takt_get_run でも読めない run の指示書は Not Found
   // です。
   let mut state = remote_instruction_state(json!([
     { "instructionId": 1, "issuedAt": "2026-11-13T08:50:00Z", "state": "pending", "content": "リモートの指示本文" },
   ]));
-  state["isError"] = json!(["takt_get_run"]);
+  state["toolErrors"] = json!({ "takt_get_run": "Run read failed: Selected instruction does not exist" });
   let harness = remote_harness(state);
   let fixture = RunFixture::new(harness.project_dir());
   fixture.write_tasks(&[RunTaskLine { run_slug: Some("other-run"), source_run_slug: None }]);
@@ -609,7 +614,8 @@ async fn get_run_content_keeps_not_found_for_an_instruction_of_a_run_neither_lis
     .await
     .expect_err("対応表に無く takt_get_run でも読めない run の指示書は返しません");
 
-  assert_eq!(status.code(), tonic::Code::NotFound, "対応表に無い run は Not Found です: {status:?}");
+  assert_read_instruction_through_takt_get_run(&harness, 1);
+  assert_content_failure(status, tonic::Code::Unavailable, "upstream-failed", "takt-mcp から取得できませんでした。");
 }
 
 #[tokio::test]
