@@ -483,3 +483,159 @@ test("A1 旧 backend の位置なし初回を1回で確定し、次の v0 差分
   assert.deepEqual(next.cursor, { epoch: 11, sequence: 4 });
   assert.equal(next.activity?.toolUseCount, 4);
 });
+
+function confirmedDisplay(view: RunLogView) {
+  const { recordVersion, lines, activity, lastSuccessAt, tailUnconfirmed, historyOmitted } = view;
+  return { recordVersion, lines, activity, lastSuccessAt, tailUnconfirmed, historyOmitted };
+}
+
+type LogRequest = { version: number; cursor: RunLogView["cursor"] };
+
+function legacyReply(cursor: LogRequest["cursor"], last: number): RunUpdates {
+  const reset = cursor?.epoch !== 11;
+  const first = reset ? Math.max(1, last - 19) : cursor.sequence + 1;
+  return restoreRunUpdates({
+    epoch: 11,
+    reset,
+    lines: Array.from({ length: last - first + 1 }, (_, offset) => {
+      const sequence = first + offset;
+      return { sequence, text: `legacy row ${sequence}` };
+    }),
+    activity: { latestTool: "Read", toolUseCount: last, updatedAt: confirmedAt },
+  });
+}
+
+for (const outcome of ["旧版 reset", "通信失敗", "未知版"] as const) {
+  test(`A1 v1 探索が「${outcome}」なら確定表示を保ち、次は通常取得か旧版探索に移る`, async (t) => {
+    t.mock.timers.enable({ apis: ["setTimeout"] });
+    const controller = new AbortController();
+    t.after(() => controller.abort());
+
+    const first = applyRunUpdates(initialRunLogView("", false), legacyReply(undefined, 20));
+    const legacy = applyRunUpdates(first, legacyReply(first.cursor, 40));
+    assert.equal(legacy.lines.length, 40, "旧 backend の reset で返る20行より十分に多く積む");
+    let latest = legacy;
+    let probe: LogRequest | undefined;
+    let requestAfterProbe: LogRequest | undefined;
+    let viewBeforeNextRequest: RunLogView | undefined;
+    const transportFailure = new Error("synthetic transport failure");
+
+    const handle = startRunLogUpdates({
+      signal: controller.signal,
+      intervalMs: 1000,
+      initialView: legacy,
+      fetchUpdates: async (cursor, version) => {
+        if (probe !== undefined) {
+          requestAfterProbe = { version, cursor };
+          viewBeforeNextRequest = latest;
+          return legacyReply(cursor, 41);
+        }
+        if (version === 1) {
+          probe = { version, cursor };
+          if (outcome === "通信失敗") throw transportFailure;
+          if (outcome === "未知版") return restoreRunUpdates({ epoch: 17, recordVersion: 9 });
+          // 旧 backend は要求版を無視し、位置を送らない要求には末尾20行を返す。
+          return legacyReply(cursor, 41);
+        }
+        return legacyReply(cursor, 40);
+      },
+      onView: (view) => { latest = view; },
+      onError: () => {},
+    });
+
+    // 探索の周期数は受け入れ条件にせず、最初の探索の次の要求まで進める。
+    const watchdog = AbortSignal.timeout(1500);
+    try {
+      while (requestAfterProbe === undefined && !watchdog.aborted) {
+        await nextTurn();
+        t.mock.timers.tick(1000);
+      }
+      await nextTurn();
+    } finally {
+      handle.stop();
+    }
+
+    assert.deepEqual(probe, { version: 1, cursor: undefined }, "v1 を位置なしで探索する");
+    assert.ok(viewBeforeNextRequest, "探索の次の取得が始まる");
+    if (outcome === "未知版") {
+      assert.deepEqual(requestAfterProbe, { version: 0, cursor: undefined }, "未知版には位置なし v0 を一度試す");
+      assert.deepEqual(confirmedDisplay(viewBeforeNextRequest), confirmedDisplay(legacy));
+    } else {
+      assert.deepEqual(
+        { nextRequest: requestAfterProbe, cursor: viewBeforeNextRequest.cursor, display: confirmedDisplay(viewBeforeNextRequest) },
+        { nextRequest: { version: 0, cursor: legacy.cursor }, cursor: legacy.cursor, display: confirmedDisplay(legacy) },
+        "探索の結果を表示に混ぜず、確定済みの位置から v0 の通常取得を再開する",
+      );
+      assert.deepEqual(latest.cursor, { epoch: 11, sequence: 41 });
+      assert.deepEqual(texts(latest), [...texts(legacy), "legacy row 41"]);
+      assert.equal(latest.activity?.toolUseCount, 41);
+    }
+  });
+}
+
+test("A1 初回の位置なし v0 空応答は RSC の行を保って活動を反映し、正規 reset を受けられる", () => {
+  const initial = initialRunLogView("初期の行", false);
+  const activity = { latestTool: "Read", toolUseCount: 4 };
+  const empty = applyRunUpdates(initial, restoreRunUpdates({ epoch: 11, activity }));
+  assert.equal(empty.recordVersion, 0);
+  assert.deepEqual(texts(empty), ["初期の行"]);
+  assert.equal(empty.cursor, undefined);
+  assert.deepEqual(empty.activity, { ...activity, updatedAt: undefined });
+  assert.equal(runLog.runLogRequestVersion(empty), 0);
+
+  const next = applyRunUpdates(empty, legacyReset());
+  assert.deepEqual(texts(next), ["legacy row"]);
+  assert.deepEqual(next.cursor, { epoch: 11, sequence: 3 });
+});
+
+test("A1 v0 への切替待ちでは空差分で版・活動・鮮度を確定せず、正規 reset を待つ", () => {
+  const base = unconfirmedRemoteWindow();
+  const waiting = applyRunUpdates(base, legacyReset());
+  const empty = applyRunUpdates(waiting, restoreRunUpdates({ epoch: 11, activity: { toolUseCount: 99 } }));
+  assert.deepEqual(confirmedDisplay(empty), confirmedDisplay(base));
+  assert.equal(empty.cursor, undefined);
+  assert.equal(runLog.runLogRequestVersion(empty), 0);
+
+  const confirmed = applyRunUpdates(empty, legacyReset());
+  assert.equal(confirmed.recordVersion, 0);
+  assert.deepEqual(texts(confirmed), ["legacy row"]);
+  assert.deepEqual(confirmed.cursor, { epoch: 11, sequence: 3 });
+  assert.equal(confirmed.activity?.toolUseCount, 3);
+  assert.equal(confirmed.lastSuccessAt, undefined);
+  assert.notEqual(confirmed.tailUnconfirmed, true);
+});
+
+test("A1 v1 への切替待ちでは末尾未確認で版・活動・鮮度を確定せず、正規 reset を待つ", () => {
+  const legacy = applyRunUpdates(initialRunLogView("", false), legacyReset());
+  const waiting = applyRunUpdates(legacy, v1({ tailUnconfirmed: true }));
+  const unconfirmed = applyRunUpdates(waiting, v1({
+    tailUnconfirmed: true, activity: { toolUseCount: 99 }, lastSuccessAt: laterAt,
+  }));
+  assert.deepEqual(confirmedDisplay(unconfirmed), confirmedDisplay(legacy));
+  assert.equal(unconfirmed.cursor, undefined);
+  assert.equal(runLog.runLogRequestVersion(unconfirmed), 1);
+
+  const confirmed = applyRunUpdates(unconfirmed, v1({
+    reset: true, epoch: 17, oldestSequence: 1, nextSequence: 1,
+    records: [bodyRecord(1)], activity: { toolUseCount: 8 }, lastSuccessAt: laterAt,
+  }));
+  assert.equal(confirmed.recordVersion, 1);
+  assert.deepEqual(texts(confirmed), ["step_complete plan"]);
+  assert.deepEqual(confirmed.cursor, { epoch: 17, sequence: 1 });
+  assert.equal(confirmed.activity?.toolUseCount, 8);
+  assert.deepEqual(confirmed.lastSuccessAt, new Date(laterAt));
+});
+
+test("A1 切替待ちの位置なし v0 差分でも、他の項目より先に logsRemoved を採用する", () => {
+  const base = unconfirmedRemoteWindow();
+  const waiting = applyRunUpdates(base, legacyReset());
+  const removed = applyRunUpdates(waiting, restoreRunUpdates({
+    epoch: 11, logsRemoved: true, lines: [{ sequence: 6, text: "delta" }], activity: { toolUseCount: 99 },
+  }));
+  assert.equal(removed.logsRemoved, true);
+  assert.deepEqual(removed.lines, []);
+  assert.equal(removed.cursor, undefined);
+  assert.equal(removed.recordVersion, base.recordVersion);
+  assert.deepEqual(removed.activity, base.activity);
+  assert.deepEqual(removed.lastSuccessAt, base.lastSuccessAt);
+});
