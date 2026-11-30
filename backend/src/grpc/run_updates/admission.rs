@@ -59,7 +59,8 @@ const MAX_RETIRED_KEYS_PER_PROJECT: usize = 32;
 
 /// 退避が決まった窓の鍵を、積んだ順序と一緒に持つ記録。再入場しない窓の記録が
 /// 積み上がり続けないよう、プロジェクトごとに上限を保ちます。落とした記録の
-/// 窓は、状態側の保持上限（32枠）でも古いものから追い出されます。
+/// 鍵は呼び出し側へ返し、呼び出し側が対応する遠隔の状態をその場で捨てます。
+/// 記録だけが落ちて状態が残ると、再入場で古い世代が再利用されてしまうためです。
 #[derive(Default)]
 pub(crate) struct RetiredKeys {
   marks: HashMap<(String, String), u64>,
@@ -68,11 +69,12 @@ pub(crate) struct RetiredKeys {
 
 impl RetiredKeys {
   /// 退避の鍵を積みます。同じプロジェクトの記録が上限を超えたら、古いものから
-  /// 落とします。
-  pub(crate) fn insert(&mut self, key: (String, String)) {
+  /// 落とし、落とした鍵を返します。
+  pub(crate) fn insert(&mut self, key: (String, String)) -> Vec<(String, String)> {
     let order = self.next;
     self.next = self.next.saturating_add(1);
     self.marks.insert(key.clone(), order);
+    let mut pruned = Vec::new();
     while self.marks.keys().filter(|(project, _)| project == &key.0).count() > MAX_RETIRED_KEYS_PER_PROJECT {
       let oldest = self
         .marks
@@ -83,10 +85,12 @@ impl RetiredKeys {
       match oldest {
         | Some(candidate) => {
           self.marks.remove(&candidate);
+          pruned.push(candidate);
         },
         | None => break,
       }
     }
+    pruned
   }
 
   /// 退避の鍵を1件受け取ります。記録があれば true を返します。
