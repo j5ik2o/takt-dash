@@ -470,8 +470,12 @@ export function createConversationResponse(
   };
 }
 
+// 通常の成功応答を返す合成 backend が付ける公開保証。版混在の試験はこの値を上書きする。
+export const verifiedRunProjection = { publicProjectionVersion: 1 };
+
 export function createRunDetailResponse(runSlug = "run-aaa"): GetRunDetailResponse {
   return {
+    ...verifiedRunProjection,
     runSlug,
     sessionId: "session-aaa",
     serverId: "mini",

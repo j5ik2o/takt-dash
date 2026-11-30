@@ -27,10 +27,8 @@ fn body_mark() -> String {
 }
 
 pub(super) async fn detail(client: &mut Client, slug: &str) -> GetRunDetailResponse {
-  let response = client
-    .get_run_detail(GetRunDetailRequest { run_slug: slug.into(), ..Default::default() })
-    .await
-    .unwrap_or_else(|_| panic!("detail RPC"));
+  let response =
+    client.get_run_detail(GetRunDetailRequest { run_slug: slug.into() }).await.unwrap_or_else(|_| panic!("detail RPC"));
   assert!(public_metadata(response.metadata()), "detail metadata");
   response.into_inner()
 }
@@ -385,7 +383,9 @@ async fn a1_remote_report_alias_hides_the_upstream_name_and_error() {
   state["toolErrors"] = json!({"takt_get_run":format!("{} {}", source_name(), body())});
   harness.rewrite_state(state);
   let unread = listed_name(&list, 4);
-  let failure = c.get_run_content(report_request("run-1", unread)).await.err().expect("upstream read failure");
+  let Err(failure) = c.get_run_content(report_request("run-1", unread)).await else {
+    panic!("upstream read failure expected");
+  };
   server.stop().await;
   logs.rewind().expect("rewind tracing output");
   let mut captured = String::new();

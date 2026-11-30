@@ -9,7 +9,8 @@ import * as grpc from "@grpc/grpc-js";
 import { NextRequest } from "next/server";
 import { reserveClosedAddress, startTaktDashServer } from "../support/grpc-server.ts";
 import { GET as getRunUpdates } from "../../app/api/runs/[slug]/updates/route.ts";
-import type { GetRunUpdatesRequest, GetRunUpdatesResponse } from "../../src/proto/taktdash.ts";
+import { GetRunUpdatesResponse, type GetRunUpdatesRequest } from "../../src/proto/taktdash.ts";
+import { verifiedRunProjection } from "../support/fixtures.ts";
 import { closeBackendClient } from "../../src/grpc/client.ts";
 import { restoreRunUpdates } from "../../src/state/run-log-stream.ts";
 
@@ -32,6 +33,8 @@ const withServerEnv = async <T>(address: string, run: () => Promise<T>): Promise
 const runContext = (slug: string) => ({ params: Promise.resolve({ slug }) });
 
 const updatesResponse = (overrides: Partial<GetRunUpdatesResponse> = {}): GetRunUpdatesResponse => ({
+  ...GetRunUpdatesResponse.create(),
+  ...verifiedRunProjection,
   runSlug: "run-aaa",
   epoch: 7,
   reset: false,
@@ -72,6 +75,34 @@ test("位置付きの要求は、世代と番号を GetRunUpdates へ渡し、�
     await server.shutdown();
   }
 });
+
+for (const version of [undefined, 7]) {
+  test(`公開保証が${version === undefined ? "欠落" : "未知"}の v0 応答は、未保証の本文と道具名を伏せて行順と活動件数を保つ`, async () => {
+    const lineMark = ["Unverified", "Update", "578"].join("");
+    const toolMark = ["Unverified", "Tool", "578"].join("");
+    const runUpdates = GetRunUpdatesResponse.fromJSON({
+      runSlug: "run-aaa", epoch: 7, reset: true, publicProjectionVersion: version,
+      lines: [{ sequence: 12, text: `first ${lineMark}` }, { sequence: 13, text: `second ${lineMark}` }],
+      activity: { latestTool: toolMark, toolUseCount: 12 },
+    });
+    const server = await startTaktDashServer({ runUpdates });
+    try {
+      await withServerEnv(server.address, async () => {
+        const response = await getRunUpdates(new NextRequest("http://localhost/api/runs/run-aaa/updates"), runContext("run-aaa"));
+        assert.equal(response.status, 200);
+        const wire = await response.text();
+        const restored = restoreRunUpdates(JSON.parse(wire));
+        assert.deepEqual(restored.lines.map((line) => line.sequence), [12, 13]);
+        assert.equal(restored.epoch, 7);
+        assert.equal(restored.reset, true);
+        assert.equal(restored.activity.toolUseCount, 12);
+        assert.deepEqual([wire.includes(lineMark), wire.includes(toolMark)], [false, false], "BFF 応答の行・道具名に残った印");
+      });
+    } finally {
+      await server.shutdown();
+    }
+  });
+}
 
 test("位置の無い最初の要求は、世代も番号も付けずに GetRunUpdates を呼ぶ", async () => {
   let received: GetRunUpdatesRequest | undefined;
