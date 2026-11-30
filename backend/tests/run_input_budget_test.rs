@@ -244,3 +244,54 @@ fn decoded_body_batch_fits_the_working_budget_before_projection() {
     + entries * (std::mem::size_of::<String>() + std::mem::size_of::<Value>());
   assert!(lower_bound <= 2 * MIB, "decoded records alone occupy at least {lower_bound} bytes");
 }
+
+// Invoke the handler directly so a client-side or tonic transport timer cannot
+// hide the amount of deadline that the handler actually applies to its work.
+fn local_deadline_with_queued_worker(client_timeout: Option<&'static str>, elapsed: std::time::Duration) {
+  tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap().block_on(async {
+    let (harness, _) = fixture();
+    let service = service(&harness);
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let worker = tokio::task::spawn_blocking(move || {
+      let _ = started.send(());
+      let _ = held.recv();
+    });
+    ready.await.unwrap();
+
+    let mut request = request(None);
+    if let Some(value) = client_timeout {
+      request.metadata_mut().insert("grpc-timeout", value.parse().unwrap());
+    }
+    tokio::time::pause();
+    let mut pending = service.get_run_updates(request);
+    tokio::select! { biased;
+      _ = &mut pending => panic!("local updates completed despite the occupied worker"),
+      _ = std::future::ready(()) => {}
+    }
+    tokio::time::advance(elapsed).await;
+    let expired = tokio::select! { biased;
+      result = &mut pending => Some(result),
+      _ = std::future::ready(()) => None,
+    };
+    drop(pending);
+    tokio::time::resume();
+    release.send(()).unwrap();
+    worker.await.unwrap();
+
+    let status = expired.expect("the received deadline elapsed while the local worker was queued").unwrap_err();
+    assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+    assert!(status.metadata().get("x-takt-dash-failure").is_none(), "local expiry has no upstream classification");
+    assert!(harness.recorded_calls().is_empty(), "no upstream call for a local deadline");
+  });
+}
+
+#[test]
+fn queued_local_work_counts_against_the_received_client_deadline() {
+  local_deadline_with_queued_worker(Some("5000m"), std::time::Duration::from_secs(6));
+}
+
+#[test]
+fn queued_local_work_counts_against_the_backend_deadline_without_a_client_limit() {
+  local_deadline_with_queued_worker(None, std::time::Duration::from_secs(46));
+}

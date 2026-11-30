@@ -218,6 +218,7 @@ test("分類なしの期限終了は上流の遅れと断定せず、診断文�
       const body = await response.json();
       assert.doesNotMatch(body.error, /SyntheticDeadlineDiagnostic|takt-mcp/);
       assert.notEqual(body.failure, "upstream-slow");
+      assert.match(body.error, /backend が応答しません/, "ローカルの期限終了を接続不能と区別する");
     });
   } finally {
     await server.shutdown();
