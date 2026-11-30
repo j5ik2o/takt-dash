@@ -214,6 +214,12 @@ impl TaktDashServiceImpl {
         ..Default::default()
       }),
       | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
+        // 遠隔へ切り替える直前に絶対期限を確かめます。ローカルの段で
+        // 尽きていたら、遠隔の作業は始めずにローカルの分類で返します
+        // （issue #80 A1、設計69・177行）。
+        if tokio::time::Instant::now() >= deadline {
+          return Err(Status::deadline_exceeded("取得に時間がかかっています。"));
+        }
         let outcome = self.remote_v1_poll(target, &run_slug, failure, deadline).await?;
         if !outcome.tail_unconfirmed {
           self.renew_v1_lease(project, &run_slug);

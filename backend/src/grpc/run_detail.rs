@@ -187,6 +187,11 @@ impl TaktDashServiceImpl {
       // プロジェクトなど）は takt_get_run から読みます。takt_get_run でも読めなければ、保存場所の
       // 読み取りの失敗を返します。
       | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
+        // 遠隔へ切り替える直前に絶対期限を確かめます。ローカルの段で
+        // 尽きていたら、遠隔の作業は始めずにローカルの分類で返します。
+        if tokio::time::Instant::now() >= deadline {
+          return Err(Status::deadline_exceeded("詳細の取得に時間がかかっています。"));
+        }
         let mut source = self.read_source(&target.resolved);
         // 遠隔の段にも同じ絶対期限を渡します。遠隔の段で総期限へ達したら、
         // 段階を区別して固定分類の期限切れを返します（issue #80 A1）。
@@ -310,6 +315,11 @@ pub(super) async fn remote_run_updates(
   failure: RunReadFailure,
   deadline: tokio::time::Instant,
 ) -> Result<RunUpdates, Status> {
+  // 遠隔を始める直前に絶対期限を確かめます。尽きていたら遠隔の作業は
+  // 始めずに、ローカルの分類で返します。
+  if tokio::time::Instant::now() >= deadline {
+    return Err(Status::deadline_exceeded("取得に時間がかかっています。"));
+  }
   // 遠隔の段にも、受信時点で固定した同じ絶対期限を渡します。遠隔の段で
   // 総期限へ達したら、固定分類の期限切れを返します（issue #80 A1）。
   let remote = match tokio::time::timeout_at(deadline, source.read_remote_run(cwd, run_slug)).await {
