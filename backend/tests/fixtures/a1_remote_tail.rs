@@ -733,3 +733,131 @@ async fn an_invalid_probe_cannot_spend_a_third_call_or_replace_the_confirmed_win
   assert_eq!(group.first(), Some(&(119, 50)));
   assert!(group.len() <= 2, "an invalid probe still counts toward the two-call budget; observed {}", group.len());
 }
+
+async fn advance_deadline_clock(by: Duration) {
+  tokio::time::pause();
+  tokio::time::advance(by).await;
+  tokio::time::resume();
+}
+
+async fn park_remote_waiter<T>(request: &mut (impl std::future::Future<Output = T> + Unpin)) {
+  tokio::select! { biased;
+    _ = &mut *request => panic!("the remote request completed before local dispatch"),
+    _ = std::future::ready(()) => {}
+  }
+  // The runtime has one blocking worker. This marker comes after the local
+  // lookup; polling again moves the handler to its remote wait.
+  tokio::task::spawn_blocking(|| ()).await.unwrap();
+  tokio::select! { biased;
+    _ = &mut *request => panic!("the remote request completed before its deadline"),
+    _ = std::future::ready(()) => {}
+  }
+  tokio::task::yield_now().await;
+}
+
+fn assert_upstream_deadline<T>(reply: Result<T, tonic::Status>) {
+  let Err(status) = reply else {
+    panic!("remote deadline returned an unconfirmed success without the fixed failure classification");
+  };
+  assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+  assert_eq!(status.metadata().get("x-takt-dash-failure").and_then(|value| value.to_str().ok()), Some("upstream-slow"));
+}
+
+#[test]
+fn a_short_remote_waiter_expires_without_cancelling_a_later_waiter() {
+  use takt_dash_backend::takt_dash::v1::takt_dash_service_server::TaktDashService;
+
+  tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap().block_on(async {
+    let dir = tempfile::tempdir().unwrap();
+    let trace = dir.path().join("pages.jsonl");
+    let mut fixture = page_state(1, false);
+    fixture["timeline"] = json!(trace);
+    fixture["holdPage"] = json!({"name":"takt_get_run","offset":0});
+    let harness = GrpcHarness::builder()
+      .single_project(project("first", project_dir()), server_meta(), fixture.clone())
+      .http_read()
+      .build();
+    let at = time("2026-11-30T09:00:00Z");
+    harness.store.record_success(
+      "first",
+      ProjectSnapshot { runs: vec![run(RUN, "plan", at)], ..ProjectSnapshot::empty() },
+      at,
+    );
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    let service = grpc_harness::service_with_clock(&harness, Arc::new(move || at), shutdown);
+
+    let mut request = tonic::Request::new(super::a1_updates_wire::v1_request(RUN));
+    request.metadata_mut().insert("grpc-timeout", "5000m".parse().unwrap());
+    let mut short = service.get_run_updates(request);
+    tokio::select! {
+      _ = &mut short => panic!("the short waiter completed before the held upstream page began"),
+      _ = wait_for_page(&trace, 0, &["start"]) => {}
+    }
+    advance_deadline_clock(Duration::from_secs(4)).await;
+
+    let mut later = service.get_run_updates(tonic::Request::new(super::a1_updates_wire::v1_request(RUN)));
+    park_remote_waiter(&mut later).await;
+    advance_deadline_clock(Duration::from_secs(2)).await;
+    let short_reply = tokio::time::timeout(Duration::from_secs(1), short).await.expect("only the short waiter expires");
+
+    fixture.as_object_mut().unwrap().remove("holdPage");
+    harness.rewrite_state(fixture);
+    let reply = later.await.unwrap().into_inner();
+    assert!(!reply.tail_unconfirmed && reply.records.len() == 1);
+    assert_eq!(harness.http_recorded_calls().len(), 1, "the later waiter completed the same upstream request");
+    assert_upstream_deadline(short_reply);
+  });
+}
+
+#[test]
+fn the_shared_remote_budget_expires_before_the_later_waiters_own_deadline() {
+  use takt_dash_backend::{
+    config::McpConnection, mcp::HttpReadHandle, takt_dash::v1::takt_dash_service_server::TaktDashService,
+  };
+
+  tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap().block_on(async {
+    let dir = tempfile::tempdir().unwrap();
+    let release = dir.path().join("initialize-release");
+    let mut fixture = page_state(1, false);
+    fixture["initializeReleaseFile"] = json!(release);
+    let project = project("first", project_dir());
+    let server_id = project.server.clone();
+    let harness = GrpcHarness::builder()
+      .single_project(project, server_meta(), fixture)
+      .http_read()
+      .http_behavior("hold-initialize")
+      .build();
+    let at = time("2026-11-30T09:00:00Z");
+    harness.store.record_success(
+      "first",
+      ProjectSnapshot { runs: vec![run(RUN, "plan", at)], ..ProjectSnapshot::empty() },
+      at,
+    );
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    let service = grpc_harness::service_with_clock(&harness, Arc::new(move || at), shutdown);
+    let McpConnection::Http(endpoint) = harness.http_server().connection() else {
+      panic!("the fixture uses a shared HTTP session");
+    };
+    let session = harness.registry.http_session(&server_id, &endpoint);
+    let mut holder = HttpReadHandle::with_session(session, Duration::from_secs(120));
+    let initializer = tokio::spawn(async move { holder.connect().await });
+    harness.http_server().wait_for_live_sessions(1).await;
+
+    let mut first = service.get_run_updates(tonic::Request::new(super::a1_updates_wire::v1_request(RUN)));
+    park_remote_waiter(&mut first).await;
+    advance_deadline_clock(Duration::from_secs(20)).await;
+    let mut later = service.get_run_updates(tonic::Request::new(super::a1_updates_wire::v1_request(RUN)));
+    park_remote_waiter(&mut later).await;
+    // t=46: the job is past 45, the later waiter is still before 65, and
+    // its single upstream session-establishment lock wait is still below 60.
+    advance_deadline_clock(Duration::from_secs(26)).await;
+    let observed = tokio::time::timeout(Duration::from_secs(1), later).await;
+    drop(first);
+    std::fs::write(release, "").unwrap();
+    initializer.await.unwrap().unwrap();
+
+    assert_eq!(harness.http_server().created_session_count(), 1);
+    assert!(harness.http_recorded_calls().is_empty(), "the job did not send a page before initialization");
+    assert_upstream_deadline(observed.expect("the shared budget expires before the late waiter's own limit"));
+  });
+}
