@@ -295,3 +295,29 @@ fn queued_local_work_counts_against_the_received_client_deadline() {
 fn queued_local_work_counts_against_the_backend_deadline_without_a_client_limit() {
   local_deadline_with_queued_worker(None, std::time::Duration::from_secs(46));
 }
+
+#[tokio::test]
+async fn adding_a_body_file_does_not_reset_the_confirmed_generation() {
+  let (harness, files) = fixture();
+  let service = service(&harness);
+  files.append_records(SLUG, &[step_complete_record("confirmed", "coder", 1, "2026-11-30T09:01:00Z")]);
+  let (confirmed, _) = read(&service, None).await;
+  assert!(confirmed.reset && has_step(&confirmed, "confirmed"));
+
+  let added = files.run_dir(SLUG).join("logs/another-body.jsonl");
+  let line = step_complete_record("from-new-file", "coder", 2, "2026-11-30T09:02:00Z");
+  std::fs::write(added, format!("{line}\n")).unwrap();
+
+  let (next, _) = read(&service, Some(&confirmed)).await;
+  assert_eq!(
+    (next.reset, next.epoch, next.next),
+    (false, confirmed.epoch, confirmed.next + 1),
+    "discovering a new file is an append in the existing generation"
+  );
+  assert_eq!(next.records.len(), 1);
+  assert!(has_step(&next, "from-new-file"));
+
+  let (snapshot, _) = read(&service, None).await;
+  assert_eq!(snapshot.epoch, confirmed.epoch);
+  assert!(has_step(&snapshot, "confirmed") && has_step(&snapshot, "from-new-file"));
+}
