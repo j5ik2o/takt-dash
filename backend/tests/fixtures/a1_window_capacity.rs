@@ -422,14 +422,11 @@ fn concurrent_reentry_after_eviction_resets_both_readers_to_one_new_epoch() {
   });
   let (release, hold) = std::sync::mpsc::channel();
   let (started, ready) = tokio::sync::oneshot::channel();
-  let blocker = first_executor.block_on(async {
-    let task = tokio::task::spawn_blocking(move || {
-      started.send(()).unwrap();
-      let _ = hold.recv();
-    });
-    ready.await.unwrap();
-    task
+  let blocker = first_executor.spawn_blocking(move || {
+    started.send(()).unwrap();
+    let _ = hold.recv();
   });
+  first_executor.block_on(ready).unwrap();
   let mut first = read(&slugs[0], Some(retired));
   let first_reply = first_executor.block_on(poll_once(&mut first));
   let mut second = read(&slugs[0], Some(retired));
