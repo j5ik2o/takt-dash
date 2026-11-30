@@ -21,10 +21,12 @@ export type RunLogCursor = {
   sequence: number;
 };
 
-/** 画面に出す1行。番号は backend から届いた行だけが持つ。 */
+/** 画面に出す1行。番号は backend から届いた行だけが持つ。大きさは v1 の行だけが
+ * 持ち、保持する窓の累積の上限を数えるために使います。 */
 export type RunLogLineView = {
   sequence?: number;
   text: string;
+  wireSize?: number;
 };
 
 /** v1 の記録1件（issue #80 A1）。 */
@@ -176,9 +178,41 @@ function recordLineText(record: RunRecordView): string | undefined {
 /** 世代・番号・大きさとして採用できる、安全な非負整数かどうか。 */
 const isSafeCount = (value: number): boolean => Number.isSafeInteger(value) && value >= 0;
 
+/** 検査を通った v1 の記録の並びと、表示行への変換結果。 */
+type PreparedRecords = {
+  records: readonly RunRecordView[];
+  sequences: readonly number[];
+  lines: RunLogLineView[];
+};
+
+/** v1 の記録の並びを検査し、表示行へ変換する。欠番や重複がある並び、世代・番号・
+ * 大きさが安全な非負整数でない応答、件数や大きさの上限を超える応答は採用できない
+ * ため undefined を返します。 */
+function prepareRecords(updates: RunUpdates): PreparedRecords | undefined {
+  const records = updates.records ?? [];
+  const sequences = records.map((record) => record.sequence);
+  const consecutive = sequences.every((sequence, index) => index === 0 || sequence === sequences[index - 1] + 1);
+  const countsValid =
+    isSafeCount(updates.epoch) &&
+    (updates.oldestSequence === undefined || isSafeCount(updates.oldestSequence)) &&
+    (updates.nextSequence === undefined || isSafeCount(updates.nextSequence)) &&
+    records.every((record) => isSafeCount(record.sequence) && isSafeCount(record.wireSize));
+  const wireBytes = records.reduce((sum, record) => sum + record.wireSize, 0);
+  if (!consecutive || !countsValid || records.length > MAX_RUN_LOG_LINES || wireBytes > MAX_RUN_LOG_WIRE_BYTES) {
+    return undefined;
+  }
+  const lines: RunLogLineView[] = [];
+  for (const record of records) {
+    const text = recordLineText(record);
+    if (text !== undefined) {
+      lines.push({ sequence: record.sequence, text, wireSize: record.wireSize });
+    }
+  }
+  return { records, sequences, lines };
+}
+
 /** v1（記録の窓）の追記分を適用する。行・位置・省略注記は、応答が確定できたときに
- * 一括で置き換えます。欠番や重複がある応答、位置を飛ばす空の差分、次の位置が無い
- * 非空の差分、件数や大きさの上限を超える応答は捨てて位置なしで取り直します。
+ * 一括で置き換えます。検査を通らない応答は捨てて位置なしで取り直します。
  * 末尾未確認の間は確認済みの行と位置を保ちます。 */
 function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
   if (updates.logsRemoved) {
@@ -203,59 +237,61 @@ function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
       versionProbe: false,
     };
   }
-  const records = updates.records ?? [];
-  const sequences = records.map((record) => record.sequence);
-  const consecutive = sequences.every((sequence, index) => index === 0 || sequence === sequences[index - 1] + 1);
-  if (!consecutive) {
-    return refetchWithoutCursor(view, updates);
+  if (!updates.reset && view.recordVersion === 0) {
+    // v0 で確定した位置への v1 の差分は、世代と番号が続いていても採用しません。
+    // 表示を保って位置なしで取り直し、次の要求は v1 で問い合わせます。
+    return { ...view, cursor: undefined, recordVersion: undefined, activity: updates.activity };
   }
-  // 世代・番号・大きさが安全な非負整数でない応答と、件数と大きさの上限を超える
-  // 応答は採用しません。
-  const countsValid =
-    isSafeCount(updates.epoch) &&
-    (updates.oldestSequence === undefined || isSafeCount(updates.oldestSequence)) &&
-    (updates.nextSequence === undefined || isSafeCount(updates.nextSequence)) &&
-    records.every((record) => isSafeCount(record.sequence) && isSafeCount(record.wireSize));
-  const wireBytes = records.reduce((sum, record) => sum + record.wireSize, 0);
-  if (!countsValid || records.length > MAX_RUN_LOG_LINES || wireBytes > MAX_RUN_LOG_WIRE_BYTES) {
+  const prepared = prepareRecords(updates);
+  if (prepared === undefined) {
     return refetchWithoutCursor(view, updates);
-  }
-  const recordLines: RunLogLineView[] = [];
-  for (const record of records) {
-    const text = recordLineText(record);
-    if (text !== undefined) {
-      recordLines.push({ sequence: record.sequence, text });
-    }
   }
   if (updates.reset) {
-    if (records.length > 0) {
-      // 非空の reset は最古と末尾の両方を持ち、件数がその範囲と一致しなければ
-      // 採用しません。
-      if (updates.oldestSequence === undefined || updates.nextSequence === undefined) {
-        return refetchWithoutCursor(view, updates);
-      }
-      if (sequences[0] !== updates.oldestSequence || sequences.at(-1) !== updates.nextSequence) {
-        return refetchWithoutCursor(view, updates);
-      }
-      if (records.length !== updates.nextSequence - updates.oldestSequence + 1) {
-        return refetchWithoutCursor(view, updates);
-      }
-    }
-    // 空の reset では省略された nextSequence を 0 として、新しい世代の空窓を確定します。
-    const next = updates.nextSequence ?? sequences.at(-1) ?? 0;
-    return {
-      ...view,
-      lines: recordLines,
-      cursor: { epoch: updates.epoch, sequence: next },
-      activity: updates.activity,
-      logsRemoved: updates.logsRemoved,
-      recordVersion: 1,
-      lastSuccessAt: updates.lastSuccessAt ?? view.lastSuccessAt,
-      tailUnconfirmed: false,
-      historyOmitted: updates.historyOmitted ?? false,
-      versionProbe: false,
-    };
+    return applyRecordReset(view, updates, prepared);
   }
+  return applyRecordDiff(view, updates, prepared);
+}
+
+/** v1 の reset を適用する。非空の reset は最古と末尾の両方を持ち、件数がその範囲と
+ * 一致しなければ採用しません。空の reset は末尾が0（または省略）のときだけ確定し、
+ * 非ゼロなら表示と省略注記を保って位置なしで取り直します。 */
+function applyRecordReset(view: RunLogView, updates: RunUpdates, prepared: PreparedRecords): RunLogView {
+  const { records, sequences } = prepared;
+  if (records.length > 0) {
+    if (updates.oldestSequence === undefined || updates.nextSequence === undefined) {
+      return refetchWithoutCursor(view, updates);
+    }
+    if (sequences[0] !== updates.oldestSequence || sequences.at(-1) !== updates.nextSequence) {
+      return refetchWithoutCursor(view, updates);
+    }
+    if (records.length !== updates.nextSequence - updates.oldestSequence + 1) {
+      return refetchWithoutCursor(view, updates);
+    }
+  } else if (updates.nextSequence !== undefined && updates.nextSequence !== 0) {
+    return refetchWithoutCursor(view, updates);
+  }
+  // 空の reset では省略された nextSequence を 0 として、新しい世代の空窓を確定します。
+  const next = updates.nextSequence ?? sequences.at(-1) ?? 0;
+  return {
+    ...view,
+    lines: prepared.lines,
+    cursor: { epoch: updates.epoch, sequence: next },
+    activity: updates.activity,
+    logsRemoved: updates.logsRemoved,
+    recordVersion: 1,
+    lastSuccessAt: updates.lastSuccessAt ?? view.lastSuccessAt,
+    tailUnconfirmed: false,
+    historyOmitted: updates.historyOmitted ?? false,
+    versionProbe: false,
+  };
+}
+
+/** v1 の差分を適用する。位置を飛ばす差分と、次の位置が無い・最後の記録と合わない
+ * 非空の差分は採用しません。足した結果も、件数と累積の大きさの上限へ先頭から
+ * 落として末尾へ絞り、落とした場合は省略注記を立てます。上流の最古が進んでも、
+ * 確認済みの行は上限の絞り以外では落としません。 */
+function applyRecordDiff(view: RunLogView, updates: RunUpdates, prepared: PreparedRecords): RunLogView {
+  const { records, sequences } = prepared;
   const cursor = view.cursor;
   if (cursor === undefined || cursor.epoch !== updates.epoch) {
     return refetchWithoutCursor(view, updates);
@@ -273,16 +309,31 @@ function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
     return refetchWithoutCursor(view, updates);
   }
   const next = updates.nextSequence ?? cursor.sequence;
+  let lines = [...view.lines, ...prepared.lines];
+  let wireBytes = lines.reduce((sum, line) => sum + (line.wireSize ?? 0), 0);
+  let dropped = false;
+  for (;;) {
+    const head = lines[0];
+    if (head === undefined) {
+      break;
+    }
+    if (lines.length <= MAX_RUN_LOG_LINES && wireBytes <= MAX_RUN_LOG_WIRE_BYTES) {
+      break;
+    }
+    wireBytes -= head.wireSize ?? 0;
+    lines = lines.slice(1);
+    dropped = true;
+  }
   return {
     ...view,
-    lines: [...view.lines, ...recordLines].slice(Math.max(0, view.lines.length + recordLines.length - MAX_RUN_LOG_LINES)),
+    lines,
     cursor: { epoch: updates.epoch, sequence: next },
     activity: updates.activity,
     logsRemoved: updates.logsRemoved,
     recordVersion: 1,
     lastSuccessAt: updates.lastSuccessAt ?? view.lastSuccessAt,
     tailUnconfirmed: false,
-    historyOmitted: updates.historyOmitted ?? view.historyOmitted,
+    historyOmitted: dropped || (updates.historyOmitted ?? view.historyOmitted),
     versionProbe: false,
   };
 }
@@ -297,132 +348,4 @@ export function runUpdatesUrl(runSlug: string, cursor: RunLogCursor | undefined)
   return `${base}?${params.toString()}`;
 }
 
-// proto の JSON 表現は int64 を文字列で表すことがあるため、数値と数値の文字列の両方を受ける。
-const toNumber = (value: unknown, what: string): number => {
-  if (value === undefined || value === null) {
-    return 0;
-  }
-  const number = typeof value === "number" ? value : typeof value === "string" ? Number(value) : Number.NaN;
-  if (!Number.isFinite(number)) {
-    throw new Error(`追記分の応答の ${what} が数値ではありません。`);
-  }
-  return number;
-};
-
-const toOptionalDate = (value: unknown): Date | undefined => {
-  if (value === undefined || value === null) {
-    return undefined;
-  }
-  const date = typeof value === "string" ? new Date(value) : undefined;
-  if (date === undefined || Number.isNaN(date.getTime())) {
-    throw new Error("追記分の応答の更新時刻が時刻ではありません。");
-  }
-  return date;
-};
-
-const toRecord = (value: unknown, what: string): Record<string, unknown> => {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) {
-    throw new Error(`追記分の応答の ${what} が不正です。`);
-  }
-  return value as Record<string, unknown>;
-};
-
-/**
- * Route Handler が返す GetRunUpdatesResponse.toJSON の JSON を復元する。
- * proto の JSON 表現は既定値の項目（reset=false、空の行、0件）を省くため、省かれた項目は既定値にする。
- */
-/**
- * 公開射影の保証が無い追記分を、最小表示へ縮退させる（issue #80 A1）。
- *
- * 旧 BFF の応答では、行の本文と直近の道具名と記録の JSON を表示へ出しません。
- * v1 風の応答の記録の種類とステップも、未保証のため表示へ出しません。
- * 行数・位置・活動件数・版交渉の項目は保ちます。復元そのもの（restoreRunUpdates）は
- * 検証だけを行い、この縮退は取得側の境界で別に行います。
- */
-export function degradeUnguaranteedUpdates(updates: RunUpdates): RunUpdates {
-  return {
-    ...updates,
-    lines: updates.lines.map((line) => ({ ...line, text: "" })),
-    // v1 風の応答でも、未保証の記録の種類（kind）とステップは描画しません。位置と
-    // 大きさだけを残し、種類は表示側の固定の「記録」へ、ステップは省略へ落とします。
-    records: updates.records?.map((record) => ({ ...record, json: "", kind: "", step: "" })),
-    activity: { ...updates.activity, latestTool: undefined },
-  };
-}
-
-export function restoreRunUpdates(json: unknown): RunUpdates {
-  const raw = toRecord(json, "本体");
-  const lines = raw.lines ?? [];
-  if (!Array.isArray(lines)) {
-    throw new Error("追記分の応答の行が配列ではありません。");
-  }
-  const activity = raw.activity === undefined ? {} : toRecord(raw.activity, "活動の印");
-  const latestTool = activity.latestTool;
-  if (latestTool !== undefined && typeof latestTool !== "string") {
-    throw new Error("追記分の応答の道具名が文字列ではありません。");
-  }
-  const restored: RunUpdates = {
-    epoch: toNumber(raw.epoch, "世代"),
-    reset: raw.reset === true,
-    lines: lines.map((line) => {
-      const record = toRecord(line, "行");
-      const text = record.text ?? "";
-      if (typeof text !== "string") {
-        throw new Error("追記分の応答の行の本文が文字列ではありません。");
-      }
-      return { sequence: toNumber(record.sequence, "行の番号"), text };
-    }),
-    activity: {
-      latestTool,
-      toolUseCount: toNumber(activity.toolUseCount, "道具の呼び出しの件数"),
-      updatedAt: toOptionalDate(activity.updatedAt),
-    },
-    logsRemoved: raw.logsRemoved === true,
-  };
-  // v1 の項目は、応答に現れたときだけ復元する（issue #80 A1）。v0 の応答の形は変えない。
-  if (raw.recordVersion !== undefined) {
-    restored.recordVersion = toNumber(raw.recordVersion, "記録の版");
-  }
-  if (raw.records !== undefined) {
-    if (!Array.isArray(raw.records)) {
-      throw new Error("追記分の応答の記録が配列ではありません。");
-    }
-    restored.records = raw.records.map((value) => {
-      const record = toRecord(value, "記録");
-      const source = record.source ?? "";
-      const kind = record.kind ?? "";
-      const step = record.step ?? "";
-      const json = record.redactedJson ?? "";
-      if (typeof source !== "string" || typeof kind !== "string" || typeof step !== "string" || typeof json !== "string") {
-        throw new Error("追記分の応答の記録の項目が文字列ではありません。");
-      }
-      return {
-        sequence: toNumber(record.sequence, "記録の番号"),
-        source,
-        kind,
-        step,
-        recordedAt: toOptionalDate(record.recordedAt),
-        timeApproximate: record.timeApproximate === true,
-        json,
-        truncated: record.truncated === true,
-        wireSize: toNumber(record.wireSize, "記録の大きさ"),
-      };
-    });
-  }
-  if (raw.oldestSequence !== undefined) {
-    restored.oldestSequence = toNumber(raw.oldestSequence, "最古の番号");
-  }
-  if (raw.nextSequence !== undefined) {
-    restored.nextSequence = toNumber(raw.nextSequence, "末尾の番号");
-  }
-  if (raw.historyOmitted !== undefined) {
-    restored.historyOmitted = raw.historyOmitted === true;
-  }
-  if (raw.lastSuccessAt !== undefined) {
-    restored.lastSuccessAt = toOptionalDate(raw.lastSuccessAt);
-  }
-  if (raw.tailUnconfirmed !== undefined) {
-    restored.tailUnconfirmed = raw.tailUnconfirmed === true;
-  }
-  return restored;
-}
+export { degradeUnguaranteedUpdates, restoreRunUpdates } from "./run-log-restore";
