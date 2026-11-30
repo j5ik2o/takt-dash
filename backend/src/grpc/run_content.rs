@@ -8,10 +8,8 @@
 use tonic::Status;
 
 use super::{
-  reports::ReportRegistry,
-  resolve::ReadSource,
-  run_detail::{remote_content_failure_status, remote_failure_status},
-  run_read_failure_status, ResolvedProject,
+  reports::ReportRegistry, resolve::ReadSource, run_detail::remote_failure_status, run_read_failure_status,
+  ResolvedProject,
 };
 use crate::{
   domain::{InstructionId, ReportFilename, RunSlug},
@@ -41,9 +39,9 @@ pub(super) fn resolve_report_name(
 /// run のレポート `filename` の本文を、先頭から `max_bytes` まで読む。
 ///
 /// 一覧で公開した名前の本文を takt_get_run で読むときに上流が失敗したら、その失敗を
-/// ローカルの失敗へ落とさず、本文用の固定の上流分類と要約で返します。名前が解決できた
-/// 時点で存在は確定しているため、確定した不在だけが NOT_FOUND で、それ以外の上流の
-/// 失敗は UNAVAILABLE、期限は DEADLINE_EXCEEDED です（issue #80 A1）。
+/// ローカルの失敗へ落とさず、詳細と共通の固定の上流分類で返します。不在は名前の解決に
+/// 失敗した時点で固定の不在として返っており、上流の文面からは証明しません。それ以外の
+/// 上流の失敗は UNAVAILABLE、期限は DEADLINE_EXCEEDED です（issue #80 A1）。
 pub(super) async fn read_report_body(
   source: &mut ReadSource,
   resolved: &ResolvedProject,
@@ -57,7 +55,7 @@ pub(super) async fn read_report_body(
         | Ok(content) => Ok(ContentRead::Found(content)),
         | Err(error) => {
           tracing::warn!(run_slug = %run_slug.as_str(), local = failure.class(), error = error.class(), "レポート本文を保存場所からも takt_get_run からも読めませんでした。");
-          Err(remote_content_failure_status(&error))
+          Err(remote_failure_status(failure, &error))
         },
       }
     },

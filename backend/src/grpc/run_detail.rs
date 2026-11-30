@@ -30,7 +30,7 @@ use super::{
 };
 use crate::{
   domain::RunSlug,
-  mcp::{RemoteRun, ToolCallError, ToolError, TransportError},
+  mcp::{RemoteRun, ToolError, TransportError},
   model::{ReportEntry, TaskEntry},
   run_log::SessionActivity,
   run_progress::{read_run, read_run_instructions, LogCursor, LogLine, RunLogView, RunReadFailure, RunUpdates},
@@ -59,21 +59,24 @@ pub(super) async fn within_budget<T>(
   }
 }
 
-/// 回り道（takt_get_run）でも読めなかったときの状態。
+/// 回り道（takt_get_run）でも読めなかったときの状態。詳細・指示書・レポート本文・
+/// v0/v1 の更新で共通に使います。
 ///
 /// - 道具の時間切れは「応答なし」（DEADLINE_EXCEEDED）で、分類は `upstream-slow`。HTTP の
 ///   セッションの確立（送信前の再初期化）が期限切れになった場合も、送っていないことと
 ///   期限切れの両方を保つ `NotSentTimeout` として届くため、ここに入ります。
-/// - 時間切れ以外の輸送の失敗（起動・入出力・送れなかった要求・HTTP など）は UNAVAILABLE。
-/// - takt-mcp が答えた失敗（道具のエラー、JSON-RPC のエラー、解析の失敗）は、保存場所の読み取りの
-///   失敗 `local` の状態コードを保ちます。
+/// - それ以外の上流の失敗は、輸送・道具・解析・JSON-RPC のどれでも UNAVAILABLE で、分類は
+///   `upstream-failed` です。保存場所の読み取りの失敗 `_local` の状態コードへは戻しません。
 ///
-/// どの場合も分類は `upstream-failed`（時間切れは `upstream-slow`）をメタデータで付け、文面は
-/// 固定の文だけにします（issue #80 A1）。元の応答や理由の本文は文面にもメタデータにも入れません。
+/// 文面は固定の文だけにします（issue #80 A1）。元の応答や理由の本文は文面にもメタデータにも
+/// 入れません。
 ///
-/// 輸送の失敗は run が無いことを意味しないため、保存場所の対応表に無い run（`NotListed`）を
-/// NOT_FOUND（画面の 404）にしません。
-pub(super) fn remote_failure_status(local: RunReadFailure, remote: &ToolError) -> Status {
+/// 旧版の takt-mcp は、対象の不在と meta の読み取り失敗を同じ文面の道具エラーで返すため、
+/// 上流の文面からは不在を証明できません。不在として扱うのは、ローカルで確定した不在と、
+/// 有効な一覧に無い対象（上流を呼ばない経路）だけです。輸送の失敗は run が無いことを
+/// 意味しないため、保存場所の対応表に無い run（`NotListed`）を NOT_FOUND（画面の 404）に
+/// しません。
+pub(super) fn remote_failure_status(_local: RunReadFailure, remote: &ToolError) -> Status {
   match remote {
     | ToolError::Transport(TransportError::Timeout(_) | TransportError::NotSentTimeout(_)) => {
       super::failure::classified_status(
@@ -82,60 +85,6 @@ pub(super) fn remote_failure_status(local: RunReadFailure, remote: &ToolError) -
         super::failure::UPSTREAM_SLOW,
       )
     },
-    | ToolError::Transport(TransportError::Rpc { .. }) => super::failure::classified_status(
-      run_read_failure_status(local).code(),
-      "takt-mcp から取得できませんでした。",
-      super::failure::UPSTREAM_FAILED,
-    ),
-    | ToolError::Transport(_) => super::failure::classified_status(
-      tonic::Code::Unavailable,
-      "takt-mcp から取得できませんでした。",
-      super::failure::UPSTREAM_FAILED,
-    ),
-    | ToolError::Tool(_) | ToolError::Parse(_) | ToolError::Skipped => super::failure::classified_status(
-      run_read_failure_status(local).code(),
-      "takt-mcp から取得できませんでした。",
-      super::failure::UPSTREAM_FAILED,
-    ),
-  }
-}
-
-/// takt_get_run が対象の不在を明示した道具エラーか。
-///
-/// 実 takt-mcp は存在しない対象を `Selected … does not exist` の道具エラーで返します
-/// （ゴールの項目は `Selected field does not exist`、run のレポートと指示書は
-/// runSessionReader の `Selected report does not exist` と
-/// `Selected instruction does not exist`）。これだけを確定した不在として扱い、ほかの
-/// 道具エラーは不在の証明にはしません。
-fn is_missing_run_target(error: &ToolCallError) -> bool {
-  error.tool == "takt_get_run"
-    && [
-      "Selected field does not exist",
-      "Selected run does not exist",
-      "Selected report does not exist",
-      "Selected instruction does not exist",
-    ]
-    .iter()
-    .any(|suffix| error.message.trim_end().ends_with(suffix))
-}
-
-/// 一覧で公開した名前を解決できた本文を takt_get_run で読むときの失敗の状態。
-///
-/// 名前が解決できた時点で、run と本文の存在は検証済み一覧で確定しています。そのため、
-/// ローカルの対応表に無いことを理由に上流の失敗を NOT_FOUND へ戻しません。確定した
-/// 不在（上流が対象の不在を明示した道具エラー）だけが NOT_FOUND で、期限は
-/// DEADLINE_EXCEEDED（分類は `upstream-slow`）、それ以外の上流の失敗は UNAVAILABLE
-/// （分類は `upstream-failed`）です。文面は固定の文だけにします（issue #80 A1）。
-pub(super) fn remote_content_failure_status(remote: &ToolError) -> Status {
-  match remote {
-    | ToolError::Transport(TransportError::Timeout(_) | TransportError::NotSentTimeout(_)) => {
-      super::failure::classified_status(
-        tonic::Code::DeadlineExceeded,
-        "takt-mcp からの取得に時間がかかっています。",
-        super::failure::UPSTREAM_SLOW,
-      )
-    },
-    | ToolError::Tool(error) if is_missing_run_target(error) => Status::not_found("レポートが見つかりません。"),
     | _ => super::failure::classified_status(
       tonic::Code::Unavailable,
       "takt-mcp から取得できませんでした。",

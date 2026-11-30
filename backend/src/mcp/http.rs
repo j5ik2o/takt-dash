@@ -4,8 +4,11 @@
 //! `tools/call` を送ります。子プロセスは起動せず、`initialize` で作った 1 つのセッション
 //! （[`HttpSession`]）を使い回し、使い終えたら DELETE で閉じます。takt-mcp はセッションに
 //! 期限を持たないため、要求ごとに作って閉じないと、サーバー側にたまり続けます。
-//! 未知セッション（サーバー再起動などで消えた場合の 404）は、要求が処理されて
-//! いないことが分かるため、セッションを作り直して 1 回だけ再試行します。読み取りでは、
+//! セッションの失効（サーバー再起動などで消えた場合）は、要求が処理されて
+//! いないことが分かるため、セッションを作り直して 1 回だけ再試行します。失効と
+//! 判別できるのは、HTTP 404 かつ本文が JSON-RPC エラー -32002 のときです。素の
+//! HTTP 404 は読み取りだけ未知セッションとして扱い、書き込みでは、送信済みの要求を
+//! 素の 404 だけを理由に送り直すことはしません。読み取りでは、
 //! 接続の失敗（I/O エラー）のとき、同じセッションで 1 回送り直します。書き込みでは、
 //! サーバーが書き込みを適用した後で接続が切れた場合と区別できないため、I/O エラーでは
 //! 再試行せず、輸送エラーとして表面化させます。それ以外の失敗も輸送エラーとして
@@ -326,18 +329,21 @@ impl SessionInner {
         )
       })?;
     let status = response.status();
+    if status == StatusCode::GATEWAY_TIMEOUT {
+      // 上流が明示した期限切れ（HTTP 504）は、応答の先頭だけで決めます。本文の読み取りが
+      // 失敗しても、こちらで測った時間切れと同じ期限の分類を保ちます（issue #80 A1）。
+      return Err(ExchangeError::Transport(TransportError::Timeout(request_timeout.as_secs())));
+    }
     let content_type = response.headers().get("content-type").and_then(|value| value.to_str().ok()).map(str::to_owned);
     let session_id = response.headers().get("mcp-session-id").and_then(|value| value.to_str().ok()).map(str::to_owned);
     let body = async {
       let collected = timeout(request_timeout, read_body(response.into_body()))
         .await
         .map_err(|_| ExchangeError::Transport(TransportError::Timeout(request_timeout.as_secs())))??;
-      if status == StatusCode::GATEWAY_TIMEOUT {
-        // 上流が明示した期限切れ（HTTP 504）は、こちらで測った時間切れと同じ期限の
-        // 分類にします（issue #80 A1）。
-        return Err(ExchangeError::Transport(TransportError::Timeout(request_timeout.as_secs())));
-      }
       if !status.is_success() && status != StatusCode::ACCEPTED && status != StatusCode::NO_CONTENT {
+        if status == StatusCode::NOT_FOUND && is_session_expired(&collected, content_type.as_deref()) {
+          return Err(ExchangeError::SessionExpired);
+        }
         return Err(ExchangeError::Status(status));
       }
       if collected.is_empty() {
@@ -378,8 +384,9 @@ fn spawn_close(closing: impl std::future::Future<Output = ()> + Send + 'static) 
 ///
 /// [`HttpSession`] のセッション ID を、要求へ `Mcp-Session-Id` として付けます。セッションは
 /// 同じ接続先のハンドルどうしで共有でき、要求は互いを待たずに並行して送ります。
-/// 未知セッション（404）は、セッションが消えたとみなして作り直し、同じ要求を 1 回だけ
-/// 再試行します。
+/// セッションの失効と判別できた応答（HTTP 404 かつ JSON-RPC エラー -32002）は、
+/// セッションが消えたとみなして作り直し、同じ要求を 1 回だけ再試行します。読み取り
+/// では素の HTTP 404 も未知セッションとして扱います。
 pub struct HttpReadHandle {
   session:           HttpSession,
   request_timeout:   Duration,
@@ -403,8 +410,9 @@ impl HttpReadHandle {
 
   /// 書き込み用のハンドルを作る。接続の失敗（I/O エラー）では再試行しません。サーバーが
   /// 書き込みを適用した後で接続が切れた場合と区別できず、再試行すると書き込みを重複して
-  /// 送信するためです。未知セッション（404）の再試行は、要求が処理されていないことが
-  /// 分かるため、書き込みでも行います。
+  /// 送信するためです。セッションの失効と判別できた場合の再試行は、要求が処理されて
+  /// いないことが分かるため、書き込みでも行います。素の HTTP 404 では、書き込みを
+  /// 送り直しません。
   pub fn new_for_write(connection: crate::config::McpConnection, request_timeout: Duration) -> Self {
     Self::with_session_for_write(HttpSession::new(connection), request_timeout)
   }
@@ -494,9 +502,9 @@ impl HttpReadHandle {
   /// ハンドルでは送り直しません（`retry_on_io_error`）。接続を張れなかった失敗と、消えた
   /// セッションを作り直せなかった失敗は、要求が届いていないことが分かるため、
   /// [`TransportError::NotSent`] として、結果が不明な失敗（I/O
-  /// エラー、時間切れ）と分けて返します。未知セッション（404）は、要求が
+  /// エラー、時間切れ）と分けて返します。セッションの失効と判別できた応答は、要求が
   /// 処理されていないことが分かるため、セッションを作り直して 1 回だけ再試行します。
-  /// サーバーの再起動は、送り直した要求への 404 として分かります。それ以外の失敗は
+  /// サーバーの再起動は、送り直した要求への失効の応答として分かります。それ以外の失敗は
   /// 輸送エラーとして表面化させます。
   async fn tools_call(&mut self, name: &str, arguments: Value) -> Result<Value, TransportError> {
     // ここまで道具は送っていません。書き込みの前の接続の確認（`connect`）のあとで、ほかの
@@ -521,11 +529,14 @@ impl HttpReadHandle {
         | Err(error) => error,
       };
     }
-    if !failure.unknown_session() {
+    // セッションの失効と判別できた応答は、読み取りでも書き込みでも作り直して 1 回だけ
+    // 再試行します。素の HTTP 404 は、要求が処理されていないことが分かる読み取りだけ
+    // 未知セッションとして扱い、書き込みでは送り直しません（issue #80 A1）。
+    if !failure.unknown_session() && !(self.retry_on_io_error && failure.bare_not_found()) {
       return Err(failure.into_transport());
     }
     // セッションが消えた（サーバー再起動など）。セッションを作り直して 1 回だけ再試行します。
-    // 404 を受けた要求は処理されておらず、作り直しに失敗すれば再試行も送っていません。
+    // 失効の応答を受けた要求は処理されておらず、作り直しに失敗すれば再試行も送っていません。
     // 作り直しの失敗は、種類によらず「送る前の失敗」として返します。
     // セッションの張り直しの間に別の枝が時間切れになっていたら、再試行を送りません。
     // 送る直前にもう一度予算の印を見ます。
@@ -790,10 +801,21 @@ impl ToolCaller for HttpReadHandle {
   }
 }
 
-/// HTTP 往復の失敗。未知セッション（404）を再試行のために区別します。
+/// セッションの失効と判別できる応答かどうか。HTTP 404 だけでは判別せず、本文が
+/// JSON-RPC エラー -32002（session not found）のときだけ判別します（issue #80 A1）。
+fn is_session_expired(body: &[u8], content_type: Option<&str>) -> bool {
+  match parse_incoming(body, content_type) {
+    | Ok(incoming) => incoming.error.is_some_and(|error| error.code == -32002),
+    | Err(_) => false,
+  }
+}
+
+/// HTTP 往復の失敗。判別できたセッションの失効を再試行のために区別します。
 enum ExchangeError {
   Status(StatusCode),
   Transport(TransportError),
+  /// セッションの失効と判別できた応答（HTTP 404 かつ JSON-RPC エラー -32002）。
+  SessionExpired,
 }
 
 impl ExchangeError {
@@ -803,9 +825,15 @@ impl ExchangeError {
     matches!(self, ExchangeError::Transport(TransportError::Io(_) | TransportError::NotSent(_)))
   }
 
-  /// 未知セッション（404）かどうか。この応答を受けた要求はサーバーに処理されていない
-  /// ことが分かるため、再試行しても操作を重複して実行しません。
+  /// セッションの失効と判別できたかどうか。この応答を受けた要求はサーバーに処理されて
+  /// いないことが分かるため、再試行しても操作を重複して実行しません。
   fn unknown_session(&self) -> bool {
+    matches!(self, ExchangeError::SessionExpired)
+  }
+
+  /// 素の HTTP 404 かどうか。読み取りでは未知セッションとして扱いますが、書き込みでは
+  /// 送信済みの要求を送り直す理由にはしません（issue #80 A1）。
+  fn bare_not_found(&self) -> bool {
     matches!(self, ExchangeError::Status(status) if *status == StatusCode::NOT_FOUND)
   }
 
@@ -813,6 +841,9 @@ impl ExchangeError {
     match self {
       | ExchangeError::Status(status) => {
         TransportError::Http(format!("takt-mcp の HTTP サーバーがステータス {status} を返しました"))
+      },
+      | ExchangeError::SessionExpired => {
+        TransportError::Http(format!("takt-mcp の HTTP サーバーがステータス {} を返しました", StatusCode::NOT_FOUND))
       },
       | ExchangeError::Transport(error) => error,
     }
