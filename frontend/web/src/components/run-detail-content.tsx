@@ -32,6 +32,19 @@ export const instructionStateLabel = (state: string): string => INSTRUCTION_STAT
 // run 詳細は状態ストアと run の保存場所から backend が組み立てた範囲だけを表示する。
 // ログは末尾（logTail）から示し、開いている間は LiveRunLog が追記分を足す。JSONL の生ログは表示しない。レポートと指示書は一覧だけを
 // 描画し、本文は利用者が項目を開いたときに RunContentToggle が取得する。
+const CurrentStepValue = ({ detail }: { detail: GetRunDetailResponse }): ReactElement => (
+  <>
+    {detail.currentStep ? (
+      <span className="mono">{detail.currentStep}</span>
+    ) : detail.currentStepStartedAt || detail.currentIteration !== undefined ? (
+      <span className="mono">不明</span>
+    ) : (
+      "なし"
+    )}
+    {detail.currentIteration !== undefined ? `（反復 ${detail.currentIteration} 回目）` : ""}
+  </>
+);
+
 export function RunDetailContent({ detail, now, serverName }: RunDetailContentProps): ReactElement {
   const back = detail.goalId
     ? { text: "ゴール詳細に戻る", href: `/goals/${encodeURIComponent(detail.goalId)}` }
@@ -74,8 +87,7 @@ export function RunDetailContent({ detail, now, serverName }: RunDetailContentPr
           <div className="f">
             <div className="k">今のステップ</div>
             <div className="v">
-              {detail.currentStep !== undefined ? <span className="mono">{detail.currentStep}</span> : "なし"}
-              {detail.currentIteration !== undefined ? `（反復 ${detail.currentIteration} 回目）` : ""}
+              <CurrentStepValue detail={detail} />
             </div>
           </div>
           <div className="f">
