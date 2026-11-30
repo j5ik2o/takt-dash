@@ -46,7 +46,7 @@ struct Measurement {
   dirs:    Vec<(Id, u64)>,
   bytes:   usize,
   spans:   Vec<std::ops::Range<u64>>,
-  entries: usize,
+  entries: Vec<u64>,
   pause:   bool,
   waiting: bool,
 }
@@ -69,7 +69,7 @@ impl Observer {
       dirs,
       bytes: 0,
       spans: Vec::new(),
-      entries: 0,
+      entries: Vec::new(),
       pause,
       waiting: false,
     });
@@ -80,7 +80,11 @@ impl Observer {
   fn counts(&self) -> (usize, usize) {
     let guard = MEASUREMENT.lock().unwrap();
     let m = guard.as_ref().unwrap();
-    (m.bytes, m.entries)
+    (m.bytes, m.entries.len())
+  }
+
+  fn listed_inodes(&self) -> Vec<u64> {
+    MEASUREMENT.lock().unwrap().as_ref().unwrap().entries.clone()
   }
 
   fn take_spans(&self) -> Vec<std::ops::Range<u64>> {
@@ -162,7 +166,7 @@ unsafe extern "C" fn observed_readdir(dir: *mut c_void) -> *mut c_void {
       // only "." and ".." refer to the directory itself or to its parent.
       let ino = unsafe { entry.cast::<u64>().read_unaligned() };
       if m.dirs.iter().any(|(key, parent)| Some(*key) == directory && ino != key.1 && ino != *parent) {
-        m.entries += 1;
+        m.entries.push(ino);
       }
     }
   }
@@ -344,5 +348,79 @@ fn leaving_during_the_activity_tail_search_stops_before_the_next_chunk() {
     let (kept, _) = read_for(&svc, OTHER, Some(&other)).await;
     assert!(!kept.reset && kept.epoch == other.epoch && kept.next == other.next + 1 && has_step(&kept, "control"));
     assert_eq!(after - at_drop, 0, "activity tail search read more bytes after the last waiter left");
+  });
+}
+
+#[tokio::test]
+async fn listed_body_and_sidecar_rows_are_consumed_from_the_same_page() {
+  use std::collections::{BTreeMap, BTreeSet};
+  let (harness, files) = fixture();
+  let svc = service(&harness);
+  let logs = files.run_dir(SLUG).join("logs");
+  let body = files.body_log(SLUG);
+  let mut steps = BTreeMap::new();
+  for n in 0..64 {
+    let step = format!("entry-{n}");
+    let (path, row) = if n % 2 == 1 {
+      (logs.join(format!("{n}-provider-events.jsonl")), json!({"event_type":"tool_use","step":step}))
+    } else {
+      let path = if n == 0 { body.clone() } else { logs.join(format!("body-{n}.jsonl")) };
+      (path, json!({"type":"step_start","step":step}))
+    };
+    std::fs::write(&path, format!("{row}\n")).unwrap();
+    steps.insert(path.metadata().unwrap().ino(), step);
+  }
+  let meter = Observer::start(&body, &[&logs], false);
+  let (window, _) = read(&svc, None).await;
+  let listed = meter.listed_inodes();
+  drop(meter);
+  assert!(window.reset && !window.omitted && !window.tail_unconfirmed);
+  assert!(!listed.is_empty() && listed.len() <= 64);
+  let expected: BTreeSet<_> = listed.iter().map(|ino| steps[ino].clone()).collect();
+  let actual: BTreeSet<_> = window.records.iter().map(|row| Step::decode(row.as_slice()).unwrap().step).collect();
+  assert_eq!(actual, expected, "every listed input fits in this batch with its siblings");
+}
+
+#[test]
+fn cancelled_directory_page_resumes_at_its_uncommitted_row() {
+  use std::collections::BTreeMap;
+  tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap().block_on(async {
+    let (harness, files) = fixture();
+    let svc = service(&harness);
+    let control = service(&harness);
+    let logs = files.run_dir(SLUG).join("logs");
+    std::fs::remove_file(files.body_log(SLUG)).unwrap();
+    let mut remaining = BTreeMap::new();
+    for n in 0..65 {
+      let step = format!("side-{n}");
+      let path = logs.join(format!("{n}-provider-events.jsonl"));
+      std::fs::write(&path, format!("{}\n", json!({"event_type":"tool_use","step":step}))).unwrap();
+      remaining.insert(step, path);
+    }
+    let (before, _) = read(&svc, None).await;
+    let (control_before, _) = read(&control, None).await;
+    // Identify the next page from the delivered records rather than assuming
+    // filesystem order. The uninterrupted service reads the same fixture.
+    assert_eq!(before.records, control_before.records);
+    for row in &before.records {
+      remaining.remove(&Step::decode(row.as_slice()).unwrap().step).unwrap();
+    }
+    let (control_next, _) = read(&control, Some(&control_before)).await;
+    let first = Step::decode(control_next.records.first().expect("the next page has work").as_slice()).unwrap();
+    let meter = Observer::start(&remaining[&first.step], &[], true);
+    let mut pending = svc.get_run_updates(request(Some(&before)));
+    tokio::select! { biased;
+      _ = &mut pending => panic!("completed before the selected page read was released"),
+      _ = std::future::ready(()) => {}
+    }
+    let reached = meter.wait_for_read();
+    drop(pending);
+    meter.resume();
+    tokio::task::spawn_blocking(|| ()).await.unwrap();
+    drop(meter);
+    assert!(reached, "cancellation must occur inside the uncommitted page read");
+    let (resumed, _) = read(&svc, Some(&before)).await;
+    assert!(!resumed.reset && resumed.epoch == before.epoch);
+    assert_eq!((resumed.next, resumed.records), (control_next.next, control_next.records));
   });
 }

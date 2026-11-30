@@ -138,7 +138,7 @@ async fn sustained_body_appends_allow_sidecar_records_and_session_activity_to_ad
   assert!(side_seen, "no sidecar record was delivered during ten full body batches");
 }
 
-async fn replacement_requires_fresh_epoch(relative: &str, before: &str, after: &str) {
+async fn replacement_requires_fresh_epoch(relative: &str, before: &str, after: &str, quiet_before: bool) {
   let (harness, files) = fixture();
   let server = grpc_harness::start_server(&harness).await;
   let path = files.run_dir(SLUG).join("logs").join(relative);
@@ -146,26 +146,35 @@ async fn replacement_requires_fresh_epoch(relative: &str, before: &str, after: &
   std::fs::write(&path, before).unwrap();
   let original = a1_updates_wire::poll_run(server.address, SLUG, None).await.unwrap();
   assert!(original.reset && has_step(&original, "original"));
+  if quiet_before {
+    let quiet = a1_updates_wire::poll_run(server.address, SLUG, Some((original.epoch, original.next))).await.unwrap();
+    assert!(!quiet.reset && quiet.records.is_empty() && quiet.epoch == original.epoch);
+  }
   let tmp = path.with_extension("tmp");
   std::fs::write(&tmp, after).unwrap();
   std::fs::rename(tmp, &path).unwrap();
   let replaced = a1_updates_wire::poll_run(server.address, SLUG, Some((original.epoch, original.next))).await.unwrap();
-  server.stop().await;
   assert!(has_step(&replaced, "replacement"), "the replacement must be visible");
   assert!(replaced.reset && replaced.epoch != original.epoch, "the old cursor resumed across a replaced file");
   assert!(!has_step(&replaced, "original"));
+  let quiet = a1_updates_wire::poll_run(server.address, SLUG, Some((replaced.epoch, replaced.next))).await.unwrap();
+  let snapshot = a1_updates_wire::poll_run(server.address, SLUG, None).await.unwrap();
+  server.stop().await;
+  assert!(!quiet.reset && quiet.records.is_empty());
+  assert_eq!((quiet.epoch, quiet.next), (replaced.epoch, replaced.next));
+  assert!(snapshot.reset && snapshot.epoch == replaced.epoch && has_step(&snapshot, "replacement"));
 }
 
 #[tokio::test]
 async fn replacing_a_consumed_body_resets_the_window() {
   let row = |step: &str| format!("{}\n", json!({"type":"step_start","step":step}));
-  replacement_requires_fresh_epoch("session.jsonl", &row("original"), &row("replacement")).await;
+  replacement_requires_fresh_epoch("session.jsonl", &row("original"), &row("replacement"), false).await;
 }
 
 #[tokio::test]
 async fn replacing_a_consumed_sidecar_resets_the_window() {
   let row = |step: &str| format!("{}\n", json!({"event_type":"tool_use","step":step}));
-  replacement_requires_fresh_epoch("session-provider-events.jsonl", &row("original"), &row("replacement")).await;
+  replacement_requires_fresh_epoch("session-provider-events.jsonl", &row("original"), &row("replacement"), false).await;
 }
 
 #[tokio::test]
@@ -174,8 +183,45 @@ async fn replacing_a_consumed_session_resets_the_window() {
     "phase1-execution/plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl",
     &session_row("original"),
     &session_row("replacement"),
+    false,
   )
   .await;
+}
+
+#[tokio::test]
+async fn a_session_replaced_after_a_quiet_poll_changes_epoch_only_once() {
+  replacement_requires_fresh_epoch(
+    "phase1-execution/plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl",
+    &session_row("original"),
+    &session_row("replacement"),
+    true,
+  )
+  .await;
+}
+
+#[tokio::test]
+async fn shrinking_a_partially_read_session_restarts_its_records_and_activity() {
+  let (harness, files) = fixture();
+  let svc = service(&harness);
+  let dir = files.run_dir(SLUG).join("logs/phase1-execution");
+  std::fs::create_dir(&dir).unwrap();
+  let path = dir.join("plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl");
+  let original = session_row("original");
+  let pending = format!("{original}{}", " ".repeat(2048));
+  std::fs::write(&path, &pending).unwrap();
+  let (before, activity) = read(&svc, None).await;
+  assert!(has_step(&before, "original") && activity == 1);
+  // Truncate in place. The new EOF is after the old complete row but before
+  // the end of the partial row already inspected by both session readers.
+  let replacement = session_row("replaced") + &session_row("next");
+  assert!(original.len() < replacement.len() && replacement.len() < pending.len());
+  std::fs::write(path, replacement).unwrap();
+  let (after, activity) = read(&svc, Some(&before)).await;
+  assert_eq!(
+    (after.reset && after.epoch != before.epoch, has_step(&after, "replaced"), has_step(&after, "next"), activity),
+    (true, true, true, 2)
+  );
+  assert!(!has_step(&after, "original"));
 }
 
 #[test]
