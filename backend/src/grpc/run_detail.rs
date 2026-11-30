@@ -37,7 +37,8 @@ use crate::{
 };
 
 /// `work` を受信時点で固定した絶対期限の中で進める。期限に達したら
-/// DEADLINE_EXCEEDED を返します（issue #59 の総上限）。
+/// DEADLINE_EXCEEDED を返します（issue #59 の総上限）。公開する文面は、対象や
+/// 上限の値を含まない固定文だけです（承認設計の固定診断）。
 ///
 /// tokio の `timeout_at` は内側の future を先に poll
 /// するので、期限ちょうどに終わった仕事は結果を返します。
@@ -51,11 +52,7 @@ pub(super) async fn within_budget<T>(
     | Ok(result) => result,
     | Err(_) => {
       tracing::warn!(run_slug = %run_slug.as_str(), budget_ms = budget.as_millis() as u64, "run 詳細の読み取りが総上限に達しました。");
-      Err(Status::deadline_exceeded(format!(
-        "run {} の詳細を {} 秒以内に読めませんでした。takt-mcp の読み取りが遅れています。",
-        run_slug.as_str(),
-        budget.as_secs_f64()
-      )))
+      Err(Status::deadline_exceeded("詳細の取得に時間がかかっています。"))
     },
   }
 }
