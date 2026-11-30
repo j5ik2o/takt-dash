@@ -687,3 +687,49 @@ async fn regenerated_long_tail_adopts_its_valid_terminal_page_without_a_third_ca
     "the first validated terminal page is enough for a reset from the new history"
   );
 }
+
+#[tokio::test]
+async fn a_confirmed_tail_that_shrunk_uses_its_verified_total_for_the_second_call() {
+  let harness = seeded_remote_harness();
+  harness.rewrite_state(page_state(120, true));
+  let tick = Arc::new(AtomicI64::new(time("2026-11-30T09:00:00Z").timestamp()));
+  let server = clocked_tail_server(&harness, &tick).await;
+  let confirmed = poll(server.address).await.unwrap();
+  assert_tail(&confirmed, 119, true);
+
+  harness.rewrite_state(page_state(117, true));
+  next_cycle(&tick).await;
+  let before = positions(&harness).len();
+  let reset = poll_run(server.address, RUN, Some((confirmed.epoch, confirmed.next))).await.unwrap();
+  server.stop().await;
+  assert!(!reset.tail_unconfirmed && reset.epoch != confirmed.epoch);
+  assert_tail(&reset, 116, true);
+  assert_eq!(&positions(&harness)[before..], [(119, 50), (116, 1)]);
+}
+
+#[tokio::test]
+async fn an_invalid_probe_cannot_spend_a_third_call_or_replace_the_confirmed_window() {
+  let harness = seeded_remote_harness();
+  harness.rewrite_state(page_state(120, true));
+  let tick = Arc::new(AtomicI64::new(time("2026-11-30T09:00:00Z").timestamp()));
+  let server = clocked_tail_server(&harness, &tick).await;
+  let confirmed = poll(server.address).await.unwrap();
+  assert_tail(&confirmed, 119, true);
+
+  let mut invalid = page_state(120, true);
+  invalid["boundedStepLogs"]["atOffset"]["119"] = json!({"page":{"offset":118}});
+  harness.rewrite_state(invalid);
+  next_cycle(&tick).await;
+  let before = positions(&harness).len();
+  let held = poll(server.address).await.unwrap();
+  server.stop().await;
+  assert!(held.tail_unconfirmed && held.records == confirmed.records);
+  assert_eq!(
+    (held.epoch, held.oldest, held.next, held.omitted, held.last_success_at),
+    (confirmed.epoch, confirmed.oldest, confirmed.next, confirmed.omitted, confirmed.last_success_at)
+  );
+  let calls = positions(&harness);
+  let group = &calls[before..];
+  assert_eq!(group.first(), Some(&(119, 50)));
+  assert!(group.len() <= 2, "an invalid probe still counts toward the two-call budget; observed {}", group.len());
+}
