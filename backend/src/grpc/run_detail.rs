@@ -17,7 +17,6 @@ use std::{
   collections::hash_map::DefaultHasher,
   future::Future,
   hash::{Hash, Hasher},
-  time::Duration,
 };
 
 use chrono::{DateTime, Utc};
