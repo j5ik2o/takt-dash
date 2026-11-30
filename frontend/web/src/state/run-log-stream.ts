@@ -172,6 +172,11 @@ export function applyRunUpdates(view: RunLogView, updates: RunUpdates): RunLogVi
       return view;
     }
   }
+  if (updates.logsRemoved) {
+    // 削除は、行と位置の検証より先に確定します。差分行が混ざっていても、
+    // 位置が未確定でも、行を消して削除を確定します。
+    return { ...view, lines: [], cursor: undefined, logsRemoved: true, tailUnconfirmed: false };
+  }
   if (!updates.reset && view.cursor === undefined && updates.lines.length > 0) {
     // 行を持つ位置のない差分は、どの表示にも足しません。正規の reset を
     // 待ちます（行を持たない応答は、活動の印と logsRemoved だけを差し替える
