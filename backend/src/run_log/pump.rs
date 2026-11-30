@@ -225,3 +225,30 @@ impl LinePump {
     }
   }
 }
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn stopped_working_budget_does_not_read_from_the_next_file() {
+    let fixture = tempfile::NamedTempFile::new().unwrap();
+    let row = b"ordinary fixture\n";
+    std::fs::write(fixture.path(), row).unwrap();
+    let cap = Arc::new(AtomicBool::new(true));
+    let mut first = LinePump::new(fixture.reopen().unwrap(), Vec::new(), false).with_cap(Some(cap.clone()));
+    let mut remaining = 2 * row.len() as u64;
+    let mut complete = 0;
+    first.run(&mut remaining, &mut |line| {
+      assert!(matches!(line, PumpedLine::Complete(_)));
+      complete += 1;
+      cap.store(false, Ordering::SeqCst);
+    });
+    assert_eq!(complete, 1);
+    assert_eq!(remaining, row.len() as u64);
+
+    let mut next = LinePump::new(fixture.reopen().unwrap(), Vec::new(), false).with_cap(Some(cap));
+    next.run(&mut remaining, &mut |_| panic!("a record was decoded after the working budget was stopped"));
+    assert_eq!((next.pulled(), remaining), (0, row.len() as u64));
+  }
+}
