@@ -672,6 +672,8 @@ async fn a_future_event_uses_the_same_fixed_class_as_an_unidentified_event() {
   assert!(unknown.kind == default.kind && unknown.kind == "unknown", "the source cannot add a public event class");
   assert!(unknown.step.is_empty(), "an unidentified event does not publish a step");
   let public: Value = serde_json::from_str(&unknown.json).unwrap();
+  assert_eq!(public["type"], "unknown");
+  assert_eq!(public["kind"], "unknown");
   assert!(public
     .as_object()
     .unwrap()
@@ -693,4 +695,46 @@ async fn public_usage_keeps_zero_without_exposing_an_unsafe_integer() {
   let public: Value = serde_json::from_str(&usage.json).unwrap();
   assert!(public["usage"]["input_tokens"] == 0 && public["usage"]["output_tokens"] == 12);
   assert!(public["usage"].get("total_tokens").is_none(), "a count outside the safe integer range is omitted");
+}
+
+#[tokio::test]
+async fn public_known_record_keeps_an_object_event_and_omits_wrong_event_shapes() {
+  let harness = seeded_harness();
+  let fixture = running_run_files(&harness);
+  let events = [json!({"type":"tool_use"}), json!("fixture"), json!(["fixture"]), Value::Null];
+  for (i, event) in events.iter().enumerate() {
+    fixture.append_records("run-1", &[json!({"type":"step_start","iteration":81+i,"event":event})]);
+  }
+  let mut findings = Findings::default();
+  let rows = projected_rows(&harness, &[], &mut findings).await;
+  findings.finish();
+  for i in 0..events.len() {
+    let row = rows.iter().find(|row| row.iteration == Some(81 + i as i32)).expect("known record");
+    let public: Value = serde_json::from_str(&row.json).unwrap();
+    assert_eq!(row.kind, "step_start");
+    assert_eq!(public["iteration"], 81 + i);
+    assert_eq!(public.get("event"), (i == 0).then_some(&events[0]), "event shape {i}");
+  }
+}
+
+#[tokio::test]
+async fn provider_event_envelopes_agree_with_the_nested_error_classification() {
+  let harness = seeded_harness();
+  let fixture = running_run_files(&harness);
+  let keys = ["type", "event_type", "kind"];
+  for (i, key) in keys.iter().enumerate() {
+    fixture.append_records("run-1", &[json!({"kind":"provider_event","iteration":91+i,
+      "timestamp":format!("2026-11-13T09:40:0{i}Z"), "event":{(*key):"error","data":{"isError":true}}})]);
+  }
+  let mut findings = Findings::default();
+  let rows = projected_rows(&harness, &[], &mut findings).await;
+  findings.finish();
+  for (i, key) in keys.iter().enumerate() {
+    let at = proto_timestamp(time(&format!("2026-11-13T09:40:0{i}Z")));
+    let row = rows.iter().find(|row| row.at.as_ref() == Some(&at)).expect("known synthetic wrapper");
+    let public: Value = serde_json::from_str(&row.json).unwrap();
+    assert_eq!(row.kind, "error", "nested {key}");
+    assert_eq!(public["event"][*key], "error");
+    assert_eq!(public["event"]["data"]["isError"], true);
+  }
 }
