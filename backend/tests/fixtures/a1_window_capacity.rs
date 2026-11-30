@@ -555,3 +555,97 @@ fn concurrent_reentry_after_eviction_resets_both_readers_to_one_new_epoch() {
   assert!(second.reset && second.epoch != retired.0, "second tab resumed the retired generation");
   assert_eq!(first.epoch, second.epoch, "both tabs read the same unchanged run after its single eviction");
 }
+
+enum ColdPoll {
+  Removed,
+  Unconfirmed,
+  Cancelled,
+}
+
+async fn check_unleased_admission(cold: ColdPoll) {
+  use takt_dash_backend::takt_dash::v1::takt_dash_service_server::TaktDashService;
+
+  let at = time("2026-11-30T09:00:00Z");
+  let locals: Vec<_> = (0..33).map(|i| format!("local-{i}")).collect();
+  let remote = "cold-remote".to_owned();
+  let harness = mixed_project_harness(std::slice::from_ref(&remote), &locals, at);
+  let tick = Arc::new(AtomicI64::new(at.timestamp()));
+  let clock = tick.clone();
+  let (_stop, shutdown) = tokio::sync::watch::channel(false);
+  let service = grpc_harness::service_with_clock(
+    &harness,
+    Arc::new(move || DateTime::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap()),
+    shutdown,
+  );
+  let read = |slug: &str| service.get_run_updates(tonic::Request::new(super::a1_updates_wire::v1_request(slug)));
+  let mut cursors = Vec::new();
+  for slug in &locals[..31] {
+    let confirmed = read(slug).await.unwrap().into_inner();
+    assert!(confirmed.reset && confirmed.records.len() == 1);
+    cursors.push((confirmed.epoch, confirmed.next_sequence));
+  }
+  match cold {
+    | ColdPoll::Removed => {
+      let files = RunFixture::new(harness.project_cwd("first"));
+      std::fs::remove_dir_all(files.run_dir(&locals[31])).unwrap();
+      let removed = read(&locals[31]).await.unwrap().into_inner();
+      assert!(removed.logs_removed && removed.last_success_at.is_none());
+    },
+    | ColdPoll::Unconfirmed => {
+      let malformed = json!({"runSlug":remote,"stepLogs":[],"stepLogPage":{
+        "collection":"stepLogs","offset":0,"totalCount":1,"returnedCount":1,"nextOffset":null
+      }});
+      harness.rewrite_state(json!({"rpcReplies":{"takt_get_run":{"result":{
+        "content":[{"type":"text","text":malformed.to_string()}]
+      }}}}));
+      let held = read(&remote).await.unwrap().into_inner();
+      assert!(held.tail_unconfirmed && held.last_success_at.is_none());
+    },
+    | ColdPoll::Cancelled => {
+      let dir = tempfile::tempdir().unwrap();
+      let trace = dir.path().join("pages.jsonl");
+      let mut state = healthy_remote_runs(std::slice::from_ref(&remote));
+      state["timeline"] = json!(trace);
+      state["holdPage"] = json!({"name":"takt_get_run","offset":0});
+      harness.rewrite_state(state.clone());
+      let mut in_flight = read(&remote);
+      tokio::select! {
+        _ = &mut in_flight => panic!("the cold acquisition completed before its page was released"),
+        _ = super::a1_remote_tail::wait_for_page(&trace, 0, &["start"]) => {}
+      }
+      assert_eq!(read(&locals[32]).await.unwrap_err().code(), tonic::Code::ResourceExhausted);
+      drop(in_flight);
+      state.as_object_mut().unwrap().remove("holdPage");
+      harness.rewrite_state(state);
+      super::a1_remote_tail::wait_for_page(&trace, 0, &["end", "cancel"]).await;
+    },
+  }
+  // Past a cold retry interval but still inside every confirmed viewer's lease.
+  tick.fetch_add(11, Ordering::SeqCst);
+  let admission = read(&locals[32]).await;
+  for (slug, (epoch, after)) in locals.iter().zip(cursors) {
+    let mut req = super::a1_updates_wire::v1_request(slug);
+    req.epoch = Some(epoch);
+    req.after_sequence = Some(after);
+    let kept = service.get_run_updates(tonic::Request::new(req)).await.unwrap().into_inner();
+    assert!(!kept.reset && kept.records.is_empty());
+    assert_eq!((kept.epoch, kept.next_sequence), (epoch, after));
+  }
+  let newcomer = admission.expect("the unreferenced slot without a successful poll is reusable").into_inner();
+  assert!(newcomer.reset && !newcomer.tail_unconfirmed && newcomer.records.len() == 1);
+}
+
+#[tokio::test]
+async fn unleased_admission_after_removed_logs() {
+  check_unleased_admission(ColdPoll::Removed).await;
+}
+
+#[tokio::test]
+async fn unleased_admission_after_unconfirmed_tail() {
+  check_unleased_admission(ColdPoll::Unconfirmed).await;
+}
+
+#[tokio::test]
+async fn unleased_admission_after_last_reader_cancels() {
+  check_unleased_admission(ColdPoll::Cancelled).await;
+}

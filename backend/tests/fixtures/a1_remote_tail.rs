@@ -280,7 +280,7 @@ async fn shrink_between_pages_holds_the_window_until_recovery() {
 
 // Observe the existing HTTP mock's page lifecycle. Its end/cancel event is the
 // release barrier; elapsed time never grants permission to advance the test.
-async fn wait_for_page(trace: &Path, offset: u64, phases: &[&str]) {
+pub(super) async fn wait_for_page(trace: &Path, offset: u64, phases: &[&str]) {
   tokio::time::timeout(Duration::from_secs(4), async {
     loop {
       let log = std::fs::read_to_string(trace).unwrap_or_default();
