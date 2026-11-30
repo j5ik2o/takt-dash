@@ -392,31 +392,34 @@ struct StepStart {
 }
 
 /// 1つの run の集計。本体ログの読み取り位置もここに持ちます。
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 struct RunProgress {
-  reader:        RunLogReader,
+  reader:               RunLogReader,
   /// 読み位置を持たない本体ログの読み始め。末尾から読む集計は、読み直しのときに自分で初期化します。
-  initial_read:  InitialRead,
+  initial_read:         InitialRead,
   /// 最初の `workflow_start` を読むまでは記録を数えない（takt と同じ）。
-  active:        bool,
-  completions:   Vec<StepCompletion>,
-  starts:        Vec<StepStart>,
-  log_tail:      VecDeque<String>,
+  active:               bool,
+  completions:          Vec<StepCompletion>,
+  starts:               Vec<StepStart>,
+  log_tail:             VecDeque<String>,
   /// 番号付きの行。`log_tail` と同じ箇所で足し、同じ箇所で初期化します。
-  lines:         VecDeque<LogLine>,
+  lines:                VecDeque<LogLine>,
   /// `lines` の番号の世代。`lines` を初期化するたびに変えます。
-  epoch:         u64,
+  epoch:                u64,
   /// 次に足す行の番号。
-  next_sequence: u64,
-  last_read:     u64,
+  next_sequence:        u64,
+  last_read:            u64,
   /// v1 の窓の記録。行とは別の世代と番号で持ちます。
-  v1_records:    VecDeque<PublicRecord>,
-  v1_epoch:      u64,
-  v1_next:       u64,
+  v1_records:           VecDeque<PublicRecord>,
+  v1_epoch:             u64,
+  v1_next:              u64,
   /// v1 の記録を先頭から落としたか、読み飛ばしがあったか。
-  v1_omitted:    bool,
+  v1_omitted:           bool,
   /// 入力バッチの通し回数。入力種別（記録と活動）の読み順をバッチごとに巡回させます。
-  input_batches: u64,
+  input_batches:        u64,
+  /// このバッチで付随・セッションの記録を本体より先に読むか。読み順の巡回に
+  /// 使います（集計へ取り込む順序は変えません）。
+  ingest_session_first: bool,
 }
 
 impl RunProgress {
@@ -437,6 +440,7 @@ impl RunProgress {
       v1_next: 1,
       v1_omitted: false,
       input_batches: 0,
+      ingest_session_first: false,
     }
   }
 
@@ -517,18 +521,33 @@ impl RunProgress {
     // 集計は、新しく作った取っ手が読む結果と同じになる。
     let tail = matches!(self.initial_read, InitialRead::Tail(_));
     let had_positions = self.reader.has_body_log_positions();
-    let mut body_log = self.reader.read_body_log(run_dir);
-    if tail && body_log.restarted && had_positions {
-      self.reader.forget_body_log_positions();
-      let first_bytes = body_log.bytes_read;
-      body_log = self.reader.read_body_log(run_dir);
-      body_log.bytes_read += first_bytes;
-    }
+    // 読みはすべて先に済ませ、集計への取り込みはその後にまとめます。付随・
+    // セッションの置き換えが分かった時点で世代を切り直し、このバッチで読んだ
+    // 記録がすべて新しい世代へ入るようにするためです。読みの順序はバッチごとに
+    // 巡回させ、本体が予算を使い切るバッチでも付随が後回しになり続けないように
+    // します（取り込む順序は従来どおり本体、付随の順です）。
+    let (body_log, session) = if self.ingest_session_first {
+      let session = self.reader.read_session_records(run_dir);
+      let body_log = self.read_body_log_with_restart(run_dir, tail, had_positions);
+      (body_log, session)
+    } else {
+      let body_log = self.read_body_log_with_restart(run_dir, tail, had_positions);
+      let session = self.reader.read_session_records(run_dir);
+      (body_log, session)
+    };
     if tail && body_log.restarted {
       self.active = false;
       self.completions.clear();
       self.starts.clear();
       self.clear_log_lines();
+    }
+    // 付随・セッションの消費済みファイルが置き換わるか縮小していたら、世代を
+    // 切り直します。切り直しの後で取り込むため、このバッチで読んだ置き換え後の
+    // 記録は新しい世代へ入り、置き換え前の記録は窓に残りません。ほかの入口の
+    // 記録は新しい世代へ入らないため、欠落の印を立てます。
+    if self.reader.take_source_replaced() {
+      self.clear_log_lines();
+      self.v1_omitted = true;
     }
     // 末尾から読み始めた場合は、範囲より前にある workflow_start を読めないため、ここから数える。
     if body_log.skipped_head {
@@ -544,7 +563,6 @@ impl RunProgress {
     }
     // 付随・セッションの入口の記録も、同じ窓へ同じ公開射影で足します（issue #80 A1）。
     // 解釈できずに飛ばした行は、本体ログと同じく省略の印を立てます。
-    let session = self.reader.read_session_records(run_dir);
     if session.skipped > 0 {
       self.v1_omitted = true;
     }
@@ -552,6 +570,24 @@ impl RunProgress {
       self.push_v1_record(&record.record, &record.filename, record.source);
     }
     body_log.bytes_read
+  }
+
+  /// 本体ログを読む。末尾から読む集計で、読み位置があったのに読み直しになった
+  /// ときは、全ファイルの読み位置を捨てて同じ呼び出しの中で読み直します。
+  fn read_body_log_with_restart(
+    &mut self,
+    run_dir: &Path,
+    tail: bool,
+    had_positions: bool,
+  ) -> crate::run_log::BodyLogRead {
+    let mut body_log = self.reader.read_body_log(run_dir);
+    if tail && body_log.restarted && had_positions {
+      self.reader.forget_body_log_positions();
+      let first_bytes = body_log.bytes_read;
+      body_log = self.reader.read_body_log(run_dir);
+      body_log.bytes_read += first_bytes;
+    }
+    body_log
   }
 
   /// 記録を v1 の窓の記録として足す。本体は `ingest` の後に呼び、世代の初期化
@@ -626,13 +662,18 @@ impl RunProgress {
     guard: Option<Arc<AtomicBool>>,
   ) -> Result<RunUpdatesV1, RunReadFailure> {
     let run_dir = self.resolve(run_slug)?;
+    // 待ち手がいる読みは、始める前の状態を控えます。読みの途中で最後の待ち手が
+    // 離れたら、控えへ戻して、このバッチの読みと採用を無かったことにします
+    // （適用前の生存確認）。
+    let snapshot = guard.is_some().then(|| self.clone());
     // 追記読み1バッチの入力予算（本体・付随・セッション・活動の合算1 MiB）を始めます。
     // 入力種別の読み順はバッチごとに巡回させ、予算が逼迫したときに同じ種別だけが
     // 毎回後回しにならないようにします。待ち手の印は、最後の待ち手が離れた後に
     // 新しい読みを始めないために reader へ渡します。
-    self.reader.begin_input_batch(guard);
+    self.reader.begin_input_batch(guard.clone());
     let activity_first = self.input_batches % 2 == 1;
     self.input_batches += 1;
+    self.ingest_session_first = !activity_first;
     let activity = if activity_first {
       let activity = self.reader.read_session_activity(&run_dir);
       self.ingest_body_log(&run_dir);
@@ -708,6 +749,22 @@ impl RunProgress {
       }),
     };
     self.reader.end_input_batch();
+    if let (Some(snapshot), Some(guard)) = (snapshot, guard) {
+      if !guard.load(std::sync::atomic::Ordering::SeqCst) {
+        // 最後の待ち手が読みの途中で離れました。控えへ戻し、確定済みの窓を
+        // そのまま保ちます。この応答自体は、離れた待ち手へは届きません。
+        *self = snapshot;
+        return Ok(RunUpdatesV1 {
+          epoch:    self.v1_epoch,
+          reset:    false,
+          records:  Vec::new(),
+          oldest:   self.v1_next,
+          next:     self.v1_next - 1,
+          omitted:  self.v1_omitted,
+          activity: SessionActivity::default(),
+        });
+      }
+    }
     result
   }
 
@@ -722,6 +779,7 @@ impl RunProgress {
     self.reader.begin_input_batch(None);
     let activity_first = self.input_batches % 2 == 1;
     self.input_batches += 1;
+    self.ingest_session_first = !activity_first;
     let activity = if activity_first {
       let activity = self.reader.read_session_activity(&run_dir);
       self.ingest_body_log(&run_dir);

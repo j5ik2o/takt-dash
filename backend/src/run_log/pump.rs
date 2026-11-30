@@ -59,6 +59,9 @@ pub(super) struct LinePump {
   halted:     bool,
   /// 待ち手の生存を表す印。消えたら、チャンクの境界で読みを止めます。
   stop:       Option<Arc<AtomicBool>>,
+  /// 作業領域の上限を表す印。消えたら、行の境界で読みを止めます。止まった行は
+  /// 消費しません（位置はその行の先頭に残り、次の読みで続きから読みます）。
+  cap:        Option<Arc<AtomicBool>>,
 }
 
 impl LinePump {
@@ -75,6 +78,7 @@ impl LinePump {
       delivered: 0,
       halted: false,
       stop: None,
+      cap: None,
     }
   }
 
@@ -94,6 +98,12 @@ impl LinePump {
   /// 待ち手の生存を表す印を付けます。印が消えたら、チャンクの境界で読みを止めます。
   pub(super) fn with_stop(mut self, stop: Option<Arc<AtomicBool>>) -> Self {
     self.stop = stop;
+    self
+  }
+
+  /// 作業領域の上限を表す印を付けます。印が消えたら、行の境界で読みを止めます。
+  pub(super) fn with_cap(mut self, cap: Option<Arc<AtomicBool>>) -> Self {
+    self.cap = cap;
     self
   }
 
@@ -154,6 +164,14 @@ impl LinePump {
   fn process(&mut self, chunk: &[u8], visit: &mut dyn FnMut(PumpedLine<'_>)) {
     let mut rest = chunk;
     while !rest.is_empty() && !self.halted {
+      // 待ち手の離脱と作業領域の上限は、行の境界でも確かめます。印が消えていたら、
+      // その行は消費せずに止めます。
+      if self.stop.as_ref().is_some_and(|active| !active.load(Ordering::SeqCst))
+        || self.cap.as_ref().is_some_and(|within| !within.load(Ordering::SeqCst))
+      {
+        self.halted = true;
+        break;
+      }
       match self.discarding {
         | Some(notify) => match rest.iter().position(|byte| *byte == b'\n') {
           | Some(position) => {

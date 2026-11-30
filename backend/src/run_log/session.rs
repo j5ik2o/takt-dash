@@ -19,15 +19,19 @@ use std::{
   io::{Read, Seek, SeekFrom},
   os::unix::fs::MetadataExt,
   path::{Path, PathBuf},
+  sync::{
+    atomic::{AtomicBool, Ordering},
+    Arc,
+  },
 };
 
 use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::{
-  contained_dir, public_tool_name, sanitize, Cursor, LinePump, PumpedLine, RunLogReader, SessionActivity,
-  SessionFileState, LINE_MAX_BYTES, LOGS_DIRECTORY, PHASE1_DIRECTORY, READ_CHUNK_BYTES, SESSION_LOG_SIDECAR_SUFFIXES,
-  TOOL_USE_MARKER,
+  contained_dir, public_tool_name, record_work_estimate, sanitize, Cursor, LinePump, PumpedLine, RunLogReader,
+  SessionActivity, SessionFileState, LINE_MAX_BYTES, LOGS_DIRECTORY, PHASE1_DIRECTORY, READ_CHUNK_BYTES,
+  SESSION_LOG_SIDECAR_SUFFIXES, TOOL_USE_MARKER, WORKING_TRIP_BYTES,
 };
 
 /// 付随・セッションの入口から読んだ公開記録1件（issue #80 A1）。
@@ -187,17 +191,24 @@ impl RunLogReader {
         continue;
       };
       let modified = metadata.modified().ok().map(DateTime::<Utc>::from);
+      let fresh = SessionFileState {
+        offset:     0,
+        inode:      metadata.ino(),
+        tool_uses:  0,
+        last_tool:  None,
+        modified:   None,
+        discarding: false,
+        partial:    Vec::new(),
+      };
       let mut state = match self.sessions.remove(&path) {
         | Some(state) if state.inode == metadata.ino() && metadata.len() >= state.offset => state,
-        | _ => SessionFileState {
-          offset:     0,
-          inode:      metadata.ino(),
-          tool_uses:  0,
-          last_tool:  None,
-          modified:   None,
-          discarding: false,
-          partial:    Vec::new(),
+        | Some(_) => {
+          // 消費済みのファイルが置き換わるか縮小しました。集計側が世代を
+          // 切り直せるよう、印を立てて先頭から数え直します。
+          self.source_replaced = true;
+          fresh
         },
+        | None => fresh,
       };
       state.modified = modified;
       let first = !self.phase1_activity_started.contains(&path);
@@ -286,6 +297,9 @@ impl RunLogReader {
     }
     let mut records = Vec::new();
     let mut skipped = 0usize;
+    // 解析の作業領域の上限は、本体ログと同じく追記読みのバッチで数えます。
+    let cap = (self.input_budget != u64::MAX).then(|| Arc::new(AtomicBool::new(true)));
+    let mut work: u64 = 0;
     for (path, source) in targets {
       if self.input_budget == 0 || !self.batch_active() {
         break;
@@ -296,7 +310,13 @@ impl RunLogReader {
       let inode = metadata.ino();
       let mut cursor = match self.session_record_cursors.get(&path) {
         | Some(cursor) if cursor.inode == inode && metadata.len() >= cursor.offset => cursor.clone(),
-        | _ => Cursor { offset: 0, inode, discarding: false, partial: Vec::new() },
+        | Some(_) => {
+          // 消費済みのファイルが置き換わるか縮小しました。集計側が世代を
+          // 切り直せるよう、印を立てて先頭から読み直します。
+          self.source_replaced = true;
+          Cursor { offset: 0, inode, discarding: false, partial: Vec::new() }
+        },
+        | None => Cursor { offset: 0, inode, discarding: false, partial: Vec::new() },
       };
       let Ok(mut file) = File::open(&path) else {
         continue;
@@ -310,7 +330,7 @@ impl RunLogReader {
         .map(|relative| relative.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
       let base = LinePump::new(file, std::mem::take(&mut cursor.partial), cursor.discarding);
-      let mut pump = base.with_stop(self.batch_guard.clone());
+      let mut pump = base.with_stop(self.batch_guard.clone()).with_cap(cap.clone());
       pump.run(&mut self.input_budget, &mut |line| match line {
         | PumpedLine::Oversized => skipped += 1,
         | PumpedLine::Complete(line) => {
@@ -323,6 +343,12 @@ impl RunLogReader {
             return;
           }
           sanitize(&mut record);
+          if let Some(cap) = &cap {
+            work += record_work_estimate(&record);
+            if work >= WORKING_TRIP_BYTES {
+              cap.store(false, Ordering::SeqCst);
+            }
+          }
           records.push(SessionRecord { record, source, filename: filename.clone() });
         },
       });

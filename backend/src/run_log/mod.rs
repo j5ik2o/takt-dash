@@ -80,6 +80,19 @@ const BATCH_INPUT_MAX_BYTES: u64 = 1024 * 1024;
 /// ログ用ディレクトリの巡回で、1バッチに処理するエントリの上限（issue #80 A1）。
 /// 本体・付随・セッション・活動は、同じディレクトリでは同じ巡回を分け合います。
 const DIR_PAGE_ENTRIES: usize = 64;
+/// 解析・射影の作業領域の上限（issue #80 A1 の承認設計）。解釈済みの記録の
+/// 大きさの見積もりがこの範囲に収まるよう、読みの途中で止めます。
+const WORKING_MAX_BYTES: u64 = 2 * 1024 * 1024;
+/// 作業領域の見積もりがこの値に達したら読みを止めます。上限との差は、止める
+/// までに渡す最後の1行の分です。
+const WORKING_TRIP_BYTES: u64 = WORKING_MAX_BYTES - 128 * 1024;
+
+/// 解釈済みの記録1件の大きさの見積もり。値そのものと、オブジェクトの項目の
+/// キーと値の分だけを数えます（文字列の中身や確保の余りは数えません）。
+fn record_work_estimate(record: &Value) -> u64 {
+  let entries = record.as_object().map_or(0, |map| map.len()) as u64;
+  std::mem::size_of::<Value>() as u64 + entries * (std::mem::size_of::<String>() + std::mem::size_of::<Value>()) as u64
+}
 
 /// 読み位置をまだ持たない本体ログを、どこから読み始めるか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -184,14 +197,19 @@ struct SessionFileState {
 
 /// ログ用ディレクトリの巡回の状態。1バッチでは最大で [`DIR_PAGE_ENTRIES`] 件を
 /// 処理し、残りは次のバッチへ持ち越します。持ち越すのは列挙の位置だけです。
+/// 列挙はイテレータを保持して少しずつ進め、ディレクトリの全件を先に集めることは
+/// しません（実際に readdir が返すエントリの数が、バッチの枠を決めます）。
 #[derive(Debug, Clone, Default)]
 struct DirWalk {
-  /// 最後に処理したエントリの名前。次の巡回はこの名前より後から始めます。
-  after: Option<String>,
+  /// 列挙の続き。イテレータの位置としてだけ持ち越します。読み取りの複製では
+  /// 共有します（位置の前進は、複製を捨てても戻りません）。
+  pending:   Option<std::sync::Arc<std::sync::Mutex<fs::ReadDir>>>,
+  /// 今の周回の列挙が終わったか。
+  exhausted: bool,
   /// 今の周回で処理したファイル。周回が終わるまで保持します。
-  seen:  std::collections::BTreeSet<PathBuf>,
+  seen:      std::collections::BTreeSet<PathBuf>,
   /// 最後に完了した周回のファイル全部。消えたファイルの状態を捨てる判定に使います。
-  full:  Option<std::collections::BTreeSet<PathBuf>>,
+  full:      Option<std::collections::BTreeSet<PathBuf>>,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -235,6 +253,12 @@ pub struct RunLogReader {
   phase1_activity_started: std::collections::BTreeSet<PathBuf>,
   /// このバッチの待ち手の生存を表す印。消えたら新しい読みを始めません。
   batch_guard:             Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+  /// このバッチで列挙してよいエントリの残り。本体・付随・セッション・活動の
+  /// ディレクトリで分け合います。バッチの外では無制限です。
+  enum_left:               usize,
+  /// 消費済みの入力ファイル（付随・セッション）が置き換わるか縮小したか。
+  /// 集計側が世代を切り直す判定に使い、読み取ると消えます。
+  source_replaced:         bool,
 }
 
 impl RunLogReader {
@@ -262,6 +286,8 @@ impl RunLogReader {
       phase1_batch: None,
       phase1_activity_started: std::collections::BTreeSet::new(),
       batch_guard: None,
+      enum_left: usize::MAX,
+      source_replaced: false,
     }
   }
 
@@ -272,6 +298,7 @@ impl RunLogReader {
     self.batch_pages.clear();
     self.phase1_batch = None;
     self.batch_guard = guard;
+    self.enum_left = DIR_PAGE_ENTRIES;
   }
 
   /// 入力バッチを終える。予算と待ち手の印を既定へ戻し、バッチの外の読みが
@@ -281,6 +308,12 @@ impl RunLogReader {
     self.batch_pages.clear();
     self.phase1_batch = None;
     self.batch_guard = None;
+    self.enum_left = usize::MAX;
+  }
+
+  /// 消費済みの入力ファイルが置き換わるか縮小したかを返し、印を消します。
+  pub(super) fn take_source_replaced(&mut self) -> bool {
+    std::mem::take(&mut self.source_replaced)
   }
 
   /// このバッチの待ち手がまだいるか。待ち手がいない場合は新しい読みを始めません。
@@ -289,34 +322,56 @@ impl RunLogReader {
   }
 
   /// ログ用ディレクトリを巡回し、このバッチで処理するファイル（最大で
-  /// [`DIR_PAGE_ENTRIES`] 件）を名前順で返す。巡回はバッチをまたいで続きを持ち、
+  /// [`DIR_PAGE_ENTRIES`] 件）を返す。巡回はバッチをまたいで続きを持ち、
   /// 1周したら次のバッチからは先頭へ戻ります。同じバッチの中では同じページを
-  /// 返します（本体・付随・セッション・活動が同じ対象を見ます）。1バッチで
-  /// 列挙するエントリは、この上限までに限ります。
+  /// 返します（本体・付随・セッション・活動が同じ対象を見ます）。列挙は
+  /// イテレータから少しずつ取り出し、実際に readdir が返すエントリの合計が
+  /// 1バッチで [`DIR_PAGE_ENTRIES`] 件を超えることはありません（ファイルでない
+  /// エントリも数えます）。取り出した分の中では名前順に処理します。
   pub(super) fn log_dir_page(&mut self, dir: &Path) -> Vec<PathBuf> {
     let key = dir.to_path_buf();
     if let Some(page) = self.batch_pages.get(&key) {
       return page.clone();
     }
-    let files = regular_files(dir);
     let walk = self.dir_walks.entry(key.clone()).or_default();
-    let start = match &walk.after {
-      | Some(after) => files
-        .iter()
-        .position(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name > after.as_str()))
-        .unwrap_or(files.len()),
-      | None => 0,
-    };
-    let page: Vec<PathBuf> = files.iter().skip(start).take(DIR_PAGE_ENTRIES).cloned().collect();
-    walk.seen.extend(page.iter().cloned());
-    if start + page.len() >= files.len() {
-      walk.full = Some(std::mem::take(&mut walk.seen));
-      walk.after = None;
-    } else {
-      walk.after = page.last().and_then(|path| path.file_name()).map(|name| name.to_string_lossy().into_owned());
+    if walk.pending.is_none() && !walk.exhausted {
+      match fs::read_dir(dir) {
+        | Ok(entries) => walk.pending = Some(std::sync::Arc::new(std::sync::Mutex::new(entries))),
+        | Err(_) => walk.exhausted = true,
+      }
     }
-    self.batch_pages.insert(key, page.clone());
-    page
+    let mut files: Vec<PathBuf> = Vec::new();
+    if let Some(pending) = walk.pending.clone() {
+      let mut entries = pending.lock().unwrap_or_else(|error| error.into_inner());
+      while files.len() < DIR_PAGE_ENTRIES && self.enum_left > 0 {
+        match entries.next() {
+          | Some(Ok(entry)) => {
+            self.enum_left -= 1;
+            if entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
+              files.push(entry.path());
+            }
+          },
+          | Some(Err(_)) => {
+            self.enum_left -= 1;
+          },
+          | None => {
+            walk.exhausted = true;
+            break;
+          },
+        }
+      }
+      if walk.exhausted {
+        walk.pending = None;
+      }
+    }
+    files.sort();
+    walk.seen.extend(files.iter().cloned());
+    if walk.exhausted {
+      walk.full = Some(std::mem::take(&mut walk.seen));
+      walk.exhausted = false;
+    }
+    self.batch_pages.insert(key, files.clone());
+    files
   }
 
   /// 最後に完了した巡回のファイル全部。まだ1周していない場合は `None` です。
@@ -396,6 +451,12 @@ impl RunLogReader {
     let mut skipped_head = false;
     let mut restarted = false;
 
+    // 解析の作業領域の上限は、追記読みのバッチと、末尾から読む読み取りでだけ
+    // 数えます。要約・詳細の先頭からの読みは、記録そのものが結果であるため
+    // 対象外です。
+    let cap = (self.input_budget != u64::MAX || matches!(self.initial_read, InitialRead::Tail(_)))
+      .then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
+    let mut work: u64 = 0;
     let mut files = logs_dir.as_deref().map(|dir| self.log_dir_page(dir)).unwrap_or_default();
     files.retain(|path| {
       path.extension().and_then(|extension| extension.to_str()) == Some(BODY_LOG_EXTENSION)
@@ -437,7 +498,7 @@ impl RunLogReader {
         continue;
       }
       let base = if from_tail { LinePump::discarding_prefix(file) } else { LinePump::new(file, partial, discarding) };
-      let mut pump = base.with_stop(self.batch_guard.clone());
+      let mut pump = base.with_stop(self.batch_guard.clone()).with_cap(cap.clone());
       let filename = path
         .strip_prefix(run_dir)
         .map(|relative| relative.to_string_lossy().replace('\\', "/"))
@@ -462,6 +523,12 @@ impl RunLogReader {
             return;
           }
           sanitize(&mut record);
+          if let Some(cap) = &cap {
+            work += record_work_estimate(&record);
+            if work >= WORKING_TRIP_BYTES {
+              cap.store(false, std::sync::atomic::Ordering::SeqCst);
+            }
+          }
           records.push(record);
           record_files.push(filename.clone());
         },
@@ -469,7 +536,12 @@ impl RunLogReader {
       bytes_read += pump.pulled().saturating_sub(u64::from(from_tail));
       if from_tail {
         if !pump.prefix_done() {
-          // 改行が無ければ完結した行が無いため、読み位置を持たずに次回も末尾から読み直す。
+          // 末尾の範囲に改行が無く、部分行の読み捨てが終わりませんでした。読み捨ての
+          // 続きから再開できるよう位置を残し、変わらない末尾を読み直さないように
+          // します。改行を見た時点で、読み捨てた行は欠落として数えます。
+          let partial = pump.take_partial();
+          let offset = read_from + pump.consumed();
+          self.cursors.insert(path, Cursor { offset, inode, discarding: true, partial });
           continue;
         }
         skipped_head = true;
