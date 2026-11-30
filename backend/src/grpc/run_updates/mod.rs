@@ -44,6 +44,20 @@ use crate::{
   takt_dash::v1::GetRunUpdatesResponse,
 };
 
+/// その窓の確定した取得の失敗が、いまも共有の期限（失敗から10秒）の中に
+/// あるか。入場の候補の判定で、共有が生きている窓の状態を残すために使います。
+fn failure_being_shared(
+  states: &std::collections::HashMap<(String, String), Arc<Mutex<RemoteV1State>>>,
+  key: &(String, String),
+  now: DateTime<Utc>,
+) -> bool {
+  let Some(state) = states.get(key) else {
+    return false;
+  };
+  let state = state.lock().unwrap_or_else(|error| error.into_inner());
+  state.last_failure.as_ref().is_some_and(|(failed_at, _)| *failed_at + chrono::Duration::seconds(10) > now)
+}
+
 impl TaktDashServiceImpl {
   /// プロジェクトの v1 閲覧保護の集合を返す。無ければ作ります。
   pub(super) fn v1_protected_set(&self, project: &str) -> Arc<Mutex<HashSet<RunSlug>>> {
@@ -70,9 +84,11 @@ impl TaktDashServiceImpl {
   /// 既にある窓の再入場では、ほかの窓を退避させません。新しい窓の入場で枠が
   /// 埋まっている場合は、参照が無く lease が切れた候補のうち最も古い1件だけを、
   /// 入場と一体で退避させます（遠隔の状態とローカルの集計の両方へ退避の鍵を積み
-  /// ます）。枠に空きがある入場では退避しません。lease を更新したことがない窓は、
-  /// 取得の失敗の共有が残る間は状態を残すため候補にしません。候補が無ければ
-  /// 上限のエラーを返し、保護中の窓は追い出しません。
+  /// ます）。枠に空きがある入場では退避しません。lease を更新したことがない窓も、
+  /// 参照が無ければ候補にします。ただし、確定した取得の失敗を共有している間
+  /// （失敗の時刻から10秒）は、状態を残すため候補にしません。成功の lease
+  /// （60秒）と確定失敗の共有期限は、従来どおり候補の判定で守ります。候補が
+  /// 無ければ上限のエラーを返し、保護中の窓は追い出しません。
   ///
   /// 退避の記録が上限で落ちた鍵の遠隔の状態は、入場と同じ区間で捨てます。
   /// 状態の表と入場の記録は、遠隔の取得側と同じ順序（状態、入場の記録の順）で
@@ -98,7 +114,10 @@ impl TaktDashServiceImpl {
       let victim = leases
         .iter()
         .filter(|(candidate, lease)| {
-          candidate.0 == project && lease.refs == 0 && lease.until.is_some_and(|until| until <= now)
+          candidate.0 == project
+            && lease.refs == 0
+            && (lease.until.is_some_and(|until| until <= now)
+              || (lease.until.is_none() && !failure_being_shared(&states, candidate, now)))
         })
         .min_by_key(|(candidate, lease)| (lease.until, lease.order, (*candidate).clone()))
         .map(|(candidate, _)| candidate.clone());
