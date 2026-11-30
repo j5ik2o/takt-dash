@@ -14,7 +14,7 @@ use std::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
   },
-  time::{SystemTime, UNIX_EPOCH},
+  time::{Duration, SystemTime, UNIX_EPOCH},
 };
 
 use chrono::{DateTime, Utc};
@@ -36,6 +36,33 @@ use crate::{
   },
   takt_dash::v1::{GetRunUpdatesResponse, RunLogLine, RunLogRecord, RunSessionActivity},
 };
+
+/// クライアントが grpc-timeout ヘッダで申告した残り期限を読む。形式は数値
+/// （小数つきも可）と単位1文字（H/M/S/m/u/n）です。読めない場合は None を返します。
+pub(super) fn client_timeout(metadata: &tonic::metadata::MetadataMap) -> Option<Duration> {
+  let header = metadata.get("grpc-timeout")?.to_str().ok()?;
+  let (number, unit) = header.split_at(header.len().checked_sub(1)?);
+  let scale: u128 = match unit {
+    | "n" => 1,
+    | "u" => 1_000,
+    | "m" => 1_000_000,
+    | "S" => 1_000_000_000,
+    | "M" => 60_000_000_000,
+    | "H" => 3_600_000_000_000,
+    | _ => return None,
+  };
+  let (whole, fraction) = match number.split_once('.') {
+    | Some((whole, fraction)) => (whole, fraction),
+    | None => (number, ""),
+  };
+  let whole: u128 = whole.parse().ok()?;
+  let fraction_nanos = if fraction.is_empty() {
+    0
+  } else {
+    fraction.parse::<u128>().ok()? * scale / 10u128.pow(u32::try_from(fraction.len()).ok()?)
+  };
+  u64::try_from(whole * scale + fraction_nanos).ok().map(Duration::from_nanos)
+}
 
 /// 要求の続きの位置を検証する。世代と番号は両方を送るか両方を省き、どちらも負でない値です。
 pub(super) fn parse_log_cursor(epoch: Option<i64>, after_sequence: Option<i64>) -> Result<Option<LogCursor>, Status> {
@@ -280,12 +307,17 @@ impl V1Outcome {
 }
 
 /// 遠隔 run の v1 状態の共有表。(プロジェクト, run) ごとにサービスが持ちます。
-pub(super) type RemoteV1States =
-  Arc<tokio::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<RemoteV1State>>>>>;
+/// 状態の置き場は標準の Mutex で、共有取得の完了時に、取得の表と同じ鍵のもとで
+/// 権利の確認・結果の採用・登録の終了を一括で行います。
+pub(super) type RemoteV1States = Arc<tokio::sync::Mutex<HashMap<(String, String), Arc<Mutex<RemoteV1State>>>>>;
 
 /// 遠隔 run の v1 状態を保持する上限（(プロジェクト, run) の件数）。従来の v0 や
-/// 詳細の保持とは別に数え、上限を超えたら実行中の取得が無い最も古い状態を捨てます。
+/// 詳細の保持とは別に数えます。
 const MAX_REMOTE_V1_STATES: usize = 256;
+
+/// プロジェクトごとに保持する遠隔 run の v1 状態の上限。ローカルの v1 の枠と
+/// 入場の上限（[`TaktDashServiceImpl::admit_v1`]）に合わせた32件です。
+const MAX_REMOTE_V1_STATES_PER_PROJECT: usize = 32;
 
 /// 遠隔 run の v1 の状態。(プロジェクト, run) ごとにサービスが持ちます。
 #[derive(Clone)]
@@ -296,6 +328,9 @@ pub(super) struct RemoteV1State {
   backoff_until: Option<DateTime<Utc>>,
   backoff_step:  u32,
   last_outcome:  Option<(DateTime<Utc>, V1Outcome)>,
+  /// 最後に確定した輸送の失敗と、その時刻。確認済みの窓や成功時刻とは別に持ち、
+  /// 完了から10秒の間だけ、同じ窓を待つ全員で共有します。
+  last_failure:  Option<(DateTime<Utc>, SharedStatus)>,
   /// 最後に触れた時刻（サービスの時計）。保持の上限で捨てる候補の判定に使います。
   last_touched:  DateTime<Utc>,
 }
@@ -309,7 +344,21 @@ impl RemoteV1State {
       backoff_until: None,
       backoff_step:  0,
       last_outcome:  None,
+      last_failure:  None,
       last_touched:  DateTime::UNIX_EPOCH,
+    }
+  }
+
+  /// 容量の都合で新しい状態を作れないときに返す、安全な未確認の結果。
+  fn capacity_outcome() -> V1Outcome {
+    V1Outcome {
+      epoch:            0,
+      records:          Vec::new(),
+      oldest:           1,
+      next:             0,
+      omitted:          false,
+      tail_unconfirmed: true,
+      last_success_at:  None,
     }
   }
 
@@ -552,6 +601,7 @@ impl TaktDashServiceImpl {
     run_logs: &RunLogHandle,
     run_slug: RunSlug,
     after: Option<LogCursor>,
+    client_timeout: Option<Duration>,
   ) -> Result<GetRunUpdatesResponse, Status> {
     let project = target.resolved.project.as_str();
     let _admission = self.admit_v1(project, &run_slug)?;
@@ -585,7 +635,7 @@ impl TaktDashServiceImpl {
         ..Default::default()
       }),
       | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
-        let outcome = self.remote_v1_poll(target, &run_slug, failure).await?;
+        let outcome = self.remote_v1_poll(target, &run_slug, failure, client_timeout).await?;
         if !outcome.tail_unconfirmed {
           self.renew_v1_lease(project, &run_slug);
         }
@@ -603,39 +653,67 @@ impl TaktDashServiceImpl {
     target: &RunTarget,
     run_slug: &RunSlug,
     local_failure: RunReadFailure,
+    client_timeout: Option<Duration>,
   ) -> Result<V1Outcome, Status> {
     let key = (target.resolved.project.as_str().to_owned(), run_slug.as_str().to_owned());
     let state = {
       let mut states = self.remote_v1.lock().await;
-      if !states.contains_key(&key) && states.len() >= MAX_REMOTE_V1_STATES {
-        // 上限を超える分は、実行中の共有取得が無く、最も長く触れていない状態を
-        // 捨てます。捨てられる候補が無ければ、上限を超えたまま新しい状態を作ります。
-        let victim = {
-          let jobs = self.remote_v1_jobs.lock().unwrap_or_else(|error| error.into_inner());
-          let mut best: Option<((String, String), DateTime<Utc>)> = None;
-          for (candidate, slot) in states.iter() {
-            if jobs.contains_key(candidate) {
-              continue;
+      if !states.contains_key(&key) {
+        // プロジェクト単位の32枠と遠隔全体の上限のどちらかへ新しい状態が入らない
+        // ときは、その時点の実行中の取得・参照・lease で判定し、保護されていない
+        // 最も古い状態を捨てます。捨てられる候補が無ければ、新しい状態を作らず
+        // 安全な容量応答を返します（保護済みの窓は追い出しません）。
+        let project_full =
+          states.keys().filter(|(project, _)| project == &key.0).count() >= MAX_REMOTE_V1_STATES_PER_PROJECT;
+        if project_full || states.len() >= MAX_REMOTE_V1_STATES {
+          let victim = {
+            let jobs = self.remote_v1_jobs.lock().unwrap_or_else(|error| error.into_inner());
+            let leases = self.v1_leases.lock().unwrap_or_else(|error| error.into_inner());
+            let now = self.now();
+            let mut best: Option<((String, String), DateTime<Utc>)> = None;
+            for (candidate, slot) in states.iter() {
+              if project_full && candidate.0 != key.0 {
+                continue;
+              }
+              if jobs.contains_key(candidate) {
+                continue;
+              }
+              if leases
+                .get(candidate)
+                .is_some_and(|lease| lease.refs > 0 || lease.until.is_some_and(|until| until > now))
+              {
+                continue;
+              }
+              let Ok(slot) = slot.try_lock() else {
+                continue;
+              };
+              let touched = slot.last_touched;
+              if best.as_ref().is_none_or(|(_, oldest)| touched < *oldest) {
+                best = Some((candidate.clone(), touched));
+              }
             }
-            let Ok(slot) = slot.try_lock() else {
-              continue;
-            };
-            let touched = slot.last_touched;
-            if best.as_ref().is_none_or(|(_, oldest)| touched < *oldest) {
-              best = Some((candidate.clone(), touched));
-            }
+            best.map(|(candidate, _)| candidate)
+          };
+          match victim {
+            | Some(victim) => {
+              states.remove(&victim);
+            },
+            | None => return Ok(RemoteV1State::capacity_outcome()),
           }
-          best.map(|(candidate, _)| candidate)
-        };
-        if let Some(victim) = victim {
-          states.remove(&victim);
         }
       }
-      states.entry(key.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(RemoteV1State::new()))).clone()
+      states.entry(key.clone()).or_insert_with(|| Arc::new(Mutex::new(RemoteV1State::new()))).clone()
     };
     let snapshot = {
-      let mut state = state.lock().await;
+      let mut state = state.lock().unwrap_or_else(|error| error.into_inner());
       state.last_touched = self.now();
+      // 確定した輸送の失敗は、完了から10秒の間だけ共有します。確認済みの窓や
+      // 成功時刻とは別に持つため、成功の共有より先に判定します。
+      if let Some((failed_at, failure)) = &state.last_failure {
+        if self.now() - *failed_at < chrono::Duration::seconds(10) {
+          return Err(failure.to_status());
+        }
+      }
       // 完了から 10 秒以内の結果は、同じ窓を待つ全員で共有します。時刻はサービスの
       // 時計（注入された壁時計）で測ります。
       if let Some((done, outcome)) = &state.last_outcome {
@@ -683,16 +761,24 @@ impl TaktDashServiceImpl {
         (waiter, receiver)
       }
     };
-    // 組の結果を待ちます。自分の期限はハンドラ側の総上限が担い、future が落ちれば
-    // ガードが参照だけを外します（最後の待ち手なら組を片付けます）。
+    // 組の結果を待ちます。待ちの上限は、到着からの45秒とクライアントの残り期限の
+    // 短い方です。自分の期限へ達したら、組はほかの待ち手のために残し、確認済みの
+    // 窓を保持して返します。future が落ちればガードが参照だけを外します（最後の
+    // 待ち手なら組を片付けます）。
+    let wait_limit = client_timeout.map_or(Duration::from_secs(45), |timeout| timeout.min(Duration::from_secs(45)));
+    let wait_deadline = tokio::time::Instant::now() + wait_limit;
     let result = loop {
       if let Some(result) = outcome_rx.borrow().clone() {
         break result;
       }
-      if outcome_rx.changed().await.is_err() {
-        // 組が結果を残さずに終わった場合は、確認済みの窓を保持して返します。
-        let state = state.lock().await;
-        return Ok(state.held_outcome());
+      match tokio::time::timeout_at(wait_deadline, outcome_rx.changed()).await {
+        | Ok(Ok(())) => {},
+        | Ok(Err(_)) | Err(_) => {
+          // 組が結果を残さずに終わった場合と、自分の期限へ達した場合は、
+          // 確認済みの窓を保持して返します。
+          let state = state.lock().unwrap_or_else(|error| error.into_inner());
+          return Ok(state.held_outcome());
+        },
       }
     };
     drop(waiter);
@@ -771,7 +857,7 @@ struct V1Job {
   jobs:          V1Jobs,
   key:           (String, String),
   generation:    u64,
-  state_slot:    Arc<tokio::sync::Mutex<RemoteV1State>>,
+  state_slot:    Arc<Mutex<RemoteV1State>>,
   snapshot:      RemoteV1State,
   source:        ReadSource,
   cwd:           std::path::PathBuf,
@@ -781,40 +867,57 @@ struct V1Job {
   sender:        tokio::sync::watch::Sender<Option<Arc<V1JobResult>>>,
 }
 
-/// 共有取得の組を実行する。完了時に自分がまだ登録されている組のときだけ、状態へ
-/// 反映して結果を待ち手へ配ります。全員が離脱した組の遅着結果は反映しません。
+/// 共有取得の組を実行する。実送信の前に生きた待ち手と世代を確かめ、完了時は
+/// 権利の確認→結果の採用→登録の終了を同じ鍵のもとで一括に行ってから、結果を
+/// 待ち手へ配ります。全員が離脱した組の遅着結果は反映しません。
 async fn run_v1_job(job: V1Job) {
   let V1Job { jobs, key, generation, state_slot, snapshot, source, cwd, run_slug, local_failure, clock, sender } = job;
-  let fetched = tokio::time::timeout(
-    std::time::Duration::from_secs(45),
-    fetch_remote_v1(snapshot, source, cwd, run_slug, local_failure, clock.clone()),
-  )
-  .await;
-  let registered = {
+  {
     let Ok(mut jobs) = jobs.lock() else {
       return;
     };
-    let is_current = jobs.get(&key).is_some_and(|entry| entry.generation == generation);
-    if is_current {
-      jobs.remove(&key);
+    let live = jobs.get(&key).is_some_and(|entry| entry.generation == generation && entry.waiters > 0);
+    if !live {
+      if jobs.get(&key).is_some_and(|entry| entry.generation == generation) {
+        jobs.remove(&key);
+      }
+      return;
     }
-    is_current
-  };
-  if !registered {
-    return;
   }
-  let result: V1JobResult = match fetched {
-    | Ok((mut new_state, result)) => {
-      new_state.last_touched = (clock)();
-      *state_slot.lock().await = new_state;
-      result.map_err(|status| SharedStatus::capture(&status))
-    },
-    | Err(_) => {
-      // 組の予算を使い切った場合は未確認として、確認済みの窓を保持します。
-      let mut state = state_slot.lock().await;
-      state.last_touched = (clock)();
-      Ok(state.mark_unconfirmed((clock)()))
-    },
+  let fetched = tokio::time::timeout(
+    Duration::from_secs(45),
+    fetch_remote_v1(snapshot, source, cwd, run_slug, local_failure, clock.clone()),
+  )
+  .await;
+  let result: V1JobResult = {
+    let Ok(mut jobs) = jobs.lock() else {
+      return;
+    };
+    if !jobs.get(&key).is_some_and(|entry| entry.generation == generation) {
+      return;
+    }
+    let result = match fetched {
+      | Ok((mut new_state, result)) => {
+        new_state.last_touched = (clock)();
+        // 確定した輸送の失敗は、確認済みの窓や成功時刻とは別に記録し、10秒の
+        // 共有に使います。成功したら失敗の記録は消します。
+        new_state.last_failure = match &result {
+          | Ok(_) => None,
+          | Err(status) => Some(((clock)(), SharedStatus::capture(status))),
+        };
+        let mapped = result.map_err(|status| SharedStatus::capture(&status));
+        *state_slot.lock().unwrap_or_else(|error| error.into_inner()) = new_state;
+        mapped
+      },
+      | Err(_) => {
+        // 組の予算を使い切った場合は未確認として、確認済みの窓を保持します。
+        let mut state = state_slot.lock().unwrap_or_else(|error| error.into_inner());
+        state.last_touched = (clock)();
+        Ok(state.mark_unconfirmed((clock)()))
+      },
+    };
+    jobs.remove(&key);
+    result
   };
   let _ = sender.send(Some(Arc::new(result)));
 }
