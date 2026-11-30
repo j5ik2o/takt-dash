@@ -123,9 +123,8 @@ async fn remote_and_local_readers_use_the_same_project_admission_limit() {
   server.stop().await;
 }
 
-#[tokio::test]
-async fn admitting_a_local_window_replaces_the_oldest_unprotected_remote_window() {
-  let slugs: Vec<_> = (0..32).map(|n| format!("remote-{n}")).collect();
+async fn mixed_project(count: usize) -> (GrpcHarness, grpc_harness::RunningServer, Arc<AtomicI64>, Vec<String>) {
+  let slugs: Vec<_> = (0..count).map(|n| format!("remote-{n}")).collect();
   let mut state = json!({"runs": {}});
   for slug in &slugs {
     state["runs"][slug] = json!({"runSlug":slug,"stepLogs":[{"index":0,"step":"plan","iteration":1}]});
@@ -143,6 +142,12 @@ async fn admitting_a_local_window_replaces_the_oldest_unprotected_remote_window(
     Arc::new(move || DateTime::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap()),
   )
   .await;
+  (harness, server, tick, slugs)
+}
+
+#[tokio::test]
+async fn admitting_a_local_window_replaces_the_oldest_unprotected_remote_window() {
+  let (_harness, server, tick, slugs) = mixed_project(32).await;
   let oldest = poll_run(server.address, &slugs[0], None).await.unwrap();
   assert_eq!(oldest.records.len(), 1);
   tick.fetch_add(10, Ordering::SeqCst);
@@ -158,4 +163,118 @@ async fn admitting_a_local_window_replaces_the_oldest_unprotected_remote_window(
   server.stop().await;
   assert_ne!(reread.epoch, oldest.epoch, "the local admission must retire the sole eligible remote generation");
   assert!(reread.reset && reread.records.len() == 1);
+}
+
+#[tokio::test]
+async fn admitting_a_remote_window_replaces_the_only_expired_local_window() {
+  let (_harness, server, tick, slugs) = mixed_project(32).await;
+  let oldest = poll_run(server.address, "local-1", None).await.unwrap();
+  assert!(oldest.reset && oldest.records.len() == 1);
+  tick.fetch_add(10, Ordering::SeqCst);
+  for slug in &slugs[..31] {
+    let window = poll_run(server.address, slug, None).await.unwrap();
+    assert!(!window.tail_unconfirmed && window.records.len() == 1);
+  }
+  tick.fetch_add(51, Ordering::SeqCst);
+  let newcomer = poll_run(server.address, &slugs[31], None).await.unwrap();
+  assert!(newcomer.reset && !newcomer.tail_unconfirmed && newcomer.records.len() == 1);
+  tick.fetch_add(61, Ordering::SeqCst);
+  let retired = poll_run(server.address, "local-1", Some((oldest.epoch, oldest.next))).await.unwrap();
+  server.stop().await;
+  assert!(retired.reset && retired.records.len() == 1 && retired.epoch != oldest.epoch);
+}
+
+#[tokio::test]
+async fn one_new_window_only_evicts_the_oldest_of_two_expired_windows() {
+  let (_harness, server, tick, slugs) = mixed_project(32).await;
+  let oldest = poll_run(server.address, &slugs[0], None).await.unwrap();
+  tick.fetch_add(2, Ordering::SeqCst);
+  let second = poll_run(server.address, &slugs[1], None).await.unwrap();
+  tick.fetch_add(8, Ordering::SeqCst);
+  for slug in &slugs[2..] {
+    assert_eq!(poll_run(server.address, slug, None).await.unwrap().records.len(), 1);
+  }
+  tick.fetch_add(53, Ordering::SeqCst);
+  assert_eq!(poll_run(server.address, "local-1", None).await.unwrap().records.len(), 1);
+  let kept = poll_run(server.address, &slugs[1], Some((second.epoch, second.next))).await.unwrap();
+  assert_eq!((kept.reset, kept.epoch, kept.next, kept.records.len()), (false, second.epoch, second.next, 0));
+  tick.fetch_add(61, Ordering::SeqCst);
+  let retired = poll_run(server.address, &slugs[0], Some((oldest.epoch, oldest.next))).await.unwrap();
+  server.stop().await;
+  assert!(retired.reset && retired.epoch != oldest.epoch);
+}
+
+async fn existing_window_survives_admission(remote_count: usize, admit_new: bool) {
+  let (_harness, server, tick, slugs) = mixed_project(remote_count).await;
+  let oldest = poll_run(server.address, &slugs[0], None).await.unwrap();
+  tick.fetch_add(10, Ordering::SeqCst);
+  let mut saved = None;
+  for slug in &slugs[1..] {
+    let reply = poll_run(server.address, slug, None).await.unwrap();
+    assert_eq!(reply.records.len(), 1);
+    saved = Some((reply.epoch, reply.next));
+  }
+  tick.fetch_add(51, Ordering::SeqCst);
+  if admit_new {
+    assert_eq!(poll_run(server.address, "local-1", None).await.unwrap().records.len(), 1);
+  } else {
+    let continuing = poll_run(server.address, slugs.last().unwrap(), saved).await.unwrap();
+    assert!(!continuing.reset && saved == Some((continuing.epoch, continuing.next)));
+  }
+  let kept = poll_run(server.address, &slugs[0], Some((oldest.epoch, oldest.next))).await.unwrap();
+  server.stop().await;
+  assert_eq!((kept.reset, kept.epoch, kept.next, kept.records.len()), (false, oldest.epoch, oldest.next, 0));
+}
+
+#[tokio::test]
+async fn reentering_an_existing_window_at_capacity_does_not_evict_any_window() {
+  existing_window_survives_admission(32, false).await;
+}
+
+#[tokio::test]
+async fn using_the_free_slot_does_not_evict_an_expired_window() {
+  existing_window_survives_admission(31, true).await;
+}
+
+#[tokio::test]
+async fn eight_full_remote_projects_admit_a_ninth_without_evicting_a_protected_window() {
+  let at = time("2026-11-30T09:00:00Z");
+  let mut builder = GrpcHarness::builder();
+  let mut state = json!({"boundedStepLogs":{}, "runs":{}});
+  let mut projects = Vec::new();
+  for index in 0..9 {
+    let name = format!("project-{index}");
+    builder = builder.project(project(&name, project_dir()));
+    let count = if index == 8 { 1 } else { 32 };
+    let slugs: Vec<_> = (0..count).map(|n| format!("remote-{index}-{n}")).collect();
+    for slug in &slugs {
+      state["runs"][slug] = json!({"runSlug":slug, "stepLogs":[{"index":0,"step":"plan","iteration":1}]});
+    }
+    projects.push((name, slugs));
+  }
+  let harness = builder.http_read().build();
+  harness.rewrite_state(state);
+  for (name, slugs) in &projects {
+    let runs = slugs.iter().map(|slug| run(slug, "plan", at)).collect();
+    harness.store.record_success(name, ProjectSnapshot { runs, ..ProjectSnapshot::empty() }, at);
+  }
+  let server = grpc_harness::start_server_at(&harness, Arc::new(move || at)).await;
+  let mut protected = Vec::new();
+  for (_, slugs) in &projects[..8] {
+    for slug in slugs {
+      let first = poll_run(server.address, slug, None).await.unwrap();
+      assert!(first.reset && !first.tail_unconfirmed && first.records.len() == 1);
+      protected.push((slug, (first.epoch, first.next)));
+    }
+  }
+  assert_eq!(protected.len(), 256);
+  let admitted = poll_run(server.address, &projects[8].1[0], None).await.unwrap();
+  assert!(admitted.reset && !admitted.tail_unconfirmed && admitted.records.len() == 1);
+  assert_eq!(admitted.last_success_at, Some(proto_timestamp(at)));
+  for (slug, cursor) in protected {
+    let kept = poll_run(server.address, slug, Some(cursor)).await.unwrap();
+    assert!(!kept.reset && !kept.tail_unconfirmed && kept.records.is_empty());
+    assert_eq!((kept.epoch, kept.next), cursor);
+  }
+  server.stop().await;
 }
