@@ -82,22 +82,23 @@ async fn read_for(svc: &impl TaktDashService, slug: &str, cursor: Option<&Window
   (window, activity)
 }
 
-#[derive(Clone, PartialEq, Message)]
-struct Step {
-  #[prost(string, tag = "6")]
-  step: String,
+fn has_iteration(window: &Window, iteration: i32) -> bool {
+  window.records.iter().any(|bytes| {
+    let record = takt_dash_backend::takt_dash::v1::RunLogRecord::decode(bytes.as_slice()).unwrap();
+    assert!(record.step.is_empty());
+    record.iteration == Some(iteration)
+  })
 }
 
-fn has_step(window: &Window, expected: &str) -> bool {
-  window.records.iter().any(|bytes| Step::decode(bytes.as_slice()).unwrap().step == expected)
+fn session_row(step: &str, iteration: i32) -> String {
+  session_row_with_tool(step, iteration, "Read")
 }
 
-fn session_row(step: &str) -> String {
-  session_row_with_tool(step, "Read")
-}
-
-fn session_row_with_tool(step: &str, tool: &str) -> String {
-  format!("{}\n", json!({"step":step,"kind":"provider_event","event":{"type":"tool_use","data":{"tool":tool}}}))
+fn session_row_with_tool(step: &str, iteration: i32, tool: &str) -> String {
+  format!(
+    "{}\n",
+    json!({"step":step,"iteration":iteration,"kind":"provider_event","event":{"type":"tool_use","data":{"tool":tool}}})
+  )
 }
 
 #[tokio::test]
@@ -113,10 +114,10 @@ async fn sustained_body_appends_allow_sidecar_records_and_session_activity_to_ad
   let mut body = append(&files.body_log(SLUG));
   let mut sidecar = append(&sidecar);
   let mut session = append(&session);
-  writeln!(sidecar, "{}", json!({"event_type":"tool_use","step":"initial-side"})).unwrap();
-  session.write_all(session_row("initial-session").as_bytes()).unwrap();
+  writeln!(sidecar, "{}", json!({"event_type":"tool_use","step":"initial-side","iteration":11})).unwrap();
+  session.write_all(session_row("initial-session", 1).as_bytes()).unwrap();
   let (mut cursor, initial_activity) = read(&svc, None).await;
-  assert!(has_step(&cursor, "initial-side") && initial_activity == 1);
+  assert!(has_iteration(&cursor, 11) && initial_activity == 1);
   let mut chunk = vec![b' '; 64 * 1024];
   let row = br#"{"type":"step_start","step":"plan"}"#;
   chunk[..row.len()].copy_from_slice(row);
@@ -127,11 +128,11 @@ async fn sustained_body_appends_allow_sidecar_records_and_session_activity_to_ad
     for _ in 0..16 {
       body.write_all(&chunk).unwrap();
     }
-    writeln!(sidecar, "{}", json!({"event_type":"tool_use","step":"side-control"})).unwrap();
-    session.write_all(session_row("session-control").as_bytes()).unwrap();
+    writeln!(sidecar, "{}", json!({"event_type":"tool_use","step":"side-control","iteration":12})).unwrap();
+    session.write_all(session_row("session-control", 2).as_bytes()).unwrap();
     let (next, count) = read(&svc, Some(&cursor)).await;
     activity = count;
-    side_seen |= has_step(&next, "side-control");
+    side_seen |= has_iteration(&next, 12);
     cursor = next;
   }
   assert!(activity > initial_activity, "session activity starved while the body kept growing");
@@ -145,7 +146,7 @@ async fn replacement_requires_fresh_epoch(relative: &str, before: &str, after: &
   std::fs::create_dir_all(path.parent().unwrap()).unwrap();
   std::fs::write(&path, before).unwrap();
   let original = a1_updates_wire::poll_run(server.address, SLUG, None).await.unwrap();
-  assert!(original.reset && has_step(&original, "original"));
+  assert!(original.reset && has_iteration(&original, 1));
   if quiet_before {
     let quiet = a1_updates_wire::poll_run(server.address, SLUG, Some((original.epoch, original.next))).await.unwrap();
     assert!(!quiet.reset && quiet.records.is_empty() && quiet.epoch == original.epoch);
@@ -154,35 +155,38 @@ async fn replacement_requires_fresh_epoch(relative: &str, before: &str, after: &
   std::fs::write(&tmp, after).unwrap();
   std::fs::rename(tmp, &path).unwrap();
   let replaced = a1_updates_wire::poll_run(server.address, SLUG, Some((original.epoch, original.next))).await.unwrap();
-  assert!(has_step(&replaced, "replacement"), "the replacement must be visible");
+  assert!(has_iteration(&replaced, 2), "the replacement must be visible");
   assert!(replaced.reset && replaced.epoch != original.epoch, "the old cursor resumed across a replaced file");
-  assert!(!has_step(&replaced, "original"));
+  assert!(!has_iteration(&replaced, 1));
   let quiet = a1_updates_wire::poll_run(server.address, SLUG, Some((replaced.epoch, replaced.next))).await.unwrap();
   let snapshot = a1_updates_wire::poll_run(server.address, SLUG, None).await.unwrap();
   server.stop().await;
   assert!(!quiet.reset && quiet.records.is_empty());
   assert_eq!((quiet.epoch, quiet.next), (replaced.epoch, replaced.next));
-  assert!(snapshot.reset && snapshot.epoch == replaced.epoch && has_step(&snapshot, "replacement"));
+  assert!(snapshot.reset && snapshot.epoch == replaced.epoch && has_iteration(&snapshot, 2));
 }
 
 #[tokio::test]
 async fn replacing_a_consumed_body_resets_the_window() {
-  let row = |step: &str| format!("{}\n", json!({"type":"step_start","step":step}));
-  replacement_requires_fresh_epoch("session.jsonl", &row("original"), &row("replacement"), false).await;
+  let row =
+    |step: &str, iteration: i32| format!("{}\n", json!({"type":"step_start","step":step,"iteration":iteration}));
+  replacement_requires_fresh_epoch("session.jsonl", &row("original", 1), &row("replacement", 2), false).await;
 }
 
 #[tokio::test]
 async fn replacing_a_consumed_sidecar_resets_the_window() {
-  let row = |step: &str| format!("{}\n", json!({"event_type":"tool_use","step":step}));
-  replacement_requires_fresh_epoch("session-provider-events.jsonl", &row("original"), &row("replacement"), false).await;
+  let row =
+    |step: &str, iteration: i32| format!("{}\n", json!({"event_type":"tool_use","step":step,"iteration":iteration}));
+  replacement_requires_fresh_epoch("session-provider-events.jsonl", &row("original", 1), &row("replacement", 2), false)
+    .await;
 }
 
 #[tokio::test]
 async fn replacing_a_consumed_session_resets_the_window() {
   replacement_requires_fresh_epoch(
     "phase1-execution/plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl",
-    &session_row("original"),
-    &session_row("replacement"),
+    &session_row("original", 1),
+    &session_row("replacement", 2),
     false,
   )
   .await;
@@ -192,8 +196,8 @@ async fn replacing_a_consumed_session_resets_the_window() {
 async fn a_session_replaced_after_a_quiet_poll_changes_epoch_only_once() {
   replacement_requires_fresh_epoch(
     "phase1-execution/plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl",
-    &session_row("original"),
-    &session_row("replacement"),
+    &session_row("original", 1),
+    &session_row("replacement", 2),
     true,
   )
   .await;
@@ -206,22 +210,22 @@ async fn shrinking_a_partially_read_session_restarts_its_records_and_activity() 
   let dir = files.run_dir(SLUG).join("logs/phase1-execution");
   std::fs::create_dir(&dir).unwrap();
   let path = dir.join("plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl");
-  let original = session_row("original");
+  let original = session_row("original", 1);
   let pending = format!("{original}{}", " ".repeat(2048));
   std::fs::write(&path, &pending).unwrap();
   let (before, activity) = read(&svc, None).await;
-  assert!(has_step(&before, "original") && activity == 1);
+  assert!(has_iteration(&before, 1) && activity == 1);
   // Truncate in place. The new EOF is after the old complete row but before
   // the end of the partial row already inspected by both session readers.
-  let replacement = session_row("replaced") + &session_row("next");
+  let replacement = session_row("replaced", 2) + &session_row("next", 3);
   assert!(original.len() < replacement.len() && replacement.len() < pending.len());
   std::fs::write(path, replacement).unwrap();
   let (after, activity) = read(&svc, Some(&before)).await;
   assert_eq!(
-    (after.reset && after.epoch != before.epoch, has_step(&after, "replaced"), has_step(&after, "next"), activity),
+    (after.reset && after.epoch != before.epoch, has_iteration(&after, 2), has_iteration(&after, 3), activity),
     (true, true, true, 2)
   );
-  assert!(!has_step(&after, "original"));
+  assert!(!has_iteration(&after, 1));
 }
 
 #[test]
@@ -302,7 +306,7 @@ async fn adding_a_body_file_does_not_reset_the_confirmed_generation() {
   let service = service(&harness);
   files.append_records(SLUG, &[step_complete_record("confirmed", "coder", 1, "2026-11-30T09:01:00Z")]);
   let (confirmed, _) = read(&service, None).await;
-  assert!(confirmed.reset && has_step(&confirmed, "confirmed"));
+  assert!(confirmed.reset && has_iteration(&confirmed, 1));
 
   let added = files.run_dir(SLUG).join("logs/another-body.jsonl");
   let line = step_complete_record("from-new-file", "coder", 2, "2026-11-30T09:02:00Z");
@@ -315,11 +319,11 @@ async fn adding_a_body_file_does_not_reset_the_confirmed_generation() {
     "discovering a new file is an append in the existing generation"
   );
   assert_eq!(next.records.len(), 1);
-  assert!(has_step(&next, "from-new-file"));
+  assert!(has_iteration(&next, 2));
 
   let (snapshot, _) = read(&service, None).await;
   assert_eq!(snapshot.epoch, confirmed.epoch);
-  assert!(has_step(&snapshot, "confirmed") && has_step(&snapshot, "from-new-file"));
+  assert!(has_iteration(&snapshot, 1) && has_iteration(&snapshot, 2));
 }
 
 #[test]
@@ -403,12 +407,12 @@ async fn sustained_session_and_activity_reads_allow_the_body_to_advance() {
   let phase = files.run_dir(SLUG).join("logs/phase1-execution");
   std::fs::create_dir(&phase).unwrap();
   let mut session = std::fs::File::create(phase.join("plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl")).unwrap();
-  session.write_all(session_row("first-session").as_bytes()).unwrap();
+  session.write_all(session_row("first-session", 1).as_bytes()).unwrap();
   let (mut cursor, initial_activity) = read(&service, None).await;
   assert_eq!(initial_activity, 1, "establish both session cursors before appending");
 
-  files.append_records(SLUG, &[step_complete_record("body-append", "coder", 1, "2026-11-30T09:01:00Z")]);
-  let line = session_row("busy-session");
+  files.append_records(SLUG, &[step_complete_record("body-append", "coder", 4, "2026-11-30T09:01:00Z")]);
+  let line = session_row("busy-session", 2);
   let stride = 64 * 1024;
   let padded = format!("{}{line}", " ".repeat(stride - line.len()));
   let batch = padded.repeat(MIB / stride);
@@ -417,7 +421,7 @@ async fn sustained_session_and_activity_reads_allow_the_body_to_advance() {
   for _ in 0..6 {
     session.write_all(batch.as_bytes()).unwrap();
     let (next, activity) = read(&service, Some(&cursor)).await;
-    body_seen |= has_step(&next, "body-append");
+    body_seen |= has_iteration(&next, 4);
     last_activity = activity;
     cursor = next;
   }
@@ -436,19 +440,23 @@ async fn a_single_legacy_detail_reaches_body_records_on_later_directory_pages() 
   assert!(initial.step_logs.is_empty(), "the initial workflow start has no completion");
 
   let logs = files.run_dir(SLUG).join("logs");
-  let count = 65;
+  let count: i32 = 65;
   for index in 0..count {
-    let completion = step_complete_record(&format!("fixture-step-{index}"), "coder", 1, "2026-11-30T09:01:00Z");
+    let completion =
+      step_complete_record(&format!("fixture-step-{index}"), "coder", i64::from(index + 1), "2026-11-30T09:01:00Z");
     std::fs::write(logs.join(format!("fixture-{index:02}.jsonl")), format!("{completion}\n")).unwrap();
   }
   let reply = detail().await.unwrap().into_inner();
-  let steps: std::collections::BTreeSet<_> = reply
+  assert_eq!(reply.step_logs.len(), count as usize);
+  let iterations: std::collections::BTreeSet<_> = reply
     .step_logs
     .iter()
-    .filter(|step| step.step_name.starts_with("fixture-step-"))
-    .map(|step| &step.step_name)
+    .map(|step| {
+      assert!(step.step_name.is_empty() && step.status.is_empty());
+      step.iteration
+    })
     .collect();
-  assert_eq!(steps.len(), count, "one detail read reaches the later page without a second client poll");
+  assert_eq!(iterations, (1..=count).collect(), "one detail read reaches every file without a second client poll");
 }
 
 #[test]
@@ -487,7 +495,7 @@ async fn a_broken_line_after_workflow_start_marks_the_adopted_epoch_as_incomplet
   files.append_records(SLUG, &[step_complete_record("after-gap", "coder", 1, "2026-11-30T09:01:00Z")]);
 
   let (window, _) = read(&service, None).await;
-  assert!(window.reset && has_step(&window, "after-gap"));
+  assert!(window.reset && has_iteration(&window, 1));
   assert!(window.omitted, "a gap after workflow_start belongs to the adopted epoch");
 }
 

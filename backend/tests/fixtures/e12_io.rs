@@ -182,7 +182,7 @@ async fn a_batch_enumerates_at_most_64_actual_entries_across_both_log_directorie
   std::fs::create_dir(&phase).unwrap();
   for n in 0..40 {
     std::fs::write(logs.join(format!("aux-{n}-provider-events.jsonl")), b"{}\n").unwrap();
-    std::fs::write(phase.join(format!("plan-{n}.jsonl")), session_row("plan")).unwrap();
+    std::fs::write(phase.join(format!("plan-{n}.jsonl")), session_row("plan", 1)).unwrap();
   }
   let meter = Observer::start(&files.body_log(SLUG), &[&logs, &phase], false);
   // Verify the counter in the same binary before measuring the real handler.
@@ -311,11 +311,11 @@ fn last_waiter_leaving_during_a_chunk_does_not_publish_the_abandoned_record() {
     assert!(reached && at_drop > 0, "the file worker never reached the read barrier");
     assert_eq!(meter.counts().0, at_drop, "more body bytes were read after the last waiter left");
     drop(meter);
-    files.overwrite_body_log_in_place(SLUG, "pending", "applied");
+    files.overwrite_body_log_in_place(SLUG, r#""iteration":2"#, r#""iteration":3"#);
     let (next, _) = read(&svc, Some(&before)).await;
     assert!(!next.reset && next.epoch == before.epoch, "abandoning the read discarded the confirmed window");
-    assert!(!has_step(&next, "pending"), "the abandoned read advanced the published window");
-    assert!(has_step(&next, "applied"));
+    assert!(!has_iteration(&next, 2), "the abandoned read advanced the published window");
+    assert!(has_iteration(&next, 3));
   });
 }
 
@@ -332,7 +332,7 @@ fn leaving_during_the_activity_tail_search_stops_before_the_next_chunk() {
     let path = dir.join("plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl");
     let size = 256 * 1024;
     let mut data = vec![b' '; size];
-    let row = session_row("pending");
+    let row = session_row("pending", 2);
     data[size - 64 * 1024 - 1] = b'\n';
     data[size - row.len() - 1] = b'\n';
     data[size - row.len()..].copy_from_slice(row.as_bytes());
@@ -356,7 +356,7 @@ fn leaving_during_the_activity_tail_search_stops_before_the_next_chunk() {
     // Keep the inode, size and record boundary. A consumed pending row must
     // neither be published nor hide the replacement from the next reader.
     use std::io::{Seek, SeekFrom};
-    let replacement = session_row_with_tool("applied", "Edit");
+    let replacement = session_row_with_tool("applied", 3, "Edit");
     assert_eq!(row.len(), replacement.len());
     let mut file = File::options().write(true).open(&path).unwrap();
     file.seek(SeekFrom::End(-(row.len() as i64))).unwrap();
@@ -365,13 +365,13 @@ fn leaving_during_the_activity_tail_search_stops_before_the_next_chunk() {
     let next = Window::decode(reply.encode_to_vec().as_slice()).unwrap();
     let activity = reply.activity.expect("recovered activity");
     assert!(!next.reset && next.epoch == before.epoch);
-    assert!(!has_step(&next, "pending") && has_step(&next, "applied"));
+    assert!(!has_iteration(&next, 2) && has_iteration(&next, 3));
     assert_eq!(activity.tool_use_count, 1);
     assert_eq!(activity.latest_tool.as_deref(), Some("Edit"));
 
     files.append_records(OTHER, &[step_complete_record("control", "coder", 1, "2026-11-30T09:01:00Z")]);
     let (kept, _) = read_for(&svc, OTHER, Some(&other)).await;
-    assert!(!kept.reset && kept.epoch == other.epoch && kept.next == other.next + 1 && has_step(&kept, "control"));
+    assert!(!kept.reset && kept.epoch == other.epoch && kept.next == other.next + 1 && has_iteration(&kept, 1));
     assert_eq!(after - at_drop, 0, "activity tail search read more bytes after the last waiter left");
   });
 }
@@ -383,17 +383,17 @@ async fn listed_body_and_sidecar_rows_are_consumed_from_the_same_page() {
   let svc = service(&harness);
   let logs = files.run_dir(SLUG).join("logs");
   let body = files.body_log(SLUG);
-  let mut steps = BTreeMap::new();
+  let mut iterations = BTreeMap::new();
   for n in 0..64 {
     let step = format!("entry-{n}");
     let (path, row) = if n % 2 == 1 {
-      (logs.join(format!("{n}-provider-events.jsonl")), json!({"event_type":"tool_use","step":step}))
+      (logs.join(format!("{n}-provider-events.jsonl")), json!({"event_type":"tool_use","step":step,"iteration":n+1}))
     } else {
       let path = if n == 0 { body.clone() } else { logs.join(format!("body-{n}.jsonl")) };
-      (path, json!({"type":"step_start","step":step}))
+      (path, json!({"type":"step_start","step":step,"iteration":n+1}))
     };
     std::fs::write(&path, format!("{row}\n")).unwrap();
-    steps.insert(path.metadata().unwrap().ino(), step);
+    iterations.insert(path.metadata().unwrap().ino(), n + 1);
   }
   let meter = Observer::start(&body, &[&logs], false);
   let (window, _) = read(&svc, None).await;
@@ -401,8 +401,12 @@ async fn listed_body_and_sidecar_rows_are_consumed_from_the_same_page() {
   drop(meter);
   assert!(window.reset && !window.omitted && !window.tail_unconfirmed);
   assert!(!listed.is_empty() && listed.len() <= 64);
-  let expected: BTreeSet<_> = listed.iter().map(|ino| steps[ino].clone()).collect();
-  let actual: BTreeSet<_> = window.records.iter().map(|row| Step::decode(row.as_slice()).unwrap().step).collect();
+  let expected: BTreeSet<_> = listed.iter().map(|ino| iterations[ino]).collect();
+  let actual: BTreeSet<_> = window
+    .records
+    .iter()
+    .map(|row| takt_dash_backend::takt_dash::v1::RunLogRecord::decode(row.as_slice()).unwrap().iteration.unwrap())
+    .collect();
   assert_eq!(actual, expected, "every listed input fits in this batch with its siblings");
 }
 
@@ -419,8 +423,8 @@ fn cancelled_directory_page_resumes_at_its_uncommitted_row() {
     for n in 0..65 {
       let step = format!("side-{n}");
       let path = logs.join(format!("{n}-provider-events.jsonl"));
-      std::fs::write(&path, format!("{}\n", json!({"event_type":"tool_use","step":step}))).unwrap();
-      remaining.insert(step, path);
+      std::fs::write(&path, format!("{}\n", json!({"event_type":"tool_use","step":step,"iteration":n+1}))).unwrap();
+      remaining.insert(n + 1, path);
     }
     let (before, _) = read(&svc, None).await;
     let (control_before, _) = read(&control, None).await;
@@ -428,11 +432,16 @@ fn cancelled_directory_page_resumes_at_its_uncommitted_row() {
     // filesystem order. The uninterrupted service reads the same fixture.
     assert_eq!(before.records, control_before.records);
     for row in &before.records {
-      remaining.remove(&Step::decode(row.as_slice()).unwrap().step).unwrap();
+      remaining
+        .remove(&takt_dash_backend::takt_dash::v1::RunLogRecord::decode(row.as_slice()).unwrap().iteration.unwrap())
+        .unwrap();
     }
     let (control_next, _) = read(&control, Some(&control_before)).await;
-    let first = Step::decode(control_next.records.first().expect("the next page has work").as_slice()).unwrap();
-    let meter = Observer::start(&remaining[&first.step], &[], true);
+    let first = takt_dash_backend::takt_dash::v1::RunLogRecord::decode(
+      control_next.records.first().expect("the next page has work").as_slice(),
+    )
+    .unwrap();
+    let meter = Observer::start(&remaining[&first.iteration.unwrap()], &[], true);
     let mut pending = svc.get_run_updates(request(Some(&before)));
     tokio::select! { biased;
       _ = &mut pending => panic!("completed before the selected page read was released"),

@@ -189,8 +189,8 @@ fn body_and_sidecar_decoding_share_one_worker_budget() {
       assert_eq!(reply.next, last_sequence);
       continue;
     }
-    saw_body |= reply.records.iter().any(|row| row.source() == "body" && row.step() == Some("plan"));
-    saw_sidecar |= reply.records.iter().any(|row| row.step() == Some("side-control"));
+    saw_body |= reply.records.iter().any(|row| row.source() == "body" && row.kind() == "step_start");
+    saw_sidecar |= reply.records.iter().any(|row| row.kind() == "tool_use");
     assert!(reply.next > last_sequence && reply.next <= 8000);
     assert_eq!(reply.records.last().unwrap().sequence(), reply.next);
     last_sequence = reply.next;
@@ -204,14 +204,14 @@ fn body_and_sidecar_decoding_share_one_worker_budget() {
   let epoch = cursor.unwrap().epoch;
   std::fs::OpenOptions::new().append(true).open(body).unwrap().write_all(body_row.as_bytes()).unwrap();
   std::fs::OpenOptions::new().append(true).open(sidecar).unwrap().write_all(side_row.as_bytes()).unwrap();
-  let mut steps = Vec::new();
-  while steps.len() < 2 {
+  let mut kinds = Vec::new();
+  while kinds.len() < 2 {
     let (delta, _) = measured_update(&mut logs, &mut cursor);
     assert!(!delta.reset && delta.epoch == epoch && !delta.records.is_empty());
-    steps.extend(delta.records.iter().map(|record| record.step().unwrap().to_owned()));
+    kinds.extend(delta.records.iter().map(|record| record.kind().to_owned()));
   }
-  steps.sort();
-  assert_eq!(steps, ["plan", "side-control"]);
+  kinds.sort();
+  assert_eq!(kinds, ["step_start", "tool_use"]);
   assert!(peak <= 2 * MIB, "body and sidecar required at least {peak} temporary worker bytes");
 }
 
@@ -244,7 +244,10 @@ fn one_append_to_a_confirmed_history_fits_the_worker_budget() {
   assert!(!delta.reset && delta.epoch == initial.epoch && delta.next == 24_002);
   assert_eq!(delta.records.len(), 1);
   assert_eq!(delta.records[0].sequence(), delta.next);
-  assert_eq!(delta.records[0].step(), Some("plan"));
+  assert_eq!(
+    (delta.records[0].kind(), delta.records[0].iteration(), delta.records[0].step()),
+    ("step_start", Some(1), None)
+  );
   let (quiet, _) = measured_update(&mut logs, &mut cursor);
   assert!(!quiet.reset && quiet.records.is_empty());
   assert_eq!((quiet.epoch, quiet.next), (delta.epoch, delta.next));

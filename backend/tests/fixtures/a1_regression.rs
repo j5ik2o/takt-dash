@@ -93,7 +93,7 @@ async fn read_legacy(client: &mut TaktDashServiceClient<Channel>, marks: &[Strin
     for line in &lines {
       findings.scan("lines", line.as_bytes(), marks);
     }
-    findings.check("control line", lines.iter().any(|line| line.ends_with("step_complete fixture-control")));
+    findings.check("control line", lines.iter().any(|line| line == "2026-11-13T09:11:00Z step_complete"));
 
     let response = client
       .get_run_detail(GetRunDetailRequest { run_slug: "run-1".into() })
@@ -107,8 +107,15 @@ async fn read_legacy(client: &mut TaktDashServiceClient<Channel>, marks: &[Strin
     }
     findings.scan("log_tail", detail.log_tail.as_bytes(), marks);
     findings.check("legacy tail", detail.log_tail == lines.join("\n"));
-    findings
-      .check("control step", detail.step_logs.iter().any(|s| s.step_name == "fixture-control" && s.status == "done"));
+    findings.check(
+      "control step",
+      detail.step_logs.iter().any(|s| {
+        s.timestamp == Some(proto_timestamp(time("2026-11-13T09:11:00Z")))
+          && s.iteration == 1
+          && s.step_name.is_empty()
+          && s.status.is_empty()
+      }),
+    );
     for step in &detail.step_logs {
       findings.scan("stepLogs", &step.encode_to_vec(), marks);
     }
@@ -314,7 +321,11 @@ async fn a1_local_legacy_detail_keeps_completion_body_empty() {
       .await
       .unwrap_or_else(|_| panic!("detail failed"))
       .into_inner();
-    let step = response.step_logs.iter().find(|s| s.step_name == "fixture-control").expect("completed step");
+    let step = response
+      .step_logs
+      .iter()
+      .find(|s| s.timestamp == Some(proto_timestamp(time("2026-11-13T09:11:00Z"))))
+      .expect("completed step");
     assert!(step.content.is_empty(), "legacy local content");
     assert!(!response.encode_to_vec().windows(marker.len()).any(|w| w == marker.as_bytes()), "legacy local wire");
   }
@@ -326,13 +337,15 @@ async fn a1_local_legacy_detail_keeps_completion_body_empty() {
 #[derive(Clone, PartialEq, Message)]
 struct ProjectedRow {
   #[prost(string, tag = "3")]
-  kind: String,
+  kind:      String,
   #[prost(message, optional, tag = "4")]
-  at:   Option<prost_types::Timestamp>,
+  at:        Option<prost_types::Timestamp>,
   #[prost(string, tag = "6")]
-  step: String,
+  step:      String,
+  #[prost(int32, optional, tag = "7")]
+  iteration: Option<i32>,
   #[prost(string, tag = "9")]
-  json: String,
+  json:      String,
 }
 
 async fn projected_rows(harness: &GrpcHarness, marks: &[String], findings: &mut Findings) -> Vec<ProjectedRow> {
@@ -386,8 +399,12 @@ async fn a1_local_v1_projects_only_known_fields_and_retains_usage() {
   let json_of = |r: &ProjectedRow| serde_json::from_str::<Value>(&r.json).expect("public JSON");
   findings.check(
     "body completion",
-    at(body_at)
-      .is_some_and(|r| r.kind == "step_complete" && r.step == "plan" && json_of(r)["content"] == "plan complete"),
+    at(body_at).is_some_and(|r| {
+      r.kind == "step_complete"
+        && r.step.is_empty()
+        && json_of(r).get("step").is_none()
+        && json_of(r)["content"] == "plan complete"
+    }),
   );
   for (stamp, missing) in [(provider_at, "missing provider record"), (session_at, "missing session record")] {
     match at(stamp) {
@@ -403,7 +420,7 @@ async fn a1_local_v1_projects_only_known_fields_and_retains_usage() {
 }
 
 #[tokio::test]
-async fn a1_remote_v1_omits_unlisted_fields_and_preserves_a_known_step() {
+async fn a1_remote_v1_omits_unverified_names_and_preserves_completion_time_and_iteration() {
   let harness = seeded_remote_harness();
   let mut state = remote_run_state();
   let key = ["fixture", "Annotation"].concat();
@@ -419,11 +436,14 @@ async fn a1_remote_v1_omits_unlisted_fields_and_preserves_a_known_step() {
   assert_eq!(rows.len(), 1);
   let row = &rows[0];
   findings.check(
-    "known remote step",
-    row.kind == "step_complete" && row.step == "plan" && row.at == Some(proto_timestamp(time(at))),
+    "remote completion",
+    row.kind == "step_complete" && row.step.is_empty() && row.at == Some(proto_timestamp(time(at))),
   );
   let public: Value = serde_json::from_str(&row.json).expect("public remote JSON");
-  findings.check("remote status and iteration", public["status"] == "done" && public["iteration"] == 3);
+  findings.check(
+    "remote status and iteration",
+    public.get("status").is_none() && public.get("step").is_none() && public["iteration"] == 3,
+  );
   findings.scan("unlisted remote persona", row.json.as_bytes(), &[persona]);
   findings.finish();
 }
@@ -436,15 +456,16 @@ async fn first_session_batch_prioritizes_one_file_for_each_of_the_three_newest_s
   let at = time("2026-11-30T09:00:00Z");
   for (i, step) in ["review", "test", "plan", "implement", "plan"].into_iter().enumerate() {
     let file = dir.join(format!("{step}-1-550e8400-e29b-41d4-a716-44665544000{i}.jsonl"));
-    let row = json!({"step":step, "kind":"provider_event", "event":{"type":"tool_use", "data":{"tool":"Read"}}});
+    let row = json!({"step":step, "iteration":i + 1, "kind":"provider_event", "event":{"type":"tool_use", "data":{"tool":"Read"}}});
     append_text(&file, &format!("{row}\n"));
     set_modified(&file, at + chrono::Duration::seconds(i as i64));
   }
   let mut findings = Findings::default();
   let rows = projected_rows(&harness, &[], &mut findings).await;
-  let mut steps: Vec<_> = rows.iter().filter(|row| row.kind == "tool_use").map(|row| row.step.as_str()).collect();
-  steps.sort();
-  assert_eq!(steps, ["implement", "plan", "test"]);
+  let mut iterations: Vec<_> =
+    rows.iter().filter(|row| row.kind == "tool_use").map(|row| row.iteration.unwrap()).collect();
+  iterations.sort();
+  assert_eq!(iterations, [2, 4, 5], "test, implement, and the newest plan file");
 }
 
 #[test]
@@ -484,14 +505,13 @@ fn a_local_read_queued_before_last_reader_departure_does_not_commit() {
     block.await.unwrap();
     tokio::task::spawn_blocking(|| ()).await.unwrap();
 
-    // Same inode and length: a fresh read will see 'applied'. Reusing a window
-    // populated by the abandoned read would return the earlier 'pending' row.
-    files.overwrite_body_log_in_place("run-1", "pending", "applied");
+    // An adopted abandoned read would retain iteration 2 after this equal-length rewrite.
+    files.overwrite_body_log_in_place("run-1", r#""iteration":2"#, r#""iteration":3"#);
     let reply = read(req).await.unwrap().into_inner();
     let fresh = a1_updates_wire::Window::decode(reply.encode_to_vec().as_slice()).unwrap();
     assert!(!fresh.reset && fresh.epoch == window.epoch);
     assert_eq!(fresh.records.len(), 1);
-    assert_eq!(ProjectedRow::decode(fresh.records[0].as_slice()).unwrap().step, "applied");
+    assert_eq!(ProjectedRow::decode(fresh.records[0].as_slice()).unwrap().iteration, Some(3));
   });
 }
 
@@ -535,7 +555,9 @@ async fn an_oversized_body_line_does_not_hide_the_record_after_its_newline() {
   for _ in 0..128 {
     let next = a1_updates_wire::poll_run(server.address, "run-1", cursor).await.unwrap();
     let rows = next.records.iter().map(|r| ProjectedRow::decode(r.as_slice()).unwrap());
-    if rows.into_iter().any(|r| r.kind == "step_complete" && r.step == "review") {
+    if rows.into_iter().any(|r| {
+      r.kind == "step_complete" && r.iteration == Some(2) && r.at == Some(proto_timestamp(time("2026-11-30T09:01:00Z")))
+    }) {
       assert!(next.omitted);
       server.stop().await;
       return;
@@ -563,8 +585,11 @@ async fn v1_local_record_envelopes_omit_unclassified_filenames() {
     .iter()
     .map(|wire| takt_dash_backend::takt_dash::v1::RunLogRecord::decode(wire.as_slice()).unwrap())
     .collect();
-  let body = records.iter().find(|row| row.step == "fixture-control").expect("body control record");
-  let session = records.iter().find(|row| row.step == "session-control").expect("session control record");
+  let body = records
+    .iter()
+    .find(|row| row.recorded_at == Some(proto_timestamp(time("2026-11-13T09:11:00Z"))))
+    .expect("body control record");
+  let session = records.iter().find(|row| row.kind == "tool_use").expect("session control record");
   assert_eq!(body.source, "body");
   assert_eq!(session.source, "session");
   assert_eq!(
@@ -585,7 +610,7 @@ async fn v1_truncation_note_uses_only_a_typed_timestamp() {
     &format!(
       "{}\n",
       json!({
-        "type": "step_complete", "step": "fixture-overflow", "items": long_items, "timestamp": { "unlisted": "fixture" },
+        "type": "step_complete", "step": "fixture-overflow", "iteration": 17, "items": long_items, "timestamp": { "unlisted": "fixture" },
       })
     ),
   );
@@ -597,7 +622,7 @@ async fn v1_truncation_note_uses_only_a_typed_timestamp() {
     .iter()
     .map(|wire| takt_dash_backend::takt_dash::v1::RunLogRecord::decode(wire.as_slice()).unwrap())
     .collect();
-  let record = records.iter().find(|r| r.step == "fixture-overflow").expect("overflow record");
+  let record = records.iter().find(|r| r.iteration == Some(17)).expect("overflow record");
   let public: Value = serde_json::from_str(&record.redacted_json).unwrap();
   assert!(record.truncated && record.wire_size <= 16 * 1024);
   assert!(record.recorded_at.is_none() && public.get("timestamp").is_none(), "an untyped timestamp is absent");
@@ -608,16 +633,16 @@ async fn v1_remote_record_omits_an_unparseable_timestamp() {
   let harness = seeded_remote_harness();
   let mut state = remote_run_state();
   state["runs"]["run-1"]["stepLogs"] = json!([
-    {"index":0,"step":"plan","status":"done","timestamp":"fixture invalid date"},
-    {"index":1,"step":"review","status":"done","timestamp":"2026-11-13T09:11:00Z"}
+    {"index":0,"step":"plan","iteration":1,"status":"done","timestamp":"fixture invalid date"},
+    {"index":1,"step":"review","iteration":2,"status":"done","timestamp":"2026-11-13T09:11:00Z"}
   ]);
   state["boundedStepLogs"] = json!({});
   harness.rewrite_state(state);
   let mut findings = Findings::default();
   let rows = projected_rows(&harness, &[], &mut findings).await;
   findings.finish();
-  let invalid = rows.iter().find(|row| row.step == "plan").expect("step with the invalid timestamp");
-  let valid = rows.iter().find(|row| row.step == "review").expect("step with the valid timestamp");
+  let invalid = rows.iter().find(|row| row.iteration == Some(1)).expect("step with the invalid timestamp");
+  let valid = rows.iter().find(|row| row.iteration == Some(2)).expect("step with the valid timestamp");
   let invalid_json: Value = serde_json::from_str(&invalid.json).unwrap();
   let valid_json: Value = serde_json::from_str(&valid.json).unwrap();
   assert_eq!(valid.at, Some(proto_timestamp(time("2026-11-13T09:11:00Z"))));

@@ -791,6 +791,7 @@ async fn regenerated_long_tail_adopts_its_valid_terminal_page_without_a_third_ca
   assert_tail(&confirmed, 119, true);
 
   fixture["runs"][RUN]["stepLogs"][119]["step"] = json!("changed-terminal-step");
+  fixture["runs"][RUN]["stepLogs"][119]["timestamp"] = json!("2026-12-01T09:30:00Z");
   harness.rewrite_state(fixture);
   next_cycle(&tick).await;
   let before = positions(&harness).len();
