@@ -277,7 +277,7 @@ impl RunProgress {
 
   /// 記録を v1 の窓の記録として足す。本体は `ingest` の後に呼び、世代の初期化
   /// （workflow_start）を受けた直後の記録から新しい世代に入ります。
-  pub(super) fn push_v1_record(&mut self, record: &Value, filename: &str, source: &str) {
+  pub(super) fn push_v1_record(&mut self, record: &Value, _filename: &str, source: &str) {
     let kind = record
       .get("type")
       .and_then(Value::as_str)
@@ -295,15 +295,20 @@ impl RunProgress {
     let mut projected = record.clone();
     crate::run_log::project_known_fields(&mut projected);
     let mut json = serde_json::to_string(&projected).unwrap_or_else(|_| "{}".to_owned());
-    let mut truncated = false;
-    if json.len() > V1_RECORD_JSON_BYTES {
+    // 切詰め注記は、解析済みの型付き時刻と固定欄だけで組み立てます。型の無い
+    // 時刻の値は注記へ写しません。
+    let truncation_note = |kind: &str| {
       let mut note = serde_json::Map::new();
-      note.insert("type".to_owned(), Value::String(kind.clone()));
-      if let Some(timestamp) = record.get("timestamp").cloned() {
-        note.insert("timestamp".to_owned(), timestamp);
+      note.insert("type".to_owned(), Value::String(kind.to_owned()));
+      if let Some(at) = recorded_at {
+        note.insert("timestamp".to_owned(), Value::String(at.to_rfc3339_opts(chrono::SecondsFormat::Millis, true)));
       }
       note.insert("note".to_owned(), Value::String("記録が大きいため省略しました".to_owned()));
-      json = Value::Object(note).to_string();
+      Value::Object(note).to_string()
+    };
+    let mut truncated = false;
+    if json.len() > V1_RECORD_JSON_BYTES {
+      json = truncation_note(&kind);
       truncated = true;
     }
     let sequence = self.v1_next;
@@ -311,7 +316,10 @@ impl RunProgress {
     let mut public = PublicRecord {
       sequence,
       source: source.to_owned(),
-      filename: filename.to_owned(),
+      // 包みのファイル名は、保存場所の相対名をそのまま写しません。公開してよい
+      // 固定名が製品の語彙に無いため、遠隔の記録と同じく空にします。分類は
+      // source と kind が担います（承認設計の公開射影の項）。
+      filename: String::new(),
       kind,
       recorded_at,
       time_approximate: recorded_at.is_none(),
@@ -322,13 +330,7 @@ impl RunProgress {
     };
     // 包みを含めた符号化が1件の上限（16 KiB）を超える記録は、固定の切詰め注記だけにします。
     if public.wire_size() > V1_RECORD_MAX_BYTES {
-      let mut note = serde_json::Map::new();
-      note.insert("type".to_owned(), Value::String(public.kind.clone()));
-      if let Some(timestamp) = record.get("timestamp").cloned() {
-        note.insert("timestamp".to_owned(), timestamp);
-      }
-      note.insert("note".to_owned(), Value::String("記録が大きいため省略しました".to_owned()));
-      public.json = Value::Object(note).to_string();
+      public.json = truncation_note(&public.kind);
       public.truncated = true;
     }
     self.v1_records.push_back(public);

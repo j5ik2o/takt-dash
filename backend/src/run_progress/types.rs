@@ -8,7 +8,7 @@ use super::TASK_SUMMARY_CHARS;
 use crate::{
   domain::RunSlug,
   model::{ReportEntry, RunEntry, RunStatus, RunStepEntry, StepLogEntry, TaskEntry},
-  run_log::{public_text, SessionActivity},
+  run_log::{mask_text, public_text, SessionActivity},
 };
 
 /// 利用者が前回受け取った行の位置（世代と最後の行の番号）。
@@ -234,7 +234,10 @@ impl RunLogView {
       session_id: String::new(),
       task_name: task.name.clone(),
       goal_id: task.goal_id.clone(),
-      summary: self.task_text.as_deref().map(|text| public_text(&task_summary(text))).unwrap_or_default(),
+      // 要約は、全文へ先に公開射影（伏せ）を掛けてから、1行・文字数の上限で
+      // 縮めます。切詰めの境界で伏せの判定に必要な部分が先に失われないように
+      // するためです。
+      summary: self.task_text.as_deref().map(|text| public_text(&task_summary(&mask_text(text)))).unwrap_or_default(),
       status: self.status,
       current_step: self.current_step.as_deref().map(public_text),
       current_step_number: None,

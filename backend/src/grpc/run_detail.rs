@@ -210,7 +210,8 @@ pub(super) fn fill_from_run_log(
 ) -> Option<DateTime<Utc>> {
   let started_at = view.started_at(task);
   let last_log_at = view.resolve_last_log_at(started_at);
-  response.task_text = view.task_text.as_deref().map(crate::run_log::public_text).unwrap_or_default();
+  // タスク本文は表示名の要約上限（512文字）で切らず、伏せだけを掛けて全文を返します。
+  response.task_text = view.task_text.as_deref().map(crate::run_log::mask_text).unwrap_or_default();
   response.workflow = view.workflow.as_deref().map(crate::run_log::public_text).unwrap_or_default();
   response.status = run_status(view.status) as i32;
   response.started_at = optional_timestamp(started_at);

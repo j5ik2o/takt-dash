@@ -271,7 +271,9 @@ fn remote_record(row: &Value, index: u64) -> RunLogRecord {
     // 型が合う値だけを固定キーへ入れます。数値でない反復回数は入れません。
     "iteration": row.get("iteration").and_then(Value::as_i64).map(Value::from).unwrap_or(Value::Null),
   });
-  if let Some(timestamp) = timestamp {
+  // 公開 JSON の時刻は、記録時刻として解析できた値だけを入れます。解析できない
+  // 文字列は、時刻が無い記録として扱います。
+  if let Some(timestamp) = timestamp.filter(|_| recorded_at.is_some()) {
     public["timestamp"] = Value::String(timestamp.to_owned());
   }
   crate::run_log::sanitize(&mut public);

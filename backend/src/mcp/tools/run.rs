@@ -17,7 +17,7 @@ use super::{
 use crate::{
   domain::{InstructionId, ReportFilename, RunSlug},
   model::{ReportEntry, RunEntry, RunStatus, RunStepEntry, StepLogEntry, TaskEntry},
-  run_log::{public_text, Instruction, InstructionState, RunContent},
+  run_log::{mask_text, public_text, Instruction, InstructionState, RunContent},
   run_progress::task_summary,
 };
 
@@ -130,7 +130,8 @@ pub(super) fn parse_remote_run(
   step_logs: Vec<StepLogEntry>,
 ) -> Result<RemoteRun, ToolError> {
   let run_slug = domain_value("run slug", RunSlug::try_from(string_field(value, "runSlug")?.as_str()))?;
-  let task_text = public_text(&optional_string(value, "taskText").unwrap_or_default());
+  // タスク本文は表示名の要約上限で切らず、伏せだけを掛けます。要約は別に作ります。
+  let task_text = mask_text(&optional_string(value, "taskText").unwrap_or_default());
   let summary = public_text(&optional_string(value, "summary").unwrap_or_else(|| task_summary(&task_text)));
   let started_at = match parse_time(value.get("startedAt"))? {
     | Some(time) => Some(time),
@@ -432,14 +433,14 @@ impl ToolSetCore<'_> {
         | Some(next) if next > offset => {
           pages_taken += 1;
           if pages_taken >= super::MAX_PAGES {
-            return Ok(public_text(&content));
+            return Ok(mask_text(&content));
           }
           offset = next;
         },
         | Some(_) => {
           return Err(ToolError::Parse("takt_get_run の task の nextOffset が進みません".to_owned()));
         },
-        | None => return Ok(public_text(&content)),
+        | None => return Ok(mask_text(&content)),
       }
     }
   }

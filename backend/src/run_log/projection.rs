@@ -209,10 +209,14 @@ fn sanitize_value(value: &mut Value, depth: usize, root: bool, root_kind: Option
         map.clear();
         return;
       }
+      // 自分自身の種類は、記録全体の分類（record_kind）と同じ項目で判定します。
+      // `kind` だけで種類を示す記録や、包まれた出来事の本体も、ここで同じ
+      // エラー分類へ揃えます。
       let own_kind = map
         .get("type")
         .and_then(Value::as_str)
         .or_else(|| map.get("event_type").and_then(Value::as_str))
+        .or_else(|| map.get("kind").and_then(Value::as_str))
         .map(str::to_owned);
       let is_error_object = own_kind.as_deref().is_some_and(|kind| ERROR_KINDS.contains(&kind));
       map.retain(|key, item| {
@@ -505,13 +509,20 @@ fn is_valid_host(host: &str) -> bool {
 }
 
 /// 値の範囲（バイト数）。引用符で始まる値は対応する引用符まで、無ければ空白や区切りまでです。
-/// 閉じていない引用符の値は末尾までです。戻り値は (値の長さ, 引用符で囲まれていたか) です。
+/// 引用符の内側でバックスラッシュに続く引用符はエスケープとして扱い、値の終わりに
+/// しません。閉じていない引用符の値は末尾までです。戻り値は (値の長さ, 引用符で
+/// 囲まれていたか) です。
 fn value_extent(text: &str) -> (usize, bool) {
   let mut chars = text.char_indices();
   match chars.next() {
     | Some((_, quote)) if quote == '"' || quote == '\'' => {
+      let mut escaped = false;
       for (index, character) in chars {
-        if character == quote {
+        if escaped {
+          escaped = false;
+        } else if character == '\\' {
+          escaped = true;
+        } else if character == quote {
           return (index, true);
         }
       }
