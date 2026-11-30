@@ -618,6 +618,8 @@ impl RunProgress {
   /// reset として返します。窓は 508 KiB と 200 件の両方に収まる最大の連続した末尾です。
   fn read_updates_v1(&mut self, run_slug: &RunSlug, after: Option<LogCursor>) -> Result<RunUpdatesV1, RunReadFailure> {
     let run_dir = self.resolve(run_slug)?;
+    // 追記読み1バッチの入力予算（本体・付随・セッション・活動の合算1 MiB）を始めます。
+    self.reader.begin_input_batch();
     self.ingest_body_log(&run_dir);
     let activity = self.reader.read_session_activity(&run_dir);
     // 窓は、protobuf と BFF の JSON の両方で記録の予算（508 KiB）に収まる最大の連続した
@@ -694,6 +696,8 @@ impl RunProgress {
   /// 指すときは、続きを示せないため `reset` を立て、`log_tail` と同じ末尾の行を返します。
   fn read_updates(&mut self, run_slug: &RunSlug, after: Option<LogCursor>) -> Result<RunUpdates, RunReadFailure> {
     let run_dir = self.resolve(run_slug)?;
+    // 追記読み1バッチの入力予算（本体・付随・セッション・活動の合算1 MiB）を始めます。
+    self.reader.begin_input_batch();
     self.ingest_body_log(&run_dir);
     let activity = self.reader.read_session_activity(&run_dir);
     let continued = after.filter(|cursor| self.continues_from(*cursor));

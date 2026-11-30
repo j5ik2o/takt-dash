@@ -429,10 +429,11 @@ struct Page {
 
 /// ページ応答を検証する。要約の runSlug、集合名、offset、総件数、返却件数、各行の
 /// index の連続と範囲、次ページの位置がすべて一致したときだけ採用します。
-/// 総件数のヒントは、この run の stepLogs を名乗る応答からだけ読みます（別の run や
-/// 別の集合の応答の総数は採用しません）。範囲外を表す0件の応答（offset が総数を超え、
-/// nextOffset が無い）は正当な応答として総数だけを返し、呼び出し側が未確認として
-/// 保持します。
+/// 総件数のヒントは、検証を通った応答からだけ更新します（run が一致するだけでは
+/// 採用しません）。末尾へ届いた応答と範囲外の応答は、nextOffset の明示の null
+/// だけで確定し、欠落とは区別します。範囲外を表す0件の応答（offset が総数を超え、
+/// nextOffset が明示の null）は正当な応答として総数だけを返し、呼び出し側が
+/// 未確認として保持します。
 fn validate_page(value: &Value, run_slug: &RunSlug, offset: u64, limit: u64, hint: &mut Option<u64>) -> Option<Page> {
   let page = value.get("stepLogPage")?;
   if value.get("runSlug").and_then(Value::as_str) != Some(run_slug.as_str()) {
@@ -440,11 +441,6 @@ fn validate_page(value: &Value, run_slug: &RunSlug, offset: u64, limit: u64, hin
   }
   if page.get("collection").and_then(Value::as_str) != Some("stepLogs") {
     return None;
-  }
-  if let Some(total) = page.get("totalCount").and_then(Value::as_u64) {
-    if total < (1 << 53) {
-      *hint = Some(total);
-    }
   }
   if page.get("offset").and_then(Value::as_u64) != Some(offset) {
     return None;
@@ -472,13 +468,18 @@ fn validate_page(value: &Value, run_slug: &RunSlug, offset: u64, limit: u64, hin
     if next_offset.and_then(Value::as_u64) != Some(end) {
       return None;
     }
-  } else if end == total {
-    if next_offset.is_some_and(|next| !next.is_null()) {
+  } else {
+    // 末尾へ届いた応答と範囲外の応答は、nextOffset の明示の null を末尾の印と
+    // します。欠落した応答では確定しません。
+    if !matches!(next_offset, Some(Value::Null)) {
       return None;
     }
-  } else if !rows.is_empty() || next_offset.is_some_and(|next| !next.is_null()) {
-    return None;
+    if end > total && !rows.is_empty() {
+      return None;
+    }
   }
+  // 検証を通った応答の総数だけをヒントとして採用します。
+  *hint = Some(total);
   Some(Page { total, rows })
 }
 

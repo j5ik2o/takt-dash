@@ -69,6 +69,16 @@ const MAX_SUMMARY_CHARS: usize = 512;
 const TOOL_USE_MARKER: &[u8] = b"\"tool_use\"";
 /// takt の LiveInterventionFileStore が指示書のイベントを書くファイル名。
 const INTERVENTIONS_FILE: &str = "interventions.jsonl";
+/// ローカルの追記読み1バッチで読む入力バイトの総上限（本体・付随・セッション・
+/// 活動集計の合算。issue #80 A1 の承認設計の入力側の予算）。
+const BATCH_INPUT_MAX_BYTES: u64 = 1024 * 1024;
+/// ファイルを読むときの1回の読み取りの大きさ（issue #80 A1）。
+const READ_CHUNK_BYTES: usize = 64 * 1024;
+/// 同時に組み立てる1行の上限（issue #80 A1）。超えた行は本文を読み捨て、
+/// 改行を見た時点で欠落として数えます。
+const LINE_MAX_BYTES: usize = 1024 * 1024;
+/// ログ用ディレクトリの巡回で、1バッチに処理するエントリの上限（issue #80 A1）。
+const DIR_PAGE_ENTRIES: usize = 64;
 
 /// 読み位置をまだ持たない本体ログを、どこから読み始めるか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -158,16 +168,188 @@ pub struct SessionActivity {
 /// セッションログの1ファイルについて、読んだ位置と数えた結果。
 #[derive(Debug, Clone)]
 struct SessionFileState {
-  offset:    u64,
-  inode:     u64,
-  tool_uses: u64,
-  last_tool: Option<String>,
+  offset:     u64,
+  inode:      u64,
+  tool_uses:  u64,
+  last_tool:  Option<String>,
+  /// 最後にこのファイルを確認したときの更新時刻。巡回で今回見ていないファイルの
+  /// 活動の印を、前回までの値で保つために使います。
+  modified:   Option<DateTime<Utc>>,
+  /// 上限を超えた行を読み捨てている最中か。改行を見るまで本文を捨てます。
+  discarding: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
 struct Cursor {
-  offset: u64,
-  inode:  u64,
+  offset:     u64,
+  inode:      u64,
+  /// 上限を超えた行を読み捨てている最中か。改行を見るまで本文を捨てます。
+  discarding: bool,
+}
+
+/// ログ用ディレクトリの巡回の種類。同じディレクトリでも、本体ログの対象と
+/// 通常ファイル全体では巡回を分けます。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) enum DirKind {
+  /// 本体ログ（`.jsonl` で付随ファイルを除く）。
+  Body,
+  /// 通常ファイルすべて。
+  Regular,
+}
+
+/// ログ用ディレクトリの巡回の状態。1バッチでは最大で [`DIR_PAGE_ENTRIES`] 件を
+/// 処理し、残りは次のバッチへ持ち越します。持ち越すのは列挙の位置だけです。
+#[derive(Debug, Clone, Default)]
+struct DirWalk {
+  /// 最後に処理したエントリの名前。次の巡回はこの名前より後から始めます。
+  after: Option<String>,
+  /// 今の周回で処理したファイル。周回が終わるまで保持します。
+  seen:  std::collections::BTreeSet<PathBuf>,
+  /// 最後に完了した周回のファイル全部。消えたファイルの状態を捨てる判定に使います。
+  full:  Option<std::collections::BTreeSet<PathBuf>>,
+}
+
+/// 行のストリーミング読みが渡す1行。
+pub(super) enum PumpedLine<'a> {
+  /// 改行まで完結した行（末尾の改行を含む）。
+  Complete(&'a [u8]),
+  /// 1行の上限を超えたため本文を読み捨てた行。改行まで消費済みです。
+  Oversized,
+}
+
+/// ファイルを64 KiBずつ読み、改行で完結した行だけを順に渡す読み取り。
+///
+/// 組み立て中の行は上限（[`LINE_MAX_BYTES`]）までだけを保持し、超えた分は改行まで
+/// 読み捨てます。未終端の末尾は消費しません（読み位置は行の先頭に残ります）。
+/// 読み捨ての最中であることは呼び出し側が位置と一緒に持ち越し、次の読みで
+/// 続きを捨て続けます。予算（このバッチで読んでよい残りバイト数）を使い切ったら、
+/// 組み立て中の行を消費せずに止まります。
+pub(super) struct LinePump {
+  reader:     std::io::BufReader<File>,
+  line:       Vec<u8>,
+  /// 読み捨て中かと、改行を見たときに Oversized として知らせるか。
+  /// 先頭の部分行を捨てる場合は知らせません。
+  discarding: Option<bool>,
+  /// 消費が確定したバイト数（完結した行と読み捨てた分の合計）。
+  consumed:   u64,
+  /// 実際にファイルから読んだバイト数。
+  pulled:     u64,
+}
+
+impl LinePump {
+  /// `discarding` が真なら、上限を超えた行の続きとして読み捨てから始めます。
+  pub(super) fn new(file: File, discarding: bool) -> Self {
+    LinePump {
+      reader:     std::io::BufReader::with_capacity(READ_CHUNK_BYTES, file),
+      line:       Vec::new(),
+      discarding: discarding.then_some(true),
+      consumed:   0,
+      pulled:     0,
+    }
+  }
+
+  /// 先頭の部分行を、知らせずに読み捨ててから始めます（末尾から読む本体ログ用）。
+  pub(super) fn discarding_prefix(file: File) -> Self {
+    let mut pump = Self::new(file, false);
+    pump.discarding = Some(false);
+    pump
+  }
+
+  /// 消費が確定したバイト数。
+  pub(super) fn consumed(&self) -> u64 {
+    self.consumed
+  }
+
+  /// 実際にファイルから読んだバイト数。
+  pub(super) fn pulled(&self) -> u64 {
+    self.pulled
+  }
+
+  /// 読み捨て中のまま終わったか（上限を超えた行の改行をまだ見ていない）。
+  pub(super) fn discarding(&self) -> bool {
+    self.discarding.is_some()
+  }
+
+  /// 先頭の部分行の読み捨てが終わったか。
+  pub(super) fn prefix_done(&self) -> bool {
+    self.discarding != Some(false)
+  }
+
+  /// 予算の範囲で読み進め、完結した行をすべて `visit` へ渡します。
+  pub(super) fn run(&mut self, budget: &mut u64, visit: &mut dyn FnMut(PumpedLine<'_>)) {
+    use std::io::BufRead as _;
+    loop {
+      if *budget == 0 {
+        return;
+      }
+      let available = match self.reader.fill_buf() {
+        | Ok(buffer) => buffer,
+        | Err(_) => return,
+      };
+      if available.is_empty() {
+        return;
+      }
+      let take = usize::try_from((*budget).min(available.len() as u64)).unwrap_or(available.len());
+      // fill_buf のバッファを消費する前に、処理する範囲を写しておきます。
+      let chunk: Vec<u8> = available[..take].to_vec();
+      self.reader.consume(take);
+      *budget -= take as u64;
+      self.pulled += take as u64;
+      self.process(&chunk, visit);
+    }
+  }
+
+  fn process(&mut self, chunk: &[u8], visit: &mut dyn FnMut(PumpedLine<'_>)) {
+    let mut rest = chunk;
+    while !rest.is_empty() {
+      match self.discarding {
+        | Some(notify) => match rest.iter().position(|byte| *byte == b'\n') {
+          | Some(position) => {
+            self.consumed += (position + 1) as u64;
+            self.discarding = None;
+            rest = &rest[position + 1..];
+            if notify {
+              visit(PumpedLine::Oversized);
+            }
+          },
+          | None => {
+            self.consumed += rest.len() as u64;
+            rest = &[];
+          },
+        },
+        | None => {
+          match rest.iter().position(|byte| *byte == b'\n') {
+            | Some(position) => {
+              let segment = &rest[..=position];
+              if self.line.len() + segment.len() - 1 > LINE_MAX_BYTES {
+                // 改行の直前で上限を超えた行も、本文は渡さず欠落として数えます。
+                self.consumed += (self.line.len() + segment.len()) as u64;
+                self.line.clear();
+                visit(PumpedLine::Oversized);
+              } else {
+                self.line.extend_from_slice(segment);
+                self.consumed += self.line.len() as u64;
+                let line = std::mem::take(&mut self.line);
+                visit(PumpedLine::Complete(&line));
+              }
+              rest = &rest[position + 1..];
+            },
+            | None => {
+              if self.line.len() + rest.len() > LINE_MAX_BYTES {
+                // 上限を超えた行は、ここまでの分を消費済みにして読み捨てへ移ります。
+                self.consumed += (self.line.len() + rest.len()) as u64;
+                self.line.clear();
+                self.discarding = Some(true);
+              } else {
+                self.line.extend_from_slice(rest);
+              }
+              rest = &[];
+            },
+          }
+        },
+      }
+    }
+  }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -186,6 +368,14 @@ pub struct RunLogReader {
   initial_read:           InitialRead,
   sessions:               BTreeMap<PathBuf, SessionFileState>,
   session_record_cursors: BTreeMap<PathBuf, Cursor>,
+  /// このバッチで読んでよい残りバイト数。本体・付随・セッション・活動集計で共有します。
+  /// 既定は無制限で、追記読みのバッチ（[`RunLogReader::begin_input_batch`]）だけが
+  /// 1 MiB の上限を適用します。要約・詳細の集計読みは従来どおり全体を読みます。
+  input_budget:           u64,
+  /// ログ用ディレクトリの巡回の状態（ディレクトリと種類ごと）。
+  dir_walks:              BTreeMap<(PathBuf, DirKind), DirWalk>,
+  /// このバッチで既に巡回したページ。同じバッチの中では同じページを返します。
+  batch_pages:            BTreeMap<(PathBuf, DirKind), Vec<PathBuf>>,
 }
 
 impl RunLogReader {
@@ -204,7 +394,61 @@ impl RunLogReader {
       initial_read,
       sessions: BTreeMap::new(),
       session_record_cursors: BTreeMap::new(),
+      input_budget: u64::MAX,
+      dir_walks: BTreeMap::new(),
+      batch_pages: BTreeMap::new(),
     }
+  }
+
+  /// 追記読みの新しいバッチを始める。入力予算を1 MiBへ戻し、このバッチの巡回
+  /// ページを空にします。集計側が、追記読み（v0・v1 の窓）の先頭で1回だけ呼びます。
+  pub fn begin_input_batch(&mut self) {
+    self.input_budget = BATCH_INPUT_MAX_BYTES;
+    self.batch_pages.clear();
+  }
+
+  /// ログ用ディレクトリを巡回し、このバッチで処理するファイル（最大で
+  /// [`DIR_PAGE_ENTRIES`] 件）を名前順で返す。巡回はバッチをまたいで続きを持ち、
+  /// 1周したら次のバッチからは先頭へ戻ります。同じバッチの中では同じページを
+  /// 返します（本体・付随・セッション・活動が同じ対象を見ます）。
+  pub(super) fn log_dir_page(&mut self, dir: &Path, kind: DirKind) -> Vec<PathBuf> {
+    let key = (dir.to_path_buf(), kind);
+    if let Some(page) = self.batch_pages.get(&key) {
+      return page.clone();
+    }
+    let mut files = regular_files(dir);
+    if kind == DirKind::Body {
+      files.retain(|path| {
+        path.extension().and_then(|extension| extension.to_str()) == Some(BODY_LOG_EXTENSION)
+          && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| !SESSION_LOG_SIDECAR_SUFFIXES.iter().any(|suffix| name.ends_with(suffix)))
+      });
+    }
+    let walk = self.dir_walks.entry(key.clone()).or_default();
+    let start = match &walk.after {
+      | Some(after) => files
+        .iter()
+        .position(|path| path.file_name().and_then(|name| name.to_str()).is_some_and(|name| name > after.as_str()))
+        .unwrap_or(files.len()),
+      | None => 0,
+    };
+    let page: Vec<PathBuf> = files.iter().skip(start).take(DIR_PAGE_ENTRIES).cloned().collect();
+    walk.seen.extend(page.iter().cloned());
+    if start + page.len() >= files.len() {
+      walk.full = Some(std::mem::take(&mut walk.seen));
+      walk.after = None;
+    } else {
+      walk.after = page.last().and_then(|path| path.file_name()).map(|name| name.to_string_lossy().into_owned());
+    }
+    self.batch_pages.insert(key, page.clone());
+    page
+  }
+
+  /// 最後に完了した巡回のファイル全部。まだ1周していない場合は `None` です。
+  pub(super) fn dir_full_set(&self, dir: &Path, kind: DirKind) -> Option<std::collections::BTreeSet<PathBuf>> {
+    self.dir_walks.get(&(dir.to_path_buf(), kind)).and_then(|walk| walk.full.clone())
   }
 
   /// 検証済みの run の識別子を、対応表と許可ルート検査を通して run のディレクトリへ解決する。
@@ -267,6 +511,10 @@ impl RunLogReader {
   /// 先頭が行の途中なら、その書きかけの行を解釈せずに捨てます。範囲の先頭が行頭なら捨てません。
   pub fn read_body_log(&mut self, run_dir: &Path) -> BodyLogRead {
     let logs_dir = contained_dir(run_dir, Path::new(LOGS_DIRECTORY));
+    // 本体ログの巡回ページは、読みのたびに新しいページへ進めます。
+    if let Some(dir) = &logs_dir {
+      self.batch_pages.remove(&(dir.clone(), DirKind::Body));
+    }
     let missing = logs_dir.is_none();
     let mut records = Vec::new();
     let mut record_files = Vec::new();
@@ -275,23 +523,28 @@ impl RunLogReader {
     let mut skipped_head = false;
     let mut restarted = false;
 
-    for path in logs_dir.as_deref().map(body_log_files).unwrap_or_default() {
+    let files = logs_dir.as_deref().map(|dir| self.log_dir_page(dir, DirKind::Body)).unwrap_or_default();
+    for path in files {
+      if self.input_budget == 0 {
+        break;
+      }
       let Ok(metadata) = fs::metadata(&path) else {
         continue;
       };
       let size = metadata.len();
       let inode = metadata.ino();
-      let (start, from_tail) = match self.cursors.get(&path) {
-        | Some(cursor) if cursor.inode == inode && size >= cursor.offset => (cursor.offset, false),
+      let (start, from_tail, discarding) = match self.cursors.get(&path) {
+        | Some(cursor) if cursor.inode == inode && size >= cursor.offset => (cursor.offset, false, cursor.discarding),
         | _ => {
           restarted = true;
           match self.initial_read {
-            | InitialRead::Tail(limit) if size > limit => (size - limit, true),
-            | InitialRead::Tail(_) | InitialRead::Start => (0, false),
+            | InitialRead::Tail(limit) if size > limit => (size - limit, true, false),
+            | InitialRead::Tail(_) | InitialRead::Start => (0, false, false),
           }
         },
       };
       // 末尾から読むときは、範囲の直前の1バイトも読み、範囲の先頭が行頭かを確かめる。
+      // 行頭でなければ、先頭の部分行は知らせずに読み捨てます。
       let read_from = if from_tail { start - 1 } else { start };
       let Ok(mut file) = File::open(&path) else {
         continue;
@@ -299,61 +552,44 @@ impl RunLogReader {
       if file.seek(SeekFrom::Start(read_from)).is_err() {
         continue;
       }
-      let mut chunk = Vec::new();
-      if file.read_to_end(&mut chunk).is_err() {
-        continue;
-      }
-      let line_start = if from_tail {
-        let Some((boundary, range)) = chunk.split_first() else {
-          continue;
-        };
-        bytes_read += range.len() as u64;
-        if *boundary == b'\n' {
-          1
-        } else {
-          // 改行が無ければ完結した行が無いため、読み位置を持たずに次回も末尾から読み直す。
-          let Some(first_newline) = range.iter().position(|byte| *byte == b'\n') else {
-            continue;
+      let mut pump = if from_tail { LinePump::discarding_prefix(file) } else { LinePump::new(file, discarding) };
+      let filename = path
+        .strip_prefix(run_dir)
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
+      pump.run(&mut self.input_budget, &mut |line| match line {
+        | PumpedLine::Oversized => skipped += 1,
+        | PumpedLine::Complete(line) => {
+          let line = line.strip_suffix(b"\n").unwrap_or(line);
+          if line.is_empty() {
+            return;
+          }
+          let Ok(text) = std::str::from_utf8(line) else {
+            skipped += 1;
+            return;
           };
-          1 + first_newline + 1
-        }
-      } else {
-        bytes_read += chunk.len() as u64;
-        0
-      };
+          let Ok(mut record) = serde_json::from_str::<Value>(text) else {
+            skipped += 1;
+            return;
+          };
+          if !record.is_object() {
+            skipped += 1;
+            return;
+          }
+          sanitize(&mut record);
+          records.push(record);
+          record_files.push(filename.clone());
+        },
+      });
+      bytes_read += pump.pulled().saturating_sub(u64::from(from_tail));
       if from_tail {
+        if !pump.prefix_done() {
+          // 改行が無ければ完結した行が無いため、読み位置を持たずに次回も末尾から読み直す。
+          continue;
+        }
         skipped_head = true;
       }
-      let body = &chunk[line_start..];
-      let consumed_len = body.iter().rposition(|byte| *byte == b'\n').map_or(0, |last_newline| last_newline + 1);
-
-      for line in body[..consumed_len].split(|byte| *byte == b'\n') {
-        if line.is_empty() {
-          continue;
-        }
-        let Ok(text) = std::str::from_utf8(line) else {
-          skipped += 1;
-          continue;
-        };
-        let Ok(mut record) = serde_json::from_str::<Value>(text) else {
-          skipped += 1;
-          continue;
-        };
-        if !record.is_object() {
-          skipped += 1;
-          continue;
-        }
-        sanitize(&mut record);
-        records.push(record);
-        record_files.push(
-          path
-            .strip_prefix(run_dir)
-            .map(|relative| relative.to_string_lossy().replace('\\', "/"))
-            .unwrap_or_else(|_| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default()),
-        );
-      }
-
-      self.cursors.insert(path, Cursor { offset: read_from + (line_start + consumed_len) as u64, inode });
+      self.cursors.insert(path, Cursor { offset: read_from + pump.consumed(), inode, discarding: pump.discarding() });
     }
 
     BodyLogRead { records, record_files, skipped, missing, bytes_read, skipped_head, restarted }
