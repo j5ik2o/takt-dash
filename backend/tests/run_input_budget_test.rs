@@ -1,0 +1,178 @@
+//! Public local updates, file replacement, and the bounded intermediate before projection.
+mod common;
+mod grpc_harness;
+
+#[path = "fixtures/a1_updates_wire.rs"]
+mod a1_updates_wire;
+#[cfg(all(
+  target_pointer_width = "64",
+  any(all(target_os = "macos", target_arch = "aarch64"), all(target_os = "linux", target_env = "gnu"))
+))]
+#[path = "fixtures/e12_io.rs"]
+mod e12_io;
+
+use std::{io::Write, path::Path};
+
+use a1_updates_wire::{v1_request, Window};
+use common::*;
+use grpc_harness::GrpcHarness;
+use prost::Message;
+use serde_json::{json, Value};
+use takt_dash_backend::{
+  model::ProjectSnapshot,
+  run_log::RunLogReader,
+  takt_dash::v1::{takt_dash_service_server::TaktDashService, GetRunUpdatesRequest},
+};
+
+const MIB: usize = 1024 * 1024;
+const SLUG: &str = "budget-fixture";
+
+fn fixture() -> (GrpcHarness, RunFixture) {
+  let harness = GrpcHarness::builder().project(project("fixture", Path::new("/fixture"))).build();
+  let at = time("2026-11-30T09:00:00Z");
+  harness.store.record_success(
+    "fixture",
+    ProjectSnapshot { runs: vec![run(SLUG, "plan", at)], ..ProjectSnapshot::empty() },
+    at,
+  );
+  let files = RunFixture::new(harness.project_dir());
+  files.write_tasks(&[RunTaskLine { run_slug: Some(SLUG), source_run_slug: None }]);
+  files.write_meta(SLUG, &running_meta("plan", 1, "workflow", "2026-11-30T09:00:00Z"));
+  files.append_records(SLUG, &[workflow_start_record("workflow")]);
+  (harness, files)
+}
+
+fn request(cursor: Option<&Window>) -> tonic::Request<GetRunUpdatesRequest> {
+  let mut req = v1_request(SLUG);
+  if let Some(window) = cursor {
+    req.epoch = Some(window.epoch);
+    req.after_sequence = Some(window.next);
+  }
+  tonic::Request::new(req)
+}
+
+fn service(harness: &GrpcHarness) -> takt_dash_backend::grpc::TaktDashServiceImpl {
+  let (_stop, shutdown) = tokio::sync::watch::channel(false);
+  grpc_harness::service_with_clock(harness, std::sync::Arc::new(|| time("2026-11-30T09:00:00Z")), shutdown)
+}
+
+async fn read(svc: &impl TaktDashService, cursor: Option<&Window>) -> (Window, i64) {
+  let reply = svc.get_run_updates(request(cursor)).await.unwrap().into_inner();
+  let activity = reply.activity.as_ref().map_or(0, |a| a.tool_use_count);
+  let window = Window::decode(reply.encode_to_vec().as_slice()).unwrap();
+  assert_eq!(window.version, 1);
+  (window, activity)
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct Step {
+  #[prost(string, tag = "6")]
+  step: String,
+}
+
+fn has_step(window: &Window, expected: &str) -> bool {
+  window.records.iter().any(|bytes| Step::decode(bytes.as_slice()).unwrap().step == expected)
+}
+
+fn session_row(step: &str) -> String {
+  format!("{}\n", json!({"step":step,"kind":"provider_event","event":{"type":"tool_use","data":{"tool":"Read"}}}))
+}
+
+#[tokio::test]
+async fn sustained_body_appends_allow_sidecar_records_and_session_activity_to_advance() {
+  let (harness, files) = fixture();
+  let svc = service(&harness);
+  let logs = files.run_dir(SLUG).join("logs");
+  let phase = logs.join("phase1-execution");
+  std::fs::create_dir(&phase).unwrap();
+  let session = phase.join("plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl");
+  let sidecar = logs.join("session-provider-events.jsonl");
+  let append = |path: &Path| std::fs::OpenOptions::new().create(true).append(true).open(path).unwrap();
+  let mut body = append(&files.body_log(SLUG));
+  let mut sidecar = append(&sidecar);
+  let mut session = append(&session);
+  writeln!(sidecar, "{}", json!({"event_type":"tool_use","step":"initial-side"})).unwrap();
+  session.write_all(session_row("initial-session").as_bytes()).unwrap();
+  let (mut cursor, initial_activity) = read(&svc, None).await;
+  assert!(has_step(&cursor, "initial-side") && initial_activity == 1);
+  let mut chunk = vec![b' '; 64 * 1024];
+  let row = br#"{"type":"step_start","step":"plan"}"#;
+  chunk[..row.len()].copy_from_slice(row);
+  *chunk.last_mut().unwrap() = b'\n';
+  let mut side_seen = false;
+  let mut activity = 0;
+  for _ in 0..10 {
+    for _ in 0..16 {
+      body.write_all(&chunk).unwrap();
+    }
+    writeln!(sidecar, "{}", json!({"event_type":"tool_use","step":"side-control"})).unwrap();
+    session.write_all(session_row("session-control").as_bytes()).unwrap();
+    let (next, count) = read(&svc, Some(&cursor)).await;
+    activity = count;
+    side_seen |= has_step(&next, "side-control");
+    cursor = next;
+  }
+  assert!(activity > initial_activity, "session activity starved while the body kept growing");
+  assert!(side_seen, "no sidecar record was delivered during ten full body batches");
+}
+
+async fn replacement_requires_fresh_epoch(relative: &str, before: &str, after: &str) {
+  let (harness, files) = fixture();
+  let server = grpc_harness::start_server(&harness).await;
+  let path = files.run_dir(SLUG).join("logs").join(relative);
+  std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+  std::fs::write(&path, before).unwrap();
+  let original = a1_updates_wire::poll_run(server.address, SLUG, None).await.unwrap();
+  assert!(original.reset && has_step(&original, "original"));
+  let tmp = path.with_extension("tmp");
+  std::fs::write(&tmp, after).unwrap();
+  std::fs::rename(tmp, &path).unwrap();
+  let replaced = a1_updates_wire::poll_run(server.address, SLUG, Some((original.epoch, original.next))).await.unwrap();
+  server.stop().await;
+  assert!(has_step(&replaced, "replacement"), "the replacement must be visible");
+  assert!(replaced.reset && replaced.epoch != original.epoch, "the old cursor resumed across a replaced file");
+  assert!(!has_step(&replaced, "original"));
+}
+
+#[tokio::test]
+async fn replacing_a_consumed_body_resets_the_window() {
+  let row = |step: &str| format!("{}\n", json!({"type":"step_start","step":step}));
+  replacement_requires_fresh_epoch("session.jsonl", &row("original"), &row("replacement")).await;
+}
+
+#[tokio::test]
+async fn replacing_a_consumed_sidecar_resets_the_window() {
+  let row = |step: &str| format!("{}\n", json!({"event_type":"tool_use","step":step}));
+  replacement_requires_fresh_epoch("session-provider-events.jsonl", &row("original"), &row("replacement")).await;
+}
+
+#[tokio::test]
+async fn replacing_a_consumed_session_resets_the_window() {
+  replacement_requires_fresh_epoch(
+    "phase1-execution/plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl",
+    &session_row("original"),
+    &session_row("replacement"),
+  )
+  .await;
+}
+
+#[test]
+fn decoded_body_batch_fits_the_working_budget_before_projection() {
+  let (harness, files) = fixture();
+  let row = b"{\"type\":\"step_start\",\"step\":\"plan\"}\n";
+  // The entire input fits a single batch. Count only initialized Values and map
+  // entries that are simultaneously live; exclude all strings' backing buffers,
+  // allocator overhead, file names, spare capacity, and the line/chunk buffers.
+  std::fs::write(files.body_log(SLUG), row.repeat(MIB / row.len())).unwrap();
+  let mut reader = RunLogReader::with_initial_read(
+    harness.project_dir().into(),
+    harness.project_dir().join("worktrees"),
+    takt_dash_backend::run_log::InitialRead::Tail(MIB as u64),
+  );
+  let batch = reader.read_body_log(&files.run_dir(SLUG));
+  assert!(!batch.missing && batch.bytes_read > 0, "valid local input must be inspected");
+  let entries: usize = batch.records.iter().filter_map(Value::as_object).map(|m| m.len()).sum();
+  let lower_bound = batch.records.len() * std::mem::size_of::<Value>()
+    + entries * (std::mem::size_of::<String>() + std::mem::size_of::<Value>());
+  assert!(lower_bound <= 2 * MIB, "decoded records alone occupy at least {lower_bound} bytes");
+}

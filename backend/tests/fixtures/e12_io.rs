@@ -1,0 +1,270 @@
+//! Observe successful libc reads and directory entries in this test executable.
+//! Only the selected fixture inode(s) count. There are no product hooks.
+use std::{
+  ffi::{c_int, c_void, CStr},
+  fs::{File, Metadata},
+  os::{fd::FromRawFd, unix::fs::MetadataExt},
+  sync::{
+    atomic::{AtomicBool, Ordering},
+    Condvar, Mutex, OnceLock,
+  },
+  time::Duration,
+};
+
+use super::*;
+
+type Id = (u64, u64);
+fn id(meta: &Metadata) -> Id {
+  (meta.dev(), meta.ino())
+}
+
+unsafe extern "C" {
+  fn dlsym(handle: *mut c_void, name: *const std::ffi::c_char) -> *mut c_void;
+  fn dirfd(dir: *mut c_void) -> c_int;
+  fn dup(fd: c_int) -> c_int;
+  fn lseek(fd: c_int, offset: i64, whence: c_int) -> i64;
+}
+
+fn next_symbol(name: &CStr) -> *mut c_void {
+  // RTLD_NEXT on Darwin and glibc.
+  let address = unsafe { dlsym((-1isize) as *mut c_void, name.as_ptr()) };
+  assert!(!address.is_null(), "missing libc symbol {name:?}");
+  address
+}
+
+fn fd_id(fd: c_int) -> Option<Id> {
+  // dup gives the observer its own descriptor, with the same file identity.
+  let owned = unsafe { dup(fd) };
+  if owned < 0 {
+    return None;
+  }
+  unsafe { File::from_raw_fd(owned) }.metadata().ok().map(|meta| id(&meta))
+}
+
+struct Measurement {
+  body:    Id,
+  dirs:    Vec<(Id, u64)>,
+  bytes:   usize,
+  spans:   Vec<std::ops::Range<u64>>,
+  entries: usize,
+  pause:   bool,
+  waiting: bool,
+}
+
+static ENABLED: AtomicBool = AtomicBool::new(false);
+static MEASUREMENT: Mutex<Option<Measurement>> = Mutex::new(None);
+static CHANGED: Condvar = Condvar::new();
+
+struct Observer;
+
+impl Observer {
+  fn start(body: &Path, dirs: &[&Path], pause: bool) -> Self {
+    let dirs = dirs
+      .iter()
+      .map(|path| (id(&path.metadata().unwrap()), path.parent().unwrap().metadata().unwrap().ino()))
+      .collect();
+    let mut slot = CHANGED.wait_while(MEASUREMENT.lock().unwrap(), |slot| slot.is_some()).unwrap();
+    *slot = Some(Measurement {
+      body: id(&body.metadata().unwrap()),
+      dirs,
+      bytes: 0,
+      spans: Vec::new(),
+      entries: 0,
+      pause,
+      waiting: false,
+    });
+    ENABLED.store(true, Ordering::Release);
+    Self
+  }
+
+  fn counts(&self) -> (usize, usize) {
+    let guard = MEASUREMENT.lock().unwrap();
+    let m = guard.as_ref().unwrap();
+    (m.bytes, m.entries)
+  }
+
+  fn take_spans(&self) -> Vec<std::ops::Range<u64>> {
+    std::mem::take(&mut MEASUREMENT.lock().unwrap().as_mut().unwrap().spans)
+  }
+
+  fn wait_for_read(&self) -> bool {
+    let (guard, _) = CHANGED
+      .wait_timeout_while(MEASUREMENT.lock().unwrap(), Duration::from_secs(10), |m| !m.as_ref().unwrap().waiting)
+      .unwrap();
+    guard.as_ref().unwrap().waiting
+  }
+
+  fn resume(&self) {
+    MEASUREMENT.lock().unwrap().as_mut().unwrap().pause = false;
+    CHANGED.notify_all();
+  }
+}
+impl Drop for Observer {
+  fn drop(&mut self) {
+    ENABLED.store(false, Ordering::Release);
+    *MEASUREMENT.lock().unwrap() = None;
+    CHANGED.notify_all();
+  }
+}
+
+#[export_name = "read"]
+unsafe extern "C" fn observed_read(fd: c_int, buffer: *mut c_void, len: usize) -> isize {
+  type Read = unsafe extern "C" fn(c_int, *mut c_void, usize) -> isize;
+  static NEXT: OnceLock<Read> = OnceLock::new();
+  let read = NEXT.get_or_init(|| unsafe { std::mem::transmute::<*mut c_void, Read>(next_symbol(c"read")) });
+  let count = unsafe { read(fd, buffer, len) };
+  if count > 0 && ENABLED.load(Ordering::Acquire) {
+    let mut guard = MEASUREMENT.lock().unwrap();
+    if let Some(m) = guard.as_mut().filter(|m| Some(m.body) == fd_id(fd)) {
+      m.bytes += count as usize;
+      // This is the sole reader of the fixture file. SEEK_CUR leaves its offset intact.
+      let end = unsafe { lseek(fd, 0, 1) };
+      if end >= count as i64 {
+        m.spans.push((end - count as i64) as u64..end as u64);
+      }
+      if m.pause {
+        m.waiting = true;
+        CHANGED.notify_all();
+        let body = m.body;
+        // A regression that moves a blocking read onto the request thread must
+        // fail the rendezvous instead of deadlocking the entire test process.
+        let (mut observed, timeout) = CHANGED
+          .wait_timeout_while(guard, Duration::from_secs(30), |s| s.as_ref().is_some_and(|m| m.body == body && m.pause))
+          .unwrap();
+        if timeout.timed_out() {
+          if let Some(m) = observed.as_mut() {
+            m.waiting = false;
+            m.pause = false;
+          }
+        }
+      }
+    }
+  }
+  count
+}
+
+#[cfg_attr(target_os = "macos", export_name = "readdir")]
+#[cfg_attr(target_os = "linux", export_name = "readdir64")]
+unsafe extern "C" fn observed_readdir(dir: *mut c_void) -> *mut c_void {
+  type Readdir = unsafe extern "C" fn(*mut c_void) -> *mut c_void;
+  static NEXT: OnceLock<Readdir> = OnceLock::new();
+  #[cfg(target_os = "macos")]
+  let symbol = c"readdir";
+  #[cfg(target_os = "linux")]
+  let symbol = c"readdir64";
+  let readdir = NEXT.get_or_init(|| unsafe { std::mem::transmute::<*mut c_void, Readdir>(next_symbol(symbol)) });
+  let entry = unsafe { readdir(dir) };
+  if !entry.is_null() && ENABLED.load(Ordering::Acquire) {
+    let mut guard = MEASUREMENT.lock().unwrap();
+    if let Some(m) = guard.as_mut() {
+      let directory = fd_id(unsafe { dirfd(dir) });
+      // Both supported dirent ABIs start with a 64-bit inode. In the fixture,
+      // only "." and ".." refer to the directory itself or to its parent.
+      let ino = unsafe { entry.cast::<u64>().read_unaligned() };
+      if m.dirs.iter().any(|(key, parent)| Some(*key) == directory && ino != key.1 && ino != *parent) {
+        m.entries += 1;
+      }
+    }
+  }
+  entry
+}
+
+#[tokio::test]
+async fn a_batch_enumerates_at_most_64_actual_entries_across_both_log_directories() {
+  let (harness, files) = fixture();
+  let svc = service(&harness);
+  let logs = files.run_dir(SLUG).join("logs");
+  let phase = logs.join("phase1-execution");
+  std::fs::create_dir(&phase).unwrap();
+  for n in 0..40 {
+    std::fs::write(logs.join(format!("aux-{n}-provider-events.jsonl")), b"{}\n").unwrap();
+    std::fs::write(phase.join(format!("plan-{n}.jsonl")), session_row("plan")).unwrap();
+  }
+  let meter = Observer::start(&files.body_log(SLUG), &[&logs, &phase], false);
+  // Verify the counter in the same binary before measuring the real handler.
+  let listed = std::fs::read_dir(&logs).unwrap().count() + std::fs::read_dir(&phase).unwrap().count();
+  let baseline = meter.counts().1;
+  assert_eq!(baseline, listed);
+  let (window, _) = read(&svc, None).await;
+  assert!(window.reset && window.next > 0);
+  let enumerated = meter.counts().1 - baseline;
+  assert!(enumerated <= 64, "first batch enumerated {enumerated} entries");
+}
+
+#[tokio::test]
+async fn first_updates_of_a_nine_mib_body_stay_within_one_mib() {
+  let (harness, files) = fixture();
+  let svc = service(&harness);
+  let body = files.body_log(SLUG);
+  let mut row = [b' '; 4096];
+  let json = br#"{"type":"step_start","step":"plan"}"#;
+  row[..json.len()].copy_from_slice(json);
+  row[4095] = b'\n';
+  std::fs::write(&body, row.repeat(9 * MIB / row.len())).unwrap();
+  let meter = Observer::start(&body, &[], false);
+  for req in [GetRunUpdatesRequest { run_slug: SLUG.into(), ..Default::default() }, v1_request(SLUG)] {
+    let before = meter.counts().0;
+    let result = svc.get_run_updates(tonic::Request::new(req)).await.unwrap().into_inner();
+    let bytes = meter.counts().0 - before;
+    assert!(result.reset && (1..=MIB).contains(&bytes), "first updates read {bytes} bytes");
+  }
+}
+
+#[tokio::test]
+async fn unchanged_oversized_unterminated_input_does_not_rescan_the_tail() {
+  let (harness, files) = fixture();
+  let svc = service(&harness);
+  let body = files.body_log(SLUG);
+  let size = 2 * MIB + 37;
+  std::fs::write(&body, vec![b'x'; size]).unwrap();
+  let meter = Observer::start(&body, &[], false);
+  let (mut cursor, _) = read(&svc, None).await;
+  assert_eq!(cursor.next, 0);
+  let mut seen = meter.take_spans();
+  assert!(!seen.is_empty(), "no initial body read observed");
+  for _ in 0..3 {
+    (cursor, _) = read(&svc, Some(&cursor)).await;
+    assert_eq!(cursor.next, 0);
+    assert!(cursor.records.is_empty());
+    let spans = meter.take_spans();
+    // Reading one byte can classify the start of a tail. No block of the
+    // already-inspected unterminated line needs to be decoded again.
+    let overlap: u64 = spans
+      .iter()
+      .flat_map(|new| seen.iter().map(move |old| new.end.min(old.end).saturating_sub(new.start.max(old.start))))
+      .sum();
+    assert!(overlap <= 1, "unchanged oversized tail reread {overlap} bytes in one poll");
+    seen.extend(spans);
+  }
+}
+
+#[test]
+fn last_waiter_leaving_during_a_chunk_does_not_publish_the_abandoned_record() {
+  tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap().block_on(async {
+    let (harness, files) = fixture();
+    let svc = service(&harness);
+    let (before, _) = read(&svc, None).await;
+    files.append_records(SLUG, &[step_complete_record("pending", "coder", 2, "2026-11-30T09:01:00Z")]);
+    let body = files.body_log(SLUG);
+    File::options().append(true).open(&body).unwrap().write_all(&vec![b' '; 2 * 65536]).unwrap();
+    let meter = Observer::start(&body, &[], true);
+    let mut abandoned = svc.get_run_updates(request(Some(&before)));
+    tokio::select! { biased;
+      _ = &mut abandoned => panic!("completed while the first read was held"),
+      _ = std::future::ready(()) => {}
+    }
+    let reached = meter.wait_for_read();
+    drop(abandoned);
+    let at_drop = meter.counts().0;
+    meter.resume();
+    tokio::task::spawn_blocking(|| ()).await.unwrap();
+    assert!(reached && at_drop > 0, "the file worker never reached the read barrier");
+    assert_eq!(meter.counts().0, at_drop, "more body bytes were read after the last waiter left");
+    drop(meter);
+    files.overwrite_body_log_in_place(SLUG, "pending", "applied");
+    let (next, _) = read(&svc, Some(&before)).await;
+    assert!(!next.reset && next.epoch == before.epoch, "abandoning the read discarded the confirmed window");
+    assert!(!has_step(&next, "pending"), "the abandoned read advanced the published window");
+    assert!(has_step(&next, "applied"));
+  });
+}
