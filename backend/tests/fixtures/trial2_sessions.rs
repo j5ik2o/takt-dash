@@ -45,7 +45,8 @@ async fn non_provider_rows_do_not_consume_a_sequence_or_inflate_activity() {
   let (after, activity) = read(&svc, Some(&before)).await;
   assert_eq!(activity, 1);
   assert!(!after.reset && after.epoch == before.epoch);
-  assert_eq!((iterations(&after), after.next - before.next), (vec![3], 1));
+  assert_eq!((after.records.len(), after.next - before.next), (1, 1), "only the provider event receives a sequence");
+  assert_eq!(iterations(&after), [3]);
   let (quiet, count) = read(&svc, Some(&after)).await;
   assert!(quiet.records.is_empty() && quiet.next == after.next && count == activity);
 }
