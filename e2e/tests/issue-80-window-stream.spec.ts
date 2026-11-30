@@ -51,40 +51,53 @@ async function openStream(page: Page, webUrl: string) {
   return { second, next, log, rows, omitted, pending };
 }
 
-test("A1 差分の穴では確定した窓を保ち、位置なし reset で行と位置と省略を揃える", async ({ page, stack }) => {
-  const { second, next, log, rows, omitted } = await openStream(page, stack.webUrl);
-  // A subsequent fetch exposes its committed cursor. Observe DOM commits too,
-  // so replacing rows before their omission notice cannot pass between polls.
-  const view = await log.evaluateHandle((region, notice) => {
-    const samples: { count: number; omitted: boolean }[] = [];
-    const observe = () => samples.push({
-      count: region.querySelectorAll('[aria-label="ログの行"] li').length,
-      omitted: (region as HTMLElement).innerText.includes(notice),
+const delta = { recordVersion: 1, epoch: 7, oldestSequence: 3, historyOmitted: true };
+const invalidReplies = [
+  ["差分の穴", { ...delta, nextSequence: 6, records: [record(6, "review")] }],
+  ["空差分の位置飛び", { ...delta, nextSequence: 6, records: [] }],
+  ["非空差分の next 欠落", { ...delta, records: [record(5, "review")] }],
+  ["201 件の reset", {
+    recordVersion: 1, epoch: 8, reset: true, oldestSequence: 1, nextSequence: 201,
+    records: Array.from({ length: 201 }, (_, i) => record(i + 1, "review")),
+  }],
+] as const;
+
+for (const [label, invalid] of invalidReplies) {
+  test(`A1 ${label}では確定した窓を保ち、位置なし reset で行と位置と省略を揃える`, async ({ page, stack }) => {
+    const { second, next, log, rows, omitted } = await openStream(page, stack.webUrl);
+    // A subsequent fetch exposes its committed cursor. Observe DOM commits too,
+    // so replacing rows before their omission notice cannot pass between polls.
+    const view = await log.evaluateHandle((region, notice) => {
+      const samples: { count: number; omitted: boolean }[] = [];
+      const observe = () => samples.push({
+        count: region.querySelectorAll('[aria-label="ログの行"] li').length,
+        omitted: (region as HTMLElement).innerText.includes(notice),
+      });
+      const observer = new MutationObserver(observe);
+      observer.observe(region, { subtree: true, childList: true, characterData: true, attributes: true });
+      observe();
+      return { samples, observer };
+    }, omittedText);
+    await reply(second, invalid);
+    const retry = await next();
+    expect.soft(position(retry)).toEqual(["1", null, null]);
+    expect.soft(await rows.count()).toBe(2);
+    expect.soft((await rows.allInnerTexts()).some(row => row.includes("review"))).toBe(false);
+    expect.soft(await omitted.isVisible()).toBe(true);
+    await reply(retry, { recordVersion: 1, epoch: 9, reset: true, oldestSequence: 1, nextSequence: 1, records: [record(1, "review")] });
+    const confirmed = await next();
+    expect(position(confirmed)).toEqual(["1", "9", "1"]);
+    expect(await rows.count()).toBe(1);
+    await expect(rows.first()).toContainText("review");
+    expect.soft(await omitted.isVisible()).toBe(false);
+    const samples = await view.evaluate(({ samples, observer }) => {
+      observer.disconnect();
+      return samples;
     });
-    const observer = new MutationObserver(observe);
-    observer.observe(region, { subtree: true, childList: true, characterData: true, attributes: true });
-    observe();
-    return { samples, observer };
-  }, omittedText);
-  await reply(second, { recordVersion: 1, epoch: 7, oldestSequence: 3, nextSequence: 6, historyOmitted: true, records: [record(6, "review")] });
-  const retry = await next();
-  expect.soft(position(retry)).toEqual(["1", null, null]);
-  expect.soft(await rows.count()).toBe(2);
-  expect.soft((await rows.allInnerTexts()).some(row => row.includes("review"))).toBe(false);
-  expect.soft(await omitted.isVisible()).toBe(true);
-  await reply(retry, { recordVersion: 1, epoch: 8, reset: true, oldestSequence: 1, nextSequence: 1, records: [record(1, "review")] });
-  const confirmed = await next();
-  expect(position(confirmed)).toEqual(["1", "8", "1"]);
-  expect(await rows.count()).toBe(1);
-  await expect(rows.first()).toContainText("review");
-  expect.soft(await omitted.isVisible()).toBe(false);
-  const samples = await view.evaluate(({ samples, observer }) => {
-    observer.disconnect();
-    return samples;
+    expect.soft(samples).toContainEqual({ count: 1, omitted: false });
+    expect.soft(samples.every(s => (s.count === 2 && s.omitted) || (s.count === 1 && !s.omitted)), "行と省略注記を同時に確定").toBe(true);
   });
-  expect.soft(samples).toContainEqual({ count: 1, omitted: false });
-  expect.soft(samples.every(s => (s.count === 2 && s.omitted) || (s.count === 1 && !s.omitted)), "行と省略注記を同時に確定").toBe(true);
-});
+}
 
 test("A1 空 reset と空差分では省略された next を 0 に戻して同じ空窓を保つ", async ({ page, stack }) => {
   const { second, next, rows, omitted } = await openStream(page, stack.webUrl);
