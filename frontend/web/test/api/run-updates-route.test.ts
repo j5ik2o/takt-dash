@@ -12,7 +12,12 @@ import { GET as getRunUpdates } from "../../app/api/runs/[slug]/updates/route.ts
 import { GetRunUpdatesResponse, type GetRunUpdatesRequest } from "../../src/proto/taktdash.ts";
 import { verifiedRunProjection } from "../support/fixtures.ts";
 import { closeBackendClient } from "../../src/grpc/client.ts";
-import { restoreRunUpdates } from "../../src/state/run-log-stream.ts";
+import {
+  applyRunUpdates,
+  initialRunLogView,
+  restoreRunUpdates,
+  runLogRequestVersion,
+} from "../../src/state/run-log-stream.ts";
 
 const withServerEnv = async <T>(address: string, run: () => Promise<T>): Promise<T> => {
   await closeBackendClient();
@@ -260,8 +265,69 @@ test("未保証の応答でも未知の記録版だけは交渉に残す", async
       assert.equal(restored.records?.length ?? 0, 0);
       assert.equal(restored.activity.toolUseCount, 4);
       assert.equal(restored.recordVersion, unknownVersion);
+      const initial = initialRunLogView("confirmed fixture line", false);
+      const probe = applyRunUpdates(initial, restored);
+      assert.equal(runLogRequestVersion(probe), 0);
+      assert.equal(probe.cursor, undefined);
+      assert.deepEqual(probe.lines, initial.lines);
+      assert.notEqual(probe.unsupportedVersion, true);
+      const unsupported = applyRunUpdates(probe, restored);
+      assert.equal(unsupported.unsupportedVersion, true, "two unknown replies stop version negotiation");
+      assert.deepEqual(unsupported.lines, initial.lines);
     });
   } finally {
     await server.shutdown();
   }
 });
+
+for (const projectionVersion of [undefined, 1]) {
+  test(`空の v1 reset の確定は公開保証がある場合だけ（保証版 ${projectionVersion ?? "なし"}）`, async () => {
+    const previousAt = new Date("2026-11-13T09:12:00Z");
+    const resetAt = new Date("2026-11-13T09:13:00Z");
+    const behavior = {
+      runUpdates: GetRunUpdatesResponse.fromJSON({
+        ...verifiedRunProjection, runSlug: "run-aaa", epoch: 7, reset: true,
+        recordVersion: 1, oldestSequence: 1, nextSequence: 1, lastSuccessAt: previousAt.toISOString(),
+        records: [{ sequence: 1, source: "body", kind: "step_complete", step: "plan", redactedJson: "{}", wireSize: 160 }],
+      }),
+    };
+    const server = await startTaktDashServer(behavior);
+    const fetchUpdates = async (query: string) => {
+      const route = await getRunUpdates(
+        new NextRequest(`http://localhost/api/runs/run-aaa/updates?${query}`), runContext("run-aaa"),
+      );
+      assert.equal(route.status, 200);
+      return restoreRunUpdates(await route.json());
+    };
+    try {
+      await withServerEnv(server.address, async () => {
+        const initial = initialRunLogView("", false);
+        const confirmed = applyRunUpdates(initial, await fetchUpdates("record_version=1"));
+        assert.deepEqual(confirmed.cursor, { epoch: 7, sequence: 1 });
+        assert.deepEqual(confirmed.lastSuccessAt, previousAt);
+        assert.deepEqual(confirmed.lines.map((line) => line.text), ["step_complete plan"]);
+
+        behavior.runUpdates = GetRunUpdatesResponse.fromJSON({
+          runSlug: "run-aaa", epoch: 8, reset: true, recordVersion: 1,
+          oldestSequence: 1, nextSequence: 0, lastSuccessAt: resetAt.toISOString(),
+          publicProjectionVersion: projectionVersion,
+        });
+        const next = applyRunUpdates(confirmed, await fetchUpdates("record_version=1&epoch=7&after=1"));
+        if (projectionVersion === 1) {
+          assert.deepEqual(next.cursor, { epoch: 8, sequence: 0 });
+          assert.deepEqual(next.lastSuccessAt, resetAt);
+          assert.deepEqual(next.lines, []);
+        } else {
+          // Re-negotiation may clear the old cursor, while the unverified epoch must never be accepted.
+          assert.deepEqual(
+            { adoptedEpoch: next.cursor?.epoch === 8, lastSuccessAt: next.lastSuccessAt, lines: next.lines },
+            { adoptedEpoch: false, lastSuccessAt: previousAt, lines: confirmed.lines },
+            "未保証の空 reset で位置・鮮度・表示を確定しない",
+          );
+        }
+      });
+    } finally {
+      await server.shutdown();
+    }
+  });
+}
