@@ -285,8 +285,12 @@ async fn get_run_content_neither_starts_nor_calls_takt_mcp() {
 /// 状態ストアに run-1 だけを持ち、ローカルに run の保存場所を作らない土台。`state` は mock
 /// の状態です。
 fn remote_harness(state: serde_json::Value) -> GrpcHarness {
-  let harness =
-    GrpcHarness::builder().single_project(project("takt-dash", project_dir()), server_meta(), state).build();
+  seed_remote_run(
+    GrpcHarness::builder().single_project(project("takt-dash", project_dir()), server_meta(), state).build(),
+  )
+}
+
+fn seed_remote_run(harness: GrpcHarness) -> GrpcHarness {
   let snapshot = ProjectSnapshot {
     goals: vec![goal("g1", GoalStatus::Created, ExecutionStatus::Active)],
     tasks: vec![],
@@ -415,6 +419,76 @@ async fn get_run_content_classifies_transport_failure_for_a_listed_remote_report
     (tonic::Code::Unavailable, Some("upstream-failed"), true),
     "一覧から選んだ遠隔レポートの輸送失敗は固定の上流分類と要約を返す"
   );
+}
+
+// The run is known to the dashboard but absent from the local task table.
+// Publish and read the remote report before changing only the upstream reply.
+async fn listed_http_report_failure(setting: &str, reply: serde_json::Value) -> tonic::Status {
+  let filename = "remote-plan.md";
+  let body = "sample report";
+  let mut state = remote_report_state(filename, body);
+  let harness = seed_remote_run(
+    GrpcHarness::builder()
+      .single_project(project("takt-dash", project_dir()), server_meta(), state.clone())
+      .http_read()
+      .build(),
+  );
+  RunFixture::new(harness.project_dir())
+    .write_tasks(&[RunTaskLine { run_slug: Some("other-run"), source_run_slug: None }]);
+  let server = start_server(&harness).await;
+  let mut c = client(server.address).await;
+  let list = detail(&mut c, "run-1").await;
+  let name = listed_name(&list, body.len());
+  assert!(is_reserved_report_alias(name));
+  let request = report_request("run-1", name);
+  assert_eq!(c.get_run_content(request.clone()).await.unwrap().into_inner().content, body);
+  let before = harness.http_recorded_calls().len();
+  state[setting] = json!({ "takt_get_run": reply });
+  harness.rewrite_state(state);
+  let status = c.get_run_content(request).await.expect_err("上流が本文を返せない");
+  server.stop().await;
+  assert!(harness.http_recorded_calls()[before..].iter().any(|call| call["name"] == "takt_get_run"
+    && call["arguments"]["view"] == "report"
+    && call["arguments"]["report"] == filename));
+  status
+}
+
+fn assert_content_failure(status: tonic::Status, code: tonic::Code, class: &str, summary: &str) {
+  let kind = status.metadata().get("x-takt-dash-failure").and_then(|value| value.to_str().ok());
+  assert_eq!((status.code(), kind, status.message() == summary), (code, Some(class), true));
+}
+
+#[tokio::test]
+async fn explicit_http_504_on_listed_content_is_upstream_slow() {
+  let status = listed_http_report_failure("httpStatus", json!(504)).await;
+  assert_content_failure(
+    status,
+    tonic::Code::DeadlineExceeded,
+    "upstream-slow",
+    "takt-mcp からの取得に時間がかかっています。",
+  );
+}
+
+async fn assert_unlisted_run_upstream_failure(setting: &str, reply: serde_json::Value) {
+  let status = listed_http_report_failure(setting, reply).await;
+  assert_content_failure(status, tonic::Code::Unavailable, "upstream-failed", "takt-mcp から取得できませんでした。");
+}
+
+#[tokio::test]
+async fn malformed_report_for_a_locally_unlisted_run_is_upstream_failed() {
+  let result = json!({"content": [{"type": "text", "text": json!({"runSlug": "run-1", "report": []}).to_string()}]});
+  assert_unlisted_run_upstream_failure("rpcReplies", json!({ "result": result })).await;
+}
+
+#[tokio::test]
+async fn tool_error_for_a_locally_unlisted_run_is_upstream_failed() {
+  assert_unlisted_run_upstream_failure("toolErrors", json!("synthetic read failure")).await;
+}
+
+#[tokio::test]
+async fn rpc_error_for_a_locally_unlisted_run_is_upstream_failed() {
+  let error = json!({"code": -32603, "message": "synthetic internal error"});
+  assert_unlisted_run_upstream_failure("rpcReplies", json!({ "error": error })).await;
 }
 
 #[tokio::test]
