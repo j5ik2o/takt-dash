@@ -58,6 +58,11 @@ export type RuntimeBindingInput = Readonly<{
   manifestDigest: string;
 }>;
 
+export type TransitionObservationScope = Readonly<{
+  executionGeneration?: string;
+  callPath?: readonly string[];
+}>;
+
 export type TransitionObservation = Readonly<{
   from: string;
   ruleIndex: number;
@@ -67,11 +72,13 @@ export type TransitionObservation = Readonly<{
     stepId: string;
     execution: number;
   }>;
+  scope?: TransitionObservationScope;
 }>;
 
 export type RuntimeRecordsInput = Readonly<{
   run: RunIdentity;
   manifestDigest?: string;
+  executionGeneration?: string;
   callPath?: readonly string[];
   current?: CardSnapshotInput["current"];
   remoteCurrentCount?: CardSnapshotInput["remoteCurrentCount"];
@@ -193,10 +200,61 @@ export function prepareWorkflowCardInput(input: WorkflowCardSupplyInput): Workfl
 
 type Passage = { from: string; to: string; ruleIndex: number; count: number };
 
+type ScopeStatus = "in" | "out" | "uncertain";
+
+const sameCallPath = (
+  left: readonly string[] | undefined,
+  right: readonly string[] | undefined,
+): boolean =>
+  left !== undefined &&
+  right !== undefined &&
+  left.length === right.length &&
+  left.every((segment, index) => segment === right[index]);
+
+// 観測の範囲（実行世代と呼出箇所）が対象の範囲とどう関係するかを判定する。
+// 判明した別範囲は対象から除く。範囲の一部が未知で、対象に含まれ得る
+// 観測は未判定として扱う。範囲そのものを持たない観測は、従来どおり
+// 対象の範囲に属するものとして扱う。
+function scopeStatus(
+  observation: TransitionObservation,
+  records: RuntimeRecordsInput,
+): ScopeStatus {
+  const scope = observation.scope;
+  if (scope === undefined) return "in";
+  let uncertain = false;
+  if (scope.executionGeneration === undefined) {
+    uncertain = true;
+  } else if (records.executionGeneration === undefined) {
+    uncertain = true;
+  } else if (scope.executionGeneration !== records.executionGeneration) {
+    return "out";
+  }
+  if (scope.callPath === undefined) {
+    uncertain = true;
+  } else if (records.callPath === undefined) {
+    uncertain = true;
+  } else if (!sameCallPath(scope.callPath, records.callPath)) {
+    return "out";
+  }
+  return uncertain ? "uncertain" : "in";
+}
+
+type ArrivalCandidate = {
+  from: string;
+  to: string;
+  ruleIndex: number;
+  toExecution: number;
+  status: ScopeStatus;
+};
+
 // 確定した観測だけを通過として数える。行き先は保存時の規則と照合し、
 // 規則番号だけの候補、ゲート失敗、行き先の異なる到着は数えない。
+// 集計は到達（到着 step と到着実行番号）ごとに全候補を照合してから行う。
+// 同じ出発 step・出発実行番号・規則番号の再送は1件にまとめ、異なる
+// 確定候補が一つの到達に残ればその到達からはどの辺にも加算せず、
+// 関係する辺の総数を未指定にして履歴を不完全とする。順序には依存しない。
 // 今回の差し戻しは、主経路を前進する採用辺ではなく、現在の到達と
-// 到着 ID と実行番号が一致する確定した戻りの辺だけに付ける。
+// 到着 ID と実行番号が一致し、その到達で一意に確定した戻りの辺だけに付ける。
 function deriveTransitions(
   graph: WorkflowGraph,
   records: RuntimeRecordsInput,
@@ -206,26 +264,67 @@ function deriveTransitions(
 } {
   const history = records.history!;
   const nodeById = new Map(graph.nodes.map((node) => [node.id, node] as const));
-  const passages: Passage[] = [];
-  const passageByKey = new Map<string, Passage>();
-  const confirmed: { edge: Passage; execution: number }[] = [];
 
+  const groups = new Map<string, Map<string, ArrivalCandidate>>();
   for (const observation of history.observations) {
     const result = observation.result;
     if (result === undefined || result.kind !== "traversed") continue;
     const node = nodeById.get(observation.from);
     const rule = node?.rules.find((candidate) => candidate.ruleIndex === observation.ruleIndex);
     if (rule === undefined || rule.next === undefined || rule.next !== result.stepId) continue;
-    const key = JSON.stringify([observation.from, result.stepId, observation.ruleIndex]);
-    let passage = passageByKey.get(key);
-    if (passage === undefined) {
-      passage = { from: observation.from, to: result.stepId, ruleIndex: observation.ruleIndex, count: 0 };
-      passageByKey.set(key, passage);
-      passages.push(passage);
+    const status = scopeStatus(observation, records);
+    if (status === "out") continue;
+    const arrivalKey = JSON.stringify([result.stepId, result.execution]);
+    let group = groups.get(arrivalKey);
+    if (group === undefined) {
+      group = new Map();
+      groups.set(arrivalKey, group);
     }
-    passage.count += 1;
-    confirmed.push({ edge: passage, execution: result.execution });
+    const candidateKey = JSON.stringify([observation.from, observation.fromExecution, observation.ruleIndex]);
+    const existing = group.get(candidateKey);
+    if (existing === undefined) {
+      group.set(candidateKey, {
+        from: observation.from,
+        to: result.stepId,
+        ruleIndex: observation.ruleIndex,
+        toExecution: result.execution,
+        status,
+      });
+    } else if (existing.status === "in" && status !== "in") {
+      existing.status = status;
+    }
   }
+
+  const passages: Passage[] = [];
+  const passageByKey = new Map<string, Passage>();
+  const uncertainEdgeKeys = new Set<string>();
+  const confirmedArrivals: ArrivalCandidate[] = [];
+  let hasUncertainty = false;
+
+  for (const group of groups.values()) {
+    const candidates = [...group.values()];
+    const unique = candidates.length === 1 ? candidates[0] : undefined;
+    if (unique !== undefined && unique.status === "in") {
+      const key = JSON.stringify([unique.from, unique.to, unique.ruleIndex]);
+      let passage = passageByKey.get(key);
+      if (passage === undefined) {
+        passage = { from: unique.from, to: unique.to, ruleIndex: unique.ruleIndex, count: 0 };
+        passageByKey.set(key, passage);
+        passages.push(passage);
+      }
+      passage.count += 1;
+      confirmedArrivals.push(unique);
+    } else {
+      hasUncertainty = true;
+      for (const candidate of candidates) {
+        uncertainEdgeKeys.add(JSON.stringify([candidate.from, candidate.to, candidate.ruleIndex]));
+      }
+    }
+  }
+
+  const certainPassages = passages.filter(
+    (passage) => !uncertainEdgeKeys.has(JSON.stringify([passage.from, passage.to, passage.ruleIndex])),
+  );
 
   let arrivalTransition: CardSnapshotInput["arrivalTransition"];
   const current = records.current;
@@ -242,19 +341,19 @@ function deriveTransitions(
         if (origin === undefined) continue;
         for (const stepId of branch.stepIds) branchOriginIndex.set(stepId, origin);
       }
-      for (const { edge, execution } of confirmed) {
-        if (edge.to !== current.stepId || execution !== current.execution) continue;
-        const key = JSON.stringify([edge.from, edge.to, edge.ruleIndex]);
+      for (const candidate of confirmedArrivals) {
+        if (candidate.to !== current.stepId || candidate.toExecution !== current.execution) continue;
+        const key = JSON.stringify([candidate.from, candidate.to, candidate.ruleIndex]);
         if (selectedKeys.has(key)) continue;
-        const toIndex = mainIndex.get(edge.to);
+        const toIndex = mainIndex.get(candidate.to);
         if (toIndex === undefined) continue;
-        const fromIndex = mainIndex.get(edge.from) ?? branchOriginIndex.get(edge.from);
+        const fromIndex = mainIndex.get(candidate.from) ?? branchOriginIndex.get(candidate.from);
         if (fromIndex === undefined || toIndex > fromIndex) continue;
         arrivalTransition = {
-          from: edge.from,
-          to: edge.to,
-          ruleIndex: edge.ruleIndex,
-          toExecution: execution,
+          from: candidate.from,
+          to: candidate.to,
+          ruleIndex: candidate.ruleIndex,
+          toExecution: candidate.toExecution,
         };
         break;
       }
@@ -262,7 +361,7 @@ function deriveTransitions(
   }
 
   return {
-    transitions: { complete: history.complete, passages },
+    transitions: { complete: history.complete && !hasUncertainty, passages: certainPassages },
     arrivalTransition,
   };
 }
