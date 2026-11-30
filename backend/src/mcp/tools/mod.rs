@@ -46,7 +46,7 @@ use self::{
   },
   parse::{domain_value, optional_string, required_string, string_field, Page},
   previous::{call_outcome, degrades_to_previous, is_terminal, is_timeout, is_unchanged_terminal_goal, previous_run},
-  run::{parse_remote_run, step_entries, step_log_entries, step_log_next_offset},
+  run::{ensure_response_run, parse_remote_run, step_entries, step_log_entries, step_log_next_offset},
   summary_cache::{goal_summaries, GoalSummaryKey},
 };
 pub use self::{
@@ -488,6 +488,7 @@ impl<'a> ToolSetCore<'a> {
   /// stepLogPage.nextOffset が残っていれば追加のページを取得して全件を集めます。
   pub async fn read_remote_run(&mut self, run_slug: &RunSlug) -> Result<RemoteRun, ToolError> {
     let value = self.call_json("takt_get_run", json!({ "runSlug": run_slug.as_str() })).await?;
+    ensure_response_run(&value, run_slug)?;
     let mut steps = step_entries(&value);
     let mut step_logs = step_log_entries(&value);
     let mut next_offset = step_log_next_offset(&value);
@@ -498,6 +499,7 @@ impl<'a> ToolSetCore<'a> {
       }
       pages_taken += 1;
       let page = self.call_json("takt_get_run", json!({ "runSlug": run_slug.as_str(), "offset": offset })).await?;
+      ensure_response_run(&page, run_slug)?;
       steps.extend(step_entries(&page));
       step_logs.extend(step_log_entries(&page));
       next_offset = step_log_next_offset(&page);

@@ -151,6 +151,23 @@ impl ReportRegistry {
     let mut runs = self.runs.lock().unwrap_or_else(|error| error.into_inner());
     let entry = runs.entry(key).or_default();
     let valid: Vec<&ReportEntry> = candidates.iter().filter(|report| is_publishable(&report.filename)).collect();
+    let real_names: HashSet<&str> = valid.iter().map(|report| report.filename.as_str()).collect();
+    // 実ファイルと衝突した別名は、検証済み・未検証を問わず、応答を返す前に退役
+    // させます。検証済み一覧の別名も、後から現れた実ファイルと衝突したら解決権を
+    // 失います（issue #80 A1）。
+    let colliding: Vec<String> = entry
+      .current
+      .keys()
+      .filter(|published| real_names.contains(published.as_str()) && entry.current[*published] != **published)
+      .cloned()
+      .collect();
+    for published in colliding {
+      if let Some(original) = entry.current.remove(&published) {
+        entry.by_original.remove(&original);
+        entry.verified_originals.remove(&original);
+      }
+      entry.retired.insert(published);
+    }
     // 検証済み一覧を受けた run では、保存状態（失効した旧 snapshot）の候補で現在の
     // 一覧や解決権を復活させません。検証済み一覧に載っている候補だけを、現在の
     // 公開名で返します。一覧の確定は詳細側の `publish` だけが担います。
@@ -165,20 +182,6 @@ impl ReportRegistry {
             .map(|published| ReportEntry { filename: published.clone(), size_bytes: report.size_bytes })
         })
         .collect();
-    }
-    let real_names: HashSet<&str> = valid.iter().map(|report| report.filename.as_str()).collect();
-    // 実ファイルと衝突した別名は、統合でも退役させます。
-    let colliding: Vec<String> = entry
-      .current
-      .keys()
-      .filter(|published| real_names.contains(published.as_str()) && entry.current[*published] != **published)
-      .cloned()
-      .collect();
-    for published in colliding {
-      if let Some(original) = entry.current.remove(&published) {
-        entry.by_original.remove(&original);
-      }
-      entry.retired.insert(published);
     }
     // 未検証の保存状態は表示候補だけを返し、取得権は登録しません。状態だけでは
     // 別名も許可名も解決できず、本文の解決は詳細の検証済み一覧（`publish`）が

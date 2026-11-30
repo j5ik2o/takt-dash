@@ -546,9 +546,12 @@ impl HttpReadHandle {
 }
 
 /// セッションを確立できなかった失敗を、道具を送る前の失敗として返す。
+///
+/// 初期化の時間切れは、遅延として扱えるよう型を保ちます（issue #80 A1）。道具を
+/// 送っていないことは、確立の段で起きた失敗であることから呼び出し側が判断します。
 fn not_sent(error: TransportError) -> TransportError {
   match error {
-    | error @ TransportError::NotSent(_) => error,
+    | error @ (TransportError::NotSent(_) | TransportError::Timeout(_)) => error,
     | error => TransportError::NotSent(format!("セッションを確立できませんでした（{error}）")),
   }
 }

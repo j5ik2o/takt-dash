@@ -547,8 +547,7 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
       ),
       | ContentTarget::Instruction(instruction_id) => (
         run_content::read_instruction_body(&mut source, &resolved, &run_slug, instruction_id, RUN_CONTENT_MAX_BYTES)
-          .await
-          .map_err(run_read_failure_status),
+          .await,
         "指示書が見つかりません。".to_owned(),
       ),
     };

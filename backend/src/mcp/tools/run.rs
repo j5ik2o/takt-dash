@@ -157,6 +157,17 @@ pub(super) fn parse_remote_run(
   })
 }
 
+/// 応答の対象 run が要求と一致するか確かめる。
+///
+/// 一致しない応答と、対象を判断できない応答は、値を公開せず解析エラーにします
+/// （issue #80 A1）。応答に含まれていた値は診断にも出しません。
+pub(super) fn ensure_response_run(value: &Value, expected: &RunSlug) -> Result<(), ToolError> {
+  match value.get("runSlug").and_then(Value::as_str) {
+    | Some(slug) if slug == expected.as_str() => Ok(()),
+    | _ => Err(ToolError::Parse("takt_get_run の応答の対象 run が要求と一致しません".to_owned())),
+  }
+}
+
 /// 任意の整数フィールドを読む。i32 に収まらない値は無いものとして扱います。
 fn optional_i32(value: &Value, key: &str) -> Option<i32> {
   value.get(key).and_then(Value::as_i64).and_then(|value| i32::try_from(value).ok())
@@ -279,7 +290,11 @@ impl ToolSetCore<'_> {
           }),
         )
         .await?;
+      ensure_response_run(&value, run_slug)?;
       let page = parse_report_page(&value)?;
+      if page.filename != filename.as_str() {
+        return Err(ToolError::Parse("takt_get_run の応答のレポートが要求と一致しません".to_owned()));
+      }
       content.push_str(&page.content);
       let next = match page.next_offset {
         | Some(next) if next <= offset || page.content.is_empty() => {
@@ -302,6 +317,8 @@ impl ToolSetCore<'_> {
 
 /// takt_get_run の view report が返す、レポート本文の1ページ。
 struct ReportPage {
+  /// 応答が対象とするレポートの名前。要求との照合に使います。
+  filename:    String,
   content:     String,
   /// レポート全体の大きさ（バイト）。
   total_bytes: u64,
@@ -309,7 +326,8 @@ struct ReportPage {
   next_offset: Option<u64>,
 }
 
-/// takt_get_run の view report の応答から `report.{content,totalBytes,nextOffset}` を読む。
+/// takt_get_run の view report の応答から `report.{filename,content,totalBytes,nextOffset}`
+/// を読む。
 ///
 /// `report` が無い、または各項目の型が違う場合は解析エラーにします。
 fn parse_report_page(value: &Value) -> Result<ReportPage, ToolError> {
@@ -317,6 +335,7 @@ fn parse_report_page(value: &Value) -> Result<ReportPage, ToolError> {
     .get("report")
     .filter(|report| report.is_object())
     .ok_or_else(|| ToolError::Parse("takt_get_run の応答に report がありません".to_owned()))?;
+  let filename = string_field(report, "filename")?;
   let content = string_field(report, "content")?;
   let total_bytes = report
     .get("totalBytes")
@@ -328,7 +347,7 @@ fn parse_report_page(value: &Value) -> Result<ReportPage, ToolError> {
       Some(next.as_u64().ok_or_else(|| ToolError::Parse("report の nextOffset が数値ではありません".to_owned()))?)
     },
   };
-  Ok(ReportPage { content, total_bytes, next_offset })
+  Ok(ReportPage { filename, content, total_bytes, next_offset })
 }
 
 /// 本文を `max_bytes` 以内の文字の境界で切り詰める。
@@ -368,6 +387,7 @@ impl ToolSetCore<'_> {
           }),
         )
         .await?;
+      ensure_response_run(&value, run_slug)?;
       instructions.extend(instruction_summaries(&value)?);
       match instructions_next_offset(&value)? {
         | Some(next) if next > offset => {
@@ -402,6 +422,7 @@ impl ToolSetCore<'_> {
           json!({ "runSlug": run_slug.as_str(), "view": "task", "offset": offset, "maxBytes": TASK_PAGE_MAX_BYTES }),
         )
         .await?;
+      ensure_response_run(&value, run_slug)?;
       let page = parse_task_page(&value)?;
       content.push_str(&page.content);
       match page.next_offset {
@@ -458,7 +479,11 @@ impl ToolSetCore<'_> {
           }),
         )
         .await?;
+      ensure_response_run(&value, run_slug)?;
       let page = parse_instruction_page(&value)?;
+      if page.instruction_id != i64::from(instruction_id.get()) {
+        return Err(ToolError::Parse("takt_get_run の応答の指示書が要求と一致しません".to_owned()));
+      }
       content.push_str(&page.content);
       let next = match page.next_offset {
         | Some(next) if next <= offset || page.content.is_empty() => {
@@ -481,15 +506,17 @@ impl ToolSetCore<'_> {
 
 /// takt_get_run の view instructions（instructionId 指定）が返す、指示書本文の1ページ。
 struct InstructionPage {
-  content:     String,
+  /// 応答が対象とする指示書の ID。要求との照合に使います。
+  instruction_id: i64,
+  content:        String,
   /// 指示書全体の大きさ（バイト）。
-  total_bytes: u64,
+  total_bytes:    u64,
   /// 続きの読み位置。最後のページでは `None` です。
-  next_offset: Option<u64>,
+  next_offset:    Option<u64>,
 }
 
 /// takt_get_run の view instructions（instructionId 指定）の応答から
-/// `instruction.{content,totalBytes,nextOffset}` を読む。
+/// `instruction.{instructionId,content,totalBytes,nextOffset}` を読む。
 ///
 /// `instruction` が無い、または各項目の型が違う場合は解析エラーにします
 /// （view report と同じ規則）。
@@ -498,6 +525,10 @@ fn parse_instruction_page(value: &Value) -> Result<InstructionPage, ToolError> {
     .get("instruction")
     .filter(|instruction| instruction.is_object())
     .ok_or_else(|| ToolError::Parse("takt_get_run の応答に instruction がありません".to_owned()))?;
+  let instruction_id = instruction
+    .get("instructionId")
+    .and_then(Value::as_i64)
+    .ok_or_else(|| ToolError::Parse("instruction の instructionId が数値ではありません".to_owned()))?;
   let content = string_field(instruction, "content")?;
   let total_bytes = instruction
     .get("totalBytes")
@@ -509,7 +540,7 @@ fn parse_instruction_page(value: &Value) -> Result<InstructionPage, ToolError> {
       Some(next.as_u64().ok_or_else(|| ToolError::Parse("instruction の nextOffset が数値ではありません".to_owned()))?)
     },
   };
-  Ok(InstructionPage { content, total_bytes, next_offset })
+  Ok(InstructionPage { instruction_id, content, total_bytes, next_offset })
 }
 
 /// 応答の instructions 配列から、指示書の要約を出現順に取り出す。応答に配列が無ければ

@@ -64,24 +64,27 @@ pub(super) async fn read_report_body(
 
 /// run の指示書 `instruction_id` の本文を、先頭から `max_bytes` まで読む。
 ///
-/// takt_get_run でも読めなければ、保存場所の読み取りの失敗を返します。
+/// 一覧で公開した指示書の本文を takt_get_run で読むときに上流が失敗したら、レポートと
+/// 同じく、その失敗をローカルの失敗へ落とさず、固定の上流分類と要約で返します
+/// （issue #80 A1）。
 pub(super) async fn read_instruction_body(
   source: &mut ReadSource,
   resolved: &ResolvedProject,
   run_slug: &RunSlug,
   instruction_id: InstructionId,
   max_bytes: u64,
-) -> Result<ContentRead, RunReadFailure> {
+) -> Result<ContentRead, Status> {
   match run_progress::read_instruction_body(resolved.cwd.clone(), run_slug.clone(), instruction_id, max_bytes).await {
     | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
       match source.read_remote_instruction(&resolved.cwd, run_slug, instruction_id, max_bytes).await {
         | Ok(content) => Ok(ContentRead::Found(content)),
         | Err(error) => {
           tracing::warn!(run_slug = %run_slug.as_str(), instruction_id = instruction_id.get(), local = failure.class(), error = error.class(), "指示書の本文を保存場所からも takt_get_run からも読めませんでした。");
-          Err(failure)
+          Err(remote_failure_status(failure, &error))
         },
       }
     },
-    | read => read,
+    | Ok(read) => Ok(read),
+    | Err(failure) => Err(run_read_failure_status(failure)),
   }
 }
