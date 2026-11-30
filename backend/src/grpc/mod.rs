@@ -487,13 +487,15 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
   ) -> Result<Response<GetRunDetailResponse>, Status> {
     let _timing = RpcTimingGuard::start("GetRunDetail", &self.activity);
     // 受信時点を起点とする絶対期限。申告された期限と総上限の短い方で固定し、
-    // 同期の解決・ローカルの読み・遠隔の段が同じ残り時間を分け合います
-    // （issue #80 A1）。
+    // 同期の解決と仕事開始前の検査が同じ残り時間を使い、全体は within_budget
+    // がこの期限で打ち切ります（issue #80 A1）。
     let client_timeout = run_updates::client_timeout(request.metadata());
     let deadline = tokio::time::Instant::now()
       + client_timeout.map_or(self.run_detail_budget, |timeout| timeout.min(self.run_detail_budget));
     let run_slug = parse_run_slug(request.into_inner().run_slug)?;
-    run_detail::within_budget(deadline, self.read_run_detail(run_slug.clone(), deadline)).await.map(Response::new)
+    run_detail::within_budget(deadline, &run_slug, self.read_run_detail(run_slug.clone(), deadline))
+      .await
+      .map(Response::new)
   }
 
   async fn get_run_updates(
