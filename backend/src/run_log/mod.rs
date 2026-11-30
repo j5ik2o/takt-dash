@@ -219,6 +219,16 @@ struct SessionFileState {
   seek:       Option<(u64, Option<u64>)>,
 }
 
+/// ディレクトリ巡回の1頁が返る時点の周回の状態。`Completed` は正常終了、
+/// `Failed` は列挙のエラーがあったままの終了、`Open` は周回の途中です。
+/// 消失の確定に使えるのは、正常終了した周回だけです。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum DirPageOutcome {
+  Open,
+  Completed,
+  Failed,
+}
+
 /// ログ用ディレクトリの巡回の状態。1バッチでは最大で [`DIR_PAGE_ENTRIES`] 件を
 /// 処理し、残りは次のバッチへ持ち越します。持ち越すのは列挙の位置だけです。
 /// 列挙はイテレータを保持して少しずつ進め、ディレクトリの全件を先に集めることは
@@ -297,6 +307,9 @@ pub struct RunLogReader {
   /// このバッチの作業領域の上限の印。見積もりが上限近くに達したら消し、各読みの
   /// ポンプが次の行へ進まないようにします。
   batch_cap: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+  /// 初回の集計読みで、末尾読みの範囲を run 全体の入力予算として使ったか。
+  /// 予算は一度だけ作り、本体の各ファイルと境界の確認読みで消費します。
+  initial_budget_used: bool,
   /// このバッチで列挙してよいエントリの残り。本体・付随・セッション・活動の
   /// ディレクトリで分け合います。バッチの外では無制限です。
   enum_left: usize,
@@ -333,6 +346,7 @@ impl RunLogReader {
       batch_guard: None,
       batch_work: 0,
       batch_cap: None,
+      initial_budget_used: false,
       enum_left: usize::MAX,
       source_replaced: false,
     }
@@ -390,7 +404,7 @@ impl RunLogReader {
   /// イテレータから少しずつ取り出し、実際に readdir が返すエントリの合計が
   /// 1バッチで [`DIR_PAGE_ENTRIES`] 件を超えることはありません（ファイルでない
   /// エントリも数えます）。取り出した分の中では名前順に処理します。
-  pub(super) fn log_dir_page(&mut self, dir: &Path) -> Vec<PathBuf> {
+  pub(super) fn log_dir_page(&mut self, dir: &Path) -> (Vec<PathBuf>, DirPageOutcome) {
     let key = dir.to_path_buf();
     let walk = self
       .dir_walks
@@ -399,7 +413,7 @@ impl RunLogReader {
       .clone();
     let mut walk = walk.lock().unwrap_or_else(|error| error.into_inner());
     if let Some(page) = &walk.page {
-      return page.clone();
+      return (page.clone(), DirPageOutcome::Open);
     }
     if walk.pending.is_none() && !walk.exhausted {
       match fs::read_dir(dir) {
@@ -417,8 +431,10 @@ impl RunLogReader {
         match entries.next() {
           | Some(Ok(entry)) => {
             self.enum_left -= 1;
-            if entry.file_type().is_ok_and(|file_type| file_type.is_file()) {
-              files.push(entry.path());
+            match entry.file_type() {
+              | Ok(file_type) if file_type.is_file() => files.push(entry.path()),
+              | Ok(_) => {},
+              | Err(_) => walk.errored = true,
             }
           },
           | Some(Err(_)) => {
@@ -437,6 +453,7 @@ impl RunLogReader {
     }
     files.sort();
     walk.seen.extend(files.iter().cloned());
+    let mut outcome = DirPageOutcome::Open;
     if walk.exhausted {
       if walk.errored {
         // エラーのある周回は正常完了として扱いません。完了した周回の集合と
@@ -445,14 +462,16 @@ impl RunLogReader {
         // 記録の読みは続けます。
         walk.seen.clear();
         walk.errored = false;
+        outcome = DirPageOutcome::Failed;
       } else {
         walk.full = Some(std::mem::take(&mut walk.seen));
         walk.rounds += 1;
+        outcome = DirPageOutcome::Completed;
       }
       walk.exhausted = false;
     }
     walk.page = Some(files.clone());
-    files
+    (files, outcome)
   }
 
   /// 最後に完了した巡回のファイル全部。まだ1周していない場合は `None` です。
@@ -561,13 +580,28 @@ impl RunLogReader {
     // バッチでは、見積もりの合計を呼び出しの始めに引き継いで終わりに戻し、
     // 本体・付随・セッションの呼び出しをまたいで合算します。
     let mut work: u64 = if in_batch { self.batch_work } else { 0 };
+    // 初回の集計読みでは、末尾読みの範囲を run 全体の入力予算として一度だけ
+    // 作り、本体の各ファイルと境界の確認読みで消費します（issue #80 A1）。
+    // バッチの読みはバッチ自身の予算で数えるため対象にしません。予算を使い
+    // 切った場合は、残りの候補を次回へ持ち越します。
+    let initial_limit = match self.initial_read {
+      | InitialRead::Tail(limit) if self.batch_cap.is_none() && !self.initial_budget_used => Some(limit),
+      | _ => None,
+    };
+    if let Some(limit) = initial_limit {
+      self.initial_budget_used = true;
+      // 予算は境界の確認読み（範囲の直前の1バイト）も含めて数えます。範囲
+      // そのものを最後まで読めるよう、予算は範囲に確認読みの1バイトを
+      // 足した大きさにします。
+      self.input_budget = limit + 1;
+    }
     // バッチの中では1頁だけを処理します。バッチの外の集計読み（旧詳細・
-    // 要約）では、候補の到達を1頁で打ち切らず、巡回の周回が完了するまで
-    // 頁を進めます。読み取り量の上限は、ファイルごとの読み位置と末尾読みの
-    // 範囲で従来どおり決まります（候補の到達と読み取りバイトの上限は別です）。
-    let rounds_at_start = logs_dir.as_deref().map(|dir| self.dir_completed_round(dir)).unwrap_or(0);
+    // 要約）では、候補の到達を1頁で打ち切らず、巡回の周回が終わるまで頁を
+    // 進めます。周回は正常終了でもエラー終了でも1回で止め、予算を使い切った
+    // 場合と待ち手が離れた場合も止めます。
     loop {
-      let mut files = logs_dir.as_deref().map(|dir| self.log_dir_page(dir)).unwrap_or_default();
+      let (mut files, outcome) =
+        logs_dir.as_deref().map(|dir| self.log_dir_page(dir)).unwrap_or((Vec::new(), DirPageOutcome::Open));
       files.retain(|path| {
         path.extension().and_then(|extension| extension.to_str()) == Some(BODY_LOG_EXTENSION)
           && path
@@ -691,7 +725,15 @@ impl RunLogReader {
       if self.batch_cap.is_some() || logs_dir.is_none() {
         break;
       }
-      if logs_dir.as_deref().is_some_and(|dir| self.dir_completed_round(dir) > rounds_at_start) {
+      if outcome != DirPageOutcome::Open {
+        // 周回が正常終了でもエラー終了でも、この読みはここで止めます。
+        // エラーのある周回をその場で繰り返すと、同期の読みが進みません。
+        break;
+      }
+      if initial_limit.is_some() && self.input_budget == 0 {
+        break;
+      }
+      if !self.batch_active() {
         break;
       }
       // 次の頁を引くために、今の頁を手放します。
@@ -702,6 +744,9 @@ impl RunLogReader {
       }
     }
 
+    if initial_limit.is_some() {
+      self.input_budget = u64::MAX;
+    }
     if in_batch {
       self.batch_work = work;
     }

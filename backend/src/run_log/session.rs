@@ -101,7 +101,7 @@ impl RunLogReader {
     let Some(dir) = contained_dir(run_dir, &Path::new(LOGS_DIRECTORY).join(PHASE1_DIRECTORY)) else {
       return Vec::new();
     };
-    let page = self.log_dir_page(&dir);
+    let (page, _) = self.log_dir_page(&dir);
     if page.is_empty() {
       return Vec::new();
     }
@@ -286,7 +286,7 @@ impl RunLogReader {
     let mut logs_dir = None;
     let mut phase1_dir = None;
     if let Some(dir) = contained_dir(run_dir, Path::new(LOGS_DIRECTORY)) {
-      for path in self.log_dir_page(&dir) {
+      for path in self.log_dir_page(&dir).0 {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
           continue;
         };
