@@ -62,7 +62,13 @@ fn task(started_at: Option<&str>) -> TaskEntry {
 }
 
 fn step_names(logs: &mut ProjectRunLogs, slug: &str) -> Vec<String> {
-  logs.read(&run_slug(slug)).expect("run を読めます").step_logs().into_iter().map(|log| log.step_name).collect()
+  logs
+    .read(&run_slug(slug))
+    .expect("run を読めます")
+    .step_logs()
+    .into_iter()
+    .map(|log| log.step_name().to_owned())
+    .collect()
 }
 
 #[test]
@@ -314,7 +320,7 @@ fn read_with(handles: &mut RunLogHandles<String>, project: &Project) -> takt_das
 }
 
 fn names(view: &takt_dash_backend::run_progress::RunLogView) -> Vec<String> {
-  view.step_logs().into_iter().map(|log| log.step_name).collect()
+  view.step_logs().into_iter().map(|log| log.step_name().to_owned()).collect()
 }
 
 #[test]
