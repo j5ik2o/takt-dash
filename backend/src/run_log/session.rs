@@ -366,9 +366,9 @@ impl RunLogReader {
           // 検出して世代をもう一度切り直すことがないようにします。
           self.source_replaced = true;
           self.sessions.remove(&path);
-          Cursor { offset: 0, inode, discarding: false, partial: Vec::new() }
+          Cursor { offset: 0, inode, discarding: false, prefix: false, partial: Vec::new() }
         },
-        | None => Cursor { offset: 0, inode, discarding: false, partial: Vec::new() },
+        | None => Cursor { offset: 0, inode, discarding: false, prefix: false, partial: Vec::new() },
       };
       let Ok(mut file) = File::open(&path) else {
         continue;
@@ -382,6 +382,8 @@ impl RunLogReader {
         .map(|relative| relative.to_string_lossy().replace('\\', "/"))
         .unwrap_or_else(|_| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
       let base = LinePump::new(file, std::mem::take(&mut cursor.partial), cursor.discarding);
+      // 先頭の部分行の読み捨ての続きは、過大行として知らせません。
+      let base = if cursor.prefix { base.silent_discard() } else { base };
       let mut pump = base.with_stop(self.batch_guard.clone()).with_cap(cap.clone());
       pump.run(&mut self.input_budget, &mut |line| match line {
         | PumpedLine::Oversized => skipped += 1,
@@ -406,6 +408,7 @@ impl RunLogReader {
       });
       cursor.offset += pump.consumed();
       cursor.discarding = pump.discarding();
+      cursor.prefix = pump.discarding() && pump.discard_is_silent();
       cursor.partial = pump.take_partial();
       let observed_round = path.parent().map(|parent| self.dir_completed_round(parent));
       self.session_record_cursors.insert(path.clone(), cursor);
@@ -482,7 +485,11 @@ fn tail_start(
   let boundary = size - ACTIVITY_TAIL_BYTES;
   let from = boundary.saturating_sub(LINE_MAX_BYTES as u64);
   let (mut position, mut last_newline) = match progress {
-    | Some((position, last_newline)) if *position >= from && *position <= boundary => (*position, *last_newline),
+    | Some((position, last_newline)) if *position >= from && *position <= boundary => {
+      // 保存した改行も、今回の探索範囲の中にある場合だけ引き継ぎます。範囲の
+      // 外の改行を引き継ぐと、範囲の外の位置を読み始めにしてしまいます。
+      (*position, (*last_newline).filter(|newline| *newline >= from && *newline < boundary))
+    },
     | _ => (from, None),
   };
   let mut chunk = vec![0u8; READ_CHUNK_BYTES];

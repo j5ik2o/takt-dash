@@ -618,12 +618,12 @@ impl RunLogReader {
         };
         let size = metadata.len();
         let inode = metadata.ino();
-        let (start, from_tail, discarding, partial) = match self.cursors.get(&path) {
+        let (start, from_tail, discarding, prefix, partial) = match self.cursors.get(&path) {
           | Some(cursor)
             if cursor.inode == inode
               && size >= cursor.offset + if cursor.discarding { 0 } else { cursor.partial.len() as u64 } =>
           {
-            (cursor.offset, false, cursor.discarding, cursor.partial.clone())
+            (cursor.offset, false, cursor.discarding, cursor.prefix, cursor.partial.clone())
           },
           | _ => {
             // 読み直しになるのは、読み位置を持つファイルが置き換わったか
@@ -635,8 +635,8 @@ impl RunLogReader {
               restarted = true;
             }
             match self.initial_read {
-              | InitialRead::Tail(limit) if size > limit => (size - limit, true, false, Vec::new()),
-              | InitialRead::Tail(_) | InitialRead::Start => (0, false, false, Vec::new()),
+              | InitialRead::Tail(limit) if size > limit => (size - limit, true, false, false, Vec::new()),
+              | InitialRead::Tail(_) | InitialRead::Start => (0, false, false, false, Vec::new()),
             }
           },
         };
@@ -652,6 +652,8 @@ impl RunLogReader {
           continue;
         }
         let base = if from_tail { LinePump::discarding_prefix(file) } else { LinePump::new(file, partial, discarding) };
+        // 先頭の部分行の読み捨ての続きは、過大行として知らせません。
+        let base = if prefix { base.silent_discard() } else { base };
         let mut pump = base.with_stop(self.batch_guard.clone()).with_cap(cap.clone());
         let filename = path
           .strip_prefix(run_dir)
@@ -708,7 +710,7 @@ impl RunLogReader {
             skipped_head = true;
             let partial = pump.take_partial();
             let offset = read_from + pump.consumed();
-            self.cursors.insert(path, Cursor { offset, inode, discarding: true, partial });
+            self.cursors.insert(path, Cursor { offset, inode, discarding: true, prefix: true, partial });
             continue;
           }
           skipped_head = true;
@@ -720,7 +722,8 @@ impl RunLogReader {
         }
         let partial = pump.take_partial();
         let offset = if from_tail { read_from + pump.consumed() } else { start + pump.consumed() };
-        self.cursors.insert(path, Cursor { offset, inode, discarding: pump.discarding(), partial });
+        let prefix = pump.discarding() && pump.discard_is_silent();
+        self.cursors.insert(path, Cursor { offset, inode, discarding: pump.discarding(), prefix, partial });
       }
       if self.batch_cap.is_some() || logs_dir.is_none() {
         break;

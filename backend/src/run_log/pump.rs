@@ -29,6 +29,9 @@ pub(super) struct Cursor {
   pub(super) inode:      u64,
   /// 上限を超えた行を読み捨てている最中か。改行を見るまで本文を捨てます。
   pub(super) discarding: bool,
+  /// 読み捨てているのが末尾読みの先頭の部分行か。その読み捨ては知らせずに
+  /// 終えるため、過大行として数えません。
+  pub(super) prefix:     bool,
   /// 組み立て中の未終端の行のバイト列。予算を使い切って止まった場合にだけ
   /// 残り、次の読みで続きから組み立てます。上限を超えることはありません。
   pub(super) partial:    Vec<u8>,
@@ -125,6 +128,20 @@ impl LinePump {
   /// 先頭の部分行の読み捨てが終わったか。
   pub(super) fn prefix_done(&self) -> bool {
     self.discarding != Some(false)
+  }
+
+  /// 読み捨てを知らせない形へ変える。先頭の部分行の読み捨てを次の読みで
+  /// 続きから再開するときに使います。
+  pub(super) fn silent_discard(mut self) -> Self {
+    if self.discarding == Some(true) {
+      self.discarding = Some(false);
+    }
+    self
+  }
+
+  /// 読み捨てが、知らせない先頭の部分行のものか。
+  pub(super) fn discard_is_silent(&self) -> bool {
+    self.discarding == Some(false)
   }
 
   /// 組み立て中の行のバイト列を取り出す。読み捨て中の行は本文を持ちません。
