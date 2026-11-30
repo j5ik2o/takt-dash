@@ -508,8 +508,9 @@ impl RunProgress {
     };
     let kind = crate::run_log::public_kind(raw_kind);
     let timestamp = record.get("timestamp").and_then(Value::as_str).filter(|_| record_time(record).is_some());
-    let step = if kind == "unknown" { None } else { record.get("step").and_then(Value::as_str) };
-    let line = [timestamp, Some(kind), step].into_iter().flatten().collect::<Vec<_>>().join(" ");
+    // 旧行にも未確認の step 名は出しません（承認設計101行）。行は型付きの
+    // 時刻と固定の分類だけで組み立てます。
+    let line = [timestamp, Some(kind)].into_iter().flatten().collect::<Vec<_>>().join(" ");
     if self.log_tail.len() == LOG_TAIL_RECORDS {
       self.log_tail.pop_front();
     }

@@ -104,8 +104,8 @@ impl RemoteRun {
       .map(|log| {
         let timestamp = (log.timestamp != DateTime::<Utc>::UNIX_EPOCH)
           .then(|| log.timestamp.to_rfc3339_opts(SecondsFormat::AutoSi, true));
-        let step = (!log.step_name.is_empty()).then(|| log.step_name.clone());
-        [timestamp, Some("step_complete".to_owned()), step].into_iter().flatten().collect::<Vec<_>>().join(" ")
+        // 旧行にも未確認の step 名は出しません（承認設計101行）。
+        [timestamp, Some("step_complete".to_owned())].into_iter().flatten().collect::<Vec<_>>().join(" ")
       })
       .collect()
   }
