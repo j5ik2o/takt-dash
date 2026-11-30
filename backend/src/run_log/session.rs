@@ -212,6 +212,7 @@ impl RunLogReader {
           // 検出して世代をもう一度切り直すことがないようにします。
           self.source_replaced = true;
           self.session_record_cursors.remove(&path);
+          self.session_record_cursor_rounds.remove(&path);
           fresh
         },
         | None => fresh,
@@ -288,18 +289,34 @@ impl RunLogReader {
       }
     }
     if let Ok(root) = fs::canonicalize(run_dir) {
-      let full_logs = match &logs_dir {
-        | Some(dir) => self.dir_full_set(dir),
-        | None => Some(Default::default()),
-      };
-      let full_phase1 = match &phase1_dir {
-        | Some(dir) => self.dir_full_set(dir),
-        | None => Some(Default::default()),
-      };
-      if let (Some(full_logs), Some(full_phase1)) = (full_logs, full_phase1) {
-        let live: std::collections::BTreeSet<&PathBuf> = full_logs.iter().chain(full_phase1.iter()).collect();
-        self.session_record_cursors.retain(|path, _| !path.starts_with(&root) || live.contains(path));
+      // 消えたファイルの読み位置は、そのファイルを最後に観測した周回より後に
+      // 正常に完了した周回が、そのファイルを含まない場合にだけ捨てます。
+      // 周回の途中で、前に完了した周回の集合だけを見て捨てると、今回の周回で
+      // 読んだばかりのファイルの位置まで失い、次に列挙されたときに先頭から
+      // 読み直してしまいます。phase1-execution は logs の内側にあるため、
+      // より内側のディレクトリの状態を先に照合します。
+      let mut states: Vec<(&Path, u64, Option<std::collections::BTreeSet<PathBuf>>)> = Vec::new();
+      if let Some(dir) = &phase1_dir {
+        states.push((dir, self.dir_completed_round(dir), self.dir_full_set(dir)));
       }
+      if let Some(dir) = &logs_dir {
+        states.push((dir, self.dir_completed_round(dir), self.dir_full_set(dir)));
+      }
+      let stamps = self.session_record_cursor_rounds.clone();
+      self.session_record_cursors.retain(|path, _| {
+        if !path.starts_with(&root) {
+          return true;
+        }
+        let Some((_, rounds, full)) = states.iter().find(|(dir, _, _)| path.starts_with(*dir)) else {
+          return true;
+        };
+        let Some(full) = full else {
+          return true;
+        };
+        let observed = stamps.get(path).copied().unwrap_or(0);
+        *rounds <= observed || full.contains(path)
+      });
+      self.session_record_cursor_rounds.retain(|path, _| self.session_record_cursors.contains_key(path));
     }
     let mut records = Vec::new();
     let mut skipped = 0usize;
@@ -373,7 +390,11 @@ impl RunLogReader {
       cursor.offset += pump.consumed();
       cursor.discarding = pump.discarding();
       cursor.partial = pump.take_partial();
-      self.session_record_cursors.insert(path, cursor);
+      let observed_round = path.parent().map(|parent| self.dir_completed_round(parent));
+      self.session_record_cursors.insert(path.clone(), cursor);
+      if let Some(round) = observed_round {
+        self.session_record_cursor_rounds.insert(path, round);
+      }
     }
     if in_batch {
       self.batch_work = work;

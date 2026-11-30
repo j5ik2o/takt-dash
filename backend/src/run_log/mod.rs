@@ -228,6 +228,9 @@ struct DirWalk {
   seen:      std::collections::BTreeSet<PathBuf>,
   /// 最後に完了した周回のファイル全部。消えたファイルの状態を捨てる判定に使います。
   full:      Option<std::collections::BTreeSet<PathBuf>>,
+  /// 完了した周回の数。読み位置を最後に観測した周回と、完了した周回との
+  /// 前後関係を判定するために数えます。
+  rounds:    u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -240,47 +243,51 @@ struct TaskEntry {
 /// `.takt` 配下の run を読む読み取り。読んだ位置はこのインスタンスの中だけで保持する。
 #[derive(Debug, Clone)]
 pub struct RunLogReader {
-  project_cwd:             PathBuf,
-  worktrees_root:          PathBuf,
-  cursors:                 BTreeMap<PathBuf, Cursor>,
-  initial_read:            InitialRead,
-  sessions:                BTreeMap<PathBuf, SessionFileState>,
-  session_record_cursors:  BTreeMap<PathBuf, Cursor>,
+  project_cwd: PathBuf,
+  worktrees_root: PathBuf,
+  cursors: BTreeMap<PathBuf, Cursor>,
+  initial_read: InitialRead,
+  sessions: BTreeMap<PathBuf, SessionFileState>,
+  session_record_cursors: BTreeMap<PathBuf, Cursor>,
+  /// 付随・セッションの読み位置を最後に観測したときの、そのディレクトリで
+  /// 完了していた巡回の数。完了した巡回による消失の確定は、この数より後の
+  /// 周回に対してだけ行います。
+  session_record_cursor_rounds: std::collections::HashMap<PathBuf, u64>,
   /// このバッチで読んでよい残りバイト数。本体・付随・セッション・活動集計で共有します。
   /// 既定は無制限で、追記読みのバッチ（[`RunLogReader::begin_input_batch`]）だけが
   /// 1 MiB の上限を適用します。要約・詳細の集計読みは従来どおり全体を読みます。
-  input_budget:            u64,
+  input_budget: u64,
   /// ログ用ディレクトリの巡回の状態（ディレクトリごと）。本体・付随・セッション・
   /// 活動は、同じディレクトリでは同じ巡回を分け合います。
-  dir_walks:               BTreeMap<PathBuf, std::sync::Arc<std::sync::Mutex<DirWalk>>>,
+  dir_walks: BTreeMap<PathBuf, std::sync::Arc<std::sync::Mutex<DirWalk>>>,
   /// phase1-execution の初回選択が終わったか。初回は最近の異なる3ステップを
   /// 優先します（issue #80 A1）。
-  phase1_started:          bool,
+  phase1_started: bool,
   /// phase1-execution で初回の読みを済ませたファイル。未導入のファイルは
   /// 次のバッチの巡回で末尾から読みます。
-  phase1_introduced:       std::collections::BTreeSet<PathBuf>,
+  phase1_introduced: std::collections::BTreeSet<PathBuf>,
   /// phase1-execution の巡回で最後に選んだステップ。次はその次のステップから
   /// 再開します。
-  phase1_last_step:        Option<String>,
+  phase1_last_step: Option<String>,
   /// このバッチで選んだ phase1-execution のファイル。記録と活動で分け合います。
-  phase1_batch:            Option<Vec<PathBuf>>,
+  phase1_batch: Option<Vec<PathBuf>>,
   /// 活動の読みを始めた phase1-execution のファイル。初めてのファイルだけ
   /// 末尾から読みます。
   phase1_activity_started: std::collections::BTreeSet<PathBuf>,
   /// このバッチの待ち手の生存を表す印。消えたら新しい読みを始めません。
-  batch_guard:             Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+  batch_guard: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
   /// このバッチで解釈した記録の大きさの見積もりの合計。本体・付随・セッションの
   /// 記録で分け合い、作業領域の上限を種別の合算で効かせます。
-  batch_work:              u64,
+  batch_work: u64,
   /// このバッチの作業領域の上限の印。見積もりが上限近くに達したら消し、各読みの
   /// ポンプが次の行へ進まないようにします。
-  batch_cap:               Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+  batch_cap: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
   /// このバッチで列挙してよいエントリの残り。本体・付随・セッション・活動の
   /// ディレクトリで分け合います。バッチの外では無制限です。
-  enum_left:               usize,
+  enum_left: usize,
   /// 消費済みの入力ファイル（付随・セッション）が置き換わるか縮小したか。
   /// 集計側が世代を切り直す判定に使い、読み取ると消えます。
-  source_replaced:         bool,
+  source_replaced: bool,
 }
 
 impl RunLogReader {
@@ -299,6 +306,7 @@ impl RunLogReader {
       initial_read,
       sessions: BTreeMap::new(),
       session_record_cursors: BTreeMap::new(),
+      session_record_cursor_rounds: std::collections::HashMap::new(),
       input_budget: u64::MAX,
       dir_walks: BTreeMap::new(),
       phase1_started: false,
@@ -406,6 +414,7 @@ impl RunLogReader {
     walk.seen.extend(files.iter().cloned());
     if walk.exhausted {
       walk.full = Some(std::mem::take(&mut walk.seen));
+      walk.rounds += 1;
       walk.exhausted = false;
     }
     walk.page = Some(files.clone());
@@ -415,6 +424,11 @@ impl RunLogReader {
   /// 最後に完了した巡回のファイル全部。まだ1周していない場合は `None` です。
   pub(super) fn dir_full_set(&self, dir: &Path) -> Option<std::collections::BTreeSet<PathBuf>> {
     self.dir_walks.get(dir).and_then(|walk| walk.lock().unwrap_or_else(|error| error.into_inner()).full.clone())
+  }
+
+  /// 完了した巡回の数。まだ巡回を始めていない場合は0です。
+  pub(super) fn dir_completed_round(&self, dir: &Path) -> u64 {
+    self.dir_walks.get(dir).map_or(0, |walk| walk.lock().unwrap_or_else(|error| error.into_inner()).rounds)
   }
 
   /// 検証済みの run の識別子を、対応表と許可ルート検査を通して run のディレクトリへ解決する。
