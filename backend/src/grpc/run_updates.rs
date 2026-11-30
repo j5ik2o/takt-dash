@@ -9,7 +9,7 @@
 //! 組み立てます。v0 の行とは世代も番号も共有しません。
 
 use std::{
-  collections::HashMap,
+  collections::{HashMap, HashSet},
   sync::{
     atomic::{AtomicU64, Ordering},
     Arc, Mutex,
@@ -213,6 +213,10 @@ pub(super) struct V1Admission {
   key:    (String, String),
 }
 
+/// プロジェクトごとの v1 閲覧保護の集合の表。集計（[`crate::run_progress::ProjectRunLogs`]）と
+/// 共有し、入場・lease がある run の窓を追い出しと整理から守ります。
+pub(super) type V1ProtectedSets = Arc<Mutex<HashMap<String, Arc<Mutex<HashSet<RunSlug>>>>>>;
+
 impl Drop for V1Admission {
   fn drop(&mut self) {
     if let Ok(mut leases) = self.leases.lock() {
@@ -281,6 +285,10 @@ impl V1Outcome {
 pub(super) type RemoteV1States =
   Arc<tokio::sync::Mutex<HashMap<(String, String), Arc<tokio::sync::Mutex<RemoteV1State>>>>>;
 
+/// 遠隔 run の v1 状態を保持する上限（(プロジェクト, run) の件数）。従来の v0 や
+/// 詳細の保持とは別に数え、上限を超えたら実行中の取得が無い最も古い状態を捨てます。
+const MAX_REMOTE_V1_STATES: usize = 256;
+
 /// 遠隔 run の v1 の状態。(プロジェクト, run) ごとにサービスが持ちます。
 #[derive(Clone)]
 pub(super) struct RemoteV1State {
@@ -290,6 +298,8 @@ pub(super) struct RemoteV1State {
   backoff_until: Option<DateTime<Utc>>,
   backoff_step:  u32,
   last_outcome:  Option<(DateTime<Utc>, V1Outcome)>,
+  /// 最後に触れた時刻（サービスの時計）。保持の上限で捨てる候補の判定に使います。
+  last_touched:  DateTime<Utc>,
 }
 
 impl RemoteV1State {
@@ -301,6 +311,7 @@ impl RemoteV1State {
       backoff_until: None,
       backoff_step:  0,
       last_outcome:  None,
+      last_touched:  DateTime::UNIX_EPOCH,
     }
   }
 
@@ -483,7 +494,27 @@ fn trim_window(records: Vec<RunLogRecord>) -> (Vec<RunLogRecord>, bool) {
 }
 
 impl TaktDashServiceImpl {
+  /// プロジェクトの v1 閲覧保護の集合を返す。無ければ作ります。
+  pub(super) fn v1_protected_set(&self, project: &str) -> Arc<Mutex<HashSet<RunSlug>>> {
+    let mut sets = self.v1_protected.lock().unwrap_or_else(|error| error.into_inner());
+    sets.entry(project.to_owned()).or_insert_with(|| Arc::new(Mutex::new(HashSet::new()))).clone()
+  }
+
+  /// 入場・lease の表から、プロジェクトの閲覧保護の集合を作り直す。参照があるか
+  /// lease が残っている run だけが残ります。
+  fn rebuild_v1_protected(&self, project: &str, leases: &HashMap<(String, String), V1Lease>) {
+    let set = self.v1_protected_set(project);
+    let Ok(mut guard) = set.lock() else {
+      return;
+    };
+    guard.clear();
+    guard.extend(
+      leases.keys().filter(|(name, _)| name == project).filter_map(|(_, slug)| RunSlug::try_from(slug.as_str()).ok()),
+    );
+  }
+
   /// v1 の窓の入場を取る。プロジェクトごとに 32 枠で、参照か lease がある枠は保護します。
+  /// 保護の対象は集計と共有する集合へも反映し、窓の追い出しと整理でも守ります。
   pub(super) fn admit_v1(&self, project: &str, run_slug: &RunSlug) -> Result<V1Admission, Status> {
     let key = (project.to_owned(), run_slug.as_str().to_owned());
     let now = self.now();
@@ -491,13 +522,16 @@ impl TaktDashServiceImpl {
     leases.retain(|_, lease| lease.refs > 0 || lease.until.is_some_and(|until| until > now));
     if let Some(lease) = leases.get_mut(&key) {
       lease.refs += 1;
+      self.rebuild_v1_protected(project, &leases);
       return Ok(V1Admission { leases: self.v1_leases.clone(), key });
     }
     let protected = leases.keys().filter(|(name, _)| name == project).count();
     if protected >= 32 {
+      self.rebuild_v1_protected(project, &leases);
       return Err(Status::resource_exhausted("同時に開ける記録の窓が上限に達しています。"));
     }
     leases.insert(key.clone(), V1Lease { refs: 1, until: None });
+    self.rebuild_v1_protected(project, &leases);
     Ok(V1Admission { leases: self.v1_leases.clone(), key })
   }
 
@@ -522,7 +556,7 @@ impl TaktDashServiceImpl {
   ) -> Result<GetRunUpdatesResponse, Status> {
     let project = target.resolved.project.as_str();
     let _admission = self.admit_v1(project, &run_slug)?;
-    let local = read_run_updates_v1(run_logs, run_slug.clone(), after).await;
+    let local = read_run_updates_v1(run_logs, run_slug.clone(), after, Some(self.v1_protected_set(project))).await;
     match local {
       | Ok(updates) => {
         self.renew_v1_lease(project, &run_slug);
@@ -574,10 +608,35 @@ impl TaktDashServiceImpl {
     let key = (target.resolved.project.as_str().to_owned(), run_slug.as_str().to_owned());
     let state = {
       let mut states = self.remote_v1.lock().await;
+      if !states.contains_key(&key) && states.len() >= MAX_REMOTE_V1_STATES {
+        // 上限を超える分は、実行中の共有取得が無く、最も長く触れていない状態を
+        // 捨てます。捨てられる候補が無ければ、上限を超えたまま新しい状態を作ります。
+        let victim = {
+          let jobs = self.remote_v1_jobs.lock().unwrap_or_else(|error| error.into_inner());
+          let mut best: Option<((String, String), DateTime<Utc>)> = None;
+          for (candidate, slot) in states.iter() {
+            if jobs.contains_key(candidate) {
+              continue;
+            }
+            let Ok(slot) = slot.try_lock() else {
+              continue;
+            };
+            let touched = slot.last_touched;
+            if best.as_ref().is_none_or(|(_, oldest)| touched < *oldest) {
+              best = Some((candidate.clone(), touched));
+            }
+          }
+          best.map(|(candidate, _)| candidate)
+        };
+        if let Some(victim) = victim {
+          states.remove(&victim);
+        }
+      }
       states.entry(key.clone()).or_insert_with(|| Arc::new(tokio::sync::Mutex::new(RemoteV1State::new()))).clone()
     };
     let snapshot = {
-      let state = state.lock().await;
+      let mut state = state.lock().await;
+      state.last_touched = self.now();
       // 完了から 10 秒以内の結果は、同じ窓を待つ全員で共有します。時刻はサービスの
       // 時計（注入された壁時計）で測ります。
       if let Some((done, outcome)) = &state.last_outcome {
@@ -746,13 +805,15 @@ async fn run_v1_job(job: V1Job) {
     return;
   }
   let result: V1JobResult = match fetched {
-    | Ok((new_state, result)) => {
+    | Ok((mut new_state, result)) => {
+      new_state.last_touched = (clock)();
       *state_slot.lock().await = new_state;
       result.map_err(|status| SharedStatus::capture(&status))
     },
     | Err(_) => {
       // 組の予算を使い切った場合は未確認として、確認済みの窓を保持します。
       let mut state = state_slot.lock().await;
+      state.last_touched = (clock)();
       Ok(state.mark_unconfirmed((clock)()))
     },
   };

@@ -165,6 +165,8 @@ pub struct TaktDashServiceImpl {
   remote_v1_jobs:    run_updates::V1Jobs,
   /// v1 窓の入場記録（issue #80 A1）。(プロジェクト, run) ごとの lease と参照数です。
   v1_leases:         Arc<Mutex<std::collections::HashMap<(String, String), run_updates::V1Lease>>>,
+  /// v1 の閲覧保護の集合（issue #80 A1）。プロジェクトごとに集計と共有します。
+  v1_protected:      run_updates::V1ProtectedSets,
 }
 
 /// 状態の組み立てで run の一覧を作る関数の型（設計の「組み立てを差し替える口」）。
@@ -230,6 +232,7 @@ impl TaktDashServiceImpl {
       remote_v1: Arc::new(tokio::sync::Mutex::new(std::collections::HashMap::new())),
       remote_v1_jobs: Arc::new(std::sync::Mutex::new(std::collections::HashMap::new())),
       v1_leases: Arc::new(Mutex::new(std::collections::HashMap::new())),
+      v1_protected: Arc::new(Mutex::new(std::collections::HashMap::new())),
     }
   }
 

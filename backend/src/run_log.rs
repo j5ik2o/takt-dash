@@ -193,6 +193,22 @@ pub struct SessionRecord {
   pub filename: String,
 }
 
+/// 付随・セッション記録の追記読み1回分（issue #80 A1）。
+#[derive(Debug, Clone)]
+pub struct SessionRecordBatch {
+  /// 公開射影済みの記録。
+  pub records: Vec<SessionRecord>,
+  /// 解釈できずに飛ばした行の件数。
+  pub skipped: usize,
+}
+
+/// 付随・セッション記録の1回の読みで消費する行バイトの総上限（issue #80 A1）。
+/// 超える分は読み位置を残して次回へ回します。
+const SESSION_BATCH_MAX_BYTES: u64 = 1024 * 1024;
+
+/// 解釈する1行の上限（issue #80 A1）。これより長い行は解釈せずに飛ばします。
+const SESSION_LINE_MAX_BYTES: usize = 1024 * 1024;
+
 impl RunLogReader {
   /// プロジェクトの作業ディレクトリと worktree の置き場を指定して、本体ログを先頭から読む読み取りを
   /// 作る。
@@ -451,7 +467,9 @@ impl RunLogReader {
   /// 活動の読み取り（[`RunLogReader::read_session_activity`]）とは別の読み位置を持ち、
   /// 互いの読み進みには影響しません。書きかけの最終行は次回へ残し、置き換わったか
   /// 縮小したファイルは先頭から読み直します。消えたファイルの読み位置は捨てます。
-  pub fn read_session_records(&mut self, run_dir: &Path) -> Vec<SessionRecord> {
+  /// 1回の読みで消費する行バイトには総上限があり、超える分は読み位置を残して次回へ
+  /// 回します。解釈できない行と上限より長い行は、飛ばした件数として数えます。
+  pub fn read_session_records(&mut self, run_dir: &Path) -> SessionRecordBatch {
     let mut targets: Vec<(PathBuf, &'static str)> = Vec::new();
     if let Some(logs_dir) = contained_dir(run_dir, Path::new(LOGS_DIRECTORY)) {
       for path in regular_files(&logs_dir) {
@@ -476,7 +494,13 @@ impl RunLogReader {
       self.session_record_cursors.retain(|path, _| !path.starts_with(&root) || live.contains(path));
     }
     let mut records = Vec::new();
+    let mut skipped = 0usize;
+    let mut consumed = 0u64;
+    let mut exhausted = false;
     for (path, source) in targets {
+      if exhausted {
+        break;
+      }
       let Ok(metadata) = fs::metadata(&path) else {
         continue;
       };
@@ -506,11 +530,24 @@ impl RunLogReader {
         if read == 0 || line.last() != Some(&b'\n') {
           break;
         }
+        // 1回の総上限を超える行は消費せず、位置を残して次回へ回す。まだ何も
+        // 消費していないときは、その1行だけは進めて止まらないようにします。
+        if consumed > 0 && consumed + read as u64 > SESSION_BATCH_MAX_BYTES {
+          exhausted = true;
+          break;
+        }
+        consumed += read as u64;
         cursor.offset += read as u64;
+        if line.len() > SESSION_LINE_MAX_BYTES {
+          skipped += 1;
+          continue;
+        }
         let Ok(mut record) = serde_json::from_slice::<Value>(&line) else {
+          skipped += 1;
           continue;
         };
         if !record.is_object() {
+          skipped += 1;
           continue;
         }
         sanitize(&mut record);
@@ -518,7 +555,7 @@ impl RunLogReader {
       }
       self.session_record_cursors.insert(path, cursor);
     }
-    records
+    SessionRecordBatch { records, skipped }
   }
 
   /// `reports/` の下にある、名前が `.md` で終わる通常ファイルを、相対パスの昇順で返す。

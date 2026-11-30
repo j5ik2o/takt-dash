@@ -18,7 +18,7 @@
 
 use std::{
   borrow::Borrow,
-  collections::{BTreeMap, VecDeque},
+  collections::{BTreeMap, HashSet, VecDeque},
   path::{Path, PathBuf},
   sync::{
     atomic::{AtomicU64, Ordering},
@@ -544,8 +544,13 @@ impl RunProgress {
       self.push_v1_record(record, filename, "body");
     }
     // 付随・セッションの入口の記録も、同じ窓へ同じ公開射影で足します（issue #80 A1）。
-    for session in self.reader.read_session_records(run_dir) {
-      self.push_v1_record(&session.record, &session.filename, session.source);
+    // 解釈できずに飛ばした行は、本体ログと同じく省略の印を立てます。
+    let session = self.reader.read_session_records(run_dir);
+    if session.skipped > 0 {
+      self.v1_omitted = true;
+    }
+    for record in &session.records {
+      self.push_v1_record(&record.record, &record.filename, record.source);
     }
     body_log.bytes_read
   }
@@ -880,7 +885,8 @@ impl StepStart {
 ///
 /// v0 と詳細が使う従来の集計と、v1（記録の窓）の集計は別の表で持ちます（issue #80 A1）。
 /// 保持の上限は用途ごとに32件で、片方の読みがもう片方の窓を追い出すことはありません。
-/// v1 の入場と lease は grpc 側が用途別の表に合わせて管理します。
+/// v1 の入場と lease は grpc 側が用途別の表に合わせて管理し、その保護対象を共有の
+/// 集合で受け取って、追い出しと整理でも保護します。
 #[derive(Debug)]
 pub struct ProjectRunLogs {
   project_cwd:    PathBuf,
@@ -889,6 +895,9 @@ pub struct ProjectRunLogs {
   runs:           BTreeMap<RunSlug, RunProgress>,
   v1_runs:        BTreeMap<RunSlug, RunProgress>,
   read_sequence:  u64,
+  /// v1 の閲覧保護の対象（grpc 側の入場・lease と共有する集合）。入っている run の
+  /// v1 集計は、追い出しと整理の対象にしません。
+  v1_protected:   Option<Arc<Mutex<HashSet<RunSlug>>>>,
 }
 
 /// takt が既定で worktree を置く場所（`<cwd>/../takt-worktrees`）。
@@ -913,7 +922,25 @@ impl ProjectRunLogs {
       runs: BTreeMap::new(),
       v1_runs: BTreeMap::new(),
       read_sequence: 0,
+      v1_protected: None,
     }
+  }
+
+  /// v1 の閲覧保護の集合を取り付ける。既に取り付けてある場合はそのままにします。
+  pub fn install_v1_protected(&mut self, protected: Arc<Mutex<HashSet<RunSlug>>>) {
+    if self.v1_protected.is_none() {
+      self.v1_protected = Some(protected);
+    }
+  }
+
+  /// 現在の閲覧保護の写しを返す。取り付けてなければ空です。
+  fn v1_protected_snapshot(&self) -> HashSet<RunSlug> {
+    self
+      .v1_protected
+      .as_ref()
+      .and_then(|protected| protected.lock().ok())
+      .map(|protected| protected.clone())
+      .unwrap_or_default()
   }
 
   /// run を読み、前回の続きを集計へ足して現在の状態を返す。
@@ -928,14 +955,16 @@ impl ProjectRunLogs {
   }
 
   /// run の v1 の窓を読む。集計は v0・詳細とは別の表（用途ごとに上限32件）で持ち、
-  /// 従来の読みに追い出されることはありません。
+  /// 従来の読みに追い出されることはありません。閲覧保護中の窓は追い出しません。
   pub fn read_updates_v1(
     &mut self,
     run_slug: &RunSlug,
     after: Option<LogCursor>,
   ) -> Result<RunUpdatesV1, RunReadFailure> {
+    let protected = self.v1_protected_snapshot();
     let runs = std::mem::take(&mut self.v1_runs);
-    let (result, runs) = self.with_progress_in(runs, run_slug, |progress| progress.read_updates_v1(run_slug, after));
+    let (result, runs) =
+      self.with_progress_in(runs, run_slug, &protected, |progress| progress.read_updates_v1(run_slug, after));
     self.v1_runs = runs;
     result
   }
@@ -944,16 +973,18 @@ impl ProjectRunLogs {
   /// run の上限を超えた分を、最後に読んだのが古い順に捨てる。
   fn with_progress<T>(&mut self, run_slug: &RunSlug, read: impl FnOnce(&mut RunProgress) -> T) -> T {
     let runs = std::mem::take(&mut self.runs);
-    let (result, runs) = self.with_progress_in(runs, run_slug, read);
+    let (result, runs) = self.with_progress_in(runs, run_slug, &HashSet::new(), read);
     self.runs = runs;
     result
   }
 
   /// 指定した表の中で集計を取り出して読み、表ごとに上限を超えた分を古い順に捨てる。
+  /// `protected` に入っている run は捨てず、捨てられるものが無ければ上限を超えたままにします。
   fn with_progress_in<T>(
     &mut self,
     mut runs: BTreeMap<RunSlug, RunProgress>,
     run_slug: &RunSlug,
+    protected: &HashSet<RunSlug>,
     read: impl FnOnce(&mut RunProgress) -> T,
   ) -> (T, BTreeMap<RunSlug, RunProgress>) {
     self.read_sequence += 1;
@@ -964,8 +995,11 @@ impl ProjectRunLogs {
     progress.last_read = sequence;
     let result = read(progress);
     while runs.len() > MAX_TRACKED_RUNS {
-      let Some(oldest) =
-        runs.iter().min_by_key(|(_, progress)| progress.last_read).map(|(run_slug, _)| run_slug.clone())
+      let Some(oldest) = runs
+        .iter()
+        .filter(|(run_slug, _)| !protected.contains(*run_slug))
+        .min_by_key(|(_, progress)| progress.last_read)
+        .map(|(run_slug, _)| run_slug.clone())
       else {
         break;
       };
@@ -974,10 +1008,12 @@ impl ProjectRunLogs {
     (result, runs)
   }
 
-  /// 指定した run 以外の集計を捨てる。v1 の表にも同じく適用します。
+  /// 指定した run 以外の集計を捨てる。v1 の表にも同じく適用し、閲覧保護中の v1 の
+  /// 窓は一覧に無くても捨てません。
   pub fn retain(&mut self, run_slugs: &[RunSlug]) {
     self.runs.retain(|run_slug, _| run_slugs.contains(run_slug));
-    self.v1_runs.retain(|run_slug, _| run_slugs.contains(run_slug));
+    let protected = self.v1_protected_snapshot();
+    self.v1_runs.retain(|run_slug, _| run_slugs.contains(run_slug) || protected.contains(run_slug));
   }
 }
 
@@ -1068,16 +1104,21 @@ pub async fn read_run_updates(
   .map_err(|error| RunReadFailure::Unreadable(format!("読み取りのスレッドが終了しました: {error}")))?
 }
 
-/// 読み取り層を別スレッドで呼び、run の v1 の窓を読む。
+/// 読み取り層を別スレッドで呼び、run の v1 の窓を読む。閲覧保護の集合があれば、
+/// 集計へ取り付けてから読みます。
 pub async fn read_run_updates_v1(
   handle: &RunLogHandle,
   run_slug: RunSlug,
   after: Option<LogCursor>,
+  protected: Option<Arc<Mutex<HashSet<RunSlug>>>>,
 ) -> Result<RunUpdatesV1, RunReadFailure> {
   let handle = handle.clone();
   tokio::task::spawn_blocking(move || {
     let mut logs =
       handle.lock().map_err(|error| RunReadFailure::Unreadable(format!("集計を取得できません: {error}")))?;
+    if let Some(protected) = protected {
+      logs.install_v1_protected(protected);
+    }
     logs.read_updates_v1(&run_slug, after)
   })
   .await
