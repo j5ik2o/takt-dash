@@ -518,6 +518,7 @@ for (const outcome of ["旧版 reset", "通信失敗", "未知版"] as const) {
     let probe: LogRequest | undefined;
     let requestAfterProbe: LogRequest | undefined;
     let viewBeforeNextRequest: RunLogView | undefined;
+    let failureNotifications = 0;
     const transportFailure = new Error("synthetic transport failure");
 
     const handle = startRunLogUpdates({
@@ -540,7 +541,7 @@ for (const outcome of ["旧版 reset", "通信失敗", "未知版"] as const) {
         return legacyReply(cursor, 40);
       },
       onView: (view) => { latest = view; },
-      onError: () => {},
+      onError: () => { failureNotifications += 1; },
     });
 
     // 探索の周期数は受け入れ条件にせず、最初の探索の次の要求まで進める。
@@ -569,6 +570,7 @@ for (const outcome of ["旧版 reset", "通信失敗", "未知版"] as const) {
       assert.deepEqual(latest.cursor, { epoch: 11, sequence: 41 });
       assert.deepEqual(texts(latest), [...texts(legacy), "legacy row 41"]);
       assert.equal(latest.activity?.toolUseCount, 41);
+      assert.equal(failureNotifications, 0, "探索だけの失敗は通常取得の失敗として通知しない");
     }
   });
 }
@@ -638,4 +640,25 @@ test("A1 切替待ちの位置なし v0 差分でも、他の項目より先に 
   assert.equal(removed.recordVersion, base.recordVersion);
   assert.deepEqual(removed.activity, base.activity);
   assert.deepEqual(removed.lastSuccessAt, base.lastSuccessAt);
+});
+
+test("番号が飛んだ差分では活動と取得成功時刻を表示に反映しない", () => {
+  const confirmedAt = new Date("2026-11-13T09:01:00Z");
+  const base = applyRunUpdates(initialRunLogView("", false), v1({
+    reset: true, oldestSequence: 1, nextSequence: 1, records: [bodyRecord(1)],
+    activity: { latestTool: "Read", toolUseCount: 8, updatedAt: confirmedAt.toISOString() },
+    lastSuccessAt: confirmedAt.toISOString(),
+  }));
+  const retry = applyRunUpdates(base, v1({
+    oldestSequence: 1, nextSequence: 3, records: [bodyRecord(3)],
+    activity: { latestTool: "Write", toolUseCount: 1 },
+    lastSuccessAt: "2026-11-13T09:02:00Z",
+  }));
+  assert.deepEqual(base.lastSuccessAt, confirmedAt);
+  assert.equal(base.activity?.toolUseCount, 8);
+
+  assert.equal(retry.cursor, undefined);
+  assert.deepEqual(retry.lines, base.lines);
+  assert.equal(retry.lastSuccessAt, base.lastSuccessAt);
+  assert.deepEqual(retry.activity, base.activity);
 });

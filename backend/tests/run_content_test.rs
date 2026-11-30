@@ -144,6 +144,15 @@ async fn get_run_content_does_not_read_outside_the_reports_directory() {
       ),
     }
   }
+  let list = client
+    .get_run_detail(takt_dash_backend::takt_dash::v1::GetRunDetailRequest {
+      run_slug: "run-1".into(),
+      ..Default::default()
+    })
+    .await
+    .unwrap()
+    .into_inner();
+  assert_eq!(list.reports.iter().map(|report| report.filename.as_str()).collect::<Vec<_>>(), ["plan.md"]);
   server.stop().await;
 }
 

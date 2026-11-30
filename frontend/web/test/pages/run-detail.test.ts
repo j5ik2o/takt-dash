@@ -5,6 +5,7 @@
 // ここでは page に slug 付き params を渡して本番経路を通し、描画と 404 到達を観測する。
 import test from "node:test";
 import assert from "node:assert/strict";
+import { Children, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import * as grpc from "@grpc/grpc-js";
 import { createRunDetailResponse } from "../support/fixtures.ts";
@@ -12,6 +13,7 @@ import { startTaktDashServer, type ServerBehavior } from "../support/grpc-server
 import { GetRunDetailResponse } from "../../src/proto/taktdash.ts";
 import { closeBackendClient } from "../../src/grpc/client.ts";
 import RunDetailPage from "../../app/runs/[slug]/page.tsx";
+import { RunDetailContent } from "../../src/components/run-detail-content.tsx";
 import { RunDetailLoader } from "../../src/components/run-detail-loader.tsx";
 
 const NOT_FOUND_DIGEST = "NEXT_HTTP_ERROR_FALLBACK;404";
@@ -209,4 +211,29 @@ test("runSlug が応答と一致しないときも本番経路で notFound()（4
   } finally {
     await server.shutdown();
   }
+});
+
+test("先頭に別のレポートが増えても既存の本文開閉項目の識別子を保つ", () => {
+  const detail = createRunDetailResponse("run-aaa");
+  const now = new Date("2026-11-13T09:30:00Z");
+
+  function reportKeys(tree: ReactNode): string[] | undefined {
+    for (const node of Children.toArray(tree)) {
+      if (!isValidElement<{ children?: ReactNode; className?: string }>(node)) continue;
+      if (node.type === "ul" && node.props.className === "reports") {
+        return Children.toArray(node.props.children).filter(isValidElement).map((item) => String(item.key));
+      }
+      const nested = reportKeys(node.props.children);
+      if (nested !== undefined) return nested;
+    }
+    return undefined;
+  }
+
+  const before = reportKeys(RunDetailContent({ detail, now }));
+  const reports = [{ ...detail.reports[0], filename: "plan.md" }, ...detail.reports];
+  const after = reportKeys(RunDetailContent({ detail: { ...detail, reports }, now }));
+  assert.equal(before?.length, 1);
+  assert.equal(after?.length, 2);
+  assert.equal(new Set(after).size, 2);
+  assert.equal(after?.[1], before?.[0], "同じ公開名の本文開閉状態を維持できる");
 });

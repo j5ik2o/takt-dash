@@ -180,18 +180,26 @@ fn body_and_sidecar_decoding_share_one_worker_budget() {
   let mut cursor = None;
   let mut peak = 0;
   let mut last_sequence = 0;
-  loop {
+  let mut saw_body = false;
+  let mut saw_sidecar = false;
+  for _ in 0..128 {
     let (reply, work) = measured_update(&mut logs, &mut cursor);
     peak = peak.max(work);
     if reply.records.is_empty() {
       assert_eq!(reply.next, last_sequence);
-      break;
+      continue;
     }
+    saw_body |= reply.records.iter().any(|row| row.source == "body" && row.step.as_deref() == Some("plan"));
+    saw_sidecar |= reply.records.iter().any(|row| row.step.as_deref() == Some("side-control"));
     assert!(reply.next > last_sequence && reply.next <= 8000);
     assert_eq!(reply.records.last().unwrap().sequence, reply.next);
     last_sequence = reply.next;
+    if last_sequence == 8000 {
+      break;
+    }
   }
-  assert!(last_sequence > 0);
+  assert_eq!(last_sequence, 8000, "the initial measured workload reached its end");
+  assert!(saw_body && saw_sidecar, "both input sources appeared during the measured workload");
   // Confirm both inputs still make forward progress from the settled cursor.
   let epoch = cursor.unwrap().epoch;
   std::fs::OpenOptions::new().append(true).open(body).unwrap().write_all(body_row.as_bytes()).unwrap();

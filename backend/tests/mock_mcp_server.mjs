@@ -343,7 +343,7 @@ const boundedStepLogPage = (run, args, options) => {
   const offset = Number(args.offset ?? 0);
   const limit = Number(args.limit ?? PAGE_SIZE);
   const override = options.atOffset?.[offset] ?? {};
-  const rows = override.stepLogs ?? run.stepLogs;
+  const rows = override.stepLogs ?? run.stepLogs ?? [];
   const window = [];
   let bytes = 0;
   for (const row of rows.slice(offset, offset + limit)) {

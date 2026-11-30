@@ -238,3 +238,30 @@ test("上流の遅れと明示された期限終了は固定の504応答にな�
     await server.shutdown();
   }
 });
+
+test("未保証の応答でも未知の記録版だけは交渉に残す", async () => {
+  const marker = "UnverifiedFixtureContent";
+  const unknownVersion = 77;
+  const server = await startTaktDashServer({
+    runUpdates: GetRunUpdatesResponse.fromJSON({
+      runSlug: "run-aaa", epoch: 7, reset: true, recordVersion: unknownVersion,
+      lines: [{ sequence: 1, text: marker }],
+      records: [{ sequence: 1, source: "body", redactedJson: JSON.stringify({ text: marker }) }],
+      activity: { latestTool: marker, toolUseCount: 4 },
+    }),
+  });
+  try {
+    await withServerEnv(server.address, async () => {
+      const response = await getRunUpdates(new NextRequest("http://localhost/api/runs/run-aaa/updates"), runContext("run-aaa"));
+      assert.equal(response.status, 200);
+      const wire = await response.text();
+      assert.ok(!wire.includes(marker));
+      const restored = restoreRunUpdates(JSON.parse(wire));
+      assert.equal(restored.records?.length ?? 0, 0);
+      assert.equal(restored.activity.toolUseCount, 4);
+      assert.equal(restored.recordVersion, unknownVersion);
+    });
+  } finally {
+    await server.shutdown();
+  }
+});

@@ -235,6 +235,30 @@ async fn first_updates_of_a_nine_mib_body_stay_within_one_mib() {
   }
 }
 
+fn add_read_spans(seen: &mut Vec<std::ops::Range<u64>>, spans: impl IntoIterator<Item = std::ops::Range<u64>>) {
+  seen.extend(spans);
+  seen.sort_unstable_by_key(|span| span.start);
+  let mut merged = Vec::<std::ops::Range<u64>>::with_capacity(seen.len());
+  for span in seen.drain(..) {
+    if let Some(previous) = merged.last_mut() {
+      if span.start <= previous.end {
+        previous.end = previous.end.max(span.end);
+        continue;
+      }
+    }
+    merged.push(span);
+  }
+  *seen = merged;
+}
+
+#[test]
+fn prior_read_spans_are_stored_as_a_union() {
+  let mut seen = Vec::new();
+  add_read_spans(&mut seen, [7..16, 1..8, 3..4, 20..25, 16..17]);
+  add_read_spans(&mut seen, [23..29]);
+  assert_eq!(seen, [1..17, 20..29]);
+}
+
 #[tokio::test]
 async fn unchanged_oversized_unterminated_input_does_not_rescan_the_tail() {
   let (harness, files) = fixture();
@@ -245,7 +269,8 @@ async fn unchanged_oversized_unterminated_input_does_not_rescan_the_tail() {
   let meter = Observer::start(&body, &[], false);
   let (mut cursor, _) = read(&svc, None).await;
   assert_eq!(cursor.next, 0);
-  let mut seen = meter.take_spans();
+  let mut seen = Vec::new();
+  add_read_spans(&mut seen, meter.take_spans());
   assert!(!seen.is_empty(), "no initial body read observed");
   for _ in 0..3 {
     (cursor, _) = read(&svc, Some(&cursor)).await;
@@ -259,7 +284,7 @@ async fn unchanged_oversized_unterminated_input_does_not_rescan_the_tail() {
       .flat_map(|new| seen.iter().map(move |old| new.end.min(old.end).saturating_sub(new.start.max(old.start))))
       .sum();
     assert!(overlap <= 1, "unchanged oversized tail reread {overlap} bytes in one poll");
-    seen.extend(spans);
+    add_read_spans(&mut seen, spans);
   }
 }
 
