@@ -136,10 +136,19 @@ pub(super) async fn run_v1_job(job: V1Job) {
         mapped
       },
       | Err(_) => {
-        // 組の予算を使い切った場合は未確認として、確認済みの窓を保持します。
+        // 組の予算を使い切った場合は、設計657856cの177行に従い、期限切れとして
+        // 分類した失敗を共有します。確認済みの窓そのものは変えず、失敗は確定
+        // した輸送の失敗と同じく10秒の共有へ記録します。
         let mut state = state_slot.lock().unwrap_or_else(|error| error.into_inner());
         state.last_touched = (clock)();
-        Ok(state.mark_unconfirmed((clock)()))
+        let status = crate::grpc::failure::classified_status(
+          tonic::Code::DeadlineExceeded,
+          "takt-mcp からの取得に時間がかかっています。",
+          crate::grpc::failure::UPSTREAM_SLOW,
+        );
+        let shared = SharedStatus::capture(&status);
+        state.last_failure = Some(((clock)(), shared.clone()));
+        Err(shared)
       },
     };
     jobs.remove(&key);

@@ -355,8 +355,9 @@ impl TaktDashServiceImpl {
     // 組の結果を待ちます。待ちの上限は、要求の受信時点で固定した絶対期限です。
     // ローカル読みや対象の解決に使った時間も含むため、後から来た待ち手が共有組の
     // 上限を伸ばすことはありません。自分の期限へ達したら、組はほかの待ち手の
-    // ために残し、確認済みの窓を保持して返します。future が落ちればガードが
-    // 参照だけを外します（最後の待ち手なら組を片付けます）。
+    // ために残し、遠隔の段で期限へ達したことを期限切れとして分類して返します。
+    // 共有の結果や失敗の共有へは広げません。future が落ちればガードが参照だけを
+    // 外します（最後の待ち手なら組を片付けます）。
     let wait_deadline = deadline;
     let result = loop {
       if let Some(result) = outcome_rx.borrow().clone() {
@@ -364,11 +365,17 @@ impl TaktDashServiceImpl {
       }
       match tokio::time::timeout_at(wait_deadline, outcome_rx.changed()).await {
         | Ok(Ok(())) => {},
-        | Ok(Err(_)) | Err(_) => {
-          // 組が結果を残さずに終わった場合と、自分の期限へ達した場合は、
-          // 確認済みの窓を保持して返します。
+        | Ok(Err(_)) => {
+          // 組が結果を残さずに終わった場合は、確認済みの窓を保持して返します。
           let state = state.lock().unwrap_or_else(|error| error.into_inner());
           return Ok(state.held_outcome());
+        },
+        | Err(_) => {
+          return Err(super::failure::classified_status(
+            tonic::Code::DeadlineExceeded,
+            "takt-mcp からの取得に時間がかかっています。",
+            super::failure::UPSTREAM_SLOW,
+          ));
         },
       }
     };
