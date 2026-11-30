@@ -25,6 +25,55 @@ use crate::{
   run_log::{InitialRead, MetaRead, RunLocation, RunLogReader, SessionActivity},
 };
 
+/// 開始・完了の履歴。一定件数ごとの塊に分けて持ちます。集計の複製（離脱に
+/// 備えるスナップショット）は塊の並びだけを複製し、追記は最後の塊だけを
+/// 複製するため、履歴が長くなっても、1件の追記の作業は履歴全体の複製に
+/// なりません。
+#[derive(Debug, Clone)]
+struct History<T> {
+  chunks: Vec<std::sync::Arc<Vec<T>>>,
+  len:    usize,
+}
+
+/// 履歴の塊1件の件数。追記で複製する量の上限です。
+const HISTORY_CHUNK: usize = 512;
+
+impl<T: Clone> History<T> {
+  fn new() -> Self {
+    History { chunks: Vec::new(), len: 0 }
+  }
+
+  fn is_empty(&self) -> bool {
+    self.len == 0
+  }
+
+  fn clear(&mut self) {
+    self.chunks.clear();
+    self.len = 0;
+  }
+
+  fn push(&mut self, item: T) {
+    if self.chunks.last().is_none_or(|chunk| chunk.len() >= HISTORY_CHUNK) {
+      self.chunks.push(std::sync::Arc::new(Vec::new()));
+    }
+    let last = self.chunks.last_mut().expect("履歴の塊があります");
+    std::sync::Arc::make_mut(last).push(item);
+    self.len += 1;
+  }
+
+  fn iter(&self) -> impl Iterator<Item = &T> {
+    self.chunks.iter().flat_map(|chunk| chunk.iter())
+  }
+
+  fn iter_rev(&self) -> impl Iterator<Item = &T> {
+    self.chunks.iter().rev().flat_map(|chunk| chunk.iter().rev())
+  }
+
+  fn to_vec(&self) -> Vec<T> {
+    self.iter().cloned().collect()
+  }
+}
+
 /// 1つの run の集計。本体ログの読み取り位置もここに持ちます。
 #[derive(Debug, Clone)]
 pub(super) struct RunProgress {
@@ -33,11 +82,10 @@ pub(super) struct RunProgress {
   initial_read:         InitialRead,
   /// 最初の `workflow_start` を読むまでは記録を数えない（takt と同じ）。
   active:               bool,
-  /// 完了の履歴。離脱時の複製（スナップショット）と共有し、書き換えのときだけ
-  /// 実体を複製します。空の差分の複製で履歴の実体まで複製しないためです。
-  completions:          std::sync::Arc<Vec<StepCompletion>>,
+  /// 完了の履歴。塊に分けて持ち、追記で履歴全体を複製しません。
+  completions:          History<StepCompletion>,
   /// 開始の履歴。完了の履歴と同じ持ち方をします。
-  starts:               std::sync::Arc<Vec<StepStart>>,
+  starts:               History<StepStart>,
   log_tail:             VecDeque<String>,
   /// 番号付きの行。`log_tail` と同じ箇所で足し、同じ箇所で初期化します。
   lines:                VecDeque<LogLine>,
@@ -65,8 +113,8 @@ impl RunProgress {
       reader: RunLogReader::with_initial_read(project_cwd, worktrees_root, initial_read),
       initial_read,
       active: false,
-      completions: std::sync::Arc::new(Vec::new()),
-      starts: std::sync::Arc::new(Vec::new()),
+      completions: History::new(),
+      starts: History::new(),
       log_tail: VecDeque::new(),
       lines: VecDeque::new(),
       epoch: fresh_epoch(),
@@ -130,7 +178,7 @@ impl RunProgress {
       current_step_execution_count,
       task_text: meta.task,
       body_log_bytes_read,
-      completions: self.completions.as_ref().clone(),
+      completions: self.completions.to_vec(),
       latest_log_update: self.reader.latest_log_update(&run_dir),
       reports: self
         .reader
@@ -174,8 +222,8 @@ impl RunProgress {
     };
     if tail && body_log.restarted {
       self.active = false;
-      std::sync::Arc::make_mut(&mut self.completions).clear();
-      std::sync::Arc::make_mut(&mut self.starts).clear();
+      self.completions.clear();
+      self.starts.clear();
       self.clear_log_lines();
     }
     // 付随・セッションの消費済みファイルが置き換わるか縮小していたら、世代を
@@ -466,16 +514,14 @@ impl RunProgress {
     match record.get("type").and_then(Value::as_str) {
       | Some("workflow_start") => {
         self.active = true;
-        std::sync::Arc::make_mut(&mut self.completions).clear();
-        std::sync::Arc::make_mut(&mut self.starts).clear();
+        self.completions.clear();
+        self.starts.clear();
       },
-      | Some("step_start") if self.active => {
-        std::sync::Arc::make_mut(&mut self.starts).push(StepStart::from_record(record))
-      },
+      | Some("step_start") if self.active => self.starts.push(StepStart::from_record(record)),
       | Some("step_complete") if self.active => {
         let mut completion = StepCompletion::from_record(record);
         completion.model = self.start_model(&completion.step, record.get("iteration").and_then(Value::as_i64));
-        std::sync::Arc::make_mut(&mut self.completions).push(completion);
+        self.completions.push(completion);
       },
       | _ => {},
     }
@@ -486,8 +532,7 @@ impl RunProgress {
   pub(super) fn start_model(&self, step: &str, iteration: Option<i64>) -> Option<String> {
     self
       .starts
-      .iter()
-      .rev()
+      .iter_rev()
       .find(|start| {
         start.step.as_deref() == Some(step)
           && start.iteration.zip(iteration).is_none_or(|(started, completed)| started == completed)
@@ -550,7 +595,7 @@ impl RunProgress {
       }
     }
     if started_at.is_none() {
-      let leaf = self.starts.iter().rev().find(|start| start.top_level);
+      let leaf = self.starts.iter_rev().find(|start| start.top_level);
       if let Some(leaf) = leaf.filter(|leaf| {
         leaf.stack_depth.is_some_and(|depth| depth > 1) && leaf.stack_root_step.as_deref() == Some(current_step)
       }) {

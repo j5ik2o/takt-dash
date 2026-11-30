@@ -268,6 +268,12 @@ pub struct RunLogReader {
   phase1_activity_started: std::collections::BTreeSet<PathBuf>,
   /// このバッチの待ち手の生存を表す印。消えたら新しい読みを始めません。
   batch_guard:             Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
+  /// このバッチで解釈した記録の大きさの見積もりの合計。本体・付随・セッションの
+  /// 記録で分け合い、作業領域の上限を種別の合算で効かせます。
+  batch_work:              u64,
+  /// このバッチの作業領域の上限の印。見積もりが上限近くに達したら消し、各読みの
+  /// ポンプが次の行へ進まないようにします。
+  batch_cap:               Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
   /// このバッチで列挙してよいエントリの残り。本体・付随・セッション・活動の
   /// ディレクトリで分け合います。バッチの外では無制限です。
   enum_left:               usize,
@@ -301,6 +307,8 @@ impl RunLogReader {
       phase1_batch: None,
       phase1_activity_started: std::collections::BTreeSet::new(),
       batch_guard: None,
+      batch_work: 0,
+      batch_cap: None,
       enum_left: usize::MAX,
       source_replaced: false,
     }
@@ -313,6 +321,8 @@ impl RunLogReader {
     self.batch_pages.clear();
     self.phase1_batch = None;
     self.batch_guard = guard;
+    self.batch_work = 0;
+    self.batch_cap = Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
     self.enum_left = DIR_PAGE_ENTRIES;
   }
 
@@ -323,6 +333,7 @@ impl RunLogReader {
     self.batch_pages.clear();
     self.phase1_batch = None;
     self.batch_guard = None;
+    self.batch_cap = None;
     self.enum_left = usize::MAX;
   }
 
@@ -467,11 +478,20 @@ impl RunLogReader {
     let mut restarted = false;
 
     // 解析の作業領域の上限は、追記読みのバッチと、末尾から読む読み取りでだけ
-    // 数えます。要約・詳細の先頭からの読みは、記録そのものが結果であるため
-    // 対象外です。
-    let cap = (self.input_budget != u64::MAX || matches!(self.initial_read, InitialRead::Tail(_)))
-      .then(|| std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)));
-    let mut work: u64 = 0;
+    // 数えます。バッチでは、本体・付随・セッションの記録で1つの見積もりと印を
+    // 分け合い、種別ごとに上限まで使うことが無いようにします。要約・詳細の
+    // 先頭からの読みは、記録そのものが結果であるため対象外です。
+    let in_batch = self.input_budget != u64::MAX;
+    let cap = if in_batch {
+      self.batch_cap.clone()
+    } else if matches!(self.initial_read, InitialRead::Tail(_)) {
+      Some(std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true)))
+    } else {
+      None
+    };
+    // バッチでは、見積もりの合計を呼び出しの始めに引き継いで終わりに戻し、
+    // 本体・付随・セッションの呼び出しをまたいで合算します。
+    let mut work: u64 = if in_batch { self.batch_work } else { 0 };
     let mut files = logs_dir.as_deref().map(|dir| self.log_dir_page(dir)).unwrap_or_default();
     files.retain(|path| {
       path.extension().and_then(|extension| extension.to_str()) == Some(BODY_LOG_EXTENSION)
@@ -566,6 +586,9 @@ impl RunLogReader {
       self.cursors.insert(path, Cursor { offset, inode, discarding: pump.discarding(), partial });
     }
 
+    if in_batch {
+      self.batch_work = work;
+    }
     BodyLogRead { records, record_files, skipped, missing, bytes_read, skipped_head, restarted }
   }
 

@@ -19,10 +19,7 @@ use std::{
   io::{Read, Seek, SeekFrom},
   os::unix::fs::MetadataExt,
   path::{Path, PathBuf},
-  sync::{
-    atomic::{AtomicBool, Ordering},
-    Arc,
-  },
+  sync::atomic::Ordering,
 };
 
 use chrono::{DateTime, Utc};
@@ -298,8 +295,11 @@ impl RunLogReader {
     let mut records = Vec::new();
     let mut skipped = 0usize;
     // 解析の作業領域の上限は、本体ログと同じく追記読みのバッチで数えます。
-    let cap = (self.input_budget != u64::MAX).then(|| Arc::new(AtomicBool::new(true)));
-    let mut work: u64 = 0;
+    // 見積もりと印はバッチで本体と分け合い、呼び出しの始めに合計を引き継いで
+    // 終わりに戻します。
+    let in_batch = self.input_budget != u64::MAX;
+    let cap = self.batch_cap.clone();
+    let mut work: u64 = if in_batch { self.batch_work } else { 0 };
     for (path, source) in targets {
       if self.input_budget == 0 || !self.batch_active() {
         break;
@@ -356,6 +356,9 @@ impl RunLogReader {
       cursor.discarding = pump.discarding();
       cursor.partial = pump.take_partial();
       self.session_record_cursors.insert(path, cursor);
+    }
+    if in_batch {
+      self.batch_work = work;
     }
     SessionRecordBatch { records, skipped }
   }
