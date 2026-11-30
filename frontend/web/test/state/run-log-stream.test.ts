@@ -186,6 +186,32 @@ test("A1 合法な差分を足すときも累積508 KiB以内の連続末尾と�
   assert.deepEqual(next.lines.map(line => line.sequence), second.map(record => record.sequence));
 });
 
+test("A1 非表示のセッションの wireSize も差分をまたいで累積し、収まる本体行だけを残す", () => {
+  const body = [bodyRecord(1, "x".repeat(8_000)), bodyRecord(2)];
+  const sessions = Array.from({ length: 32 }, (_, i) => windowRecord(i + 3, "session", "x".repeat(16_000)));
+  const budget = 508 * 1024;
+  const bytes = (records: typeof body) => records.reduce((sum, row) => sum + row.wireSize, 0);
+  assert.ok(body.length + sessions.length < 200);
+  assert.ok([...body, ...sessions].every(row => row.wireSize <= 16 * 1024));
+  assert.ok(bytes(body) + bytes(sessions.slice(0, 16)) <= budget);
+  assert.ok(bytes(body) + bytes(sessions) > budget && body[1].wireSize + bytes(sessions) <= budget);
+
+  const base = applyRunUpdates(initialRunLogView("", false), v1({
+    reset: true, oldestSequence: 1, nextSequence: 2, records: body,
+  }));
+  const halfway = applyRunUpdates(base, v1({ oldestSequence: 1, nextSequence: 18, records: sessions.slice(0, 16) }));
+  assert.deepEqual(halfway.lines.map(line => line.sequence), [1, 2]);
+  assert.deepEqual(halfway.cursor, { epoch: 7, sequence: 18 });
+  assert.equal(halfway.historyOmitted, false);
+
+  const full = applyRunUpdates(halfway, v1({
+    oldestSequence: 2, nextSequence: 34, historyOmitted: true, records: sessions.slice(16),
+  }));
+  assert.deepEqual(full.cursor, { epoch: 7, sequence: 34 });
+  assert.equal(full.historyOmitted, true);
+  assert.deepEqual(full.lines.map(line => line.sequence), [2]);
+});
+
 for (const [label, fields] of [
   ["差分", { oldestSequence: 1, nextSequence: 5, records: [bodyRecord(5)] }],
   ["reset", { reset: true, oldestSequence: 5, nextSequence: 5, historyOmitted: true, records: [bodyRecord(5)] }],

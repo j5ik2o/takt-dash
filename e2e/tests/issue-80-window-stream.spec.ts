@@ -7,8 +7,11 @@ import { expect, test } from "../support/test";
 const omittedText = "これより古い記録は省略しています";
 const base = { runSlug: RUN_SLUG, publicProjectionVersion: 1 };
 
-function record(sequence: number, step: string) {
-  const value = { sequence, source: "body", filename: "run.jsonl", kind: "step_complete", step, redactedJson: "{}", wireSize: 0 };
+function record(sequence: number, step: string, source: "body" | "session" = "body") {
+  const value = {
+    sequence, source, filename: source === "body" ? "run.jsonl" : "session.jsonl",
+    kind: source === "body" ? "step_complete" : "provider_event", step, redactedJson: "{}", wireSize: 0,
+  };
   while (value.wireSize !== Buffer.byteLength(JSON.stringify(value)) + 1) {
     value.wireSize = Buffer.byteLength(JSON.stringify(value)) + 1;
   }
@@ -98,6 +101,26 @@ for (const [label, invalid] of invalidReplies) {
     expect.soft(samples.every(s => (s.count === 2 && s.omitted) || (s.count === 1 && !s.omitted)), "行と省略注記を同時に確定").toBe(true);
   });
 }
+
+test("A1 セッション200件の確定差分は本体200行を押し出し、省略を表示する", async ({ page, stack }) => {
+  const { second, next, rows, omitted } = await openStream(page, stack.webUrl);
+  const body = Array.from({ length: 200 }, (_, i) => record(i + 1, "plan"));
+  const sessions = Array.from({ length: 200 }, (_, i) => record(i + 201, "plan", "session"));
+  expect([...body, ...sessions].reduce((sum, row) => sum + row.wireSize, 0)).toBeLessThan(508 * 1024);
+
+  await reply(second, { recordVersion: 1, epoch: 8, reset: true, oldestSequence: 1, nextSequence: 200, records: body });
+  const afterBody = await next();
+  expect(position(afterBody)).toEqual(["1", "8", "200"]);
+  await expect(rows).toHaveCount(200);
+  await expect(omitted).toBeHidden();
+
+  await reply(afterBody, {
+    recordVersion: 1, epoch: 8, oldestSequence: 201, nextSequence: 400, historyOmitted: true, records: sessions,
+  });
+  expect(position(await next())).toEqual(["1", "8", "400"]);
+  await expect(omitted).toBeVisible();
+  expect(await rows.count()).toBe(0);
+});
 
 test("A1 空 reset と空差分では省略された next を 0 に戻して同じ空窓を保つ", async ({ page, stack }) => {
   const { second, next, rows, omitted } = await openStream(page, stack.webUrl);
