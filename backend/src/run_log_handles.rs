@@ -124,6 +124,12 @@ pub async fn read_run_updates_v1(
     }
     let mut logs =
       handle.lock().map_err(|error| RunReadFailure::Unreadable(format!("集計を取得できません: {error}")))?;
+    // ロックの待ちの間に最後の待ち手が離れた場合は、退避の消費も保護の
+    // 取り付けも読みもせずに終わります。期限の経過も、入場の印が要求の
+    // 打ち切りと連動して消えるため、この確認に含まれます。
+    if guard.as_ref().is_some_and(|active| !active.load(std::sync::atomic::Ordering::SeqCst)) {
+      return Err(RunReadFailure::Unreadable("待ち手が離れたため読みを取りやめました".to_owned()));
+    }
     if retirement.is_some_and(|take| take()) {
       logs.forget_v1(&run_slug);
     }
