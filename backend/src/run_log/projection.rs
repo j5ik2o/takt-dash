@@ -408,14 +408,53 @@ fn sensitive_flag_name(argument: &str) -> Option<(&str, bool)> {
 }
 
 /// 文字列の中の秘密の形を印へ置き換える。切り詰めはしません。
+///
+/// 検出は全て原文の上で行い、範囲を集めて併合してから一度だけ書き換えます。
+/// 書き換えた文字列を次の検査へ渡す順次の置換はしません（承認設計103行）。
 pub(crate) fn mask_text(text: &str) -> String {
-  let text = mask_pem_blocks(text);
-  let text = mask_jwt(&text);
-  let text = mask_url_userinfo(&text);
-  let text = mask_bearer(&text);
-  let text = mask_known_tokens(&text);
-  let text = mask_flag_values(&text);
-  mask_env_values(&text)
+  let mut ranges: Vec<(usize, usize)> = Vec::new();
+  pem_ranges(text, &mut ranges);
+  jwt_ranges(text, &mut ranges);
+  url_userinfo_ranges(text, &mut ranges);
+  bearer_ranges(text, &mut ranges);
+  known_token_ranges(text, &mut ranges);
+  flag_value_ranges(text, &mut ranges);
+  env_value_ranges(text, &mut ranges);
+  apply_mask_ranges(text, &ranges)
+}
+
+/// 集めた範囲を、重なりと隣接を併合してから印へ置き換える。
+fn apply_mask_ranges(text: &str, ranges: &[(usize, usize)]) -> String {
+  if ranges.is_empty() {
+    return text.to_owned();
+  }
+  let mut sorted: Vec<(usize, usize)> = ranges.to_vec();
+  sorted.sort_unstable();
+  let mut output = String::with_capacity(text.len());
+  let mut copied = 0_usize;
+  let mut current: Option<(usize, usize)> = None;
+  for (start, end) in sorted {
+    match &mut current {
+      | Some((_, current_end)) if start <= *current_end => {
+        *current_end = (*current_end).max(end);
+      },
+      | _ => {
+        if let Some((span_start, span_end)) = current.take() {
+          output.push_str(&text[copied..span_start]);
+          output.push_str(MASK);
+          copied = span_end;
+        }
+        current = Some((start, end));
+      },
+    }
+  }
+  if let Some((span_start, span_end)) = current {
+    output.push_str(&text[copied..span_start]);
+    output.push_str(MASK);
+    copied = span_end;
+  }
+  output.push_str(&text[copied..]);
+  output
 }
 
 /// 名前や短い表示へ使う公開射影（印への置き換えと長さの上限）。
@@ -428,43 +467,50 @@ pub(crate) fn public_text(text: &str) -> String {
   }
 }
 
-/// PEM の秘密鍵ブロックを印へ置き換える。終わりの印が無いブロックは末尾まで置き換えます。
-fn mask_pem_blocks(text: &str) -> String {
-  let mut output = String::with_capacity(text.len());
+/// PEM の秘密鍵ブロックの範囲。終わりの印が無いブロックは末尾までです。
+fn pem_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
   let mut rest = text;
+  let mut base = 0_usize;
   loop {
     let Some(begin) = rest.find("-----BEGIN ") else {
-      output.push_str(rest);
-      return output;
+      return;
     };
     let header_end = rest[begin + 11..].find("-----").map(|offset| begin + 11 + offset + 5);
     let is_private = header_end.is_some_and(|end| rest[begin..end].contains("PRIVATE KEY"));
     if !is_private {
-      let upto = header_end.unwrap_or(rest.len());
-      output.push_str(&rest[..upto]);
-      rest = &rest[upto..];
-      continue;
+      match header_end {
+        | Some(upto) => {
+          base += upto;
+          rest = &rest[upto..];
+          continue;
+        },
+        | None => return,
+      }
     }
-    output.push_str(&rest[..begin]);
-    output.push_str(MASK);
     let after_header = &rest[header_end.expect("秘密鍵のヘッダには終わりがあります")..];
-    rest = match after_header.find("-----END ") {
+    let end = match after_header.find("-----END ") {
       | Some(end_begin) => {
         let tail = &after_header[end_begin + 9..];
         match tail.find("-----") {
-          | Some(end_offset) => &tail[end_offset + 5..],
-          | None => "",
+          | Some(end_offset) => rest.len() - tail.len() + end_offset + 5,
+          | None => rest.len(),
         }
       },
-      | None => "",
+      | None => rest.len(),
     };
+    ranges.push((base + begin, base + end));
+    base += end;
+    rest = &rest[end..];
+    if rest.is_empty() {
+      return;
+    }
   }
 }
 
-/// JWT の形（`eyJ` で始まる3つの区切り）を印へ置き換える。
-fn mask_jwt(text: &str) -> String {
-  let mut output = String::with_capacity(text.len());
+/// JWT の形（`eyJ` で始まる3つの区切り）の範囲。
+fn jwt_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
   let mut rest = text;
+  let mut base = 0_usize;
   while let Some(start) = rest.find("eyJ") {
     let candidate = &rest[start..];
     let mut segments = candidate.splitn(4, '.');
@@ -482,27 +528,25 @@ fn mask_jwt(text: &str) -> String {
       | _ => 0,
     };
     if token_len == 0 {
-      output.push_str(&rest[..start + 3]);
+      base += start + 3;
       rest = &rest[start + 3..];
       continue;
     }
-    output.push_str(&rest[..start]);
-    output.push_str(MASK);
+    ranges.push((base + start, base + start + token_len));
+    base += start + token_len;
     rest = &rest[start + token_len..];
   }
-  output.push_str(rest);
-  output
 }
 
-/// URL の authority にあるユーザー情報を印へ置き換える。ホストは残します。
+/// URL の authority にあるユーザー情報の、伏せる範囲。ホストは残します。
 ///
 /// authority は空白・引用符・`/`・`?`・`#` で終わります。その中では、まず `;` や `,` の
 /// 手前までを authority とみなしてホストを探し、見つからなければ区切りの先まで広げて
 /// 探し直します（パスワードの中に `;` や `@` を含む形に対応するため）。どちらでも
 /// ホストを特定できなければ、最後の `@` の手前をユーザー情報として置き換えます。
-fn mask_url_userinfo(text: &str) -> String {
-  let mut output = String::with_capacity(text.len());
+fn url_userinfo_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
   let mut rest = text;
+  let mut base = 0_usize;
   while let Some(scheme_end) = rest.find("://") {
     let authority_start = scheme_end + 3;
     let tail = &rest[authority_start..];
@@ -510,20 +554,17 @@ fn mask_url_userinfo(text: &str) -> String {
       .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '`' | '<' | '>' | '/' | '?' | '#'))
       .unwrap_or(tail.len());
     let authority = &tail[..authority_len];
-    let masked = mask_authority(authority);
-    output.push_str(&rest[..authority_start]);
-    match masked {
-      | Some(authority) => output.push_str(&authority),
-      | None => output.push_str(authority),
+    if let Some((start, end)) = authority_userinfo_span(authority) {
+      ranges.push((base + authority_start + start, base + authority_start + end));
     }
+    base += authority_start + authority_len;
     rest = &tail[authority_len..];
   }
-  output.push_str(rest);
-  output
 }
 
-/// authority のユーザー情報を置き換えた文字列を返す。`@` が無ければ `None` です。
-fn mask_authority(authority: &str) -> Option<String> {
+/// authority の中で伏せる範囲（ユーザー情報の全体、または `:` の後ろ）を返す。
+/// `@` が無ければ `None` です。
+fn authority_userinfo_span(authority: &str) -> Option<(usize, usize)> {
   if !authority.contains('@') {
     return None;
   }
@@ -533,18 +574,18 @@ fn mask_authority(authority: &str) -> Option<String> {
   for boundary in boundaries {
     let part = &authority[..boundary];
     if let Some(at) = valid_host_at(part) {
-      return Some(format!("{}{}", mask_userinfo(&part[..at]), &authority[at..]));
+      return Some(userinfo_span(&part[..at], at));
     }
   }
   let at = authority.rfind('@')?;
-  Some(format!("{}{}", mask_userinfo(&authority[..at]), &authority[at..]))
+  Some(userinfo_span(&authority[..at], at))
 }
 
-/// ユーザー情報を印へ置き換える。ユーザー名と区切りの `:` は残します。
-fn mask_userinfo(userinfo: &str) -> String {
+/// ユーザー情報の中で伏せる範囲。ユーザー名と区切りの `:` は残します。
+fn userinfo_span(userinfo: &str, at: usize) -> (usize, usize) {
   match userinfo.find(':') {
-    | Some(colon) => format!("{}:{}", &userinfo[..colon], MASK),
-    | None => MASK.to_owned(),
+    | Some(colon) => (colon + 1, at),
+    | None => (0, at),
   }
 }
 
@@ -606,11 +647,19 @@ fn value_extent(text: &str) -> (usize, bool) {
   }
 }
 
-/// `Bearer` の後に続く印を置き換える。
-fn mask_bearer(text: &str) -> String {
+/// 値の範囲のうち、印へ置き換える範囲を返す。引用符で囲まれた値は、引用符を
+/// 残して内側だけを伏せます。
+fn masked_value_span(value_start: usize, len: usize, quoted: bool) -> (usize, usize) {
+  if quoted {
+    (value_start + 1, value_start + len)
+  } else {
+    (value_start, value_start + len)
+  }
+}
+
+/// `Bearer` の後に続く印の範囲。
+fn bearer_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
   let bytes = text.as_bytes();
-  let mut output = String::with_capacity(text.len());
-  let mut copied = 0_usize;
   let mut search = 0_usize;
   while search + 6 <= bytes.len() {
     if !bytes[search..search + 6].eq_ignore_ascii_case(b"bearer") {
@@ -632,21 +681,17 @@ fn mask_bearer(text: &str) -> String {
       search = after;
       continue;
     }
-    output.push_str(&text[copied..token_start]);
-    output.push_str(MASK);
-    copied = token_start + token_len;
-    search = copied;
+    ranges.push((token_start, token_start + token_len));
+    search = token_start + token_len;
   }
-  output.push_str(&text[copied..]);
-  output
 }
 
-/// 既知の接頭辞を持つ印（API キーやアクセストークンの形）を印へ置き換える。
-fn mask_known_tokens(text: &str) -> String {
+/// 既知の接頭辞を持つ印（API キーやアクセストークンの形）の範囲。
+fn known_token_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
   const PREFIXES: [&str; 10] =
     ["github_pat_", "ghp_", "gho_", "xoxb-", "xoxp-", "xoxa-", "xoxr-", "xoxs-", "sk-", "AKIA"];
-  let mut output = String::with_capacity(text.len());
   let mut rest = text;
+  let mut base = 0_usize;
   loop {
     let mut earliest: Option<(usize, &str)> = None;
     for prefix in PREFIXES {
@@ -666,8 +711,7 @@ fn mask_known_tokens(text: &str) -> String {
       }
     }
     let Some((index, prefix)) = earliest else {
-      output.push_str(rest);
-      return output;
+      return;
     };
     let token_start = index + prefix.len();
     let token_len = rest[token_start..]
@@ -676,20 +720,20 @@ fn mask_known_tokens(text: &str) -> String {
       .map(char::len_utf8)
       .sum::<usize>();
     if token_len == 0 {
-      output.push_str(&rest[..token_start]);
+      base += token_start;
       rest = &rest[token_start..];
       continue;
     }
-    output.push_str(&rest[..index]);
-    output.push_str(MASK);
+    ranges.push((base + index, base + token_start + token_len));
+    base += token_start + token_len;
     rest = &rest[token_start + token_len..];
   }
 }
 
-/// `--名前=値` と `--名前 値` の値（名前が秘密を表すもの）を印へ置き換える。
-fn mask_flag_values(text: &str) -> String {
-  let mut output = String::with_capacity(text.len());
+/// `--名前=値` と `--名前 値` の値（名前が秘密を表すもの）の範囲。
+fn flag_value_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
   let mut rest = text;
+  let mut base = 0_usize;
   while let Some(index) = rest.find("--") {
     let after = &rest[index + 2..];
     let name_len = after
@@ -699,7 +743,7 @@ fn mask_flag_values(text: &str) -> String {
       .sum::<usize>();
     let name = &after[..name_len];
     if name.is_empty() || !is_sensitive_name(&normalize_key(name)) {
-      output.push_str(&rest[..index + 2]);
+      base += index + 2;
       rest = after;
       continue;
     }
@@ -707,49 +751,33 @@ fn mask_flag_values(text: &str) -> String {
     let tail = &rest[value_at..];
     if let Some(stripped) = tail.strip_prefix('=') {
       let (len, quoted) = value_extent(stripped);
-      output.push_str(&rest[..value_at + 1]);
-      rest = push_masked_value(&mut output, stripped, len, quoted);
+      let value_start = base + value_at + 1;
+      ranges.push(masked_value_span(value_start, len, quoted));
+      base += value_at + 1 + len;
+      rest = &stripped[len..];
       continue;
     }
     let skipped = tail.len() - tail.trim_start().len();
     if skipped == 0 || tail.trim_start().is_empty() {
-      output.push_str(&rest[..value_at]);
+      base += value_at;
       rest = tail;
       continue;
     }
     let value = &tail[skipped..];
     let (len, quoted) = value_extent(value);
-    output.push_str(&rest[..value_at + skipped]);
-    rest = push_masked_value(&mut output, value, len, quoted);
+    let value_start = base + value_at + skipped;
+    ranges.push(masked_value_span(value_start, len, quoted));
+    base += value_at + skipped + len;
+    rest = &value[len..];
     if rest.is_empty() {
       break;
     }
   }
-  output.push_str(rest);
-  output
 }
 
-/// 値の範囲を印へ置き換えて出力へ足し、残りの文字列を返す。引用符は前後とも残します。
-fn push_masked_value<'a>(output: &mut String, value: &'a str, len: usize, quoted: bool) -> &'a str {
-  if quoted {
-    if let Some(quote) = value.chars().next() {
-      output.push(quote);
-    }
-    output.push_str(MASK);
-    if len < value.len() {
-      return &value[len..];
-    }
-    return "";
-  }
-  output.push_str(MASK);
-  &value[len..]
-}
-
-/// `名前=値` の値（名前が秘密を表すもの）を印へ置き換える。
-fn mask_env_values(text: &str) -> String {
+/// `名前=値` の値（名前が秘密を表すもの）の範囲。
+fn env_value_ranges(text: &str, ranges: &mut Vec<(usize, usize)>) {
   let bytes = text.as_bytes();
-  let mut output = String::with_capacity(text.len());
-  let mut copied = 0_usize;
   let mut search = 0_usize;
   while search < bytes.len() {
     let first = bytes[search];
@@ -769,21 +797,12 @@ fn mask_env_values(text: &str) -> String {
     }
     let value_start = end + 1;
     let (len, quoted) = value_extent(&text[value_start..]);
-    output.push_str(&text[copied..value_start]);
-    if quoted {
-      if let Some(quote) = text[value_start..].chars().next() {
-        output.push(quote);
-      }
-    }
-    output.push_str(MASK);
-    copied = value_start + len;
-    search = copied;
+    ranges.push(masked_value_span(value_start, len, quoted));
+    search = value_start + len;
     if quoted && len >= text[value_start..].len() {
       break;
     }
   }
-  output.push_str(&text[copied..]);
-  output
 }
 
 /// 道具名の公開形。秘密の形を含む名前と、識別子の形でない自由文の名前は固定の名前にします。
