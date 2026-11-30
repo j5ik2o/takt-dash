@@ -385,7 +385,9 @@ mod tests {
           | _ => {
             let status = result.expect_err("上限を超える仕事は打ち切ります");
             assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
-            assert!(status.message().contains("run-1"), "説明に対象の run を書きます: {}", status.message());
+            assert!(status.metadata().get("x-takt-dash-failure").is_none(), "ローカル期限には上流の印を付けない");
+            assert!(status.message() == "詳細の取得に時間がかかっています。", "ローカル期限の文面は固定");
+            assert!(status.details().is_empty(), "ローカル期限に付加診断を返さない");
             assert_eq!(elapsed, Duration::from_secs(budget));
           },
         }

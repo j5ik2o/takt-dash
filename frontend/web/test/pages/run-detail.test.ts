@@ -45,6 +45,27 @@ const renderViaPage = async (slug: string): Promise<string> => {
   return renderToStaticMarkup(loaderElement);
 };
 
+test("A1 run 詳細は上流とローカルの期限切れを別の固定通知で表示する", async () => {
+  const metadata = new grpc.Metadata();
+  metadata.set("x-takt-dash-failure", "upstream-slow");
+  const details = "fixture transport detail";
+  const behavior: ServerBehavior = { runDetail: { code: grpc.status.DEADLINE_EXCEEDED, details } };
+  const server = await startTaktDashServer(behavior);
+  try {
+    await withServerEnv(server.address, async () => {
+      const local = await renderViaPage("local-timeout-fixture");
+      assert.ok(local.includes("backend が応答しません。"), "ローカル期限の通知");
+      behavior.runDetail = { code: grpc.status.DEADLINE_EXCEEDED, details, metadata };
+      const remote = await renderViaPage("remote-timeout-fixture");
+      assert.ok(!local.includes(details) && !remote.includes(details), "素の診断を画面に写さない");
+      assert.ok(remote.includes("takt-mcp からの取得に時間がかかっています"), "上流期限の固定通知");
+      assert.ok(!remote.includes("backend が応答しません。"), "上流期限をローカル期限として表示しない");
+    });
+  } finally {
+    await server.shutdown();
+  }
+});
+
 for (const version of [undefined, 2147483647]) {
   test(`A1 保証版が${version === undefined ? "欠落" : "未知"}の旧詳細控えに元のレポート名を残さない`, async () => {
     const slug = version === undefined ? "unversioned-report" : "unknown-version-report";
