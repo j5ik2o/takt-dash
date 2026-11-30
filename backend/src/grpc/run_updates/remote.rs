@@ -338,8 +338,9 @@ pub(super) async fn fetch_remote_v1(
   // 総数が変わっていたら、照合の頁（前回の末尾から最大50件）と、新しい総数
   // から求めた末尾の1件の、最大で2回の呼び出しだけで新しい窓を確定します。
   // 照合が先頭からの場合は、その頁が全体確認の先頭の頁を兼ねます（読み直し
-  // ません）。総数が同じで末尾だけが違う場合と、照合の頁が検証を通らない
-  // 場合は、その判定だけでは確定せず、全体確認へ進みます。
+  // ません）。総数が同じで末尾だけが違う場合は、総数が50を超える窓では
+  // 検証済みの末尾の頁で新しい世代を確定し、50以下の窓では全体確認へ
+  // 進みます。照合の頁が検証を通らない場合は、全体確認へ進みます。
   let mut probed_first: Option<Page> = None;
   if let Some(confirmed) = &state.confirmed {
     if confirmed.total >= 1 {
@@ -357,6 +358,17 @@ pub(super) async fn fetch_remote_v1(
             let mut adopted = confirmed.clone();
             adopted.last_success_at = (clock)();
             let outcome = state.confirm(adopted);
+            return (state, Ok(outcome));
+          }
+          if page.total == confirmed.total && page.rows.len() == 1 && confirmed.total > 50 {
+            // 総数が同じまま末尾だけが作り直された場合。総数が50を超える窓は
+            // 末尾の1件だけを持つため、検証済みの照合の頁がそのまま新しい
+            // 世代の末尾になり、全体確認へ進まずにこの1回で確定します。
+            // 総数が50以下の窓は全件を持つため、末尾だけの窓へは置き換えず、
+            // 従来どおり全体確認へ進みます。
+            let records = vec![remote_record(&page.rows[0], page.total - 1)];
+            state.hint_total = Some(page.total);
+            let outcome = confirm_remote(&mut state, records, page.total, row_json, (clock)());
             return (state, Ok(outcome));
           }
           if offset == 0 {
