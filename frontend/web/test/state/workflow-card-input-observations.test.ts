@@ -85,7 +85,11 @@ function read(observations: readonly ScopedObservation[], currentExecution = 2) 
   assert.deepEqual(layout.mainPath, ["A", "B", "C"]);
   const snapshot = evidence.snapshot;
   assert.ok(snapshot?.transitions);
-  assert.deepEqual(snapshot.current, { stepId: "B", execution: currentExecution });
+  if (Number.isInteger(currentExecution) && currentExecution > 0) {
+    assert.deepEqual(snapshot.current, { stepId: "B", execution: currentExecution });
+  } else {
+    assert.equal(snapshot.current?.stepId, "B");
+  }
   const card = projectCard(layout, evidence);
   assert.deepEqual(card.stage, { index: 2, total: 3 });
   assert.equal(card.currentName, "B");
@@ -188,6 +192,49 @@ for (const [label, scope] of [
     assert.deepEqual(arrivalTransition, { ...cb, toExecution: 2 });
     assert.match(card.description, /C\s*から戻った/);
   });
+}
+
+const verifiedHistory = [firstForward, firstToC, firstReturn, secondToC];
+
+test("出発・到着実行番号が正の整数なら、既存通過に今回の戻りを加える", () => {
+  const { card, transitions, arrivalTransition } = read([...verifiedHistory, secondReturn], 3);
+  assert.equal(transitions.complete, true);
+  assert.deepEqual(
+    [...transitions.passages].sort((a, b) => a.from.localeCompare(b.from)),
+    [{ ...ab, count: 1 }, { ...bc, count: 2 }, { ...cb, count: 2 }],
+  );
+  assert.deepEqual(edgeState(card, cb), { count: 2, lineStyle: "solid" });
+  assert.deepEqual(arrivalTransition, { ...cb, toExecution: 3 });
+  assert.match(card.description, /C\s*から戻った/);
+});
+
+for (const invalid of [0, 1.5]) {
+  for (const [label, observation, currentExecution] of [
+    ["出発", observed(cb, invalid, 3), 3],
+    ["到着", observed(cb, 2, invalid), invalid],
+  ] as const) {
+    test(`${label}実行番号が ${invalid} の観測は確定通過にも今回の戻りにもしない`, () => {
+      // B の現在位置は別に照合済み。到着の対照では不正な番号が一致しても採用しない。
+      const { card, transitions, arrivalTransition } = read([...verifiedHistory, observation], currentExecution);
+      assert.deepEqual({
+        complete: transitions.complete,
+        passages: [...transitions.passages].sort((a, b) => a.from.localeCompare(b.from)),
+        ab: edgeState(card, ab),
+        bc: edgeState(card, bc),
+        cb: edgeState(card, cb),
+        arrivalTransition,
+        saysReturned: /戻った/.test(card.description),
+      }, {
+        complete: false,
+        passages: [{ ...ab, count: 1 }, { ...bc, count: 2 }],
+        ab: { count: 1, lineStyle: "solid" },
+        bc: { count: 2, lineStyle: "solid" },
+        cb: { count: undefined, lineStyle: undefined },
+        arrivalTransition: undefined,
+        saysReturned: false,
+      });
+    });
+  }
 }
 
 for (const [label, scope] of [
