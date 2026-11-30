@@ -543,3 +543,6 @@ fn directory_page_replay_obeys_the_input_commit_decision() {
   assert!(next_page.iter().all(|step| !pending_page.contains(step)));
   assert!(reader.end_input_batch());
 }
+
+#[path = "fixtures/trial2_sessions.rs"]
+mod trial2_sessions;

@@ -458,3 +458,25 @@ fn cancelled_directory_page_resumes_at_its_uncommitted_row() {
     assert_eq!((resumed.next, resumed.records), (control_next.next, control_next.records));
   });
 }
+
+#[tokio::test]
+async fn legacy_detail_reads_the_body_without_reading_provider_sidecar_bytes() {
+  use takt_dash_backend::takt_dash::v1::GetRunDetailRequest;
+  let (harness, files) = fixture();
+  files.append_records(SLUG, &[step_complete_record("plan", "coder", 2, "2026-11-30T09:01:00Z")]);
+  let path = files.run_dir(SLUG).join("logs/session-provider-events.jsonl");
+  let row = serde_json::json!({"event_type":"tool_use","iteration":3}).to_string();
+  std::fs::write(&path, format!("{row}\n").repeat(2048)).unwrap();
+  let svc = service(&harness);
+  let meter = Observer::start(&path, &[], false);
+  let detail = svc
+    .get_run_detail(tonic::Request::new(GetRunDetailRequest { run_slug: SLUG.to_owned() }))
+    .await
+    .unwrap()
+    .into_inner();
+  assert_eq!(detail.step_logs.len(), 1);
+  assert_eq!(detail.step_logs[0].iteration, 2);
+  assert_eq!(detail.log_tail.lines().last(), Some("2026-11-30T09:01:00Z step_complete"));
+  let bytes = meter.counts().0;
+  assert_eq!(bytes, 0, "the legacy detail has no consumer for v1 provider records");
+}
