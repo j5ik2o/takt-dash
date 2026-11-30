@@ -320,3 +320,227 @@ async fn a1_local_legacy_detail_keeps_completion_body_empty() {
   }
   server.stop().await;
 }
+
+// Read only the public fields under test, including on the test branch before
+// its generated client acquires the v1 record type.
+#[derive(Clone, PartialEq, Message)]
+struct ProjectedRow {
+  #[prost(string, tag = "3")]
+  kind: String,
+  #[prost(message, optional, tag = "4")]
+  at:   Option<prost_types::Timestamp>,
+  #[prost(string, tag = "6")]
+  step: String,
+  #[prost(string, tag = "9")]
+  json: String,
+}
+
+async fn projected_rows(harness: &GrpcHarness, marks: &[String], findings: &mut Findings) -> Vec<ProjectedRow> {
+  let server = start_server(harness).await;
+  let window = a1_updates_wire::poll_run(server.address, "run-1", None).await.expect("v1 projection");
+  server.stop().await;
+  assert!(window.version == 1 && window.reset);
+  window
+    .records
+    .iter()
+    .map(|bytes| {
+      findings.scan("public v1 wire", bytes, marks);
+      ProjectedRow::decode(bytes.as_slice()).expect("RunLogRecord")
+    })
+    .collect()
+}
+
+#[tokio::test]
+async fn a1_local_v1_projects_only_known_fields_and_retains_usage() {
+  let harness = seeded_harness();
+  let files = running_run_files(&harness);
+  let logs = files.run_dir("run-1").join("logs");
+  let key = ["fixture", "Annotation"].concat();
+  let value = ["local", "Annotation"].concat();
+  let body_at = "2026-11-13T09:11:00Z";
+  let provider_at = "2026-11-13T09:12:00Z";
+  let usage_at = "2026-11-13T09:13:00Z";
+  let session_at = "2026-11-13T09:14:00Z";
+  let mut body = step_complete_record("plan", "architect", 3, body_at);
+  body["content"] = json!("plan complete");
+  body[&key] = json!(value);
+  files.append_records("run-1", &[body]);
+  let usage = json!({"input_tokens":12,"output_tokens":3,"total_tokens":15,"cached_input_tokens":0,
+    "cache_creation_input_tokens":2,"cache_read_input_tokens":1});
+  let mut with_extra = usage.clone();
+  with_extra[&key] = json!(value);
+  let usage_row = json!({"step":"plan","timestamp":usage_at,"success":true,"usage_missing":false,"usage":with_extra});
+  append_text(&logs.join("session-usage-events.jsonl"), &format!("{usage_row}\n"));
+  let data = json!({"tool":"Read",(key.clone()):value});
+  let provider = json!({"event_type":"tool_use","step":"plan","timestamp":provider_at,"data":data});
+  append_text(&logs.join("session-provider-events.jsonl"), &format!("{provider}\n"));
+  let session = json!({"kind":"provider_event","timestamp":session_at,"event":{"type":"tool_use","timestamp":session_at,"data":data}});
+  append_text(
+    &phase1_dir(&files, "run-1").join("plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl"),
+    &format!("{session}\n"),
+  );
+
+  let mut findings = Findings::default();
+  let rows = projected_rows(&harness, &[key, value], &mut findings).await;
+  let at = |stamp: &str| rows.iter().find(|r| r.at == Some(proto_timestamp(time(stamp))));
+  let json_of = |r: &ProjectedRow| serde_json::from_str::<Value>(&r.json).expect("public JSON");
+  findings.check(
+    "body completion",
+    at(body_at)
+      .is_some_and(|r| r.kind == "step_complete" && r.step == "plan" && json_of(r)["content"] == "plan complete"),
+  );
+  for (stamp, missing) in [(provider_at, "missing provider record"), (session_at, "missing session record")] {
+    match at(stamp) {
+      | Some(row) => findings.check("known tool", row.kind == "tool_use" && row.json.contains(r#""Read""#)),
+      | None => findings.check(missing, false),
+    }
+  }
+  match at(usage_at) {
+    | Some(row) => findings.check("six usage counters including zero", json_of(row)["usage"] == usage),
+    | None => findings.check("missing usage record", false),
+  }
+  findings.finish();
+}
+
+#[tokio::test]
+async fn a1_remote_v1_omits_unlisted_fields_and_preserves_a_known_step() {
+  let harness = seeded_remote_harness();
+  let mut state = remote_run_state();
+  let key = ["fixture", "Annotation"].concat();
+  let value = ["remote", "Annotation"].concat();
+  let persona = ["Unlisted", "Reviewer"].concat();
+  let at = "2026-11-13T09:11:00Z";
+  state["runs"]["run-1"]["stepLogs"] = json!([{"index":0,"step":"plan","status":"done","iteration":3,
+    "persona":persona,"timestamp":at,(key.clone()):value}]);
+  state["boundedStepLogs"] = json!({});
+  harness.rewrite_state(state);
+  let mut findings = Findings::default();
+  let rows = projected_rows(&harness, &[key, value], &mut findings).await;
+  assert_eq!(rows.len(), 1);
+  let row = &rows[0];
+  findings.check(
+    "known remote step",
+    row.kind == "step_complete" && row.step == "plan" && row.at == Some(proto_timestamp(time(at))),
+  );
+  let public: Value = serde_json::from_str(&row.json).expect("public remote JSON");
+  findings.check("remote status and iteration", public["status"] == "done" && public["iteration"] == 3);
+  findings.scan("unlisted remote persona", row.json.as_bytes(), &[persona]);
+  findings.finish();
+}
+
+#[tokio::test]
+async fn first_session_batch_prioritizes_one_file_for_each_of_the_three_newest_steps() {
+  let harness = seeded_harness();
+  let files = running_run_files(&harness);
+  let dir = phase1_dir(&files, "run-1");
+  let at = time("2026-11-30T09:00:00Z");
+  for (i, step) in ["review", "test", "plan", "implement", "plan"].into_iter().enumerate() {
+    let file = dir.join(format!("{step}-1-550e8400-e29b-41d4-a716-44665544000{i}.jsonl"));
+    let row = json!({"step":step, "kind":"provider_event", "event":{"type":"tool_use", "data":{"tool":"Read"}}});
+    append_text(&file, &format!("{row}\n"));
+    set_modified(&file, at + chrono::Duration::seconds(i as i64));
+  }
+  let mut findings = Findings::default();
+  let rows = projected_rows(&harness, &[], &mut findings).await;
+  let mut steps: Vec<_> = rows.iter().filter(|row| row.kind == "tool_use").map(|row| row.step.as_str()).collect();
+  steps.sort();
+  assert_eq!(steps, ["implement", "plan", "test"]);
+}
+
+#[test]
+fn a_local_read_queued_before_last_reader_departure_does_not_commit() {
+  use takt_dash_backend::takt_dash::v1::takt_dash_service_server::TaktDashService;
+
+  tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap().block_on(async {
+    let harness = seeded_harness();
+    let files = running_run_files(&harness);
+    let now = time("2026-11-30T09:00:00Z");
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    let service = grpc_harness::service_with_clock(&harness, std::sync::Arc::new(move || now), shutdown);
+    let read = |req| service.get_run_updates(tonic::Request::new(req));
+    let initial = read(a1_updates_wire::v1_request("run-1")).await.unwrap().into_inner();
+    let window = a1_updates_wire::Window::decode(initial.encode_to_vec().as_slice()).unwrap();
+    let mut req = a1_updates_wire::v1_request("run-1");
+    req.epoch = Some(window.epoch);
+    req.after_sequence = Some(window.next);
+    files.append_records("run-1", &[step_complete_record("pending", "coder", 2, "2026-11-30T09:01:00Z")]);
+
+    // Occupy the sole blocking thread before polling the public handler. No file
+    // read can start until after its only waiter has been dropped.
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel();
+    let block = tokio::task::spawn_blocking(move || {
+      started.send(()).unwrap();
+      held.recv().unwrap();
+    });
+    ready.await.unwrap();
+    let mut abandoned = read(req.clone());
+    tokio::select! { biased;
+      _ = &mut abandoned => panic!("read completed while the blocking thread was occupied"),
+      _ = std::future::ready(()) => {}
+    }
+    drop(abandoned);
+    release.send(()).unwrap();
+    block.await.unwrap();
+    tokio::task::spawn_blocking(|| ()).await.unwrap();
+
+    // Same inode and length: a fresh read will see 'applied'. Reusing a window
+    // populated by the abandoned read would return the earlier 'pending' row.
+    files.overwrite_body_log_in_place("run-1", "pending", "applied");
+    let reply = read(req).await.unwrap().into_inner();
+    let fresh = a1_updates_wire::Window::decode(reply.encode_to_vec().as_slice()).unwrap();
+    assert!(!fresh.reset && fresh.epoch == window.epoch);
+    assert_eq!(fresh.records.len(), 1);
+    assert_eq!(ProjectedRow::decode(fresh.records[0].as_slice()).unwrap().step, "applied");
+  });
+}
+
+#[tokio::test]
+async fn a_cold_batch_cannot_discover_more_than_64_body_and_sidecar_files() {
+  let harness = seeded_harness();
+  let files = running_run_files(&harness);
+  std::fs::write(files.body_log("run-1"), []).unwrap();
+  let logs = files.run_dir("run-1").join("logs");
+  for i in 0..40 {
+    // One complete record per new file; no previous poll has discovered a name.
+    append_text(&logs.join(format!("body-{i:02}.jsonl")), "{\"type\":\"step_start\",\"step\":\"plan\"}\n");
+    append_text(
+      &logs.join(format!("aux-{i:02}-provider-events.jsonl")),
+      "{\"event_type\":\"tool_use\",\"step\":\"plan\"}\n",
+    );
+  }
+  let server = start_server(&harness).await;
+  let first = a1_updates_wire::poll_run(server.address, "run-1", None).await.unwrap();
+  server.stop().await;
+  assert!(first.reset && first.version == 1);
+  assert!(first.records.len() <= 64, "first batch returned records from {} separate files", first.records.len());
+}
+
+#[tokio::test]
+async fn an_oversized_body_line_does_not_hide_the_record_after_its_newline() {
+  let harness = seeded_harness();
+  let files = running_run_files(&harness);
+  let server = start_server(&harness).await;
+  let first = a1_updates_wire::poll_run(server.address, "run-1", None).await.unwrap();
+  assert!(first.version == 1 && first.next > 0);
+  let cursor = Some((first.epoch, first.next));
+  append_text(&files.body_log("run-1"), &"x".repeat(2 * 1024 * 1024 + 37));
+  let partial = a1_updates_wire::poll_run(server.address, "run-1", cursor).await.unwrap();
+  assert!(partial.records.is_empty() && partial.epoch == first.epoch && partial.next == first.next);
+
+  append_text(&files.body_log("run-1"), "\n");
+  files.append_records("run-1", &[step_complete_record("review", "coder", 2, "2026-11-30T09:01:00Z")]);
+  // Only one input file remains. Allow many polls so the test does not prescribe
+  // a particular share of the per-batch budget for the pending line.
+  for _ in 0..128 {
+    let next = a1_updates_wire::poll_run(server.address, "run-1", cursor).await.unwrap();
+    let rows = next.records.iter().map(|r| ProjectedRow::decode(r.as_slice()).unwrap());
+    if rows.into_iter().any(|r| r.kind == "step_complete" && r.step == "review") {
+      assert!(next.omitted);
+      server.stop().await;
+      return;
+    }
+  }
+  server.stop().await;
+  panic!("no record after the terminated oversized line despite 128 polls of an unchanged body");
+}

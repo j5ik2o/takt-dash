@@ -8,9 +8,10 @@ use std::{
   time::Duration,
 };
 
-use prost::Message;
-
-use super::*;
+use super::{
+  a1_updates_wire::{poll_run, Window},
+  *,
+};
 
 const RUN: &str = "run-1";
 
@@ -74,41 +75,8 @@ async fn mock_matches_count_and_byte_limited_pages() {
   upstream.shutdown().await;
 }
 
-// Only fields with assigned tags in the adopted design. Keep records as bytes so
-// the test compiles with the old generated client without assigning record field numbers.
-#[derive(Clone, PartialEq, Message)]
-struct UpdatesV1 {
-  #[prost(string, tag = "1")]
-  slug:    String,
-  #[prost(uint32, tag = "4")]
-  version: u32,
-}
-
-#[derive(Clone, PartialEq, Message)]
-struct Window {
-  #[prost(int64, tag = "2")]
-  epoch:   i64,
-  #[prost(bool, tag = "3")]
-  reset:   bool,
-  #[prost(bytes = "vec", repeated, tag = "7")]
-  records: Vec<Vec<u8>>,
-  #[prost(uint32, tag = "8")]
-  version: u32,
-  #[prost(int64, tag = "9")]
-  oldest:  i64,
-  #[prost(int64, tag = "10")]
-  next:    i64,
-  #[prost(bool, tag = "11")]
-  omitted: bool,
-}
-
 async fn poll(address: SocketAddr) -> Result<Window, tonic::Status> {
-  let channel = Channel::from_shared(format!("http://{address}")).unwrap().connect().await.unwrap();
-  let mut rpc = tonic::client::Grpc::new(channel);
-  rpc.ready().await.expect("GetRunUpdates ready");
-  let path = tonic::codegen::http::uri::PathAndQuery::from_static("/takt_dash.v1.TaktDashService/GetRunUpdates");
-  let request = tonic::Request::new(UpdatesV1 { slug: RUN.into(), version: 1 });
-  rpc.unary(request, path, tonic_prost::ProstCodec::default()).await.map(tonic::Response::into_inner)
+  poll_run(address, RUN, None).await
 }
 
 fn positions(harness: &GrpcHarness) -> Vec<(u64, u64)> {
@@ -125,7 +93,7 @@ fn positions(harness: &GrpcHarness) -> Vec<(u64, u64)> {
 
 // Decode the actual record using the repository proto when v1 becomes available.
 // Its iteration identifies the upstream row even when its step name is redacted.
-fn assert_tail(window: &Window, index: usize, omitted: bool) {
+pub(super) fn assert_tail(window: &Window, index: usize, omitted: bool) {
   use std::{
     io::Write,
     process::{Command, Stdio},
@@ -173,6 +141,7 @@ async fn byte_limited_120_confirms_index_119_in_two_calls() {
 enum Change {
   Offset,
   ReturnedCount,
+  Index,
   Grow,
   Shrink,
 }
@@ -180,8 +149,13 @@ enum Change {
 impl Change {
   fn at_second_page(self) -> Value {
     match self {
-      | Self::Offset => json!({"page": {"offset": 118}}),
-      | Self::ReturnedCount => json!({"page": {"returnedCount": 2}}),
+      | Self::Offset => json!({"page": {"offset": 118, "totalCount": 121, "nextOffset": 120}}),
+      | Self::ReturnedCount => json!({"page": {"returnedCount": 2, "totalCount": 121, "nextOffset": 120}}),
+      | Self::Index => {
+        let mut records = rows(121, true);
+        records[119]["index"] = json!(118);
+        json!({"stepLogs": records})
+      },
       | Self::Grow | Self::Shrink => json!({"stepLogs": rows(self.final_count(), true)}),
     }
   }
@@ -200,7 +174,7 @@ async fn mock_supplies_inconsistent_and_out_of_range_terminal_pages() {
   let dir = tempfile::tempdir().unwrap();
   let path = dir.path().join("state.json");
   let mut upstream = mock_client(mock_config(dir.path(), &path, None));
-  for change in [Change::Offset, Change::ReturnedCount, Change::Grow, Change::Shrink] {
+  for change in [Change::Offset, Change::ReturnedCount, Change::Index, Change::Grow, Change::Shrink] {
     let mut state = page_state(120, true);
     state["boundedStepLogs"]["atOffset"]["119"] = change.at_second_page();
     std::fs::write(&path, state.to_string()).unwrap();
@@ -209,8 +183,9 @@ async fn mock_supplies_inconsistent_and_out_of_range_terminal_pages() {
     let page = &second["stepLogPage"];
     let rows = second["stepLogs"].as_array().unwrap();
     match change {
-      | Change::Offset => assert!(page["offset"] == 118 && rows[0]["index"] == 119),
-      | Change::ReturnedCount => assert!(page["returnedCount"] == 2 && rows.len() == 1),
+      | Change::Offset => assert!(page["offset"] == 118 && rows[0]["index"] == 119 && page["totalCount"] == 121),
+      | Change::ReturnedCount => assert!(page["returnedCount"] == 2 && rows.len() == 1 && page["totalCount"] == 121),
+      | Change::Index => assert!(page["totalCount"] == 121 && rows[0]["index"] == 118),
       | Change::Grow => assert!(page["totalCount"] == 122 && page["nextOffset"] == 120 && rows[0]["index"] == 119),
       | Change::Shrink => assert!(page["totalCount"] == 117 && page["nextOffset"].is_null() && rows.is_empty()),
     }
@@ -289,6 +264,11 @@ async fn count_mismatch_holds_the_window_until_recovery() {
 }
 
 #[tokio::test]
+async fn index_mismatch_does_not_replace_the_valid_total_hint() {
+  preserve_then_recover(Change::Index).await;
+}
+
+#[tokio::test]
 async fn growth_between_pages_holds_the_window_until_recovery() {
   preserve_then_recover(Change::Grow).await;
 }
@@ -296,4 +276,239 @@ async fn growth_between_pages_holds_the_window_until_recovery() {
 #[tokio::test]
 async fn shrink_between_pages_holds_the_window_until_recovery() {
   preserve_then_recover(Change::Shrink).await;
+}
+
+// Observe the existing HTTP mock's page lifecycle. Its end/cancel event is the
+// release barrier; elapsed time never grants permission to advance the test.
+async fn wait_for_page(trace: &Path, offset: u64, phases: &[&str]) {
+  tokio::time::timeout(Duration::from_secs(4), async {
+    loop {
+      let log = std::fs::read_to_string(trace).unwrap_or_default();
+      if log
+        .split_terminator('\n')
+        .filter_map(|line| serde_json::from_str::<Value>(line).ok())
+        .any(|e| e["name"] == "takt_get_run" && e["offset"] == offset && phases.iter().any(|p| e["phase"] == *p))
+      {
+        return;
+      }
+      tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+  })
+  .await
+  .expect("HTTP mock page lifecycle event");
+}
+
+async fn cancel_last_reader(held_offset: u64) {
+  use prost::Message;
+  use takt_dash_backend::takt_dash::v1::takt_dash_service_server::TaktDashService;
+
+  let trace_dir = tempfile::tempdir().unwrap();
+  let trace = trace_dir.path().join("pages.jsonl");
+  let mut state = page_state(120, false);
+  state["timeline"] = json!(trace);
+  state["holdPage"] = json!({"name":"takt_get_run","offset":held_offset});
+  let harness = GrpcHarness::builder()
+    .single_project(project("takt-dash", project_dir()), server_meta(), state.clone())
+    .http_read()
+    .build();
+  let now = time("2026-11-30T09:00:00Z");
+  harness.store.record_success(
+    "takt-dash",
+    ProjectSnapshot { runs: vec![run(RUN, "plan", now)], ..ProjectSnapshot::empty() },
+    now,
+  );
+  let (_stop, shutdown) = tokio::sync::watch::channel(false);
+  let service = grpc_harness::service_with_clock(&harness, Arc::new(move || now), shutdown);
+  let poll = || service.get_run_updates(tonic::Request::new(super::a1_updates_wire::v1_request(RUN)));
+  let mut abandoned = poll();
+  tokio::select! {
+    _ = &mut abandoned => panic!("poll finished before the held page was released"),
+    _ = wait_for_page(&trace, held_offset, &["start"]) => {}
+  }
+  drop(abandoned);
+  state.as_object_mut().unwrap().remove("holdPage");
+  harness.rewrite_state(state);
+  wait_for_page(&trace, held_offset, &["end", "cancel"]).await;
+
+  // Same clock and run, different upstream tail. A cached late result or
+  // failure from the abandoned request would suppress this fresh acquisition.
+  harness.rewrite_state(page_state(1, false));
+  let reply = poll().await.expect("fresh poll after departure").into_inner();
+  let fresh = Window::decode(reply.encode_to_vec().as_slice()).unwrap();
+  assert_tail(&fresh, 0, false);
+  let reused = poll().await.expect("reuse the new success").into_inner();
+  assert!(Window::decode(reused.encode_to_vec().as_slice()).unwrap() == fresh);
+  let offsets: Vec<_> = harness
+    .http_recorded_calls()
+    .iter()
+    .filter(|call| call["name"] == "takt_get_run")
+    .map(|call| call["arguments"]["offset"].as_u64().unwrap_or(0))
+    .collect();
+  let expected = if held_offset == 0 { vec![0, 0] } else { vec![0, held_offset, 0] };
+  assert_eq!(offsets, expected, "only the interrupted pages and one fresh acquisition");
+}
+
+#[tokio::test]
+async fn last_reader_leaving_on_the_first_page_does_not_start_the_next_page() {
+  cancel_last_reader(0).await;
+}
+
+#[tokio::test]
+async fn last_reader_leaving_on_the_terminal_page_does_not_publish_its_window() {
+  cancel_last_reader(119).await;
+}
+
+#[tokio::test]
+async fn transport_failure_is_shared_for_ten_seconds_without_replacing_the_last_success() {
+  let valid = page_state(1, false);
+  let harness = GrpcHarness::builder()
+    .single_project(project("takt-dash", project_dir()), server_meta(), valid.clone())
+    .http_read()
+    .build();
+  let at = time("2026-11-30T09:00:00Z");
+  harness.store.record_success(
+    "takt-dash",
+    ProjectSnapshot { runs: vec![run(RUN, "plan", at)], ..ProjectSnapshot::empty() },
+    at,
+  );
+  let tick = Arc::new(AtomicI64::new(at.timestamp()));
+  let clock = tick.clone();
+  let server = grpc_harness::start_server_at(
+    &harness,
+    Arc::new(move || DateTime::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap()),
+  )
+  .await;
+  let calls = || harness.http_recorded_calls().iter().filter(|call| call["name"] == "takt_get_run").count();
+  let success = poll(server.address).await.unwrap();
+  assert!(!success.tail_unconfirmed && success.records.len() == 1);
+  assert_eq!(success.last_success_at, Some(proto_timestamp(at)));
+  tick.fetch_add(11, Ordering::SeqCst);
+  let mut fault = valid.clone();
+  fault["httpStatus"] = json!({"takt_get_run": 503});
+  harness.rewrite_state(fault);
+  let first = poll(server.address).await.unwrap_err();
+  assert_eq!(first.code(), tonic::Code::Unavailable);
+  assert_eq!(first.metadata().get("x-takt-dash-failure").unwrap(), "upstream-failed");
+  assert_eq!(calls(), 2);
+
+  // The next real page cannot confirm the tail. Seeing the transport error
+  // while this page is installed distinguishes reuse from another upstream call.
+  let mut invalid = valid;
+  invalid["runs"][RUN]["stepLogs"][0]["index"] = json!(7);
+  harness.rewrite_state(invalid);
+  tick.fetch_add(9, Ordering::SeqCst);
+  let shared = poll(server.address).await.unwrap_err();
+  assert_eq!((shared.code(), shared.message()), (first.code(), first.message()));
+  assert_eq!(shared.metadata().get("x-takt-dash-failure"), first.metadata().get("x-takt-dash-failure"));
+  assert_eq!(calls(), 2);
+
+  tick.fetch_add(1, Ordering::SeqCst);
+  let held = poll(server.address).await.unwrap();
+  assert_eq!(calls(), 3);
+  assert!(held.tail_unconfirmed);
+  assert_eq!((held.epoch, held.next), (success.epoch, success.next));
+  assert_eq!(held.records, success.records);
+  assert_eq!(held.last_success_at, success.last_success_at);
+  server.stop().await;
+}
+
+#[tokio::test]
+async fn remote_eviction_skips_the_oldest_page_in_flight() {
+  use takt_dash_backend::takt_dash::v1::takt_dash_service_server::TaktDashService;
+
+  let trace_dir = tempfile::tempdir().unwrap();
+  let trace = trace_dir.path().join("pages.jsonl");
+  let slugs: Vec<_> = (0..32).map(|n| format!("remote-{n}")).collect();
+  let mut state = page_state(120, false);
+  state["timeline"] = json!(trace);
+  state["holdPage"] = json!({"name":"takt_get_run","offset":119});
+  for slug in &slugs {
+    state["runs"][slug] = json!({"runSlug":slug,"stepLogs":rows(1, false)});
+  }
+  let harness = GrpcHarness::builder()
+    .single_project(project("first", project_dir()), server_meta(), state.clone())
+    .http_read()
+    .build();
+  let at = time("2026-11-30T09:00:00Z");
+  let runs = slugs.iter().map(String::as_str).chain([RUN]).map(|slug| run(slug, "plan", at)).collect();
+  harness.store.record_success("first", ProjectSnapshot { runs, ..ProjectSnapshot::empty() }, at);
+  let tick = Arc::new(AtomicI64::new(at.timestamp()));
+  let clock = tick.clone();
+  let (_stop, shutdown) = tokio::sync::watch::channel(false);
+  let service = grpc_harness::service_with_clock(
+    &harness,
+    Arc::new(move || DateTime::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap()),
+    shutdown,
+  );
+  let read = |slug: &str| service.get_run_updates(tonic::Request::new(super::a1_updates_wire::v1_request(slug)));
+  let mut pending = read(RUN);
+  tokio::select! {
+    _ = &mut pending => panic!("terminal page completed before release"),
+    _ = wait_for_page(&trace, 119, &["start"]) => {}
+  }
+  tick.fetch_add(1, Ordering::SeqCst);
+  let victim_epoch = read(&slugs[0]).await.unwrap().into_inner().epoch;
+  tick.fetch_add(1, Ordering::SeqCst);
+  for slug in &slugs[1..31] {
+    assert!(read(slug).await.unwrap().into_inner().epoch > 0);
+  }
+  assert_eq!(read(&slugs[31]).await.unwrap_err().code(), tonic::Code::ResourceExhausted);
+  tick.fetch_add(61, Ordering::SeqCst);
+  assert!(read(&slugs[31]).await.unwrap().into_inner().epoch > 0);
+  state.as_object_mut().unwrap().remove("holdPage");
+  harness.rewrite_state(state);
+
+  let confirmed = pending.await.unwrap().into_inner();
+  let again = read(RUN).await.unwrap().into_inner();
+  assert!(confirmed.epoch > 0);
+  assert_eq!(again, confirmed);
+  let fetched = harness.http_recorded_calls();
+  assert_eq!(fetched.iter().filter(|call| call["arguments"]["runSlug"] == RUN).count(), 2);
+  assert_ne!(read(&slugs[0]).await.unwrap().into_inner().epoch, victim_epoch);
+}
+
+#[tokio::test]
+async fn empty_terminal_page_requires_an_explicit_null_next_offset() {
+  let page = json!({"runSlug": RUN, "stepLogs": [], "stepLogPage": {
+    "collection":"stepLogs", "offset":0, "totalCount":0, "returnedCount":0
+  }});
+  let state = |page: &Value| {
+    json!({"rpcReplies":{"takt_get_run":{"result":{
+      "content":[{"type":"text","text":page.to_string()}]
+    }}}})
+  };
+  let harness = GrpcHarness::builder()
+    .single_project(project("first", project_dir()), server_meta(), state(&page))
+    .http_read()
+    .build();
+  let at = time("2026-11-30T09:00:00Z");
+  harness.store.record_success(
+    "first",
+    ProjectSnapshot { runs: vec![run(RUN, "plan", at)], ..ProjectSnapshot::empty() },
+    at,
+  );
+  let tick = Arc::new(AtomicI64::new(at.timestamp()));
+  let clock = tick.clone();
+  let server = grpc_harness::start_server_at(
+    &harness,
+    Arc::new(move || DateTime::from_timestamp(clock.load(Ordering::SeqCst), 0).unwrap()),
+  )
+  .await;
+  let missing = poll(server.address).await.unwrap();
+  assert!(missing.tail_unconfirmed && missing.last_success_at.is_none());
+  let mut explicit = page;
+  explicit["stepLogPage"]["nextOffset"] = Value::Null;
+  harness.rewrite_state(state(&explicit));
+  next_cycle(&tick).await;
+  let empty = poll(server.address).await.unwrap();
+  assert!(!empty.tail_unconfirmed && empty.reset && empty.records.is_empty() && empty.last_success_at.is_some());
+  assert_eq!((empty.oldest, empty.next), (1, 0));
+  let limits: Vec<_> = harness
+    .http_recorded_calls()
+    .into_iter()
+    .filter(|c| c["name"] == "takt_get_run")
+    .map(|c| c["arguments"]["limit"].as_u64().unwrap())
+    .collect();
+  assert_eq!(limits, [50, 50], "a malformed empty page supplies no total for a one-row retry");
+  server.stop().await;
 }

@@ -7,7 +7,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { status } from "@grpc/grpc-js";
 import { NextRequest } from "next/server";
-import { createDashboardState, NOW } from "../support/fixtures.ts";
+import { createDashboardState, createMixedProjectionState, NOW } from "../support/fixtures.ts";
 import { startTaktDashServer } from "../support/grpc-server.ts";
 import { assertOneWatchLine, captureWatchLog, watchLogField } from "../support/watch-log.ts";
 import { closeBackendClient, getBackendClient } from "../../src/grpc/client.ts";
@@ -80,6 +80,32 @@ test("WatchState の最初の全件が最初の SSE イベントになり、2件
       assert.equal(events.length, 2);
       assert.match(events[0]!, /Mac mini/);
       assert.match(events[1]!, /2026-11-13T07:30:30/);
+    });
+  } finally {
+    await server.shutdown();
+  }
+});
+
+test("A1 状態 SSE は run ごとの保証を送信前に確認し、状態値と件数を保つ", async () => {
+  const { state, marks } = createMixedProjectionState();
+  const server = await startTaktDashServer({ watch: [state] });
+  try {
+    await withServerEnv(server.address, async () => {
+      const response = await GET(new NextRequest("http://localhost/api/state"));
+      assert.ok(response.body);
+      const [event] = await readEvents(response.body, 1);
+      assert.ok(event?.startsWith("data: "));
+      const sent = DashboardState.fromJSON(JSON.parse(event.slice(6)));
+      assert.deepEqual(
+        sent.runs.map(r => [r.runSlug, r.status, r.totalSteps, r.steps.length]),
+        state.runs.map(r => [r.runSlug, r.status, r.totalSteps, r.steps.length]),
+      );
+      assert.equal(sent.runs[2]?.summary, marks[2], "保証済みの公開要約");
+      assert.deepEqual(
+        { includesRaw: marks.slice(0, 2).map(mark => event.includes(mark)), fixedTask: sent.runs[0]!.taskName === sent.runs[1]!.taskName },
+        { includesRaw: [false, false], fixedTask: true },
+        "未保証の動的項目を落としてタスク名を固定する",
+      );
     });
   } finally {
     await server.shutdown();

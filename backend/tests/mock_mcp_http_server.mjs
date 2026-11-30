@@ -602,6 +602,10 @@ const server = createServer((request, response) => {
         response.writeHead(state.httpStatus[name]).end();
         return;
       }
+      if (state.rpcReplies?.[name] !== undefined) {
+        jsonBody(response, 200, { jsonrpc: "2.0", id: message.id, ...state.rpcReplies[name] });
+        return;
+      }
       let delayMs = state.delayMs?.[name] ?? 0;
       if (state.delayFirstMs?.[name] !== undefined) {
         const key = JSON.stringify([cwd, name]);

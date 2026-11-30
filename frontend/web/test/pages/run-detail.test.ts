@@ -47,11 +47,13 @@ for (const version of [undefined, 2147483647]) {
   test(`A1 保証版が${version === undefined ? "欠落" : "未知"}の旧詳細控えに元のレポート名を残さない`, async () => {
     const slug = version === undefined ? "unversioned-report" : "unknown-version-report";
     const mark = ["Unverified", "ReportName", "578"].join("");
+    const label = ["Unverified", "TaskLabel", "578"].join("");
     const calls: string[] = [];
     const fixture = GetRunDetailResponse.toJSON(createRunDetailResponse(slug)) as Record<string, unknown>;
     const behavior: ServerBehavior = {
       runDetail: GetRunDetailResponse.fromJSON({
         ...fixture,
+        taskName: label,
         reports: [{ filename: `review-${mark}.md`, sizeBytes: 41 }],
         publicProjectionVersion: version,
       }),
@@ -67,6 +69,7 @@ for (const version of [undefined, 2147483647]) {
         assert.ok(!calls.includes("GetRunContent"), "自動取得では本文を開かない");
         const exposures = [initial.includes(mark), fallback.includes(mark)];
         assert.deepEqual(exposures, [false, false], "初回と切断後に表示した元名の有無");
+        assert.deepEqual([initial.includes(label), fallback.includes(label)], [false, false], "未保証のタスク名");
       });
     } finally {
       await server.shutdown();

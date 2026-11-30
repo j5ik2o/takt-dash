@@ -7,7 +7,7 @@ import assert from "node:assert/strict";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createElement } from "react";
 import { ConnectionState, DashboardState } from "../../src/proto/taktdash.ts";
-import { createDashboardState, BACKEND_BRANCH, BACKEND_COMMIT, NOW } from "../support/fixtures.ts";
+import { createDashboardState, createMixedProjectionState, BACKEND_BRANCH, BACKEND_COMMIT, NOW } from "../support/fixtures.ts";
 import { parseStreamUrl } from "../support/stream-url.ts";
 import {
   openStateStream,
@@ -114,6 +114,39 @@ test("受信した状態で画面の状態を置き換える", () => {
   assert.equal(received.length, 1);
   stream.close();
   assert.equal(source.closed, true);
+});
+
+test("A1 旧 BFF の状態イベントでは動的項目を固定表示へ戻し、run の状態とステップ数を保つ", () => {
+  const { state, marks } = createMixedProjectionState();
+  const Ctor = freshFakes();
+  let live: StateStreamContextValue = { state: restoreDashboardState({}), snapshotLoaded: false, disconnected: true };
+  const stream = open(Ctor, {
+    onState: next => { live = reduceLiveState(live, { type: "state", state: next }); },
+    onError: () => { live = reduceLiveState(live, { type: "error", at: NOW }); },
+  });
+  try {
+    Ctor.instances[0]!.onmessage?.({ data: JSON.stringify(DashboardState.toJSON(state)) });
+    assert.equal(live.disconnected, false);
+    const html = renderToStaticMarkup(createElement(OverviewContent, {
+      view: buildOverviewView(live.state, NOW, live.snapshotLoaded), disconnected: live.disconnected,
+    }));
+    Ctor.instances[0]!.onerror?.(new Error("fixture disconnected"));
+    assert.equal(live.disconnected, true);
+    const runs = live.state.runs;
+    assert.deepEqual(
+      runs.map(r => [r.runSlug, r.status, r.totalSteps, r.steps.length]),
+      state.runs.map(r => [r.runSlug, r.status, r.totalSteps, r.steps.length]),
+    );
+    assert.equal(runs[2]?.summary, marks[2], "同じ受信経路の保証済みの要約");
+    const view = html + JSON.stringify(runs);
+    assert.deepEqual(
+      { includesRaw: marks.slice(0, 2).map(mark => view.includes(mark)), fixedTask: runs[0]!.taskName === runs[1]!.taskName },
+      { includesRaw: [false, false], fixedTask: true },
+      "未保証の動的項目を落としてタスク名を固定する",
+    );
+  } finally {
+    stream.close();
+  }
 });
 
 test("proto の JSON（時刻は ISO 文字列、列挙型は名称文字列）を受信すると内部型へ復元され、描画の件数と表示が送信値に対応する", () => {

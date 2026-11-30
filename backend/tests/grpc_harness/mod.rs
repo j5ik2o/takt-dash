@@ -288,7 +288,10 @@ impl GrpcHarness {
   }
 
   pub fn rewrite_state(&self, state: Value) {
-    std::fs::write(&self.state_path, state.to_string()).expect("状態ファイルを書けます");
+    // HTTP のページを保留中でも mock に一部だけ書いた JSON を読ませない。
+    let next = tempfile::NamedTempFile::new_in(self.state_path.parent().unwrap()).expect("一時状態を作れます");
+    std::fs::write(next.path(), state.to_string()).expect("状態ファイルを書けます");
+    next.persist(&self.state_path).expect("状態を一括で切り替えます");
   }
 
   /// 設定ファイルの閾値を書き換える。poller の次の読み取りサイクルで state store へ反映されます。
@@ -451,20 +454,7 @@ async fn start_server_configured(
   let address = listener.local_addr().expect("待ち受けアドレスを取得できます");
   let (stop, _) = tokio::sync::watch::channel(false);
   let stop_rx = stop.subscribe();
-  let conversation = Arc::new(ConversationReader::new(ConversationPaths::from_home(harness.home())));
-  let service = takt_dash_backend::grpc::TaktDashServiceImpl::with_clock(
-    takt_dash_backend::grpc::ServiceDeps {
-      store: harness.store.clone(),
-      activity: harness.activity.clone(),
-      config_path: harness.config_path().to_path_buf(),
-      conversation,
-      changes: harness.changes.clone(),
-      shutdown: stop_rx.clone(),
-      registry: harness.registry.clone(),
-      refresh_demand: takt_dash_backend::refresh::RefreshDemand::new(),
-    },
-    clock,
-  );
+  let service = service_with_clock(harness, clock, stop_rx.clone());
   let service = match run_detail_budget {
     | Some(budget) => service.with_run_detail_budget(budget),
     | None => service,
@@ -473,6 +463,28 @@ async fn start_server_configured(
     let _ = takt_dash_backend::grpc::serve_with_listener(listener, service, stop_rx).await;
   });
   RunningServer { address, stop, task }
+}
+
+/// 同一サービスの RPC future を直接 drop して、サーバー側の離脱時点を確定するテストにも使う。
+pub fn service_with_clock(
+  harness: &GrpcHarness,
+  clock: takt_dash_backend::grpc::Clock,
+  shutdown: tokio::sync::watch::Receiver<bool>,
+) -> takt_dash_backend::grpc::TaktDashServiceImpl {
+  let conversation = Arc::new(ConversationReader::new(ConversationPaths::from_home(harness.home())));
+  takt_dash_backend::grpc::TaktDashServiceImpl::with_clock(
+    takt_dash_backend::grpc::ServiceDeps {
+      store: harness.store.clone(),
+      activity: harness.activity.clone(),
+      config_path: harness.config_path().to_path_buf(),
+      conversation,
+      changes: harness.changes.clone(),
+      shutdown,
+      registry: harness.registry.clone(),
+      refresh_demand: takt_dash_backend::refresh::RefreshDemand::new(),
+    },
+    clock,
+  )
 }
 
 /// 待ち受けアドレスへつながる生成クライアントを作る。

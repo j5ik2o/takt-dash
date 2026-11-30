@@ -514,18 +514,26 @@ async fn get_run_detail_returns_not_found_for_an_unknown_run_slug() {
 }
 
 #[tokio::test]
-async fn get_run_detail_returns_not_found_for_a_run_missing_from_the_task_table() {
-  // 状態ストアにはあるが、tasks.yaml の対応表に載っておらず、takt_get_run でも読めない run は
-  // Not Found です。
+async fn legacy_run_not_found_text_for_a_locally_unlisted_run_is_upstream_failed() {
+  // 旧 TAKT は run 不在でも meta の読み取り失敗でもこの文面を返す。
   let mut state = mcp_state();
-  state["isError"] = json!(["takt_get_run"]);
+  state["toolErrors"] = json!({ "takt_get_run": "Run read failed: Run not found: run-1" });
   let harness = seeded_harness(state);
   let fixture = RunFixture::new(harness.project_dir());
   fixture.write_tasks(&[RunTaskLine { run_slug: Some("other-run"), source_run_slug: None }]);
 
   let status = request_detail(&harness, "run-1").await.expect_err("対応表に無い run は詳細を返しません");
 
-  assert_eq!(status.code(), tonic::Code::NotFound, "対応表に無い run は Not Found です: {status:?}");
+  assert!(harness
+    .recorded_calls()
+    .iter()
+    .any(|call| call.name == "takt_get_run" && call.arguments["runSlug"] == "run-1"));
+  assert_eq!(status.code(), tonic::Code::Unavailable);
+  assert_eq!(
+    status.metadata().get("x-takt-dash-failure").and_then(|value| value.to_str().ok()),
+    Some("upstream-failed")
+  );
+  assert_eq!(status.message(), "takt-mcp から取得できませんでした。");
 }
 
 /// takt_get_run が run-1 をリモートのサーバーの値で返す mock の状態。ローカルの保存場所の値と
@@ -568,9 +576,9 @@ fn assert_detail_from_takt_get_run(detail: &GetRunDetailResponse, harness: &Grpc
   assert_eq!(detail.current_step_started_at, Some(timestamp("2026-11-13T09:20:00Z")));
   assert_eq!(detail.current_step_execution_count, Some(2));
   assert_eq!(step_log_names(detail), vec!["remote-plan".to_owned()], "step_logs は takt_get_run の stepLogs です");
-  let reports: Vec<(&str, i64)> =
-    detail.reports.iter().map(|report| (report.filename.as_str(), report.size_bytes)).collect();
-  assert_eq!(reports, vec![("remote-plan.md", 12)]);
+  assert_eq!(detail.reports.len(), 1);
+  assert_eq!(detail.reports[0].size_bytes, 12);
+  assert!(is_reserved_report_alias(&detail.reports[0].filename), "遠隔レポートは予約別名で公開します");
   assert_eq!(detail.summary, "実装の run", "summary は従来どおり状態ストアの run の値です");
   assert_eq!(detail.task_text, "リモートのタスク本文", "task_text は takt_get_run の view task の値です");
   assert_eq!(

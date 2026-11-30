@@ -14,6 +14,10 @@ mod grpc_harness;
 mod a1_regression;
 #[path = "fixtures/a1_remote_tail.rs"]
 mod a1_remote_tail;
+#[path = "fixtures/a1_updates_wire.rs"]
+mod a1_updates_wire;
+#[path = "fixtures/a1_window_capacity.rs"]
+mod a1_window_capacity;
 
 use std::path::{Path, PathBuf};
 
@@ -111,11 +115,9 @@ fn proto_timestamp(time: DateTime<Utc>) -> prost_types::Timestamp {
 }
 
 fn request(run_slug: &str, cursor: Option<(i64, i64)>) -> GetRunUpdatesRequest {
-  GetRunUpdatesRequest {
-    run_slug:       run_slug.to_owned(),
-    epoch:          cursor.map(|(epoch, _)| epoch),
-    after_sequence: cursor.map(|(_, sequence)| sequence),
-  }
+  let mut request = GetRunUpdatesRequest { run_slug: run_slug.to_owned(), ..Default::default() };
+  (request.epoch, request.after_sequence) = cursor.unzip();
+  request
 }
 
 async fn updates(
@@ -466,10 +468,8 @@ async fn get_run_updates_rejects_an_invalid_run_slug_and_an_invalid_cursor() {
   running_run_files(&harness);
   let server = start_server(&harness).await;
   let mut client = client(server.address).await;
-  let epoch_only =
-    GetRunUpdatesRequest { run_slug: "run-1".to_owned(), epoch: Some(1), after_sequence: None };
-  let sequence_only =
-    GetRunUpdatesRequest { run_slug: "run-1".to_owned(), epoch: None, after_sequence: Some(0) };
+  let epoch_only = GetRunUpdatesRequest { epoch: Some(1), ..request("run-1", None) };
+  let sequence_only = GetRunUpdatesRequest { after_sequence: Some(0), ..request("run-1", None) };
 
   let mut statuses = Vec::new();
   for invalid in [

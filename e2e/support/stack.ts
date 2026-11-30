@@ -30,6 +30,7 @@ export type ToolCall = {
 };
 
 export type Stack = {
+  backendAddress: string;
   webUrl: string;
   // ループバック以外のアドレス（LAN など）で同じ Web を開く URL。該当するインタフェースが無ければ undefined。
   lanWebUrl: string | undefined;
@@ -612,6 +613,7 @@ export async function startStack(options: StartStackOptions = {}): Promise<Stack
   };
 
   return {
+    backendAddress,
     webUrl,
     lanWebUrl,
     projectDir,

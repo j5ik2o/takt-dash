@@ -27,10 +27,8 @@ fn body_mark() -> String {
 }
 
 pub(super) async fn detail(client: &mut Client, slug: &str) -> GetRunDetailResponse {
-  let response = client
-    .get_run_detail(GetRunDetailRequest { run_slug: slug.into(), ..Default::default() })
-    .await
-    .unwrap_or_else(|_| panic!("detail RPC"));
+  let response =
+    client.get_run_detail(GetRunDetailRequest { run_slug: slug.into() }).await.unwrap_or_else(|_| panic!("detail RPC"));
   assert!(public_metadata(response.metadata()), "detail metadata");
   response.into_inner()
 }
@@ -170,8 +168,10 @@ async fn a1_listed_report_respects_the_existing_explicit_content_limit() {
 async fn a1_automatic_run_state_and_detail_project_report_names() {
   let (harness, fixture) = seeded_harness();
   fixture.write_report("run-1", &source_name(), &body());
+  fixture.write_report("run-1", "plan.md", "plan");
   let mut stored = run("run-1", "implement", time("2026-11-13T09:06:00Z"));
   stored.reports.push(ReportEntry { filename: source_name(), size_bytes: body().len() as i64 });
+  stored.reports.push(ReportEntry { filename: "plan.md".into(), size_bytes: 4 });
   harness.store.record_success(
     "takt-dash",
     ProjectSnapshot { runs: vec![stored], ..ProjectSnapshot::empty() },
@@ -182,7 +182,10 @@ async fn a1_automatic_run_state_and_detail_project_report_names() {
   let mut c = client(server.address).await;
   let overview = c.get_overview(GetOverviewRequest {}).await.unwrap_or_else(|_| panic!("overview RPC")).into_inner();
   let state_run = overview.runs.iter().find(|r| r.run_slug == "run-1").expect("stored run");
-  assert!(state_run.reports.iter().any(|r| r.size_bytes == body().len() as i64));
+  let candidate = state_run.reports.iter().find(|r| r.size_bytes == body().len() as i64).expect("state report");
+  // 概要が表示候補を返しても、同じファイルの本文は詳細一覧の検証が終わってから解決する。
+  let before_verification = candidate.filename.is_empty() || fixed_absence(&mut c, "run-1", &candidate.filename).await;
+  let root_before_verification = fixed_absence(&mut c, "run-1", "plan.md").await;
   let first = detail(&mut c, "run-1").await;
   let second = detail(&mut c, "run-1").await;
   let updates = c
@@ -193,6 +196,8 @@ async fn a1_automatic_run_state_and_detail_project_report_names() {
   let alias = listed_name(&first, body().len());
   assert!(alias == listed_name(&second, body().len()), "stable while listed");
   assert!(reads(&mut c, "run-1", alias, &body()).await, "listed alias opens the requested file");
+  assert_eq!(listed_name(&first, 4), "plan.md");
+  assert!(reads(&mut c, "run-1", listed_name(&first, 4), "plan").await);
   server.stop().await;
   let failed: Vec<_> = [
     ("overview", overview.encode_to_vec()),
@@ -204,6 +209,7 @@ async fn a1_automatic_run_state_and_detail_project_report_names() {
   .into_iter()
   .filter_map(|(label, bytes)| (!public(&bytes)).then_some(label))
   .collect();
+  assert_eq!((before_verification, root_before_verification), (true, true), "状態だけでは別名も許可名も解決できない");
   assert!(failed.is_empty(), "public outputs {failed:?}");
 }
 
@@ -298,15 +304,7 @@ async fn a1_live_report_filename_collision_retires_the_issued_alias() {
   let original = detail(&mut c, "run-1").await;
   let issued = listed_name(&original, body().len());
   assert!(reads(&mut c, "run-1", issued, &body()).await);
-  let reserved = |name: &str| {
-    let hex32 = |part: &str| part.len() == 32 && part.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
-    name
-      .strip_prefix("td-report-")
-      .and_then(|s| s.strip_suffix(".md"))
-      .and_then(|s| s.split_once('-'))
-      .is_some_and(|(boot, item)| hex32(boot) && hex32(item))
-  };
-  assert!(reserved(issued), "衝突を作る前に公開一覧から平坦な予約別名を取得できる");
+  assert!(is_reserved_report_alias(issued), "衝突を作る前に公開一覧から平坦な予約別名を取得できる");
 
   let collision_body = "later physical report";
   files.write_report("run-1", issued, collision_body);
@@ -315,7 +313,7 @@ async fn a1_live_report_filename_collision_retires_the_issued_alias() {
   assert!(fixed_absence(&mut c, "run-1", issued).await, "衝突を検出した旧別名は固定不在");
   let replacement = listed_name(&refreshed, body().len());
   let added = listed_name(&refreshed, collision_body.len());
-  assert!(reserved(replacement) && reserved(added));
+  assert!(is_reserved_report_alias(replacement) && is_reserved_report_alias(added));
   assert!(replacement != issued && added != issued && replacement != added && public(&refreshed.encode_to_vec()));
   assert!(reads(&mut c, "run-1", replacement, &body()).await);
   assert!(reads(&mut c, "run-1", added, collision_body).await);
@@ -385,7 +383,9 @@ async fn a1_remote_report_alias_hides_the_upstream_name_and_error() {
   state["toolErrors"] = json!({"takt_get_run":format!("{} {}", source_name(), body())});
   harness.rewrite_state(state);
   let unread = listed_name(&list, 4);
-  let failure = c.get_run_content(report_request("run-1", unread)).await.err().expect("upstream read failure");
+  let Err(failure) = c.get_run_content(report_request("run-1", unread)).await else {
+    panic!("upstream read failure expected");
+  };
   server.stop().await;
   logs.rewind().expect("rewind tracing output");
   let mut captured = String::new();
