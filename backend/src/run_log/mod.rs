@@ -219,6 +219,9 @@ struct DirWalk {
   /// 列挙の続き。イテレータの位置としてだけ持ち越します。読み取りの複製では
   /// 共有します（位置の前進は、複製を捨てても戻りません）。
   pending:   Option<std::sync::Arc<std::sync::Mutex<fs::ReadDir>>>,
+  /// 取り出した頁。バッチの中では全入口が同じ頁を使い、バッチが確定するまで
+  /// 残します。途中で取り消されたバッチの頁は、次のバッチがそのまま再生します。
+  page:      Option<Vec<PathBuf>>,
   /// 今の周回の列挙が終わったか。
   exhausted: bool,
   /// 今の周回で処理したファイル。周回が終わるまで保持します。
@@ -249,9 +252,7 @@ pub struct RunLogReader {
   input_budget:            u64,
   /// ログ用ディレクトリの巡回の状態（ディレクトリごと）。本体・付随・セッション・
   /// 活動は、同じディレクトリでは同じ巡回を分け合います。
-  dir_walks:               BTreeMap<PathBuf, DirWalk>,
-  /// このバッチで既に巡回したページ。同じバッチの中では同じページを返します。
-  batch_pages:             BTreeMap<PathBuf, Vec<PathBuf>>,
+  dir_walks:               BTreeMap<PathBuf, std::sync::Arc<std::sync::Mutex<DirWalk>>>,
   /// phase1-execution の初回選択が終わったか。初回は最近の異なる3ステップを
   /// 優先します（issue #80 A1）。
   phase1_started:          bool,
@@ -300,7 +301,6 @@ impl RunLogReader {
       session_record_cursors: BTreeMap::new(),
       input_budget: u64::MAX,
       dir_walks: BTreeMap::new(),
-      batch_pages: BTreeMap::new(),
       phase1_started: false,
       phase1_introduced: std::collections::BTreeSet::new(),
       phase1_last_step: None,
@@ -314,11 +314,11 @@ impl RunLogReader {
     }
   }
 
-  /// 追記読みの新しいバッチを始める。入力予算を1 MiBへ戻し、このバッチの巡回
-  /// ページを空にします。集計側が、追記読み（v0・v1 の窓）の先頭で1回だけ呼びます。
+  /// 追記読みの新しいバッチを始める。入力予算を1 MiBへ戻します。巡回の頁は
+  /// 前のバッチが確定しなかった場合に残っていることがあり、その場合は同じ頁を
+  /// 再生します。集計側が、追記読み（v0・v1 の窓）の先頭で1回だけ呼びます。
   pub fn begin_input_batch(&mut self, guard: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>) {
     self.input_budget = BATCH_INPUT_MAX_BYTES;
-    self.batch_pages.clear();
     self.phase1_batch = None;
     self.batch_guard = guard;
     self.batch_work = 0;
@@ -327,14 +327,21 @@ impl RunLogReader {
   }
 
   /// 入力バッチを終える。予算と待ち手の印を既定へ戻し、バッチの外の読みが
-  /// 前のバッチの印で止まらないようにします。
+  /// 前のバッチの印で止まらないようにします。巡回の頁は、このバッチが確定
+  /// する場合（待ち手が残っている場合）だけ消費します。待ち手が離れて確定
+  /// しなかったバッチの頁は残し、次のバッチが同じ頁を再生できるようにします。
   pub fn end_input_batch(&mut self) {
+    let committed = self.batch_active();
     self.input_budget = u64::MAX;
-    self.batch_pages.clear();
     self.phase1_batch = None;
     self.batch_guard = None;
     self.batch_cap = None;
     self.enum_left = usize::MAX;
+    if committed {
+      for walk in self.dir_walks.values() {
+        walk.lock().unwrap_or_else(|error| error.into_inner()).page = None;
+      }
+    }
   }
 
   /// 消費済みの入力ファイルが置き換わるか縮小したかを返し、印を消します。
@@ -356,10 +363,15 @@ impl RunLogReader {
   /// エントリも数えます）。取り出した分の中では名前順に処理します。
   pub(super) fn log_dir_page(&mut self, dir: &Path) -> Vec<PathBuf> {
     let key = dir.to_path_buf();
-    if let Some(page) = self.batch_pages.get(&key) {
+    let walk = self
+      .dir_walks
+      .entry(key)
+      .or_insert_with(|| std::sync::Arc::new(std::sync::Mutex::new(DirWalk::default())))
+      .clone();
+    let mut walk = walk.lock().unwrap_or_else(|error| error.into_inner());
+    if let Some(page) = &walk.page {
       return page.clone();
     }
-    let walk = self.dir_walks.entry(key.clone()).or_default();
     if walk.pending.is_none() && !walk.exhausted {
       match fs::read_dir(dir) {
         | Ok(entries) => walk.pending = Some(std::sync::Arc::new(std::sync::Mutex::new(entries))),
@@ -396,13 +408,13 @@ impl RunLogReader {
       walk.full = Some(std::mem::take(&mut walk.seen));
       walk.exhausted = false;
     }
-    self.batch_pages.insert(key, files.clone());
+    walk.page = Some(files.clone());
     files
   }
 
   /// 最後に完了した巡回のファイル全部。まだ1周していない場合は `None` です。
   pub(super) fn dir_full_set(&self, dir: &Path) -> Option<std::collections::BTreeSet<PathBuf>> {
-    self.dir_walks.get(dir).and_then(|walk| walk.full.clone())
+    self.dir_walks.get(dir).and_then(|walk| walk.lock().unwrap_or_else(|error| error.into_inner()).full.clone())
   }
 
   /// 検証済みの run の識別子を、対応表と許可ルート検査を通して run のディレクトリへ解決する。
@@ -465,10 +477,6 @@ impl RunLogReader {
   /// 先頭が行の途中なら、その書きかけの行を解釈せずに捨てます。範囲の先頭が行頭なら捨てません。
   pub fn read_body_log(&mut self, run_dir: &Path) -> BodyLogRead {
     let logs_dir = contained_dir(run_dir, Path::new(LOGS_DIRECTORY));
-    // 本体ログの巡回ページは、読みのたびに新しいページへ進めます。
-    if let Some(dir) = &logs_dir {
-      self.batch_pages.remove(dir);
-    }
     let missing = logs_dir.is_none();
     let mut records = Vec::new();
     let mut record_files = Vec::new();
@@ -510,7 +518,10 @@ impl RunLogReader {
       let size = metadata.len();
       let inode = metadata.ino();
       let (start, from_tail, discarding, partial) = match self.cursors.get(&path) {
-        | Some(cursor) if cursor.inode == inode && size >= cursor.offset => {
+        | Some(cursor)
+          if cursor.inode == inode
+            && size >= cursor.offset + if cursor.discarding { 0 } else { cursor.partial.len() as u64 } =>
+        {
           (cursor.offset, false, cursor.discarding, cursor.partial.clone())
         },
         | _ => {

@@ -198,11 +198,20 @@ impl RunLogReader {
         partial:    Vec::new(),
       };
       let mut state = match self.sessions.remove(&path) {
-        | Some(state) if state.inode == metadata.ino() && metadata.len() >= state.offset => state,
+        | Some(state)
+          if state.inode == metadata.ino()
+            && metadata.len() >= state.offset + if state.discarding { 0 } else { state.partial.len() as u64 } =>
+        {
+          state
+        },
         | Some(_) => {
-          // 消費済みのファイルが置き換わるか縮小しました。集計側が世代を
-          // 切り直せるよう、印を立てて先頭から数え直します。
+          // 消費済みのファイルが置き換わるか縮小しました。部分行まで含めた
+          // 実際の再開位置より短くなった場合も、置き換えとして扱います。
+          // 集計側が世代を切り直せるよう、印を立てて先頭から数え直します。
+          // 同じファイルの記録側の位置も捨て、同じ置き換えを記録側が二度目に
+          // 検出して世代をもう一度切り直すことがないようにします。
           self.source_replaced = true;
+          self.session_record_cursors.remove(&path);
           fresh
         },
         | None => fresh,
@@ -309,11 +318,20 @@ impl RunLogReader {
       };
       let inode = metadata.ino();
       let mut cursor = match self.session_record_cursors.get(&path) {
-        | Some(cursor) if cursor.inode == inode && metadata.len() >= cursor.offset => cursor.clone(),
+        | Some(cursor)
+          if cursor.inode == inode
+            && metadata.len() >= cursor.offset + if cursor.discarding { 0 } else { cursor.partial.len() as u64 } =>
+        {
+          cursor.clone()
+        },
         | Some(_) => {
-          // 消費済みのファイルが置き換わるか縮小しました。集計側が世代を
-          // 切り直せるよう、印を立てて先頭から読み直します。
+          // 消費済みのファイルが置き換わるか縮小しました。部分行まで含めた
+          // 実際の再開位置より短くなった場合も、置き換えとして扱います。
+          // 集計側が世代を切り直せるよう、印を立てて先頭から読み直します。
+          // 同じファイルの活動側の状態も捨て、同じ置き換えを活動側が二度目に
+          // 検出して世代をもう一度切り直すことがないようにします。
           self.source_replaced = true;
+          self.sessions.remove(&path);
           Cursor { offset: 0, inode, discarding: false, partial: Vec::new() }
         },
         | None => Cursor { offset: 0, inode, discarding: false, partial: Vec::new() },
