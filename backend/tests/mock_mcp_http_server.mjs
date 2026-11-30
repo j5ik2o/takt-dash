@@ -501,6 +501,10 @@ const server = createServer((request, response) => {
       if (sessionLogPath !== undefined) {
         appendFileSync(sessionLogPath, `new ${sessionId}\n`);
       }
+      if (behavior === "timeout-initialize-with-id") {
+        response.writeHead(504, { "mcp-session-id": sessionId }).end();
+        return;
+      }
       if (behavior === "garble-initialize") {
         // セッションは採番して Mcp-Session-Id を返すが、本文が JSON として壊れている状態を再現する。
         response.writeHead(200, { "content-type": "application/json", "mcp-session-id": sessionId });

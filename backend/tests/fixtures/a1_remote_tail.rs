@@ -981,3 +981,29 @@ fn the_shared_remote_budget_expires_before_the_later_waiters_own_deadline() {
     assert_upstream_deadline(observed.expect("the shared budget expires before the late waiter's own limit"));
   });
 }
+
+#[tokio::test]
+async fn complete_remote_tail_recovers_from_an_identical_compacted_preview() {
+  let harness = seeded_remote_harness();
+  let complete = terminal_preview_state(1);
+  let mut reduced = complete.clone();
+  mark_terminal_preview_compacted(&mut reduced, 0);
+  harness.rewrite_state(reduced);
+  let tick = Arc::new(AtomicI64::new(time("2026-11-30T09:00:00Z").timestamp()));
+  let server = clocked_tail_server(&harness, &tick).await;
+  let first = poll(server.address).await.unwrap();
+  assert!(first.reset && !first.tail_unconfirmed && first.records.len() == 1);
+  next_cycle(&tick).await;
+  harness.rewrite_state(complete);
+  let restored = poll_run(server.address, RUN, Some((first.epoch, first.next))).await.unwrap();
+  server.stop().await;
+  assert!(
+    restored.reset && !restored.tail_unconfirmed && restored.epoch != first.epoch,
+    "the complete terminal page starts a confirmed generation"
+  );
+  assert_eq!((restored.records.len(), restored.oldest, restored.next), (1, 1, 1));
+  assert_eq!(
+    restored.last_success_at,
+    Some(proto_timestamp(DateTime::from_timestamp(tick.load(Ordering::SeqCst), 0).unwrap()))
+  );
+}

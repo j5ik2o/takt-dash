@@ -454,6 +454,18 @@ async fn a_session_whose_initialize_body_cannot_be_read_is_closed() {
 }
 
 #[tokio::test]
+async fn initialize_504_closes_the_session_named_in_the_response_header() {
+  let directory = tempfile::tempdir().unwrap();
+  let state = write_state(directory.path(), json!({}));
+  let server = HttpMockServer::start(&state, Some("timeout-initialize-with-id"));
+  let mut handle = HttpReadHandle::new(server.connection(), std::time::Duration::from_secs(10));
+  assert!(matches!(handle.connect().await, Err(TransportError::NotSentTimeout(_))));
+  assert_eq!(handle.session_count(), 0);
+  assert_eq!(server.created_session_count(), 1);
+  assert_eq!(server.live_session_count(), 0, "initialize returned a disposable session ID with the 504");
+}
+
+#[tokio::test]
 async fn closing_waits_for_an_establishment_in_flight_and_closes_its_session() {
   // backend の停止時に確立の途中だったセッションも、確立が終わるのを待ってから閉じる。
   // 待たずに閉じると、あとから保存されたセッションがサーバーに残る。

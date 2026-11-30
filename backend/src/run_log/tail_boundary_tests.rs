@@ -29,5 +29,10 @@ fn body_tail_keeps_the_initial_head_omission_when_the_boundary_spans_batches() {
   let resumed = reader.read_body_log(root.path());
   assert!(reader.end_input_batch());
   assert_eq!(resumed.records.iter().map(|row| &row["step"]).collect::<Vec<_>>(), [&row["step"]]);
+  assert_eq!(
+    (prefix.skipped + resumed.skipped, prefix.skipped_after_start + resumed.skipped_after_start),
+    (0, 0),
+    "a partial starting line below the size limit is already accounted for by the missing head"
+  );
   assert!(prefix.skipped_head || resumed.skipped_head, "partial tail discovery must still identify the omitted head");
 }

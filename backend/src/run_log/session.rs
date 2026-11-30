@@ -580,4 +580,23 @@ mod tail_boundary_tests {
     assert!(reader.end_input_batch());
     assert_eq!(resumed.tool_use_count, 1, "the first complete tool event at the boundary is counted");
   }
+  #[test]
+  fn resumed_activity_search_ignores_a_newline_outside_the_new_search_range() {
+    use std::io::Write;
+    let mut file = tempfile::tempfile().unwrap();
+    let old_size = LINE_MAX_BYTES as u64 + ACTIVITY_TAIL_BYTES;
+    file.set_len(old_size).unwrap();
+    file.write_all(b"{}\n").unwrap();
+    let mut progress = None;
+    let mut first_budget = READ_CHUNK_BYTES as u64;
+    assert_eq!(tail_start(&mut file, old_size, &mut first_budget, &None, &mut progress), None);
+    let size = old_size + READ_CHUNK_BYTES as u64 / 2;
+    file.set_len(size).unwrap();
+    // The scan position remains in range, but its previously observed newline no longer does.
+    let mut budget = 2 * LINE_MAX_BYTES as u64;
+    let fresh = tail_start(&mut file, size, &mut budget, &None, &mut None);
+    assert_eq!(fresh, Some((size - ACTIVITY_TAIL_BYTES, true)));
+    let mut budget = 2 * LINE_MAX_BYTES as u64;
+    assert_eq!(tail_start(&mut file, size, &mut budget, &None, &mut progress), fresh);
+  }
 }
