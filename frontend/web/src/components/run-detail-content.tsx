@@ -128,7 +128,7 @@ export function RunDetailContent({ detail, now, serverName }: RunDetailContentPr
           {detail.stepLogs.map((step, index) => (
             <li key={`${step.stepName}-${index}`}>
               <div className="step-head">
-                <b>{step.stepName}</b>
+                <b>{step.stepName !== "" ? step.stepName : `ステップ ${index + 1}`}</b>
                 <span>{step.persona}</span>
                 <span>{stepStatusLabel(step.status)}</span>
                 <span>反復 {step.iteration} 回目</span>
