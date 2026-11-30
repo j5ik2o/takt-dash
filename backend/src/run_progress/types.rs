@@ -59,30 +59,24 @@ impl PublicSource {
   }
 }
 
-/// 公開記録の生成を共通射影だけに限るための封印。非公開の項目を持つため、
-/// この型はモジュールの外から組み立てられません。
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PublicRecordSeal;
-
 /// 公開射影済みの本体ログの記録（issue #80 A1 の v1 窓の1件）。
 ///
-/// 読み取りのために項目は公開しますが、封印の項目があるため、生成は共通
-/// 射影の2つの入口だけに限ります。任意の文字列や値から組み立てることは
-/// できません（承認設計の101–106行）。
+/// 項目は全て非公開です。生成は共通射影の2つの入口だけに限り、読み取りは
+/// アクセサを通します。任意の文字列や値から組み立てることも、外から項目を
+/// 書き換えることもできません（承認設計の101–106行）。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PublicRecord {
-  pub sequence:         u64,
-  pub source:           String,
-  pub filename:         String,
-  pub kind:             String,
-  pub recorded_at:      Option<DateTime<Utc>>,
-  pub time_approximate: bool,
-  pub step:             Option<String>,
-  pub iteration:        Option<i32>,
+  sequence:         u64,
+  source:           String,
+  filename:         String,
+  kind:             String,
+  recorded_at:      Option<DateTime<Utc>>,
+  time_approximate: bool,
+  step:             Option<String>,
+  iteration:        Option<i32>,
   /// 伏せ済みの記録の JSON 文字列。
-  pub json:             String,
-  pub truncated:        bool,
-  sealed:               PublicRecordSeal,
+  json:             String,
+  truncated:        bool,
 }
 
 /// run 詳細の追記分（v1。記録の窓）。
@@ -187,7 +181,6 @@ impl PublicRecord {
       iteration: record.get("iteration").and_then(Value::as_i64).and_then(|iteration| i32::try_from(iteration).ok()),
       json,
       truncated,
-      sealed: PublicRecordSeal,
     };
     // 包みを含めた符号化が1件の上限（16 KiB）を超える記録は、固定の切詰め注記だけにします。
     if public.wire_size() > V1_RECORD_MAX_BYTES {
@@ -234,7 +227,6 @@ impl PublicRecord {
         .or_else(|| i32::try_from(index + 1).ok()),
       json: public.to_string(),
       truncated: false,
-      sealed: PublicRecordSeal,
     }
   }
 
