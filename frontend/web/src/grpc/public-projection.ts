@@ -46,8 +46,8 @@ export const toPublicState = (state: DashboardState): DashboardState => ({
 /**
  * 公開射影の保証が無い追記分を、最小表示へ縮退させる（issue #80 A1）。
  *
- * 行の存在と順番と位置は保ち、行の本文と道具名は写さない。記録は保証が無いため
- * 採らず、版は 0 として扱う。
+ * 行の存在と順番は保ち、行の本文と道具名は写さない。記録は保証が無いため
+ * 採らず、v1 の窓も適用しない。版だけは交渉の値として残す。
  */
 export const toPublicUpdates = (updates: GetRunUpdatesResponse): GetRunUpdatesResponse => ({
   ...updates,
@@ -56,4 +56,10 @@ export const toPublicUpdates = (updates: GetRunUpdatesResponse): GetRunUpdatesRe
   // 記録の版は本文ではなく交渉の値なので、未知の版でも応答の値をそのまま残す。
   // 版を 0 へ落とすと、取得側が未知版として扱えなくなる（issue #80 A1）。
   activity: updates.activity === undefined ? undefined : { ...updates.activity, latestTool: undefined },
+  // v1 の窓（世代・reset・範囲・取得成功時刻・末尾未確認）は、公開保証がある
+  // 応答だけで適用する。未保証の応答では窓そのものを落とし、確定済みの表示と
+  // 位置と鮮度を、検証していない世代や空の reset で上書きさせない（issue #80 A1）。
+  ...(updates.recordVersion === 1
+    ? { epoch: 0, reset: false, oldestSequence: 0, nextSequence: 0, lastSuccessAt: undefined, tailUnconfirmed: false }
+    : {}),
 });
