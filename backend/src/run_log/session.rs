@@ -527,3 +527,40 @@ fn tool_use_name(line: &[u8]) -> Option<String> {
   let tool = event.get("data")?.get("tool")?.as_str()?;
   Some(public_tool_name(tool))
 }
+
+#[cfg(test)]
+mod tail_boundary_tests {
+  use super::*;
+
+  #[test]
+  fn activity_tail_does_not_discard_a_complete_row_after_an_incomplete_boundary_search() {
+    let root = tempfile::tempdir().unwrap();
+    let phase = root.path().join("logs/phase1-execution");
+    std::fs::create_dir_all(&phase).unwrap();
+    let half = ACTIVITY_TAIL_BYTES as usize;
+    let row =
+      format!("{}\n", serde_json::json!({"kind":"provider_event","event":{"type":"tool_use","data":{"tool":"Read"}}}));
+    let mut input = vec![b'x'; half];
+    input[half - 1] = b'\n';
+    input.extend_from_slice(row.as_bytes());
+    input.resize(2 * half, b' ');
+    std::fs::write(phase.join("plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl"), input).unwrap();
+
+    let mut control = RunLogReader::new(root.path().into(), root.path().into());
+    assert_eq!(control.read_session_activity(root.path()).tool_use_count, 1, "the complete fixture is counted");
+
+    let mut reader = RunLogReader::new(root.path().into(), root.path().into());
+    reader.begin_input_batch(None);
+    reader.input_budget = 16;
+    assert_eq!(reader.read_session_activity(root.path()).tool_use_count, 0);
+    assert!(reader.end_input_batch());
+
+    reader.begin_input_batch(None);
+    // There is room to resume the search and read the complete row, but no room
+    // to reread the first 16 bytes and still reach its newline.
+    reader.input_budget = ACTIVITY_TAIL_BYTES - 16 + row.len() as u64;
+    let resumed = reader.read_session_activity(root.path());
+    assert!(reader.end_input_batch());
+    assert_eq!(resumed.tool_use_count, 1, "the first complete tool event at the boundary is counted");
+  }
+}
