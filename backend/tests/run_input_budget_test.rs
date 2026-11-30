@@ -451,6 +451,33 @@ async fn a_single_legacy_detail_reaches_body_records_on_later_directory_pages() 
   assert_eq!(steps.len(), count, "one detail read reaches the later page without a second client poll");
 }
 
+#[test]
+fn a_first_legacy_detail_shares_the_body_budget_across_files() {
+  use takt_dash_backend::{domain::RunSlug, run_log::InitialRead, run_progress::ProjectRunLogs};
+
+  let (harness, files) = fixture();
+  let run = RunSlug::try_from(SLUG).unwrap();
+  let row = format!("{}\n", step_complete_record("plan", "coder", 1, "2026-11-30T09:01:00Z"));
+  let stride = 64 * 1024;
+  // Valid JSON with whitespace keeps the working set small enough to measure
+  // the input limit. Each file can individually fill the initial tail budget.
+  let padded = format!("{}{row}", " ".repeat(stride - row.len()));
+  let content = padded.repeat(2 * MIB / stride);
+  let initial_detail_bytes = || {
+    // Same fresh aggregation and tail size as GetRunDetail. The returned
+    // measurement excludes the one-byte line boundary check.
+    let mut logs = ProjectRunLogs::with_initial_read(harness.project_dir().into(), InitialRead::Tail(MIB as u64 - 1));
+    logs.read(&run).unwrap().body_log_bytes_read
+  };
+  std::fs::write(files.body_log(SLUG), &content).unwrap();
+  let single_file_bytes = initial_detail_bytes();
+  assert!((MIB as u64 / 2..=MIB as u64).contains(&single_file_bytes), "single-file control");
+
+  std::fs::write(files.run_dir(SLUG).join("logs").join("second-body.jsonl"), &content).unwrap();
+  let two_file_bytes = initial_detail_bytes();
+  assert!(two_file_bytes <= MIB as u64, "first detail read {two_file_bytes} body bytes across the two files");
+}
+
 #[tokio::test]
 async fn a_broken_line_after_workflow_start_marks_the_adopted_epoch_as_incomplete() {
   let (harness, files) = fixture();
