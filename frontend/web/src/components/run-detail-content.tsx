@@ -149,7 +149,11 @@ export function RunDetailContent({ detail, now, serverName }: RunDetailContentPr
         ) : (
           <ul className="reports">
             {detail.reports.map((report, index) => (
-              <li key={`${report.filename}-${index}`}>
+              // 開閉状態は公開名で保ちます。先頭に別のレポートが増えても、既存の
+              // 項目の識別子がずれないように、位置ではなく公開名をキーにします。
+              // 公開名が無い（取得できない）項目は開閉状態を持たないため、位置で
+              // 区別します。
+              <li key={report.filename === "" ? `unfetchable-${index}` : report.filename}>
                 {report.filename === "" ? (
                   <>
                     <p className="rname">レポート（{report.sizeBytes} バイト）</p>

@@ -70,8 +70,10 @@ export function startRunLogUpdates(options: StartRunLogUpdatesOptions): PollingH
     onError: (error) => {
       if (probing) {
         // 探索の通信失敗では、確定済みの表示と位置を保って通常取得へ戻ります。
+        // 探索だけの失敗は、通常取得の失敗として通知しません。
         probing = false;
         view = { ...view, v1Probe: false };
+        return;
       }
       options.onError(error);
     },

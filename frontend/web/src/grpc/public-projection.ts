@@ -53,6 +53,7 @@ export const toPublicUpdates = (updates: GetRunUpdatesResponse): GetRunUpdatesRe
   ...updates,
   lines: updates.lines.map((line) => ({ ...line, text: "" })),
   records: [],
-  recordVersion: 0,
+  // 記録の版は本文ではなく交渉の値なので、未知の版でも応答の値をそのまま残す。
+  // 版を 0 へ落とすと、取得側が未知版として扱えなくなる（issue #80 A1）。
   activity: updates.activity === undefined ? undefined : { ...updates.activity, latestTool: undefined },
 });

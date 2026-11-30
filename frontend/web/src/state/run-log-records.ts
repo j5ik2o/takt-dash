@@ -16,9 +16,10 @@ import {
   type RunUpdates,
 } from "./run-log-stream";
 
-/** 応答を確定できなかったため、確認済みの表示と省略注記を保ったまま位置なしで取り直す。 */
-function refetchWithoutCursor(view: RunLogView, updates: RunUpdates): RunLogView {
-  return { ...view, cursor: undefined, activity: updates.activity };
+/** 応答を確定できなかったため、確認済みの表示と省略注記を保ったまま位置なしで取り直す。
+ * 確定できなかった応答の活動と取得成功時刻は、表示へ反映しません。 */
+function refetchWithoutCursor(view: RunLogView): RunLogView {
+  return { ...view, cursor: undefined };
 }
 
 /**
@@ -146,7 +147,7 @@ export function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLo
     if (waitingForV1) {
       return view;
     }
-    return refetchWithoutCursor(view, updates);
+    return refetchWithoutCursor(view);
   }
   if (updates.reset) {
     return applyRecordReset(view, updates, prepared);
@@ -165,7 +166,7 @@ function applyRecordReset(view: RunLogView, updates: RunUpdates, prepared: Prepa
   const { records, sequences } = prepared;
   // v1 への切替待ちで不正な reset を受けたら、活動を含む確定した状態をすべて
   // 保ちます。通常の v1 では、表示と省略注記を保って位置なしで取り直します。
-  const reject = (): RunLogView => (view.recordVersion === 0 ? view : refetchWithoutCursor(view, updates));
+  const reject = (): RunLogView => (view.recordVersion === 0 ? view : refetchWithoutCursor(view));
   if (records.length > 0) {
     if (updates.oldestSequence === undefined || updates.nextSequence === undefined) {
       return reject();
@@ -213,22 +214,22 @@ function applyRecordDiff(view: RunLogView, updates: RunUpdates, prepared: Prepar
   const { records, sequences } = prepared;
   const cursor = view.cursor;
   if (cursor === undefined || cursor.epoch !== updates.epoch) {
-    return refetchWithoutCursor(view, updates);
+    return refetchWithoutCursor(view);
   }
   if (updates.oldestSequence !== undefined && cursor.sequence < updates.oldestSequence - 1) {
-    return refetchWithoutCursor(view, updates);
+    return refetchWithoutCursor(view);
   }
   if (records.length > 0) {
     if (sequences[0] !== cursor.sequence + 1) {
-      return refetchWithoutCursor(view, updates);
+      return refetchWithoutCursor(view);
     }
     // 非空の差分は次の位置を必ず持ち、最後の記録と一致しなければ採用しません。
     if (updates.nextSequence === undefined || sequences.at(-1) !== updates.nextSequence) {
-      return refetchWithoutCursor(view, updates);
+      return refetchWithoutCursor(view);
     }
   } else if (updates.nextSequence !== undefined && updates.nextSequence !== cursor.sequence) {
     // 空の差分は位置を進めません。次の位置が省略された場合は現在の位置を保ちます。
-    return refetchWithoutCursor(view, updates);
+    return refetchWithoutCursor(view);
   }
   const next = updates.nextSequence ?? cursor.sequence;
   // 窓の算定は全記録で行います。窓の保持が無い状態（復元した表示など）では、
