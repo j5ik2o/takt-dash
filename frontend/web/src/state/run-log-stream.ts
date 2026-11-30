@@ -15,6 +15,9 @@ export const MAX_RUN_LOG_LINES = 200;
 /** 応答1回分に含まれる記録の大きさの合計の上限。backend の窓のバイト上限と同じです。 */
 export const MAX_RUN_LOG_WIRE_BYTES = 508 * 1024;
 
+/** 記録1件の大きさ（包みを含む）の上限。backend の1件の上限と同じです。 */
+export const MAX_RECORD_WIRE_BYTES = 16 * 1024;
+
 /** 前回受け取った行の位置。 */
 export type RunLogCursor = {
   epoch: number;
@@ -69,11 +72,28 @@ export type RunLogView = {
   versionProbe?: boolean;
   // 未知の版が v0 の問い合わせでも続いたため、版非対応として自動取得を止める。
   unsupportedVersion?: boolean;
+  // v1 で確定した位置への v0 の応答を受けたため、v0 への切替を保留している。
+  // 確定した版（recordVersion）は v1 のままで、表示・活動・鮮度も v1 のものを
+  // 保ちます。次の取得は位置なしの v0 で、その reset が届いて初めて v0 を
+  // 確定します。
+  versionSwitchPending?: boolean;
+  // v0 で確定した後、上流が v1 へ戻っていないかを位置なしの v1 で探る印。
+  // 印が立った取得だけ、位置を持たずに v1 で問い合わせます。
+  v1Probe?: boolean;
+  // v0 で確定してから v1 の探りを出すまでの、v0 の取得の回数。
+  v0Polls?: number;
 };
 
-/** 次の取得で要求する記録の版。未知版の探りと、v0 で確定した後は 0、それ以外は 1 です。 */
+/** v0 で確定した後、この回数の取得ごとに1回、位置なしの v1 で探りを出す。 */
+const V1_PROBE_EVERY_POLLS = 30;
+
+/** 次の取得で要求する記録の版。v1 の探りは 1、未知版の探りと v0 への切替保留と
+ * v0 で確定した後は 0、それ以外は 1 です。 */
 export function runLogRequestVersion(view: RunLogView): number {
-  if (view.versionProbe === true || view.recordVersion === 0) {
+  if (view.v1Probe === true) {
+    return 1;
+  }
+  if (view.versionProbe === true || view.versionSwitchPending === true || view.recordVersion === 0) {
     return 0;
   }
   return 1;
@@ -123,13 +143,25 @@ export function applyRunUpdates(view: RunLogView, updates: RunUpdates): RunLogVi
     return applyRecordUpdates(view, updates);
   }
   // v0 の応答（版の項目が無い応答を含みます）。
-  if (view.recordVersion === 1 && view.cursor !== undefined && view.versionProbe !== true) {
-    // 確定した v1 の位置へ宛てた応答で版が変わったため、この応答は捨てて
-    // 位置なしで取り直してから v0 の窓へ切り替えます。logsRemoved だけは先に適用します。
+  if (view.recordVersion === 1 && view.cursor !== undefined) {
+    // 確定した v1 の位置へ宛てた応答で版が変わったため、この応答では v0 を
+    // 確定しません。位置だけを落として切替を保留し、確定した版と、表示・
+    // 活動・鮮度・省略注記は v1 のものを保ちます。logsRemoved だけは先に
+    // 適用します。次の位置なしの v0 の reset が届いて初めて v0 を確定します。
     if (updates.logsRemoved) {
-      return { ...view, lines: [], cursor: undefined, logsRemoved: true, recordVersion: 0, tailUnconfirmed: false };
+      return { ...view, lines: [], cursor: undefined, logsRemoved: true, tailUnconfirmed: false, versionSwitchPending: true };
     }
-    return { ...view, cursor: undefined, recordVersion: 0, logsRemoved: updates.logsRemoved };
+    return { ...view, cursor: undefined, versionSwitchPending: true };
+  }
+  if (!updates.reset && view.cursor === undefined && updates.lines.length > 0) {
+    // 行を持つ位置のない差分は、どの表示にも足しません。正規の reset を
+    // 待ちます（行を持たない応答は、活動の印と logsRemoved だけを差し替える
+    // 従来の経路で扱います）。
+    // v1 の探りを出していた場合は探りを解き、次の取得は位置なしの v0 にします。
+    if (view.v1Probe === true) {
+      return { ...view, v1Probe: false };
+    }
+    return view;
   }
   const merged = updates.reset ? updates.lines : [...view.lines, ...updates.lines];
   const last = updates.lines.at(-1);
@@ -139,7 +171,7 @@ export function applyRunUpdates(view: RunLogView, updates: RunUpdates): RunLogVi
   } else if (!updates.reset) {
     cursor = view.cursor;
   }
-  return {
+  const confirmed: RunLogView = {
     ...view,
     lines: merged.slice(Math.max(0, merged.length - MAX_RUN_LOG_LINES)),
     cursor,
@@ -147,8 +179,19 @@ export function applyRunUpdates(view: RunLogView, updates: RunUpdates): RunLogVi
     logsRemoved: updates.logsRemoved,
     recordVersion: 0,
     versionProbe: false,
+    versionSwitchPending: false,
+    // v0 の確定で、v1 の末尾未確認と成功時刻は消します。
+    lastSuccessAt: undefined,
+    tailUnconfirmed: false,
     historyOmitted: updates.historyOmitted ?? (updates.reset ? false : view.historyOmitted),
   };
+  // v0 で確定した後は、一定回数の取得ごとに位置なしの v1 で探りを出し、
+  // 上流が v1 へ戻ったときに再交渉できるようにします。
+  const polls = (view.v0Polls ?? 0) + 1;
+  if (polls >= V1_PROBE_EVERY_POLLS) {
+    return { ...confirmed, cursor: undefined, v1Probe: true, v0Polls: 0 };
+  }
+  return { ...confirmed, v0Polls: polls };
 }
 
 /** 応答を確定できなかったため、確認済みの表示と省略注記を保ったまま位置なしで取り直す。 */
@@ -200,7 +243,14 @@ function prepareRecords(updates: RunUpdates): PreparedRecords | undefined {
     isSafeCount(updates.epoch) &&
     (updates.oldestSequence === undefined || isSafeCount(updates.oldestSequence)) &&
     (updates.nextSequence === undefined || isSafeCount(updates.nextSequence)) &&
-    records.every((record) => isSafeCount(record.sequence) && isSafeCount(record.wireSize));
+    records.every(
+      (record) =>
+        Number.isSafeInteger(record.sequence) &&
+        record.sequence >= 1 &&
+        Number.isSafeInteger(record.wireSize) &&
+        record.wireSize >= 1 &&
+        record.wireSize <= MAX_RECORD_WIRE_BYTES,
+    );
   const wireBytes = records.reduce((sum, record) => sum + record.wireSize, 0);
   if (!consecutive || !countsValid || records.length > MAX_RUN_LOG_LINES || wireBytes > MAX_RUN_LOG_WIRE_BYTES) {
     return undefined;
@@ -219,6 +269,20 @@ function prepareRecords(updates: RunUpdates): PreparedRecords | undefined {
  * 一括で置き換えます。検査を通らない応答は捨てて位置なしで取り直します。
  * 末尾未確認の間は確認済みの行と位置を保ちます。 */
 function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
+  if (view.recordVersion === 0) {
+    // v0 で確定した表示への v1 の応答（差分・reset・末尾未確認）は、版が合わ
+    // ないため、どれも採用しません。活動と鮮度も v0 のものを保ちます。
+    // logsRemoved だけは先に扱います。位置を落とし、次の取得は位置なしの
+    // v1 にします（上流が v1 へ戻った場合の再交渉）。
+    return {
+      ...view,
+      lines: updates.logsRemoved ? [] : view.lines,
+      cursor: undefined,
+      recordVersion: undefined,
+      logsRemoved: updates.logsRemoved,
+      v0Polls: undefined,
+    };
+  }
   if (updates.logsRemoved) {
     return {
       ...view,
@@ -229,13 +293,9 @@ function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
       recordVersion: 1,
       tailUnconfirmed: false,
       versionProbe: false,
+      versionSwitchPending: false,
+      v1Probe: false,
     };
-  }
-  if (view.recordVersion === 0) {
-    // v0 で確定した表示への v1 の応答（差分・reset・末尾未確認）は、どれも旧版の
-    // 位置に対する応答として採用しません。表示と省略注記を保って位置なしで
-    // 取り直し、次の要求は v1 で問い合わせます。
-    return { ...view, cursor: undefined, recordVersion: undefined, activity: updates.activity };
   }
   if (updates.tailUnconfirmed === true) {
     return {
@@ -245,6 +305,7 @@ function applyRecordUpdates(view: RunLogView, updates: RunUpdates): RunLogView {
       recordVersion: 1,
       tailUnconfirmed: true,
       versionProbe: false,
+      versionSwitchPending: false,
     };
   }
   const prepared = prepareRecords(updates);
@@ -292,6 +353,8 @@ function applyRecordReset(view: RunLogView, updates: RunUpdates, prepared: Prepa
     tailUnconfirmed: false,
     historyOmitted: updates.historyOmitted ?? false,
     versionProbe: false,
+    versionSwitchPending: false,
+    v1Probe: false,
   };
 }
 
@@ -359,6 +422,8 @@ function applyRecordDiff(view: RunLogView, updates: RunUpdates, prepared: Prepar
     tailUnconfirmed: false,
     historyOmitted: dropped || (updates.historyOmitted ?? view.historyOmitted),
     versionProbe: false,
+    versionSwitchPending: false,
+    v1Probe: false,
   };
 }
 
