@@ -303,6 +303,7 @@ const logTail = async (logPath: string): Promise<string> => {
 export type StackProject = {
   name: string;
   about: string;
+  subdirectory?: string;
 };
 
 // 開始するスタックの構成。プロジェクトを渡すとその件数・内容で起動し、
@@ -353,7 +354,9 @@ const buildConfig = (input: StackConfigInput): Record<string, unknown> => ({
   servers: {
     [SERVER_ID]: { name: input.serverName, kind: "mac-mini", concurrency: 1 },
   },
-  projects: input.projects.map((project) => ({ name: project.name, server: SERVER_ID, about: project.about, cwd: input.projectDir })),
+  projects: input.projects.map((project) => ({
+    name: project.name, server: SERVER_ID, about: project.about, cwd: path.join(input.projectDir, project.subdirectory ?? ""),
+  })),
   intervalSeconds: 1,
   // 応答なしの判定は本番の既定（3回・120秒）だと待ち時間がテストの上限に収まらないため、
   // 固定の fixture では短い値にして画面の遷移だけを観測する。

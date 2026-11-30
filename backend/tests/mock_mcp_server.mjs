@@ -565,7 +565,7 @@ const handleToolCall = (name, args) => {
       return asText(paged(listed, "goals", args.offset));
     }
     case "takt_list_tasks":
-      return asText(paged(state.tasks ?? [], "tasks", args.offset));
+      return asText(paged(state.tasksByCwd?.[args.cwd] ?? state.tasks ?? [], "tasks", args.offset));
     case "takt_list_goal_questions": {
       const questions = (state.goalDetails ?? {})[args.goalId]?.questions ?? (state.goalQuestions ?? {})[args.goalId] ?? [];
       return asText({ goalId: args.goalId, ...paged(questions, "questions", args.offset) });
