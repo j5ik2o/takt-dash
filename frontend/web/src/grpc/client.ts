@@ -195,7 +195,7 @@ const toPublicRun = (run: Run): Run => ({
 });
 
 /** 状態 snapshot の run を、保証の有無で振り分ける。保証を捏造はしない。 */
-const toPublicState = (state: DashboardState): DashboardState => ({
+export const toPublicState = (state: DashboardState): DashboardState => ({
   ...state,
   runs: state.runs.map((run) => (run.publicProjectionVersion === 1 ? run : toPublicRun(run))),
 });

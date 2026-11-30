@@ -140,11 +140,12 @@ impl ReportRegistry {
       .collect()
   }
 
-  /// 保存状態の一覧を、現在の公開一覧へ統合する形で公開する。
+  /// 保存状態の一覧を、概要の表示候補として返す。
   ///
   /// 保存状態は詳細の検証済み一覧より古いことがあるため、ここでは既存の公開名を
-  /// 取り消しません。新しく載った候補と、実ファイルと衝突した別名だけを更新します。
-  /// 一覧の確定（掃除された run の失効を含む）は詳細側の `publish` が担います。
+  /// 取り消しません（実ファイルと衝突した別名の退役だけは行います）。検証済み一覧を
+  /// まだ持たない run では、候補を取得権として登録しません。一覧の確定（掃除された
+  /// run の失効を含む）と取得権の登録は詳細側の `publish` が担います。
   pub(super) fn publish_merging(&self, project: &str, run_slug: &str, candidates: &[ReportEntry]) -> Vec<ReportEntry> {
     let key = (project.to_owned(), run_slug.to_owned());
     let mut runs = self.runs.lock().unwrap_or_else(|error| error.into_inner());
@@ -179,34 +180,17 @@ impl ReportRegistry {
       }
       entry.retired.insert(published);
     }
-    let mut published_list = Vec::with_capacity(valid.len());
-    for report in &valid {
-      let original = report.filename.as_str();
-      let published = if publishes_as_itself(original) {
-        entry.current.insert(original.to_owned(), original.to_owned());
-        original.to_owned()
-      } else if let Some(alias) = entry
-        .by_original
-        .get(original)
-        .filter(|alias| !entry.retired.contains(*alias) && !real_names.contains(alias.as_str()))
-      {
-        entry.current.insert(alias.clone(), original.to_owned());
-        alias.clone()
-      } else {
-        let mut alias = self.fresh_alias();
-        while entry.retired.contains(&alias)
-          || real_names.contains(alias.as_str())
-          || entry.current.contains_key(&alias)
-        {
-          alias = self.fresh_alias();
-        }
-        entry.current.insert(alias.clone(), original.to_owned());
-        entry.by_original.insert(original.to_owned(), alias.clone());
-        alias
-      };
-      published_list.push(ReportEntry { filename: published, size_bytes: report.size_bytes });
-    }
-    published_list
+    // 未検証の保存状態は表示候補だけを返し、取得権は登録しません。状態だけでは
+    // 別名も許可名も解決できず、本文の解決は詳細の検証済み一覧（`publish`）が
+    // 担います（issue #80 A1）。表示用の別名は毎回新しく作り、登録はしません。
+    valid
+      .iter()
+      .map(|report| {
+        let published =
+          if publishes_as_itself(report.filename.as_str()) { report.filename.clone() } else { self.fresh_alias() };
+        ReportEntry { filename: published, size_bytes: report.size_bytes }
+      })
+      .collect()
   }
 
   /// 公開名を元の相対名へ解決する。現在の⼀覧に載っている名前だけが解決できます。

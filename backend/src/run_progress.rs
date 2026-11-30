@@ -541,24 +541,35 @@ impl RunProgress {
     }
     for (record, filename) in body_log.records.iter().zip(body_log.record_files.iter()) {
       self.ingest(record);
-      self.push_v1_record(record, filename);
+      self.push_v1_record(record, filename, "body");
+    }
+    // 付随・セッションの入口の記録も、同じ窓へ同じ公開射影で足します（issue #80 A1）。
+    for session in self.reader.read_session_records(run_dir) {
+      self.push_v1_record(&session.record, &session.filename, session.source);
     }
     body_log.bytes_read
   }
 
-  /// 本体ログの記録を v1 の窓の記録として足す。`ingest` の後に呼び、世代の初期化
+  /// 記録を v1 の窓の記録として足す。本体は `ingest` の後に呼び、世代の初期化
   /// （workflow_start）を受けた直後の記録から新しい世代に入ります。
-  fn push_v1_record(&mut self, record: &Value, filename: &str) {
+  fn push_v1_record(&mut self, record: &Value, filename: &str, source: &str) {
     let kind = record
       .get("type")
       .and_then(Value::as_str)
       .or_else(|| record.get("event").and_then(|event| event.get("type")).and_then(Value::as_str))
       .or_else(|| record.get("event_type").and_then(Value::as_str))
       .or_else(|| record.get("kind").and_then(Value::as_str))
+      .or_else(|| {
+        // 使用量の行は種類の項目を持たないため、使用量の項目から判定します。
+        (record.get("usage").is_some() || record.get("usage_missing").is_some()).then_some("usage")
+      })
       .unwrap_or("unknown")
       .to_owned();
     let recorded_at = record_time(record);
-    let mut json = serde_json::to_string(record).unwrap_or_else(|_| "{}".to_owned());
+    // 公開記録の JSON は、既知のキーだけで組み直してから文字列にします（issue #80 A1）。
+    let mut projected = record.clone();
+    crate::run_log::project_known_fields(&mut projected);
+    let mut json = serde_json::to_string(&projected).unwrap_or_else(|_| "{}".to_owned());
     let mut truncated = false;
     if json.len() > V1_RECORD_JSON_BYTES {
       let mut note = serde_json::Map::new();
@@ -574,7 +585,7 @@ impl RunProgress {
     self.v1_next += 1;
     let mut public = PublicRecord {
       sequence,
-      source: "body".to_owned(),
+      source: source.to_owned(),
       filename: filename.to_owned(),
       kind,
       recorded_at,

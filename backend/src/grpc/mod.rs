@@ -541,11 +541,12 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
       ),
       | ContentTarget::Instruction(instruction_id) => (
         run_content::read_instruction_body(&mut source, &resolved, &run_slug, instruction_id, RUN_CONTENT_MAX_BYTES)
-          .await,
+          .await
+          .map_err(run_read_failure_status),
         "指示書が見つかりません。".to_owned(),
       ),
     };
-    let content = match read.map_err(run_read_failure_status)? {
+    let content = match read? {
       | ContentRead::Found(content) => content,
       | ContentRead::Missing => return Err(Status::not_found(missing)),
       | ContentRead::Unreadable(_) => return Err(Status::unavailable("本文を読めませんでした。")),

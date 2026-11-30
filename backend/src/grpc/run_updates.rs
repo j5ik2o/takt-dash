@@ -420,10 +420,10 @@ fn remote_record(row: &Value, index: u64) -> RunLogRecord {
   let timestamp = row.get("timestamp").and_then(Value::as_str);
   let recorded_at =
     timestamp.and_then(|text| DateTime::parse_from_rfc3339(text).ok()).map(|time| time.with_timezone(&Utc));
+  // 上流の persona は未確認の識別子のため、遠隔の公開記録には引き継ぎません。
   let mut public = json!({
     "type": "step_complete",
     "step": crate::run_log::public_text(step),
-    "persona": crate::run_log::public_text(row.get("persona").and_then(Value::as_str).unwrap_or_default()),
     "status": crate::run_log::public_text(row.get("status").and_then(Value::as_str).unwrap_or_default()),
     "iteration": row.get("iteration").cloned().unwrap_or(Value::Null),
   });

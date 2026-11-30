@@ -7,7 +7,10 @@
 
 use tonic::Status;
 
-use super::{reports::ReportRegistry, resolve::ReadSource, ResolvedProject};
+use super::{
+  reports::ReportRegistry, resolve::ReadSource, run_detail::remote_failure_status, run_read_failure_status,
+  ResolvedProject,
+};
 use crate::{
   domain::{InstructionId, ReportFilename, RunSlug},
   run_log::ContentRead,
@@ -35,25 +38,27 @@ pub(super) fn resolve_report_name(
 
 /// run のレポート `filename` の本文を、先頭から `max_bytes` まで読む。
 ///
-/// takt_get_run でも読めなければ、保存場所の読み取りの失敗を返します。
+/// 一覧で公開した名前の本文を takt_get_run で読むときに上流が失敗したら、その失敗を
+/// ローカルの失敗へ落とさず、詳細と同じ固定の上流分類と要約で返します（issue #80 A1）。
 pub(super) async fn read_report_body(
   source: &mut ReadSource,
   resolved: &ResolvedProject,
   run_slug: &RunSlug,
   filename: &ReportFilename,
   max_bytes: u64,
-) -> Result<ContentRead, RunReadFailure> {
+) -> Result<ContentRead, Status> {
   match read_report_content(resolved.cwd.clone(), run_slug.clone(), filename.clone(), max_bytes).await {
     | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
       match source.read_remote_report(&resolved.cwd, run_slug, filename, max_bytes).await {
         | Ok(content) => Ok(ContentRead::Found(content)),
         | Err(error) => {
           tracing::warn!(run_slug = %run_slug.as_str(), local = failure.class(), error = error.class(), "レポート本文を保存場所からも takt_get_run からも読めませんでした。");
-          Err(failure)
+          Err(remote_failure_status(failure, &error))
         },
       }
     },
-    | read => read,
+    | Ok(read) => Ok(read),
+    | Err(failure) => Err(run_read_failure_status(failure)),
   }
 }
 

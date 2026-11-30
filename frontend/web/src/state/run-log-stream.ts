@@ -284,6 +284,22 @@ const toRecord = (value: unknown, what: string): Record<string, unknown> => {
  * Route Handler が返す GetRunUpdatesResponse.toJSON の JSON を復元する。
  * proto の JSON 表現は既定値の項目（reset=false、空の行、0件）を省くため、省かれた項目は既定値にする。
  */
+/**
+ * 公開射影の保証が無い追記分を、最小表示へ縮退させる（issue #80 A1）。
+ *
+ * 旧 BFF の応答では、行の本文と直近の道具名と記録の JSON を表示へ出しません。
+ * 行数・位置・活動件数・版交渉の項目は保ちます。復元そのもの（restoreRunUpdates）は
+ * 検証だけを行い、この縮退は取得側の境界で別に行います。
+ */
+export function degradeUnguaranteedUpdates(updates: RunUpdates): RunUpdates {
+  return {
+    ...updates,
+    lines: updates.lines.map((line) => ({ ...line, text: "" })),
+    records: updates.records?.map((record) => ({ ...record, json: "" })),
+    activity: { ...updates.activity, latestTool: undefined },
+  };
+}
+
 export function restoreRunUpdates(json: unknown): RunUpdates {
   const raw = toRecord(json, "本体");
   const lines = raw.lines ?? [];

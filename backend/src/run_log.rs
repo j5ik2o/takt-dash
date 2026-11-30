@@ -174,11 +174,23 @@ struct TaskEntry {
 /// `.takt` 配下の run を読む読み取り。読んだ位置はこのインスタンスの中だけで保持する。
 #[derive(Debug, Clone)]
 pub struct RunLogReader {
-  project_cwd:    PathBuf,
-  worktrees_root: PathBuf,
-  cursors:        BTreeMap<PathBuf, Cursor>,
-  initial_read:   InitialRead,
-  sessions:       BTreeMap<PathBuf, SessionFileState>,
+  project_cwd:            PathBuf,
+  worktrees_root:         PathBuf,
+  cursors:                BTreeMap<PathBuf, Cursor>,
+  initial_read:           InitialRead,
+  sessions:               BTreeMap<PathBuf, SessionFileState>,
+  session_record_cursors: BTreeMap<PathBuf, Cursor>,
+}
+
+/// 付随・セッションの入口から読んだ公開記録1件（issue #80 A1）。
+#[derive(Debug, Clone)]
+pub struct SessionRecord {
+  /// 公開射影済みの記録。
+  pub record:   Value,
+  /// 入口（付随は `body`、phase1-execution は `session`）。
+  pub source:   &'static str,
+  /// run ディレクトリからの相対名。
+  pub filename: String,
 }
 
 impl RunLogReader {
@@ -196,6 +208,7 @@ impl RunLogReader {
       cursors: BTreeMap::new(),
       initial_read,
       sessions: BTreeMap::new(),
+      session_record_cursors: BTreeMap::new(),
     }
   }
 
@@ -430,6 +443,82 @@ impl RunLogReader {
       self.sessions.insert(path, state);
     }
     activity
+  }
+
+  /// 付随ファイル（`logs/` の provider・usage）と `logs/phase1-execution/` のセッション
+  /// ファイルから、前回読んだ位置より後の記録を公開射影済みで返す（issue #80 A1）。
+  ///
+  /// 活動の読み取り（[`RunLogReader::read_session_activity`]）とは別の読み位置を持ち、
+  /// 互いの読み進みには影響しません。書きかけの最終行は次回へ残し、置き換わったか
+  /// 縮小したファイルは先頭から読み直します。消えたファイルの読み位置は捨てます。
+  pub fn read_session_records(&mut self, run_dir: &Path) -> Vec<SessionRecord> {
+    let mut targets: Vec<(PathBuf, &'static str)> = Vec::new();
+    if let Some(logs_dir) = contained_dir(run_dir, Path::new(LOGS_DIRECTORY)) {
+      for path in regular_files(&logs_dir) {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+          continue;
+        };
+        let sidecar = SESSION_LOG_SIDECAR_SUFFIXES
+          .iter()
+          .any(|suffix| name.ends_with(suffix) && *suffix != "-otel-session-shadow.jsonl");
+        if sidecar {
+          targets.push((path, "body"));
+        }
+      }
+      if let Some(phase1_dir) = contained_dir(run_dir, &Path::new(LOGS_DIRECTORY).join(PHASE1_DIRECTORY)) {
+        for path in regular_files(&phase1_dir) {
+          targets.push((path, "session"));
+        }
+      }
+    }
+    if let Ok(root) = fs::canonicalize(run_dir) {
+      let live: std::collections::BTreeSet<&PathBuf> = targets.iter().map(|(path, _)| path).collect();
+      self.session_record_cursors.retain(|path, _| !path.starts_with(&root) || live.contains(path));
+    }
+    let mut records = Vec::new();
+    for (path, source) in targets {
+      let Ok(metadata) = fs::metadata(&path) else {
+        continue;
+      };
+      let inode = metadata.ino();
+      let mut cursor = match self.session_record_cursors.get(&path) {
+        | Some(cursor) if cursor.inode == inode && metadata.len() >= cursor.offset => *cursor,
+        | _ => Cursor { offset: 0, inode },
+      };
+      let Ok(mut file) = File::open(&path) else {
+        continue;
+      };
+      if file.seek(SeekFrom::Start(cursor.offset)).is_err() {
+        continue;
+      }
+      let filename = path
+        .strip_prefix(run_dir)
+        .map(|relative| relative.to_string_lossy().replace('\\', "/"))
+        .unwrap_or_else(|_| path.file_name().map(|name| name.to_string_lossy().into_owned()).unwrap_or_default());
+      let mut reader = BufReader::new(file);
+      let mut line = Vec::new();
+      loop {
+        line.clear();
+        let Ok(read) = reader.read_until(b'\n', &mut line) else {
+          break;
+        };
+        // 改行で終わらない行は書きかけなので、位置を進めずに次回へ残す。
+        if read == 0 || line.last() != Some(&b'\n') {
+          break;
+        }
+        cursor.offset += read as u64;
+        let Ok(mut record) = serde_json::from_slice::<Value>(&line) else {
+          continue;
+        };
+        if !record.is_object() {
+          continue;
+        }
+        sanitize(&mut record);
+        records.push(SessionRecord { record, source, filename: filename.clone() });
+      }
+      self.session_record_cursors.insert(path, cursor);
+    }
+    records
   }
 
   /// `reports/` の下にある、名前が `.md` で終わる通常ファイルを、相対パスの昇順で返す。
@@ -944,6 +1033,54 @@ const USAGE_KEYS: [&str; 6] = [
   "cache_creation_input_tokens",
   "cache_read_input_tokens",
 ];
+/// 公開記録の JSON に残す既知のキー（issue #80 A1）。公開記録は [`project_known_fields`] で
+/// このキーだけを残して組み直します。読み取りの射影（[`sanitize`]）は別の契約で、
+/// 無害な未知の項目を保ちます。
+const KNOWN_KEYS: [&str; 42] = [
+  "type",
+  "event",
+  "event_type",
+  "kind",
+  "data",
+  "timestamp",
+  "step",
+  "persona",
+  "iteration",
+  "status",
+  "model",
+  "provider",
+  "stack",
+  "parallel",
+  "isError",
+  "content",
+  "usage",
+  "success",
+  "usage_missing",
+  "reason",
+  "tool",
+  "name",
+  "value",
+  "headers",
+  "argv",
+  "phase",
+  "phase_name",
+  "stage",
+  "method",
+  "rule",
+  "result",
+  "text",
+  "items",
+  "index",
+  "id",
+  "role",
+  "next_step",
+  "attempt",
+  "exit_code",
+  "duration_ms",
+  "started_at",
+  "ended_at",
+];
+
 /// エラーの種類のオブジェクトに残すキー。
 const ERROR_OBJECT_KEYS: [&str; 15] = [
   "type",
@@ -962,6 +1099,41 @@ const ERROR_OBJECT_KEYS: [&str; 15] = [
   "parallel",
   "isError",
 ];
+
+/// 公開記録の JSON を、既知のキーだけで組み直す（issue #80 A1）。
+///
+/// 読み取りの射影（[`sanitize`]）は無害な未知の項目を保ちますが、公開する記録の JSON は
+/// 型付きの公開構築として、既知のキーだけを残します。`usage` の直下は6つのキーだけです。
+/// 値そのものには触れません（文字列の印付けは [`sanitize`] の担当です）。
+pub(crate) fn project_known_fields(value: &mut Value) {
+  project_known_fields_at(value, None);
+}
+
+fn project_known_fields_at(value: &mut Value, parent_key: Option<&str>) {
+  match value {
+    | Value::Object(map) => {
+      map.retain(|key, item| {
+        if parent_key == Some("usage") {
+          return USAGE_KEYS.contains(&key.as_str())
+            && (item.as_u64().is_some() || item.as_i64().is_some_and(|number| number >= 0));
+        }
+        KNOWN_KEYS.contains(&key.as_str())
+      });
+      let keys: Vec<String> = map.keys().cloned().collect();
+      for key in keys {
+        if let Some(item) = map.get_mut(&key) {
+          project_known_fields_at(item, Some(key.as_str()));
+        }
+      }
+    },
+    | Value::Array(items) => {
+      for item in items.iter_mut() {
+        project_known_fields_at(item, parent_key);
+      }
+    },
+    | _ => {},
+  }
+}
 
 /// キーの名前を照合用に正規化する（小文字化し、`_` と `-` を除く）。
 fn normalize_key(key: &str) -> String {
@@ -1050,9 +1222,10 @@ fn sanitize_value(value: &mut Value, depth: usize, root: bool, root_kind: Option
         if is_error_object && !ERROR_OBJECT_KEYS.contains(&key.as_str()) {
           return false;
         }
-        if parent_key == Some("usage") && USAGE_KEYS.contains(&key.as_str()) {
-          // 使用量の例外は、負でない整数の数値だけを残します。
-          return item.as_u64().is_some() || item.as_i64().is_some_and(|number| number >= 0);
+        if parent_key == Some("usage") {
+          // 使用量の例外は、6つのキーの負でない整数の数値だけを残します。
+          return USAGE_KEYS.contains(&key.as_str())
+            && (item.as_u64().is_some() || item.as_i64().is_some_and(|number| number >= 0));
         }
         if is_sensitive_name(&normalized) {
           return false;

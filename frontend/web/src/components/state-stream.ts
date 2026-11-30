@@ -1,4 +1,4 @@
-import { restoreDashboardState, type DashboardState } from "../state/restore-state";
+import { degradeUnguaranteedState, restoreDashboardState, type DashboardState } from "../state/restore-state";
 import { createScreenId, withStreamTicket } from "../state/stream-ticket";
 
 /** EventSource のうち、この画面が使う部分だけを表す。テストでは差し替える。 */
@@ -227,8 +227,9 @@ export function openStateStream(options: OpenStateStreamOptions): StateStream {
         return;
       }
       // DashboardState.toJSON の JSON を受信の境界で内部の型へ復元する。検証に失敗したら
-      // 例外のまま抜け、見張りも連続失敗の回数も更新しない。
-      const state = restoreDashboardState(JSON.parse(event.data));
+      // 例外のまま抜け、見張りも連続失敗の回数も更新しない。未保証の run は受信側で
+      // 固定表示へ戻してから画面へ渡す（issue #80 A1）。
+      const state = degradeUnguaranteedState(restoreDashboardState(JSON.parse(event.data)));
       consecutiveFailures = 0;
       // onState の中で close されてもタイマーが残らないよう、見張りを先に張り直す。
       markActive(current);

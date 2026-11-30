@@ -331,6 +331,32 @@ const toBuildInfo = (raw: unknown): BuildInfo | undefined => {
   };
 };
 
+/**
+ * 受信した状態の run を、公開射影の保証の有無で振り分ける（issue #80 A1）。
+ *
+ * 旧 BFF からの状態イベントや古い控えでは、未保証の run の動的項目（タスク名・要約・
+ * 現在ステップ・ステップ名・モデル・レポート名）を固定表示へ戻す。状態値・件数・
+ * ステップ数は保ち、保証版 1 の run はそのまま残す。復元そのもの（restoreDashboardState）
+ * は検証だけを行い、この振り分けは受信側の境界で別に行う。
+ */
+export function degradeUnguaranteedState(state: DashboardState): DashboardState {
+  return {
+    ...state,
+    runs: state.runs.map((run) =>
+      run.publicProjectionVersion === 1
+        ? run
+        : {
+            ...run,
+            taskName: toTaskName("タスク"),
+            summary: "",
+            currentStepName: undefined,
+            steps: run.steps.map((step) => ({ ...step, stepName: "ステップ", model: "" })),
+            reports: run.reports.map((report) => ({ ...report, filename: "" })),
+          },
+    ),
+  };
+}
+
 // proto の JSON 表現（文字列の時刻を含む）を、内部の DashboardState へ復元する。
 export function restoreDashboardState(payload: unknown): DashboardState {
   const raw = recordOf(payload);

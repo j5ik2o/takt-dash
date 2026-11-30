@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
 import { formatClock } from "../state/format";
 import {
+  degradeUnguaranteedUpdates,
   initialRunLogView,
   restoreRunUpdates,
   runUpdatesUrl,
@@ -32,7 +33,12 @@ const requestUpdates = async (
   if (!response.ok) {
     throw new Error(`ログの追記分を取得できませんでした（${response.status}）。`);
   }
-  return restoreRunUpdates(await response.json());
+  const json: unknown = await response.json();
+  const updates = restoreRunUpdates(json);
+  // 応答に公開射影の保証版 1 が無ければ、旧 BFF の応答として最小表示へ縮退させる。
+  const guaranteed =
+    typeof json === "object" && json !== null && (json as { publicProjectionVersion?: unknown }).publicProjectionVersion === 1;
+  return guaranteed ? updates : degradeUnguaranteedUpdates(updates);
 };
 
 const activityText = (activity: RunSessionActivityView | undefined): string => {
