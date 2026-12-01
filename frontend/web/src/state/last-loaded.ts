@@ -11,6 +11,7 @@ export const LAST_LOADED_LIMIT = 100;
 export type LastLoaded<T> = {
   remember: (key: string, value: T) => void;
   recall: (key: string) => T | undefined;
+  forget: (key: string) => void;
 };
 
 export function createLastLoaded<T>(limit = LAST_LOADED_LIMIT): LastLoaded<T> {
@@ -34,6 +35,9 @@ export function createLastLoaded<T>(limit = LAST_LOADED_LIMIT): LastLoaded<T> {
         entries.set(key, value);
       }
       return value;
+    },
+    forget: (key) => {
+      entries.delete(key);
     },
   };
 }

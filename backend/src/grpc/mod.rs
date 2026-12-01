@@ -164,7 +164,7 @@ pub struct TaktDashServiceImpl {
   /// 遠隔 run の v1 の共有取得（issue #80 A1）。(プロジェクト, run) ごとに1組だけ走ります。
   remote_v1_jobs:    run_updates::V1Jobs,
   /// v1 窓の入場記録（issue #80 A1）。(プロジェクト, run) ごとの lease と参照数です。
-  v1_leases:         Arc<Mutex<std::collections::HashMap<(String, String), run_updates::V1Lease>>>,
+  v1_leases:         Arc<Mutex<std::collections::HashMap<run_updates::V1Key, run_updates::V1Lease>>>,
   /// v1 の閲覧保護の集合（issue #80 A1）。プロジェクトごとに集計と共有します。
   v1_protected:      run_updates::V1ProtectedSets,
   /// 入場の整理で lease が切れて外れた遠隔窓の鍵（issue #80 A1）。入場と一体で
@@ -268,9 +268,10 @@ impl TaktDashServiceImpl {
     cwd: &std::path::Path,
     host: &crate::domain::ServerHost,
   ) -> Result<RunLogHandle, Status> {
+    let generation = self.store.project_generation(project.as_str());
     let mut run_logs =
       self.run_logs.lock().map_err(|error| Status::internal(format!("run の集計を取得できませんでした: {error}")))?;
-    Ok(run_logs.handle_for_host(project, cwd, host))
+    Ok(run_logs.handle_for_host_generation(project, cwd, host, generation))
   }
 
   /// サービスが今回の要求で使う現在時刻を返す。

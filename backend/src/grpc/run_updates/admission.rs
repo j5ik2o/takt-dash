@@ -16,6 +16,12 @@ use chrono::{DateTime, Utc};
 
 use crate::domain::RunSlug;
 
+/// v1 の窓を一意に識別する鍵：`(プロジェクト名, 所属世代キー, runSlug)`。
+/// 同じプロジェクト・同じ `runSlug` でも所属（Remote A / Remote B / Local / Unknown）が
+/// 切り替わった場合は別の枠として扱い、旧所属の 10 秒キャッシュや進行中取得を混線させない
+/// （issue #281 設計書 §3.3）。
+pub(in crate::grpc) type V1Key = (String, String, String);
+
 /// v1 の窓の入場記録。参照がある間と、成功後の lease が切れるまでは枠を保持します。
 pub(in crate::grpc) struct V1Lease {
   pub(super) refs:  usize,
@@ -29,8 +35,8 @@ pub(super) static NEXT_V1_LEASE_ORDER: AtomicU64 = AtomicU64::new(1);
 
 /// v1 の入場を保持するガード。落ちると参照だけを外します。
 pub(in crate::grpc) struct V1Admission {
-  pub(super) leases: Arc<Mutex<HashMap<(String, String), V1Lease>>>,
-  pub(super) key:    (String, String),
+  pub(super) leases: Arc<Mutex<HashMap<V1Key, V1Lease>>>,
+  pub(super) key:    V1Key,
   /// 待ち手の生存を表す印。ガードが落ちたら消え、実行待ちの読みと進行中の
   /// 読みへ、最後の待ち手が離れたことを知らせます。
   pub(super) active: Arc<AtomicBool>,
@@ -63,23 +69,23 @@ const MAX_RETIRED_KEYS_PER_PROJECT: usize = 32;
 /// 記録だけが落ちて状態が残ると、再入場で古い世代が再利用されてしまうためです。
 #[derive(Default)]
 pub(crate) struct RetiredKeys {
-  marks: HashMap<(String, String), u64>,
+  marks: HashMap<V1Key, u64>,
   next:  u64,
 }
 
 impl RetiredKeys {
   /// 退避の鍵を積みます。同じプロジェクトの記録が上限を超えたら、古いものから
   /// 落とし、落とした鍵を返します。
-  pub(crate) fn insert(&mut self, key: (String, String)) -> Vec<(String, String)> {
+  pub(crate) fn insert(&mut self, key: V1Key) -> Vec<V1Key> {
     let order = self.next;
     self.next = self.next.saturating_add(1);
     self.marks.insert(key.clone(), order);
     let mut pruned = Vec::new();
-    while self.marks.keys().filter(|(project, _)| project == &key.0).count() > MAX_RETIRED_KEYS_PER_PROJECT {
+    while self.marks.keys().filter(|(project, _, _)| project == &key.0).count() > MAX_RETIRED_KEYS_PER_PROJECT {
       let oldest = self
         .marks
         .iter()
-        .filter(|((project, _), _)| project == &key.0)
+        .filter(|((project, _, _), _)| project == &key.0)
         .min_by_key(|(_, order)| **order)
         .map(|(candidate, _)| candidate.clone());
       match oldest {
@@ -94,12 +100,12 @@ impl RetiredKeys {
   }
 
   /// 退避の鍵を1件受け取ります。記録があれば true を返します。
-  pub(crate) fn remove(&mut self, key: &(String, String)) -> bool {
+  pub(crate) fn remove(&mut self, key: &V1Key) -> bool {
     self.marks.remove(key).is_some()
   }
 
   /// 退避の鍵をすべて受け取ります。
-  pub(crate) fn drain(&mut self) -> Vec<(String, String)> {
+  pub(crate) fn drain(&mut self) -> Vec<V1Key> {
     self.marks.drain().map(|(key, _)| key).collect()
   }
 }

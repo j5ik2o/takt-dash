@@ -26,7 +26,9 @@ use takt_dash_backend::{
   run_log_handles::RunLogHandles,
   run_progress::RunReadFailure,
   store::StateStore,
-  takt_dash::v1::{get_run_content_request, GetOverviewRequest, GetRunContentRequest, GetRunDetailRequest},
+  takt_dash::v1::{
+    get_run_content_request, GetOverviewRequest, GetRunContentRequest, GetRunDetailRequest, GetRunUpdatesRequest,
+  },
 };
 
 const WORKFLOW_LOCAL: &str = "local-only-workflow";
@@ -956,6 +958,155 @@ async fn red_12_host_change_rotates_report_aliases_on_publish_and_publish_mergin
     .await
     .expect_err("退役した旧 Local 世代の別名は取得できないこと");
   assert_eq!(old_content.code(), tonic::Code::NotFound);
+
+  drop(client);
+  server.stop().await;
+}
+
+// ============================================================================
+// 回帰テスト 13（CodeRabbit #1）：Remote A → Remote B 切替時に v1 10秒キャッシュが混線しない
+// ============================================================================
+#[tokio::test]
+async fn red_13_remote_v1_cache_isolated_across_host_change() {
+  let state_a = json!({
+    "goals": [],
+    "tasks": [
+      {
+        "name": "task-1",
+        "status": "running",
+        "runSlug": "r1",
+        "startedAt": "2026-12-01T01:00:00Z",
+        "currentStep": "plan-remote-a"
+      }
+    ],
+    "boundedStepLogs": {},
+    "runs": {
+      "r1": {
+        "runSlug": "r1",
+        "workflow": WORKFLOW_REMOTE,
+        "status": "running",
+        "currentStep": "plan-remote-a",
+        "currentIteration": 1,
+        "stepLogs": [
+          {
+            "index": 0,
+            "step": "plan-remote-a",
+            "persona": "architect",
+            "iteration": 1,
+            "status": "done",
+            "timestamp": "2026-12-01T01:00:05Z"
+          }
+        ],
+        "reports": []
+      }
+    }
+  });
+  let harness = GrpcHarness::builder()
+    .single_project(project("takt-dash", Path::new("/placeholder")), server_meta(), state_a)
+    .http_read()
+    .build();
+
+  // fileHost を "remote-a" へ設定する。
+  let set_file_host = |host: &str| {
+    let mut config: Value =
+      serde_json::from_str(&std::fs::read_to_string(harness.config_path()).expect("設定を読めます"))
+        .expect("設定 JSON を解析できます");
+    for entry in config["mcpServers"].as_object_mut().expect("mcpServers マップ").values_mut() {
+      if let Some(obj) = entry.as_object_mut() {
+        obj.insert("fileHost".to_owned(), json!(host));
+      }
+    }
+    std::fs::write(harness.config_path(), config.to_string()).expect("設定を書けます");
+  };
+  set_file_host("remote-a");
+
+  let mut poller = Poller::new(
+    harness.config_path().to_path_buf(),
+    harness.activity.clone(),
+    harness.store.clone(),
+    harness.changes.clone(),
+    harness.registry.clone(),
+  );
+  poller.read_cycle_once().await.expect("remote-a 周期が完了します");
+
+  let server = grpc_harness::start_server(&harness).await;
+  let mut client = grpc_harness::client(server.address).await;
+
+  let res_a = client
+    .get_run_updates(GetRunUpdatesRequest {
+      run_slug:       "r1".to_owned(),
+      epoch:          None,
+      after_sequence: None,
+      record_version: 1,
+    })
+    .await
+    .expect("remote-a の v1 取得が成功します")
+    .into_inner();
+  assert!(
+    res_a.records.iter().any(|r| r.iteration == Some(1)),
+    "remote-a の iteration=1 が取得できます: {:?}",
+    res_a.records
+  );
+
+  // 10 秒キャッシュ期間内に fileHost を remote-a → remote-b へ切り替え、モック応答も更新する。
+  let state_b = json!({
+    "goals": [],
+    "tasks": [
+      {
+        "name": "task-1",
+        "status": "running",
+        "runSlug": "r1",
+        "startedAt": "2026-12-01T01:00:00Z",
+        "currentStep": "plan-remote-b"
+      }
+    ],
+    "boundedStepLogs": {},
+    "runs": {
+      "r1": {
+        "runSlug": "r1",
+        "workflow": WORKFLOW_REMOTE,
+        "status": "running",
+        "currentStep": "plan-remote-b",
+        "currentIteration": 2,
+        "stepLogs": [
+          {
+            "index": 0,
+            "step": "plan-remote-b",
+            "persona": "architect",
+            "iteration": 2,
+            "status": "done",
+            "timestamp": "2026-12-01T01:00:06Z"
+          }
+        ],
+        "reports": []
+      }
+    }
+  });
+  let state_path = harness.config_path().parent().expect("親ディレクトリ").join("state.json");
+  std::fs::write(&state_path, state_b.to_string()).expect("remote-b の状態を書けます");
+  set_file_host("remote-b");
+  poller.read_cycle_once().await.expect("remote-b 周期が完了します");
+
+  let res_b = client
+    .get_run_updates(GetRunUpdatesRequest {
+      run_slug:       "r1".to_owned(),
+      epoch:          None,
+      after_sequence: None,
+      record_version: 1,
+    })
+    .await
+    .expect("remote-b の v1 取得が成功します")
+    .into_inner();
+  assert!(
+    res_b.records.iter().any(|r| r.iteration == Some(2)),
+    "remote-b の v1 取得が remote-a の 10 秒キャッシュを返さず remote-b の記録を返すこと: {:?}",
+    res_b.records
+  );
+  assert!(
+    !res_b.records.iter().any(|r| r.iteration == Some(1)),
+    "remote-a の記録が remote-b へ混入しないこと: {:?}",
+    res_b.records
+  );
 
   drop(client);
   server.stop().await;

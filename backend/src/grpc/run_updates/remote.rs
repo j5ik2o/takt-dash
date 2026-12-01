@@ -89,7 +89,7 @@ impl V1Outcome {
 /// 遠隔 run の v1 状態の共有表。(プロジェクト, run) ごとにサービスが持ちます。
 /// 状態の置き場は標準の Mutex で、共有取得の完了時に、取得の表と同じ鍵のもとで
 /// 権利の確認・結果の採用・登録の終了を一括で行います。
-pub(in crate::grpc) type RemoteV1States = Arc<Mutex<HashMap<(String, String), Arc<Mutex<RemoteV1State>>>>>;
+pub(in crate::grpc) type RemoteV1States = Arc<Mutex<HashMap<super::admission::V1Key, Arc<Mutex<RemoteV1State>>>>>;
 
 /// プロジェクトごとに保持する遠隔 run の v1 状態の上限。ローカルの v1 の枠と
 /// 入場の上限（[`TaktDashServiceImpl::admit_v1`]）に合わせた32件です。

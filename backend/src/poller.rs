@@ -558,8 +558,7 @@ impl Poller {
         let Some(McpServer::Stdio(server)) = config.servers.get(server_id) else {
           continue;
         };
-        let spawn_origin =
-          if config.host_for_project(project).is_local() { None } else { std::env::current_dir().ok() };
+        let spawn_origin = (!config.host_for_project(project).is_local()).then(crate::mcp::non_local_spawn_origin);
         let (write_handle, write_created) = self.registry.ensure_lanes_with_origin(
           server_id,
           &project.name,

@@ -128,7 +128,9 @@ export function OverviewContent({
           <div
             className="num"
             aria-label={
-              runLimit === undefined ? `実行中の run は ${view.runningRuns} 件で、同時実行の上限は不明です` : undefined
+              runLimit === undefined
+                ? `実行中の run は ${readCountText(view.runningRuns, view.coverage)}で、同時実行の上限は不明です`
+                : undefined
             }
           >
             {runLimit === undefined ? (

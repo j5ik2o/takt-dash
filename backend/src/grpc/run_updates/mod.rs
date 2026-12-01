@@ -26,7 +26,7 @@ use std::{
 
 pub(crate) use admission::RetiredKeys;
 use admission::{V1Admission, NEXT_V1_LEASE_ORDER};
-pub(super) use admission::{V1Lease, V1ProtectedSets, V1RetiredKeys};
+pub(super) use admission::{V1Key, V1Lease, V1ProtectedSets, V1RetiredKeys};
 use chrono::{DateTime, Utc};
 pub(super) use fetch::V1Jobs;
 use fetch::{run_v1_job, V1Job, V1JobEntry, V1Waiter, NEXT_V1_JOB_GENERATION};
@@ -38,16 +38,20 @@ use tonic::Status;
 
 use super::{mapping::optional_timestamp, resolve::RunTarget, run_read_failure_status, TaktDashServiceImpl};
 use crate::{
-  domain::RunSlug,
+  domain::{RunSlug, ServerHost},
   run_progress::{read_run_updates_v1, LogCursor, RunLogHandle, RunReadFailure},
   takt_dash::v1::GetRunUpdatesResponse,
 };
 
+fn v1_key(project: &str, host: &ServerHost, run_slug: &RunSlug) -> V1Key {
+  (project.to_owned(), host.generation_key(), run_slug.as_str().to_owned())
+}
+
 /// その窓の確定した取得の失敗が、いまも共有の期限（失敗から10秒）の中に
 /// あるか。入場の候補の判定で、共有が生きている窓の状態を残すために使います。
 fn failure_being_shared(
-  states: &std::collections::HashMap<(String, String), Arc<Mutex<RemoteV1State>>>,
-  key: &(String, String),
+  states: &std::collections::HashMap<V1Key, Arc<Mutex<RemoteV1State>>>,
+  key: &V1Key,
   now: DateTime<Utc>,
 ) -> bool {
   let Some(state) = states.get(key) else {
@@ -66,14 +70,17 @@ impl TaktDashServiceImpl {
 
   /// 入場・lease の表から、プロジェクトの閲覧保護の集合を作り直す。参照があるか
   /// lease が残っている run だけが残ります。
-  fn rebuild_v1_protected(&self, project: &str, leases: &HashMap<(String, String), V1Lease>) {
+  fn rebuild_v1_protected(&self, project: &str, leases: &HashMap<V1Key, V1Lease>) {
     let set = self.v1_protected_set(project);
     let Ok(mut guard) = set.lock() else {
       return;
     };
     guard.clear();
     guard.extend(
-      leases.keys().filter(|(name, _)| name == project).filter_map(|(_, slug)| RunSlug::try_from(slug.as_str()).ok()),
+      leases
+        .keys()
+        .filter(|(name, _, _)| name == project)
+        .filter_map(|(_, _, slug)| RunSlug::try_from(slug.as_str()).ok()),
     );
   }
 
@@ -97,8 +104,8 @@ impl TaktDashServiceImpl {
   /// 戻すと、その RPC の取消で削除が失われることと、後続が中間の状態を
   /// 取得することの両方が起きます。記録だけが落ちて状態が残る組み合わせも
   /// 作りません。
-  pub(super) fn admit_v1(&self, project: &str, run_slug: &RunSlug) -> Result<V1Admission, Status> {
-    let key = (project.to_owned(), run_slug.as_str().to_owned());
+  pub(super) fn admit_v1(&self, project: &str, host: &ServerHost, run_slug: &RunSlug) -> Result<V1Admission, Status> {
+    let key = v1_key(project, host, run_slug);
     let now = self.now();
     let mut states = self.remote_v1.lock().unwrap_or_else(|error| error.into_inner());
     let mut leases = self.v1_leases.lock().map_err(|_| Status::internal("v1 の入場記録を取得できませんでした。"))?;
@@ -108,7 +115,7 @@ impl TaktDashServiceImpl {
       return Ok(V1Admission { leases: self.v1_leases.clone(), key, active: Arc::new(AtomicBool::new(true)) });
     }
     let mut pruned = Vec::new();
-    let count = leases.keys().filter(|(name, _)| name == project).count();
+    let count = leases.keys().filter(|(name, _, _)| name == project).count();
     if count >= 32 {
       let victim = leases
         .iter()
@@ -152,8 +159,8 @@ impl TaktDashServiceImpl {
   }
 
   /// v1 の poll の成功を記録し、完了時点から 60 秒の lease を付けます。
-  fn renew_v1_lease(&self, project: &str, run_slug: &RunSlug) {
-    let key = (project.to_owned(), run_slug.as_str().to_owned());
+  fn renew_v1_lease(&self, project: &str, host: &ServerHost, run_slug: &RunSlug) {
+    let key = v1_key(project, host, run_slug);
     if let Ok(mut leases) = self.v1_leases.lock() {
       if let Some(lease) = leases.get_mut(&key) {
         lease.until = Some(self.now() + chrono::Duration::seconds(60));
@@ -172,12 +179,13 @@ impl TaktDashServiceImpl {
     deadline: tokio::time::Instant,
   ) -> Result<GetRunUpdatesResponse, Status> {
     let project = target.resolved.project.as_str();
-    let admission = self.admit_v1(project, &run_slug)?;
+    let host = &target.resolved.host;
+    let admission = self.admit_v1(project, host, &run_slug)?;
     // 入場でこの窓の退避が決まっていたら、集計を捨ててから読み直します。退避の
     // 鍵の受け取りと破棄は、読みと同じ集計の鍵の中で行います。同時に再入場した
     // 読みが、退避前の集計と退避後の集計に分かれて別々の世代を返さないためです。
     let retired_keys = self.local_v1_retired.clone();
-    let retired_key = (project.to_owned(), run_slug.as_str().to_owned());
+    let retired_key = v1_key(project, host, &run_slug);
     let retirement = Box::new(move || retired_keys.lock().map(|mut keys| keys.remove(&retired_key)).unwrap_or(false));
     let local = read_run_updates_v1(
       run_logs,
@@ -190,7 +198,7 @@ impl TaktDashServiceImpl {
     .await;
     match local {
       | Ok(updates) => {
-        self.renew_v1_lease(project, &run_slug);
+        self.renew_v1_lease(project, host, &run_slug);
         let to_i64 = |value: u64| i64::try_from(value).unwrap_or(i64::MAX);
         Ok(GetRunUpdatesResponse {
           run_slug:                  run_slug.as_str().to_owned(),
@@ -225,7 +233,7 @@ impl TaktDashServiceImpl {
         }
         let outcome = self.remote_v1_poll(target, &run_slug, failure, deadline).await?;
         if !outcome.tail_unconfirmed {
-          self.renew_v1_lease(project, &run_slug);
+          self.renew_v1_lease(project, host, &run_slug);
         }
         Ok(outcome.into_response(&run_slug, after))
       },
@@ -243,7 +251,7 @@ impl TaktDashServiceImpl {
     local_failure: RunReadFailure,
     deadline: tokio::time::Instant,
   ) -> Result<V1Outcome, Status> {
-    let key = (target.resolved.project.as_str().to_owned(), run_slug.as_str().to_owned());
+    let key = v1_key(target.resolved.project.as_str(), &target.resolved.host, run_slug);
     let state = {
       let mut states = self.remote_v1.lock().unwrap_or_else(|error| error.into_inner());
       // 入場の整理で選ばれた期限切れの窓は、遠隔の状態もここで退避させます。
@@ -260,13 +268,13 @@ impl TaktDashServiceImpl {
         // （保護済みの窓は追い出しません）。プロジェクトをまたぐ固定の全体上限は
         // 置きません。空きのある別プロジェクトの入場を止めないためです。
         let project_full =
-          states.keys().filter(|(project, _)| project == &key.0).count() >= MAX_REMOTE_V1_STATES_PER_PROJECT;
+          states.keys().filter(|(project, _, _)| project == &key.0).count() >= MAX_REMOTE_V1_STATES_PER_PROJECT;
         if project_full {
           let victim = {
             let jobs = self.remote_v1_jobs.lock().unwrap_or_else(|error| error.into_inner());
             let leases = self.v1_leases.lock().unwrap_or_else(|error| error.into_inner());
             let now = self.now();
-            let mut best: Option<((String, String), DateTime<Utc>)> = None;
+            let mut best: Option<(V1Key, DateTime<Utc>)> = None;
             for (candidate, slot) in states.iter() {
               if project_full && candidate.0 != key.0 {
                 continue;

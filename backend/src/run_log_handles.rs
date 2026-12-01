@@ -31,7 +31,7 @@ pub fn run_log_handle(project_cwd: PathBuf) -> RunLogHandle {
 /// 読み、run 詳細の表は [`RunLogHandles::with_initial_read`] で末尾から読みます。
 #[derive(Debug)]
 pub struct RunLogHandles<K> {
-  handles:      BTreeMap<K, (PathBuf, ServerHost, RunLogHandle)>,
+  handles:      BTreeMap<K, (PathBuf, ServerHost, u64, RunLogHandle)>,
   initial_read: InitialRead,
 }
 
@@ -57,8 +57,24 @@ impl<K: Ord + Clone> RunLogHandles<K> {
   /// 所属を指定してプロジェクトの取っ手を返す。所属が変わったプロジェクトは作り直し、
   /// Remote / Unknown ではローカルのファイルを読まない取っ手にします。
   pub fn handle_for_host(&mut self, key: &K, cwd: &Path, host: &ServerHost) -> RunLogHandle {
+    self.handle_for_host_generation(key, cwd, host, 0)
+  }
+
+  /// 所属と世代番号を指定してプロジェクトの取っ手を返す。`Local → Remote → Local` の
+  /// 往復でも世代番号の違いで旧取っ手を破棄します（issue #281 設計書 §3.3）。
+  pub fn handle_for_host_generation(
+    &mut self,
+    key: &K,
+    cwd: &Path,
+    host: &ServerHost,
+    generation: u64,
+  ) -> RunLogHandle {
     match self.handles.get(key) {
-      | Some((known_cwd, known_host, handle)) if known_cwd == cwd && known_host == host => handle.clone(),
+      | Some((known_cwd, known_host, known_generation, handle))
+        if known_cwd == cwd && known_host == host && *known_generation == generation =>
+      {
+        handle.clone()
+      },
       | _ => {
         let logs = if host.is_local() {
           ProjectRunLogs::with_initial_read(cwd.to_path_buf(), self.initial_read)
@@ -66,7 +82,7 @@ impl<K: Ord + Clone> RunLogHandles<K> {
           ProjectRunLogs::unsupported(cwd.to_path_buf(), self.initial_read, host)
         };
         let handle = Arc::new(Mutex::new(logs));
-        self.handles.insert(key.clone(), (cwd.to_path_buf(), host.clone(), handle.clone()));
+        self.handles.insert(key.clone(), (cwd.to_path_buf(), host.clone(), generation, handle.clone()));
         handle
       },
     }

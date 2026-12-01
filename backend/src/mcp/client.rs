@@ -332,7 +332,17 @@ impl McpClient {
     self.spawn_origin = origin;
     self
   }
+}
 
+/// Remote / Unknown の stdio 子プロセスを起動するプロジェクト外の信頼した起点。
+///
+/// プロセスの作業ディレクトリを取得できない環境でも `project.cwd` へフォールバックしないよう、
+/// 失敗時は一時ディレクトリ（`std::env::temp_dir()`）へ倒します（issue #281 設計書 §5.3.1）。
+pub(crate) fn non_local_spawn_origin() -> PathBuf {
+  std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
+}
+
+impl McpClient {
   /// 子プロセスの起動と初期化だけを行い、道具は呼ばない。
   ///
   /// 書き込みレーンのように、最初の利用が利用者の操作で遅延がそのまま見えるレーンを

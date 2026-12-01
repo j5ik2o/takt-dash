@@ -172,3 +172,46 @@ test("Bugbot #2: 同一 serverId のまま fileHost のみ Local → Remote/Unkn
     await server.shutdown();
   }
 });
+
+test("CodeRabbit #5: unsupported 応答で旧控えを破棄し、後続の通信断＋概要取得失敗でも復元しない", async () => {
+  const slug = "red-coderabbit5-forget-on-unsupported";
+  const localOverview = createDashboardState();
+  localOverview.projects[0].fileHost = "local";
+  const localDetail = createRunDetailResponse(slug);
+  localDetail.serverId = localOverview.projects[0].serverId;
+  localDetail.project = localOverview.projects[0].name;
+  localDetail.fileHost = "local";
+  localDetail.workflow = "forget-on-unsupported-local-workflow";
+  localDetail.publicProjectionVersion = 1;
+
+  const behavior: ServerBehavior = {
+    overview: localOverview,
+    runDetail: localDetail,
+  };
+  const server = await startTaktDashServer(behavior);
+  try {
+    await withServerEnv(server.address, async () => {
+      const initial = await renderRunDetail(slug);
+      assert.ok(initial.includes("forget-on-unsupported-local-workflow"), "初回は Local 詳細を表示する");
+
+      // 1) UNIMPLEMENTED (run-files-unsupported-remote) を受けた時点で旧控えを破棄する。
+      const metadata = new grpc.Metadata();
+      metadata.set("x-takt-dash-failure", "run-files-unsupported-remote");
+      behavior.runDetail = { code: grpc.status.UNIMPLEMENTED, details: "remote unsupported", metadata };
+      const unsupportedHtml = await renderRunDetail(slug);
+      assert.ok(unsupportedHtml.includes("接続先のプロジェクトの run ログは、まだ読めません"));
+      assert.ok(!unsupportedHtml.includes("forget-on-unsupported-local-workflow"));
+
+      // 2) 後続で GetRunDetail・GetOverview ともに UNAVAILABLE になっても旧 Local 控えは復活しない。
+      behavior.overview = { code: grpc.status.UNAVAILABLE, details: "overview unavailable" };
+      behavior.runDetail = { code: grpc.status.UNAVAILABLE, details: "detail unavailable" };
+      const afterUnavailable = await renderRunDetail(slug);
+      assert.ok(
+        !afterUnavailable.includes("forget-on-unsupported-local-workflow"),
+        "unsupported 応答で破棄した旧控えは、後続の通信断＋概要取得失敗でも復元しないこと",
+      );
+    });
+  } finally {
+    await server.shutdown();
+  }
+});

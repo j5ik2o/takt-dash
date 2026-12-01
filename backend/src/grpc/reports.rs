@@ -239,16 +239,14 @@ impl ReportRegistry {
 
   /// 公開名を元の相対名へ解決する。現在の世代の⼀覧に載っている名前だけが解決できます。
   ///
-  /// 所属（ローカルで読めるか、どの接続先か）が公開時と変わっていたら、その run の
-  /// 旧世代の別名を破棄して `None` を返します。所属をまたいで別名を引き継ぎません
-  /// （issue #281 設計書 §3.3）。
+  /// 所属（ローカルで読めるか、どの接続先か）が公開時と変わっていたら、`None` を返します。
+  /// 旧世代の別名の退役・置換は `publish` / `publish_merging` が担うため、ここでは他世代の
+  /// 登録を誤消去しないよう削除を行いません（issue #281 設計書 §3.3）。
   pub(super) fn resolve(&self, project: &str, run_slug: &str, host: &ServerHost, published: &str) -> Option<String> {
     let key = (project.to_owned(), run_slug.to_owned());
-    let mut runs = self.runs.lock().unwrap_or_else(|error| error.into_inner());
-    let entry = runs.get_mut(&key)?;
-    let same_generation = entry.host.as_ref() == Some(host);
-    if !same_generation {
-      runs.remove(&key);
+    let runs = self.runs.lock().unwrap_or_else(|error| error.into_inner());
+    let entry = runs.get(&key)?;
+    if entry.host.as_ref() != Some(host) {
       return None;
     }
     entry.current.get(published).cloned()

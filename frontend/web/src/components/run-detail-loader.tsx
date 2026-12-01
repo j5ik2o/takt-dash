@@ -64,6 +64,11 @@ export async function RunDetailLoader({ params }: RunDetailLoaderProps): Promise
   }
   if (result.kind === "unavailable") {
     const isUnsupported = result.error.failureClass?.startsWith("run-files-unsupported-") === true;
+    if (isUnsupported) {
+      // 未対応の所属へ移った時点で旧世代の控えを破棄し、後続の一時通信断＋概要取得失敗でも
+      // 旧 Local 詳細が復活しないようにする（issue #281 設計書 §3.3）。
+      lastRunDetails.forget(slug);
+    }
     const last = isUnsupported ? undefined : lastRunDetails.recall(slug);
     const restore = last !== undefined && (await canRestore(last)) ? last : undefined;
     return (
