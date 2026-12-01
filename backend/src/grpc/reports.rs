@@ -91,7 +91,9 @@ impl ReportRegistry {
   /// 検証済みの一覧を公開し、公開名に置き換えた一覧を返す。
   ///
   /// `candidates` は元の相対名と大きさです。検証を通らない候補は一覧から落とします。
-  /// 前回の一覧で発行した別名は、実ファイルと衝突していない限り同じ対象へ再利用します。
+  /// 同じ所属世代で前回の一覧に発行した別名は、実ファイルと衝突していない限り同じ対象へ
+  /// 再利用します。所属世代が切り替わった場合は旧世代の別名を引き継がず退役させます
+  /// （issue #281 設計書 §3.3）。
   pub(super) fn publish(
     &self,
     project: &str,
@@ -102,6 +104,15 @@ impl ReportRegistry {
     let key = (project.to_owned(), run_slug.to_owned());
     let mut runs = self.runs.lock().unwrap_or_else(|error| error.into_inner());
     let entry = runs.entry(key).or_default();
+    if entry.host.as_ref().is_some_and(|known| known != host) {
+      for published in entry.by_original.values() {
+        entry.retired.insert(published.clone());
+      }
+      entry.current.clear();
+      entry.by_original.clear();
+      entry.verified_originals.clear();
+      entry.has_verified = false;
+    }
     entry.host = Some(host.clone());
     let valid: Vec<&ReportEntry> = candidates.iter().filter(|report| is_publishable(&report.filename)).collect();
     let real_names: HashSet<&str> = valid.iter().map(|report| report.filename.as_str()).collect();
@@ -156,10 +167,28 @@ impl ReportRegistry {
   /// 取り消しません（実ファイルと衝突した別名の退役だけは行います）。検証済み一覧を
   /// まだ持たない run では、候補を取得権として登録しません。一覧の確定（掃除された
   /// run の失効を含む）と取得権の登録は詳細側の `publish` が担います。
-  pub(super) fn publish_merging(&self, project: &str, run_slug: &str, candidates: &[ReportEntry]) -> Vec<ReportEntry> {
+  pub(super) fn publish_merging(
+    &self,
+    project: &str,
+    run_slug: &str,
+    host: &ServerHost,
+    candidates: &[ReportEntry],
+  ) -> Vec<ReportEntry> {
     let key = (project.to_owned(), run_slug.to_owned());
     let mut runs = self.runs.lock().unwrap_or_else(|error| error.into_inner());
     let entry = runs.entry(key).or_default();
+    if entry.host.as_ref().is_some_and(|known| known != host) {
+      // 所属が切り替わったら旧世代の別名と検証済み一覧を破棄し、概要の一覧へ
+      // 旧世代の公開別名を復活させない（issue #281 設計書 §3.3）。
+      for published in entry.by_original.values() {
+        entry.retired.insert(published.clone());
+      }
+      entry.current.clear();
+      entry.by_original.clear();
+      entry.verified_originals.clear();
+      entry.has_verified = false;
+      entry.host = Some(host.clone());
+    }
     let valid: Vec<&ReportEntry> = candidates.iter().filter(|report| is_publishable(&report.filename)).collect();
     let real_names: HashSet<&str> = valid.iter().map(|report| report.filename.as_str()).collect();
     // 実ファイルと衝突した別名は、検証済み・未検証を問わず、応答を返す前に退役

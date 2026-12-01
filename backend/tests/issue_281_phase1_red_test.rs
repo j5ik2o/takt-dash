@@ -850,3 +850,113 @@ async fn red_11_non_local_get_run_detail_rejects_expired_deadline() {
   drop(client);
   server.stop().await;
 }
+
+// ============================================================================
+// 回帰テスト 12（Bugbot #1）：所属切替後に publish / publish_merging が走っても旧別名が復活しない
+// ============================================================================
+#[tokio::test]
+async fn red_12_host_change_rotates_report_aliases_on_publish_and_publish_merging() {
+  let state = json!({
+    "goals": [],
+    "tasks": [
+      {
+        "name": "task-1",
+        "status": "running",
+        "runSlug": "r1",
+        "startedAt": "2026-12-01T01:00:00Z",
+        "currentStep": "implement"
+      }
+    ],
+    "runs": {
+      "r1": {
+        "runSlug": "r1",
+        "workflow": WORKFLOW_REMOTE,
+        "status": "running",
+        "currentStep": "implement",
+        "currentIteration": 1,
+        "stepLogs": [],
+        "reports": [
+          { "filename": "00-plan.md", "sizeBytes": 16 }
+        ]
+      }
+    }
+  });
+  let harness = GrpcHarness::builder()
+    .single_project(project("takt-dash", Path::new("/placeholder")), server_meta(), state)
+    .http_read()
+    .build();
+
+  let project_dir = harness.project_dir();
+  write_local_run_fixture(project_dir, "r1", WORKFLOW_LOCAL);
+  let report_path = project_dir.join(".takt").join("runs").join("r1").join("reports").join("00-plan.md");
+  std::fs::create_dir_all(report_path.parent().expect("reports 親ディレクトリ")).expect("reports を作れます");
+  std::fs::write(&report_path, "# local plan\n").expect("ローカルレポートを書けます");
+
+  let mut poller = Poller::new(
+    harness.config_path().to_path_buf(),
+    harness.activity.clone(),
+    harness.store.clone(),
+    harness.changes.clone(),
+    harness.registry.clone(),
+  );
+  poller.read_cycle_once().await.expect("Local 周期が完了します");
+
+  let server = grpc_harness::start_server(&harness).await;
+  let mut client = grpc_harness::client(server.address).await;
+  let local_detail = client
+    .get_run_detail(GetRunDetailRequest { run_slug: "r1".to_owned() })
+    .await
+    .expect("Local の GetRunDetail が成功します")
+    .into_inner();
+  assert_eq!(local_detail.file_host.as_deref(), Some("local"));
+  let local_alias =
+    local_detail.reports.first().expect("Local 世代で 00-plan.md の別名が発行されます").filename.clone();
+
+  // 同じ server ID・project・cwd のまま fileHost を削除（Local → Unknown）して再読み取りする。
+  let mut config: Value =
+    serde_json::from_str(&std::fs::read_to_string(harness.config_path()).expect("設定を読めます"))
+      .expect("設定 JSON を解析できます");
+  for entry in config["mcpServers"].as_object_mut().expect("mcpServers マップ").values_mut() {
+    if let Some(obj) = entry.as_object_mut() {
+      obj.remove("fileHost");
+    }
+  }
+  std::fs::write(harness.config_path(), config.to_string()).expect("Unknown 設定を書けます");
+  poller.read_cycle_once().await.expect("Unknown 周期が完了します");
+
+  // publish_merging（GetOverview）で旧 Local 世代の別名が復活しないこと。
+  let overview = client.get_overview(GetOverviewRequest {}).await.expect("GetOverview が成功します").into_inner();
+  let overview_proj = overview.projects.iter().find(|p| p.name == "takt-dash").expect("プロジェクトが返ります");
+  assert_eq!(overview_proj.file_host.as_deref(), Some("unknown"));
+  if let Some(run) = overview.runs.iter().find(|r| r.run_slug == "r1") {
+    assert!(
+      !run.reports.iter().any(|r| r.filename == local_alias),
+      "publish_merging が旧 Local 世代の別名 {local_alias} を新世代へ復活させないこと: {:?}",
+      run.reports
+    );
+  }
+
+  // publish（GetRunDetail）でも旧 Local 世代の別名を再利用せず新規別名を発行すること。
+  let unknown_detail = client
+    .get_run_detail(GetRunDetailRequest { run_slug: "r1".to_owned() })
+    .await
+    .expect("Unknown の GetRunDetail が成功します")
+    .into_inner();
+  assert_eq!(unknown_detail.file_host.as_deref(), Some("unknown"));
+  let unknown_alias =
+    unknown_detail.reports.first().expect("Unknown 世代でも 00-plan.md の別名が発行されます").filename.clone();
+  assert_ne!(unknown_alias, local_alias, "所属切替後の publish で旧 Local 世代の別名 {local_alias} を再利用しないこと");
+
+  // 旧 Local 世代の別名による取得は引き続き 404 で拒否されること。
+  let old_content = client
+    .get_run_content(GetRunContentRequest {
+      run_slug: "r1".to_owned(),
+      target:   Some(get_run_content_request::Target::ReportFilename(local_alias)),
+    })
+    .await
+    .expect_err("退役した旧 Local 世代の別名は取得できないこと");
+  assert_eq!(old_content.code(), tonic::Code::NotFound);
+
+  drop(client);
+  server.stop().await;
+}

@@ -74,6 +74,7 @@ fn sample_overview_projects() -> Vec<Project> {
     connection_state:    v1::ConnectionState::Connected as i32,
     concurrency:         2,
     concurrency_unknown: None,
+    file_host:           None,
   }]
 }
 

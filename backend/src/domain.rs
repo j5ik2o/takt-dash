@@ -169,6 +169,15 @@ impl ServerHost {
       | ServerHost::Unknown => Some("run-files-unsupported-unknown"),
     }
   }
+
+  /// 画面・proto で所属世代を識別するための正規化キーを返す。
+  pub fn generation_key(&self) -> String {
+    match self {
+      | ServerHost::Local => "local".to_owned(),
+      | ServerHost::Unknown => "unknown".to_owned(),
+      | ServerHost::Remote(remote) => format!("remote:{}", remote.as_str()),
+    }
+  }
 }
 
 /// 検証済みの接続先の識別子。空文字・制御文字・パスの区切りを含みません。

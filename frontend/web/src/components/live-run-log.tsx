@@ -17,6 +17,8 @@ type LiveRunLogProps = {
   runSlug: string;
   /** run の所属サーバー。世代が変わったら、旧世代の行とカーソルを捨てて張り直す。 */
   serverId: string;
+  /** 同一サーバーでも所属世代（fileHost）が変わったら旧世代の行とカーソルを捨てて張り直す。 */
+  fileHost?: string;
   logTail: string;
   logsRemoved: boolean;
 };
@@ -58,7 +60,7 @@ const activityText = (activity: RunSessionActivityView | undefined): string => {
 // 画面の自動更新（router.refresh）は run 詳細を取り直し、新しい logTail を渡してくる。積んだ行と
 // 続きの位置はこのコンポーネントが持つ状態なので、props の logTail と logsRemoved は最初の描画に
 // だけ使い、ポーリングは張り直さない。別の run は呼び出し側が key で作り直す。
-export function LiveRunLog({ runSlug, serverId, logTail, logsRemoved }: LiveRunLogProps): ReactElement {
+export function LiveRunLog({ runSlug, serverId, fileHost, logTail, logsRemoved }: LiveRunLogProps): ReactElement {
   const [view, setView] = useState(() => initialRunLogView(logTail, logsRemoved));
   const [disconnected, setDisconnected] = useState(false);
   const viewRef = useRef(view);
@@ -83,7 +85,7 @@ export function LiveRunLog({ runSlug, serverId, logTail, logsRemoved }: LiveRunL
       controller.abort();
       polling.stop();
     };
-  }, [runSlug, serverId]);
+  }, [runSlug, serverId, fileHost]);
 
   if (view.logsRemoved) {
     return (

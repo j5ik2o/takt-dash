@@ -6,11 +6,14 @@
 //    RunDetailLoader が旧世代の控え（lastRunDetails）を再表示しないこと。
 import test from "node:test";
 import assert from "node:assert/strict";
+import { Children, isValidElement, type ReactElement, type ReactNode } from "react";
 import * as grpc from "@grpc/grpc-js";
 import { renderToStaticMarkup } from "react-dom/server";
 import { createDashboardState, createRunDetailResponse } from "../support/fixtures.ts";
 import { startTaktDashServer, type ServerBehavior } from "../support/grpc-server.ts";
 import { closeBackendClient } from "../../src/grpc/client.ts";
+import { LiveRunLog } from "../../src/components/live-run-log.tsx";
+import { RunDetailContent } from "../../src/components/run-detail-content.tsx";
 import { RunDetailLoader } from "../../src/components/run-detail-loader.tsx";
 
 const withServerEnv = async <T>(address: string, run: () => Promise<T>): Promise<T> => {
@@ -97,6 +100,72 @@ test("重4c: プロジェクトの所属サーバーが切り替わった後の�
       assert.ok(
         !afterSwitch.includes("local-generation-only-workflow"),
         "所属サーバーが切り替わった後の失敗では旧世代の控えを再表示しないこと",
+      );
+    });
+  } finally {
+    await server.shutdown();
+  }
+});
+
+const findLiveRunLog = (node: ReactNode): ReactElement | undefined => {
+  if (!isValidElement(node)) {
+    return undefined;
+  }
+  if (node.type === LiveRunLog) {
+    return node;
+  }
+  const props = node.props as { children?: ReactNode };
+  for (const child of Children.toArray(props.children)) {
+    const found = findLiveRunLog(child);
+    if (found !== undefined) {
+      return found;
+    }
+  }
+  return undefined;
+};
+
+test("Bugbot #2: 同一 serverId のまま fileHost のみ Local → Remote/Unknown へ変わった場合に旧控えを破棄し LiveRunLog の key が変わる", async () => {
+  const slug = "red-bugbot2-same-server-filehost-switch";
+  const localOverview = createDashboardState();
+  localOverview.projects[0].fileHost = "local";
+  const localDetail = createRunDetailResponse(slug);
+  localDetail.serverId = localOverview.projects[0].serverId;
+  localDetail.project = localOverview.projects[0].name;
+  localDetail.fileHost = "local";
+  localDetail.workflow = "same-server-local-only-workflow";
+  localDetail.publicProjectionVersion = 1;
+
+  // LiveRunLog の key が同一 serverId でも fileHost の変化で切り替わること。
+  const remoteDetail = { ...localDetail, fileHost: "remote:mac-studio" };
+  const unknownDetail = { ...localDetail, fileHost: "unknown" };
+  const localLog = findLiveRunLog(RunDetailContent({ detail: localDetail, now: new Date() }));
+  const remoteLog = findLiveRunLog(RunDetailContent({ detail: remoteDetail, now: new Date() }));
+  const unknownLog = findLiveRunLog(RunDetailContent({ detail: unknownDetail, now: new Date() }));
+  assert.ok(localLog !== undefined && remoteLog !== undefined && unknownLog !== undefined, "LiveRunLog が描画されること");
+  assert.notEqual(localLog.key, remoteLog.key, "Local → Remote で LiveRunLog の key が変わること");
+  assert.notEqual(localLog.key, unknownLog.key, "Local → Unknown で LiveRunLog の key が変わること");
+
+  const behavior: ServerBehavior = {
+    overview: localOverview,
+    runDetail: localDetail,
+  };
+  const server = await startTaktDashServer(behavior);
+  try {
+    await withServerEnv(server.address, async () => {
+      const initial = await renderRunDetail(slug);
+      assert.ok(initial.includes("same-server-local-only-workflow"), "初回は Local 世代の詳細を表示する");
+
+      // 同一 serverId のまま fileHost だけを remote:mac-studio へ変更して GetRunDetail を一時失敗させる。
+      const remoteOverview = createDashboardState();
+      remoteOverview.projects[0].serverId = localOverview.projects[0].serverId;
+      remoteOverview.projects[0].fileHost = "remote:mac-studio";
+      behavior.overview = remoteOverview;
+      behavior.runDetail = { code: grpc.status.UNAVAILABLE, details: "upstream down after fileHost change" };
+
+      const afterSwitch = await renderRunDetail(slug);
+      assert.ok(
+        !afterSwitch.includes("same-server-local-only-workflow"),
+        "同一 serverId でも fileHost が変わった後の失敗では旧世代の控えを再表示しないこと",
       );
     });
   } finally {

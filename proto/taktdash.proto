@@ -189,6 +189,9 @@ message Project {
   // 接続先・所属未確定などにより上限が不明なとき true。
   // 既存の proto リテラルとの互換のため optional にし、未設定は false として扱う。
   optional bool concurrency_unknown = 9;
+  // 読み取り server が宣言した所属世代の識別子（"local" / "unknown" / "remote:<host-id>"）。
+  // 既存の proto リテラルとの互換のため optional とする。
+  optional string file_host = 10;
 }
 
 // タスクの状態ごとの件数を表す。
@@ -563,6 +566,8 @@ message GetRunDetailResponse {
   bool logs_removed = 25;                       // run の保存場所が残っていない（掃除済みの worktree など）
   uint32 public_projection_version = 32;        // 公開射影の保証版（issue #80 A1。1 が現行の保証）
   optional WorkflowProgressPayload workflow_progress = 33;  // 進行図（issue #280。概要と同じ公開メッセージ）
+  // この詳細を取得した時点の所属世代の識別子（"local" / "unknown" / "remote:<host-id>"）。
+  optional string file_host = 34;
 }
 
 // run のレポートまたは指示書の本文の取得を要求する。

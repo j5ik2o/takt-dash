@@ -221,6 +221,8 @@ pub struct Project {
   /// キーが無い場合は takt の既定値にする。parse_config では既定値を入れ、
   /// load_config がファイルから解決した値で置き換える。
   pub concurrency:  i32,
+  /// 読み取り server が宣言したファイルの所属。
+  pub host:         ServerHost,
 }
 
 /// 異常判定の閾値。
@@ -610,6 +612,7 @@ pub fn parse_config(text: &str, base_dir: &Path) -> Result<Config, ConfigError> 
         project.name, project.cwd
       )));
     }
+    let host = server_hosts.get(&project.server).cloned().unwrap_or(ServerHost::Unknown);
     projects.push(Project {
       name: project.name,
       server: project.server,
@@ -617,6 +620,7 @@ pub fn parse_config(text: &str, base_dir: &Path) -> Result<Config, ConfigError> 
       about: project.about.unwrap_or_default(),
       cwd,
       concurrency: DEFAULT_PROJECT_CONCURRENCY,
+      host,
     });
   }
   let sqlite_raw = raw.sqlite.path.unwrap_or_else(|| DEFAULT_SQLITE_PATH.to_owned());

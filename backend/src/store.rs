@@ -403,6 +403,7 @@ impl StateStore {
           server_id: project.server.clone(),
           write_server_id: project.write_server.clone(),
           concurrency: project.concurrency,
+          host: project.host.clone(),
           connected: slot.is_connected(),
           connection_state: slot.connection_state,
           last_read_at: slot.last_read_at,

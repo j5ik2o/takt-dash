@@ -162,6 +162,7 @@ impl TaktDashServiceImpl {
       server_connected: target.view.connected,
       server_last_read_at: optional_timestamp(target.view.last_read_at),
       public_projection_version: super::PUBLIC_PROJECTION_VERSION,
+      file_host: Some(target.resolved.host.generation_key()),
       ..Default::default()
     };
     match read {

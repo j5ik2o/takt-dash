@@ -321,7 +321,7 @@ fn assemble_runs(
         current_step_name:         None,
         last_log_at:               optional_timestamp(run.last_log_at),
         reports:                   report_registry
-          .publish_merging(&view.name, &run.run_slug, &run.reports)
+          .publish_merging(&view.name, &run.run_slug, &view.host, &run.reports)
           .iter()
           .map(|report| v1::ReportSummary { filename: report.filename.clone(), size_bytes: report.size_bytes })
           .collect(),

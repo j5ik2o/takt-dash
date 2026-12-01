@@ -171,9 +171,10 @@ export function RunDetailContent({ detail, now, serverName }: RunDetailContentPr
           ログの末尾
         </h2>
         <LiveRunLog
-          key={`${detail.runSlug}:${detail.serverId}`}
+          key={`${detail.runSlug}:${detail.serverId}:${detail.fileHost ?? ""}`}
           runSlug={detail.runSlug}
           serverId={detail.serverId}
+          fileHost={detail.fileHost}
           logTail={detail.logTail}
           logsRemoved={detail.logsRemoved}
         />

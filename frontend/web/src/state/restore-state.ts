@@ -208,6 +208,7 @@ const toProject = (raw: unknown): DashboardProject => {
     // 従来どおり検証済みの RunLimit として残す。
     concurrency: concurrencyUnknown ? undefined : toRunLimit(value.concurrency ?? 0),
     concurrencyUnknown,
+    fileHost: typeof value.fileHost === "string" ? value.fileHost : undefined,
     connected: value.connected === true,
     lastReadAt: toDate(value.lastReadAt),
     connectionState:

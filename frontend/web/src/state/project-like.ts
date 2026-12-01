@@ -5,4 +5,5 @@ import type { Project } from "../proto/taktdash";
 export type ProjectLike = Omit<Project, "concurrency"> & {
   concurrency?: number;
   concurrencyUnknown?: boolean;
+  fileHost?: string;
 };

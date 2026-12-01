@@ -251,6 +251,7 @@ pub fn project(name: &str, cwd: &Path) -> Project {
     about:        format!("{name} の説明"),
     cwd:          cwd.to_path_buf(),
     concurrency:  1,
+    host:         takt_dash_backend::domain::ServerHost::Local,
   }
 }
 
