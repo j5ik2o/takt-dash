@@ -231,12 +231,12 @@ TypeScript 側には有力候補として `state-stream-watchdog`（`openStateSt
 | **パイロット** | `decision-write-retry` | Rust | `backend/src/grpc/write_ledger.rs` | **導入済み**（`backend/src/grpc/write_ledger_mbt_tests.rs`, `seed=0x305`, 100 トレース） |
 | **パイロット** | `state-stream-watchdog` | TS | `frontend/web/src/components/state-stream.ts` | **導入済み**（`frontend/web/mbt/state-stream-watchdog.mbt.test.ts`, `seed=0x383`, 50 トレース） |
 | **高（次弾）** | `state-stream-relay` | TS | `frontend/web/src/server/state-relay.ts`, `screen-streams.ts` | **導入済み**（`frontend/web/mbt/state-stream-relay.mbt.test.ts`, `seed=0x386`, 1000 トレース、全 12 action 到達、`ReadableStream` の `pull` ゲート調停アダプタ付き） |
-| **高（次弾）** | `refresh-demand` | Rust | `backend/src/refresh.rs` | 純粋な登録簿状態機械で接続コストが低い |
-| **高（次弾）** | `poller-tiers` | Rust | `backend/src/poller.rs` / `poller_cycle.rs` | ティア判定ロジックの切り出し確認のうえ接続 |
-| **高（次弾）** | `decision-offline-actions` | TS | `frontend/web/src/state/decision-actions.ts`, `state-provider.tsx` | 純粋リデューサと確認ダイアログ状態へ接続 |
+| **高（次弾）** | `refresh-demand` | Rust | `backend/src/refresh.rs`（`backend/src/refresh_mbt_tests.rs`） | **導入済み**（`--main=fixed`, `max_samples=50`, `max_steps=150`, `seed="0x40"`。全 14 action + `init` 到達確認済み） |
+| **高（次弾）** | `poller-tiers` | Rust | `backend/src/poller.rs` / `poller_stop.rs` / `mcp/tools/scoped.rs` | **導入済み**（`backend/src/poller_tiers_mbt_tests.rs`, `seed=0x41`, 100 トレース × 80 ステップ、全 11 action + `init`・全 31 witness 到達） |
+| **高（次弾）** | `decision-offline-actions` | TS | `frontend/web/src/components/decision-actions.tsx`, `decision-actions-view.tsx`, `confirm-dialog.tsx`, `frontend/web/src/state/decision-actions.ts` | **導入済み**（`frontend/web/mbt/decision-offline-actions.mbt.test.ts`, `seed=0x450`, 100 トレース、全 9 有効 action + 全 3 種別到達） |
 | **中（導入済み）** | `decision-pending-check` | Rust | `backend/src/grpc/writes.rs`（`pending_check_mbt_tests.rs`） | `pendingCheck.qnt`（`fixed`, `seed = "0x319"`, 100 トレース × 20 ステップ）を `TaktDashServiceImpl` + `StateStore` + インプロセス HTTP fake takt-mcp へ接続済み |
-| **中** | `activity-failure-events` | Rust | `backend/src/events.rs`, `poller.rs` | イベント記録遷移へ接続 |
-| **中** | `poller-event-recording` | Rust | `backend/src/events.rs`, `poller.rs` | 同上 |
+| **中（導入済み）** | `activity-failure-events` | Rust | `backend/src/events.rs`, `poller.rs` / `poller_cycle.rs`（`poller_activity_failure_mbt_tests.rs`） | `activityFailureEvents.qnt`（`fixed`, `seed = "0x151"`, 100 トレース × 20 ステップ、全 5 action + `init` 到達）を `Poller::read_cycle_once_at` + `events` + `ActivityStore`（SQLite）+ インプロセス HTTP fake takt-mcp へ接続済み |
+| **中** | `poller-event-recording` | Rust | `backend/src/events.rs`, `poller.rs` | イベント記録遷移へ接続 |
 | **中（導入済み）** | `merge-wait-start` | Rust | `backend/src/mcp/tools/goal.rs`（`merge_wait_start_mbt_tests.rs`）, `backend/src/store.rs` | **導入済み**：`mergeWaitStart.qnt`（`fixed`, `seed = "0x90"`, 100 トレース × 30 ステップ、全 9 action + `init` 到達）を `resolve_awaiting_merge_at` と `is_human_merge_wait` へ接続済み |
 | **低（外部プロセス・時間境界が重い）** | `mcp-child-process`, `mcp-http-session`, `mcp-http-session-endpoint`, `backend-shutdown-deadline`, `run-detail-deadline` | Rust | `backend/src/mcp/`, `termination.rs`, `grpc/run_detail.rs` | 子プロセス・HTTP セッション・実時間タイムアウトを抽象化する seam が必要なため、優先度高の展開後に検討 |
 | **対象外** | `review-thread-ack` | Shell | `j5ik2o/ci` の `scripts/review-thread-resolution.sh` | 実装が別リポジトリ（`j5ik2o/ci`）にあるため `takt-dash` 内の `quint-connect` 対象外 |

@@ -14,6 +14,7 @@ import {
   InquiryKind,
   OperationAnswerReport,
   PendingDecisionType,
+  PullRequestState,
   RunStatus,
   TaskStatus,
   connectionStateFromJSON,
@@ -22,6 +23,7 @@ import {
   goalStatusFromJSON,
   inquiryKindFromJSON,
   pendingDecisionTypeFromJSON,
+  pullRequestStateFromJSON,
   runStatusFromJSON,
   taskStatusFromJSON,
 } from "../../src/proto/taktdash.ts";
@@ -34,6 +36,7 @@ import {
   INQUIRY_KIND,
   OPERATION_ANSWER_REPORT,
   PENDING_DECISION_TYPE,
+  PULL_REQUEST_STATE,
   RUN_STATUS,
   TASK_STATUS,
   enumFromWire,
@@ -99,6 +102,11 @@ test("proto-values は生成コードの enum と一致する", () => {
   assert.equal(CONVERSATION_SPEAKER.USER, ConversationSpeaker.CONVERSATION_SPEAKER_USER);
   assert.equal(CONVERSATION_SPEAKER.MANAGER, ConversationSpeaker.CONVERSATION_SPEAKER_MANAGER);
   assert.equal(CONVERSATION_SPEAKER.SYSTEM, ConversationSpeaker.CONVERSATION_SPEAKER_SYSTEM);
+
+  assert.equal(PULL_REQUEST_STATE.UNSPECIFIED, PullRequestState.PULL_REQUEST_STATE_UNSPECIFIED);
+  assert.equal(PULL_REQUEST_STATE.OPEN, PullRequestState.PULL_REQUEST_STATE_OPEN);
+  assert.equal(PULL_REQUEST_STATE.CLOSED, PullRequestState.PULL_REQUEST_STATE_CLOSED);
+  assert.equal(PULL_REQUEST_STATE.MERGED, PullRequestState.PULL_REQUEST_STATE_MERGED);
 });
 
 test("enumFromWire は生成コードの名称→数値の対応と一致する（受信した toJSON の列挙型を復元する）", () => {
@@ -111,6 +119,7 @@ test("enumFromWire は生成コードの名称→数値の対応と一致する�
     { wire: "PendingDecisionType", generated: PendingDecisionType, fromJSON: pendingDecisionTypeFromJSON },
     { wire: "ConnectionState", generated: ConnectionState, fromJSON: connectionStateFromJSON },
     { wire: "ConversationSpeaker", generated: ConversationSpeaker, fromJSON: conversationSpeakerFromJSON },
+    { wire: "PullRequestState", generated: PullRequestState, fromJSON: pullRequestStateFromJSON },
   ];
   for (const { wire, generated, fromJSON } of cases) {
     // 生成 enum の各名称（数値キーは除外）について、名称文字列を渡したときの復元値が

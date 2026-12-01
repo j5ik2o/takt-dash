@@ -9,8 +9,9 @@ use chrono::{DateTime, Utc};
 
 use crate::{
   config::{ServerMeta, Thresholds},
+  domain::GoalId,
   model::{ConnectionState, PendingDecisionFilter, PendingDecisionType, ProjectSnapshot, TerminalReads},
-  store::StateStore,
+  store::{ConfirmedPullRequest, StateStore},
   takt_dash::v1::WorkflowProgressPayload,
 };
 
@@ -36,18 +37,21 @@ pub(crate) struct StoreSignature {
 // `PartialEq` だけを導出する。
 #[derive(Debug, PartialEq)]
 struct ProjectSignature {
-  name:              String,
-  concurrency:       i32,
-  host:              crate::domain::ServerHost,
-  connection_state:  Option<ConnectionState>,
-  snapshot:          Option<ProjectSnapshot>,
+  name:                    String,
+  concurrency:             i32,
+  host:                    crate::domain::ServerHost,
+  connection_state:        Option<ConnectionState>,
+  snapshot:                Option<ProjectSnapshot>,
   /// run ごとの進行図。`workflow_progress` だけが変わったサイクルも
   /// `WatchState` の購読者へ届くよう指紋に含める（issue #280）。
-  workflow_progress: BTreeMap<String, WorkflowProgressPayload>,
-  silent_runs:       Vec<(String, bool)>,
+  workflow_progress:       BTreeMap<String, WorkflowProgressPayload>,
+  silent_runs:             Vec<(String, bool)>,
+  /// 確認済み PR 状態（`gh` または `takt-mcp`）。snapshot が不変でも PR 状態が変わった
+  /// サイクルを `WatchState` へ配信するため指紋に含める（#498）。
+  confirmed_pull_requests: BTreeMap<GoalId, ConfirmedPullRequest>,
   // 書き込み先は、サーバーの「書き込み専用」の印を決める。書き込み先だけが変わる
   // 設定変更でも画面の表示が変わるため、指紋に含める。
-  write_server_id:   String,
+  write_server_id:         String,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -66,6 +70,12 @@ impl StoreSignature {
       .map(|view| {
         let silent_runs = view.runs.iter().map(|run| (run.run_slug.clone(), store.is_log_silent(run, now))).collect();
         let workflow_progress = store.workflow_progress_by_run(&view.server_id, &view.name);
+        let confirmed_pull_requests = store
+          .terminations(&view.name)
+          .map(|records| {
+            records.into_iter().filter_map(|(goal_id, record)| record.pull_request.map(|pr| (goal_id, pr))).collect()
+          })
+          .unwrap_or_default();
         ProjectSignature {
           name: view.name,
           concurrency: view.concurrency,
@@ -76,6 +86,7 @@ impl StoreSignature {
             .map(|snapshot| ProjectSnapshot { terminal_reads: TerminalReads::default(), ..snapshot }),
           workflow_progress,
           silent_runs,
+          confirmed_pull_requests,
           write_server_id: view.write_server_id,
         }
       })

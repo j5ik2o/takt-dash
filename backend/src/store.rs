@@ -14,7 +14,7 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::{
   config::{Project, ServerMeta, Thresholds},
-  domain::{GoalId, ProjectName, PullRequestState, RunSlug, ServerId},
+  domain::{GoalId, ProjectName, PullRequestNumber, PullRequestState, RunSlug, ServerId},
   model::{
     ConnectionState, ConnectionTransition, GoalStatus, InquiryRecipient, PendingDecision, PendingDecisionFilter,
     PendingDecisionType, ProjectSnapshot, ProjectView, RegistrationProposalEntry, RunEntry, TaskEntry,
@@ -79,14 +79,25 @@ fn connection_state_on_failure(slot: &ProjectSlot, thresholds: Thresholds, now: 
   }
 }
 
+/// PR 番号と組にした確認済み PR 状態。
+///
+/// 同じゴールで PR 番号が切り替わったとき、旧 PR の `CLOSED` 記録を新 PR へ
+/// 誤適用しないために番号と状態を必ず組で保持します（#488 / #498）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ConfirmedPullRequest {
+  pub number: PullRequestNumber,
+  pub state:  PullRequestState,
+}
+
 /// ゴールごとの自動終了の記録。サイクルを跨いで保持し、判断待ちの射影が読みます。
 ///
-/// PR の状態は確認できたときだけ持ち、確認できないときは `None` のままです。終了依頼の状態は
-/// 依頼済みか、直前の依頼の失敗理由を持ちます。`set_projects` でプロジェクトが外れたら破棄します。
+/// PR の状態は確認できたときだけ PR 番号と組で持ち、確認できないときは `None` のままです。
+/// 終了依頼の状態は依頼済みか、直前の依頼の失敗理由を持ちます。`set_projects` でプロジェクトが
+/// 外れたら破棄します。
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GoalTermination {
-  /// gh で確認できた PR の状態。未確認は None。
-  pub pull_request:   Option<PullRequestState>,
+  /// 確認できた PR 番号と状態。未確認は None。
+  pub pull_request:   Option<ConfirmedPullRequest>,
   /// manager への終了依頼の状態。
   pub finish_request: FinishRequest,
 }
@@ -107,13 +118,32 @@ pub enum FinishRequest {
 }
 
 impl GoalTermination {
-  /// このゴールを判断待ちから外すか。PR が閉じているか、終了依頼を投函済みなら外します。
+  /// このゴールを判断待ちから外すか。終了依頼を投函済み、または現行の PR 番号と一致する
+  /// 確認済み PR 状態が閉じている（`CLOSED`/`MERGED`）なら外します。
   ///
-  /// 依頼が失敗しただけ（[`FinishRequest::Failed`]）では外しません。状態を確認できなかった
-  /// 場合は誤って隠さず、従来どおり表示を維持します。
-  pub fn suppresses_display(&self) -> bool {
-    self.finish_request == FinishRequest::Requested || self.pull_request.is_some_and(PullRequestState::is_closed)
+  /// 依頼が失敗しただけ（[`FinishRequest::Failed`]）や、別 PR 番号の記録・未確認では
+  /// 外さず、従来どおり表示を維持します。
+  pub fn suppresses_display_for(&self, current_pr: Option<PullRequestNumber>) -> bool {
+    self.finish_request == FinishRequest::Requested
+      || self.pull_request.is_some_and(|confirmed| Some(confirmed.number) == current_pr && confirmed.state.is_closed())
   }
+}
+
+/// ゴールの現行 PR 番号に対して有効な PR 状態を解決する。
+///
+/// PR 番号と一致する確認済み記録（`gh` または同一周期の `takt-mcp`）を優先し、
+/// 無ければ `goal.pull_request_state` を使います。PR 番号が無いゴールでは常に `None` です。
+pub fn resolve_pull_request_state(
+  goal: &crate::model::GoalEntry,
+  termination: Option<&GoalTermination>,
+) -> Option<PullRequestState> {
+  let number = goal.pull_request_number?;
+  if let Some(confirmed) = termination.and_then(|record| record.pull_request) {
+    if confirmed.number == number {
+      return Some(confirmed.state);
+    }
+  }
+  goal.pull_request_state
 }
 
 /// 集約した状態を保持する共有ストア。
@@ -298,12 +328,12 @@ impl StateStore {
     inner.questions_to_reread.remove(project).unwrap_or_default()
   }
 
-  /// プロジェクトのゴールについて、PR の状態の確認結果を記録する。
-  pub fn record_pull_request(&self, project: &str, goal_id: GoalId, pull_request: Option<PullRequestState>) {
+  /// プロジェクトのゴールについて、PR の状態の確認結果を PR 番号と組で記録する。
+  pub fn record_pull_request(&self, project: &str, goal_id: GoalId, pull_request: Option<ConfirmedPullRequest>) {
     let mut inner = self.inner.lock().expect("状態ストアのロックが壊れています");
     let record = inner.terminations.entry(project.to_owned()).or_default().entry(goal_id).or_default();
-    if let Some(state) = pull_request {
-      record.pull_request = Some(state);
+    if let Some(confirmed) = pull_request {
+      record.pull_request = Some(confirmed);
     }
   }
 
@@ -550,6 +580,7 @@ fn inquiry_decisions(
         options:             inquiry.options.clone(),
         pull_request_number: None,
         pull_request_url:    None,
+        pull_request_state:  None,
         stale:               wait >= stale_threshold,
         inquiry_id:          Some(inquiry.inquiry_id.clone()),
         revision:            None,
@@ -572,13 +603,15 @@ fn merge_decisions(
     .iter()
     .filter(|goal| {
       let termination = terminations.and_then(|records| records.get(&goal.goal_id));
-      // 終了依頼済み、または PR が閉じていると確認できたゴールは判断待ちに出しません。
-      if termination.is_some_and(GoalTermination::suppresses_display) {
+      // 終了依頼済み、または現行 PR
+      // 番号と一致する確認済み状態が閉じているゴールは判断待ちに出しません。
+      if termination.is_some_and(|record| record.suppresses_display_for(goal.pull_request_number)) {
         return false;
       }
       is_human_merge_wait(goal.status, &goal.goal_id, &merge_tasks)
     })
     .map(|goal| {
+      let termination = terminations.and_then(|records| records.get(&goal.goal_id));
       let created_at = goal.awaiting_merge_at.unwrap_or(now);
       let wait = now.signed_duration_since(created_at);
       let merge_task_last =
@@ -595,6 +628,7 @@ fn merge_decisions(
         options: Vec::new(),
         pull_request_number: goal.pull_request_number,
         pull_request_url: goal.pull_request_url.clone(),
+        pull_request_state: resolve_pull_request_state(goal, termination),
         stale: wait >= stale_threshold,
         inquiry_id: None,
         revision: None,
@@ -624,6 +658,7 @@ fn registration_decisions(project: &Project, snapshot: &ProjectSnapshot, now: Da
       options:             Vec::new(),
       pull_request_number: None,
       pull_request_url:    None,
+      pull_request_state:  None,
       stale:               false,
       inquiry_id:          None,
       revision:            Some(proposal.revision),

@@ -9,7 +9,7 @@ use super::{
   ToolError,
 };
 use crate::{
-  domain::{GoalId, InquiryId, ProjectName, PullRequestNumber, RunSlug, TaskName},
+  domain::{GoalId, InquiryId, ProjectName, PullRequestNumber, PullRequestState, RunSlug, TaskName},
   model::{
     ExecutionStatus, GoalEntry, GoalQuestionEntry, GoalStatus, GoalWorkLogEntry, InquiryEntry, InquiryKind,
     InquiryRecipient, NotificationEntry, PreviewText, ProjectSnapshot, TaskDetail, TaskEntry, TaskStatus,
@@ -149,6 +149,11 @@ pub(super) fn parse_goal(value: &Value, shortened: &Shortened) -> Result<GoalEnt
     | None => None,
   };
   let pull_request_url = pull_request.and_then(|value| value.get("url")).and_then(Value::as_str).map(str::to_owned);
+  // pullRequest.state は未確認・欠損・未知の字面・非文字列をすべて None へ畳み込み、
+  // parse_goal 自体は失敗させません。PR 番号が無いゴールでも状態だけを残しません。
+  let pull_request_state = pull_request_number.and_then(|_| {
+    pull_request.and_then(|value| value.get("state")).and_then(Value::as_str).and_then(PullRequestState::from_mcp_str)
+  });
   Ok(GoalEntry {
     goal_id,
     status,
@@ -157,6 +162,7 @@ pub(super) fn parse_goal(value: &Value, shortened: &Shortened) -> Result<GoalEnt
     integration_branch: optional_string(value, "integrationBranch").unwrap_or_default(),
     pull_request_number,
     pull_request_url,
+    pull_request_state,
     awaiting_merge_at: None,
     paused_reason: optional_string(value, "pausedReason"),
   })
@@ -420,6 +426,7 @@ mod tests {
       integration_branch: String::new(),
       pull_request_number: None,
       pull_request_url: None,
+      pull_request_state: None,
       awaiting_merge_at: None,
       paused_reason: None,
     }

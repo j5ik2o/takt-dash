@@ -7,6 +7,39 @@
 //! を見るため、移動後も親モジュール名に固定します。
 
 use super::*;
+use crate::store::{ConfirmedPullRequest, GoalTermination};
+
+/// 同一周期で確認した PR 状態の取得元。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PullRequestStateSource {
+  /// Local の `gh pr view` による直接確認（表示補正・自動終了の根拠になる）。
+  Gh,
+  /// `takt-mcp` の `pullRequest.state` による確認（公開契約・表示補正に利用。上流鮮度契約が
+  /// 未固定の間は自動終了の書き込み根拠には使わない）。
+  Mcp,
+}
+
+/// 同一周期に確認した PR 番号・状態・確認元の組。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct VerifiedPullRequest {
+  pub(super) number: PullRequestNumber,
+  pub(super) state:  PullRequestState,
+  pub(super) source: PullRequestStateSource,
+}
+
+/// 共有ストアの自動終了記録に、この周期で確認した PR 状態を重ね合わせる。
+pub(super) fn overlay_terminations(
+  mut base: Option<BTreeMap<GoalId, GoalTermination>>,
+  verified: Option<&BTreeMap<GoalId, VerifiedPullRequest>>,
+) -> Option<BTreeMap<GoalId, GoalTermination>> {
+  if let Some(verified) = verified {
+    for (goal_id, entry) in verified {
+      base.get_or_insert_with(BTreeMap::new).entry(goal_id.clone()).or_default().pull_request =
+        Some(ConfirmedPullRequest { number: entry.number, state: entry.state });
+    }
+  }
+  base
+}
 
 impl Poller {
   /// マージ待ちゴールの PR 状態を確認し、判断待ちの表示補正の記録へ反映する。
@@ -14,15 +47,16 @@ impl Poller {
   /// 対象は、人のマージ待ちの条件を満たし、PR 番号を持つゴールです。自動終了の対象である
   /// 中止済みゴールに限りません。確認できた状態だけを記録し、確認できない場合は記録を
   /// 変えません（誤って隠しません）。終了依頼は行いません。依頼済みのゴールは、状態が
-  /// 変わっても表示へ影響しないため確認を省きます。この確認は、採用した snapshot への
-  /// 出来事の検出より前に行います。今回の確認結果が、出来事の検出と判断待ちの投影の
-  /// 両方へ同じ周期で効くためです。
+  /// 変わっても表示へ影響しないため確認を省きます。Local は `gh` を優先し未確認・間引き時は
+  /// `takt-mcp` の `pullRequest.state` で補完します。Remote / Unknown はローカル `gh` を一切
+  /// 起動せず、`takt-mcp` の `pullRequest.state` のみを取り込みます。
   pub(super) async fn refresh_pull_request_states(
     &mut self,
     project: &Project,
+    local: bool,
     snapshot: &ProjectSnapshot,
     prev: Option<&ProjectSnapshot>,
-    verified: &mut BTreeMap<GoalId, (PullRequestNumber, PullRequestState)>,
+    verified: &mut BTreeMap<GoalId, VerifiedPullRequest>,
   ) {
     let merge_tasks: Vec<&TaskEntry> = snapshot.tasks.iter().filter(|task| task.merge_task).collect();
     for goal in &snapshot.goals {
@@ -42,12 +76,19 @@ impl Poller {
       if already_requested {
         continue;
       }
+      if !local {
+        if let Some(state) = goal.pull_request_state {
+          verified.insert(goal.goal_id.clone(), VerifiedPullRequest {
+            number: pull_request,
+            state,
+            source: PullRequestStateSource::Mcp,
+          });
+        }
+        continue;
+      }
       // gh の確かめを間引く（#40 の設計 1）：新しくマージ待ちになったゴール、
-      // goal.json の鍵が変わったゴール、前の確かめから読み取り間隔以上たった
-      // ゴールだけを確かめ、ほかは前回の記録を使います。
-      // 人のマージ待ちに新しく入った・戻ったゴールを「新しくマージ待ち」とします。
-      // 前の周期に仕上げタスクが走っていて人のマージ待ちでなかったゴールは、status が
-      // awaiting_merge のままでも、人のマージ待ちに戻った周期に確かめ直します。
+      // goal.json の鍵が変わったゴール、PR 番号が替わったゴール（#488）、前の確かめから
+      // 読み取り間隔以上たったゴールだけを確かめ、ほかは MCP 値があれば補完します。
       let prev_merge_tasks: Vec<&TaskEntry> =
         prev.map(|previous| previous.tasks.iter().filter(|task| task.merge_task).collect()).unwrap_or_default();
       let newly_waiting = !prev.is_some_and(|previous| {
@@ -64,20 +105,40 @@ impl Poller {
         },
         | _ => false,
       };
-      let probe_key = (project.name.clone(), goal.goal_id.clone());
+      let probe_key = (project.name.clone(), goal.goal_id.clone(), pull_request);
       let due = match self.gh_last_probe.get(&probe_key) {
         | Some(last) => self.cycle_instant.saturating_duration_since(*last) >= self.config_interval,
         | None => true,
       };
       if !newly_waiting && !key_changed && !due {
+        if let Some(state) = goal.pull_request_state {
+          verified.insert(goal.goal_id.clone(), VerifiedPullRequest {
+            number: pull_request,
+            state,
+            source: PullRequestStateSource::Mcp,
+          });
+        }
         continue;
       }
       self.gh_last_probe.insert(probe_key, self.cycle_instant);
       let probe = probe_pull_request_with(&self.gh_program, &project.cwd, pull_request).await;
-      if let PullRequestProbe::Confirmed(state) = probe {
-        // 共有のストアへは書かず、周期の手元（verified）にだけ持ちます。ストアへの
-        // 反映は、snapshot を採用するときに 1 回で行います。
-        verified.insert(goal.goal_id.clone(), (pull_request, state));
+      match probe {
+        | PullRequestProbe::Confirmed(state) => {
+          verified.insert(goal.goal_id.clone(), VerifiedPullRequest {
+            number: pull_request,
+            state,
+            source: PullRequestStateSource::Gh,
+          });
+        },
+        | PullRequestProbe::Unknown => {
+          if let Some(state) = goal.pull_request_state {
+            verified.insert(goal.goal_id.clone(), VerifiedPullRequest {
+              number: pull_request,
+              state,
+              source: PullRequestStateSource::Mcp,
+            });
+          }
+        },
       }
     }
   }
@@ -93,7 +154,7 @@ impl Poller {
     &mut self,
     config: &Config,
     adopted_sequences: &BTreeMap<String, u64>,
-    verified_pr: &BTreeMap<String, BTreeMap<GoalId, (PullRequestNumber, PullRequestState)>>,
+    verified_pr: &BTreeMap<String, BTreeMap<GoalId, VerifiedPullRequest>>,
   ) {
     if !config.auto_terminate_closed_goals {
       return;
@@ -106,8 +167,9 @@ impl Poller {
     };
     let manager = manager.clone();
     for project in &config.projects {
-      // Remote / Unknown ではローカルの cwd で gh を起動しない。対象リポジトリを
-      // 根拠付きで特定できないため確認不能とし、自動終了依頼を出さない。
+      // Remote / Unknown ではローカルの cwd で gh を起動しない。また上流 takt-mcp の
+      // pullRequest.state 鮮度契約が未固定の間は、自動終了の書き込み発火をフェイルクローズで
+      // 保留します（#498 設計 §2 / §4.2）。
       if !config.host_for_project(project).is_local() {
         continue;
       }
@@ -166,7 +228,7 @@ impl Poller {
     manager: &crate::config::StdioMcpServer,
     goal: &GoalEntry,
     adopted_sequence: u64,
-    verified: Option<(PullRequestNumber, PullRequestState)>,
+    verified: Option<VerifiedPullRequest>,
   ) {
     let Some(pull_request) = goal.pull_request_number else {
       return;
@@ -181,22 +243,25 @@ impl Poller {
       );
       return;
     }
-    // 終了は、この周期に gh で確かめた同じ PR 番号の状態だけで出します。この周期の
-    // 表示補正（refresh_pull_request_states）が確かめた状態があればそれを使い、
-    // 無ければ依頼の直前に gh で確かめ直します。前の周期の記録だけでは出しません
-    // （Unknown・間引き・PR 番号の違いでは出さない）。
+    // 終了は、この周期に gh で直接確かめた同じ PR 番号の状態だけで出します。
+    // MCP 由来のみ（PullRequestStateSource::Mcp）では上流鮮度契約が未固定のため
+    // 自動終了の発火根拠とせず、依頼の直前に gh で直接確かめ直します。
     let confirmed = match verified {
-      | Some((number, state)) => {
+      | Some(VerifiedPullRequest { number, state, source: PullRequestStateSource::Gh }) => {
         if number != pull_request || !state.is_closed() {
           return;
         }
         state
       },
-      | None => {
+      | Some(VerifiedPullRequest { source: PullRequestStateSource::Mcp, .. }) | None => {
         let probe = probe_pull_request_with(&self.gh_program, &project.cwd, pull_request).await;
         match probe {
           | PullRequestProbe::Confirmed(state) => {
-            self.store.record_pull_request(&project.name, goal.goal_id.clone(), Some(state));
+            self.store.record_pull_request(
+              &project.name,
+              goal.goal_id.clone(),
+              Some(ConfirmedPullRequest { number: pull_request, state }),
+            );
             if !state.is_closed() {
               return;
             }

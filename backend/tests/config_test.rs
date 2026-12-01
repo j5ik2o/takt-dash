@@ -819,3 +819,48 @@ fn example_config_sets_min_read_interval_to_one_second() {
   let config = load_config(repo_config_path()).expect("例の設定を読み込めます");
   assert_eq!(config.min_read_interval, std::time::Duration::from_millis(1000));
 }
+
+fn config_with_idle_interval(interval: u64, idle: Option<&str>) -> String {
+  let idle_field = idle.map_or_else(String::new, |value| format!(",\n    \"idleIntervalSeconds\": {value}"));
+  format!(
+    r#"{{
+    "mcpServers": {{ "mini": {{ "command": "node", "args": [] }} }},
+    "projects": [],
+    "intervalSeconds": {interval}{idle_field}
+  }}"#
+  )
+}
+
+#[test]
+fn idle_interval_seconds_defaults_to_interval_seconds() {
+  let config =
+    parse_config(&config_with_idle_interval(45, None), Path::new("/base")).expect("idleIntervalSeconds は省略できます");
+  assert_eq!(config.idle_interval_seconds, 45);
+}
+
+#[test]
+fn idle_interval_seconds_accepts_values_at_least_interval_seconds() {
+  for idle in [30, 90, 300] {
+    let config = parse_config(&config_with_idle_interval(30, Some(&idle.to_string())), Path::new("/base"))
+      .expect("intervalSeconds 以上は受理します");
+    assert_eq!(config.idle_interval_seconds, idle);
+  }
+}
+
+#[test]
+fn idle_interval_seconds_zero_or_less_than_interval_seconds_is_rejected() {
+  for idle in ["0", "1", "29"] {
+    let error = parse_config(&config_with_idle_interval(30, Some(idle)), Path::new("/base"))
+      .expect_err("0 や intervalSeconds 未満は拒否します");
+    assert!(matches!(error, ConfigError::Invalid(_)), "{idle} は検証エラーになります: {error}");
+  }
+}
+
+#[test]
+fn example_config_sets_idle_interval_seconds() {
+  let text = std::fs::read_to_string(repo_config_path()).expect("例の設定を読めます");
+  let raw: serde_json::Value = serde_json::from_str(&text).expect("例の設定は JSON です");
+  assert_eq!(raw["idleIntervalSeconds"], serde_json::json!(300));
+  let config = load_config(repo_config_path()).expect("例の設定を読み込めます");
+  assert_eq!(config.idle_interval_seconds, 300);
+}
