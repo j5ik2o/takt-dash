@@ -181,7 +181,7 @@ jobs:
 
   required-ci:
     name: takt-dash required CI
-    needs: [ci-revision, done, e2e, quint]
+    needs: [ci-revision, done, e2e, quint, quint-mbt]
     if: ${{ always() }}
     runs-on: ubuntu-latest
     permissions: {}
@@ -195,9 +195,10 @@ jobs:
           DONE_RESULT: ${{ needs.done.result }}
           E2E_RESULT: ${{ needs.e2e.result }}
           QUINT_RESULT: ${{ needs.quint.result }}
+          QUINT_MBT_RESULT: ${{ needs.quint-mbt.result }}
         run: |
-          printf 'ci-revision=%s done=%s e2e=%s quint=%s\n' "$REVISION_RESULT" "$DONE_RESULT" "$E2E_RESULT" "$QUINT_RESULT"
-          if [[ "$REVISION_RESULT" != success || "$DONE_RESULT" != success || "$E2E_RESULT" != success || "$QUINT_RESULT" != success ]]; then
+          printf 'ci-revision=%s done=%s e2e=%s quint=%s quint-mbt=%s\n' "$REVISION_RESULT" "$DONE_RESULT" "$E2E_RESULT" "$QUINT_RESULT" "$QUINT_MBT_RESULT"
+          if [[ "$REVISION_RESULT" != success || "$DONE_RESULT" != success || "$E2E_RESULT" != success || "$QUINT_RESULT" != success || "$QUINT_MBT_RESULT" != success ]]; then
             exit 1
           fi
 

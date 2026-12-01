@@ -103,7 +103,7 @@
     4. ルート `npm ci` + `npm --prefix frontend/web ci`
     5. `quint` ジョブと共通化した composite action（`.github/actions/setup-quint-evaluator/action.yml`）で Rust evaluator `v0.6.0` のキャッシュ＋認証付き `gh release download`＋sha256 検証を実行（evaluator 更新時の同期漏れを防ぐ）
     6. `make quint-mbt` 実行
-  - **必須チェック（`required-ci`）への組み込み**：パイロット PR で `quint-mbt` ジョブを追加し、数回の連続緑・実行時間・フレークなしを確認した次段階で `required-ci` の `needs` に追加する。
+  - **必須チェック（`required-ci`）への組み込み（完了）**：パイロット PR および後続 MBT 展開 PR で `quint-mbt` ジョブの安定稼働を確認したうえで、`.github/workflows/ci.yml` の `required-ci` ジョブの `needs` および合否判定へ `quint-mbt` を追加し、必須チェックへ昇格済み。
 
 ## 5. パイロット 2 モデルの選定とドライバ契約
 
@@ -206,7 +206,7 @@ TypeScript 側には有力候補として `state-stream-watchdog`（`openStateSt
 | --- | --- | --- | --- | --- |
 | **仕様の整合性** | `scripts/quint-check-specs.sh`（`quint typecheck` / `test` / `run`） | `.qnt` 仕様単体・`ci-specs.json`・`README.md` | 仕様の型誤り、不変条件違反、筋書き破綻、README 食い違い | CI `quint` ジョブ（必須） |
 | **仕様の恒真防止** | `specs/quint/*/mutants.sh`（および `check_mutations.py`） | `.qnt` 仕様の変異体・witness・action 到達 | 不変条件が恒真で壊れた仕様を通してしまう欠陥、到達不能な action | 仕様変更時に手元実行 |
-| **仕様↔実装の適合（新規）** | `quint-connect`（Rust） / `@firfi/quint-connect`（TS） | Quint `--mbt` トレース × 実コード（`backend/src/`, `frontend/web/src/`） | **仕様では守られているが実装が仕様と食い違っているバグ**（ガード漏れ、状態更新順序違い、再接続/台帳の後始末漏れ等） | CI `quint-mbt` ジョブ・`make quint-mbt` |
+| **仕様↔実装の適合（新規）** | `quint-connect`（Rust） / `@firfi/quint-connect`（TS） | Quint `--mbt` トレース × 実コード（`backend/src/`, `frontend/web/src/`） | **仕様では守られているが実装が仕様と食い違っているバグ**（ガード漏れ、状態更新順序違い、再接続/台帳の後始末漏れ等） | CI `quint-mbt` ジョブ（必須）・`make quint-mbt` |
 | **実装の契約・回帰** | `cargo test`, `npm run test`（単体・PBT）, `make e2e` | 実コードの詳細（SQL 実行計画、HTTP/gRPC 配線、UI 描画、時間制約） | 仕様にモデル化していない実装詳細（バックオフ ms 計算、エラー文言、SQL インデックス、DOM 描画） | CI `done`・`e2e` ジョブ（必須） |
 
 **要点**：`mutants.sh` は「物差し（Quint 仕様）自体が壊れていないか」を確かめ、`quint-connect` は「その物差しで実コードを測ったときに一致するか」を確かめる。両者は置き換えではなく補完関係にあり、`mutants.sh` で action 到達（`--mbt`）が確認済みの仕様ほど `quint-connect` へそのまま接続しやすい。
@@ -219,10 +219,17 @@ TypeScript 側には有力候補として `state-stream-watchdog`（`openStateSt
 3. TS パイロット実装：`frontend/web/mbt/state-stream-watchdog.mbt.test.ts`（`state-stream-watchdog` ↔ `openStateStream`）。
 4. `Makefile` に `quint-mbt` ターゲット追加、`.github/workflows/ci.yml` に `quint-mbt` ジョブ追加（初期は `required-ci` 非必須で実測確認）。
 
-### Phase 2：CI 必須化と運用定着
-1. `quint-mbt` ジョブの実行時間・決定性・キャッシュヒット率を数 PR にわたり確認する。
-2. 安定確認後、`ci.yml` の `required-ci` ジョブの `needs` に `quint-mbt` を追加し、必須チェックへ昇格する。
-3. 仕様変更時のチェックリストに「対応する MBT ドライバがあれば `make quint-mbt` で適合確認」を追記する。
+### Phase 2：CI 必須化と運用定着（完了）
+1. [x] パイロット PR および後続 MBT 展開 PR（全 7 モデル）を通じて、`quint-mbt` ジョブの実行時間・決定性・キャッシュヒット率を確認した。
+2. [x] `.github/workflows/ci.yml` の `required-ci` ジョブの `needs` および合否判定に `quint-mbt` を追加し、必須チェックへ昇格した。
+3. [x] 仕様変更時のチェックリストを以下に明記し、運用へ定着させた。
+
+#### 仕様変更時のチェックリスト
+`specs/quint/` 配下の Quint 仕様（`.qnt`）または対応する実装を変更した際は、以下を確認する。
+
+- [ ] `bash scripts/quint-check-specs.sh` で全仕様の `typecheck`・`test`・`run` および `ci-specs.json` / `README.md` 整合を確認する。
+- [ ] 変更した仕様に `mutants.sh`（または `check_mutations.py`）がある場合は手元実行し、不変条件の恒真化や到達不能 action がないことを確認する。
+- [ ] 対応する MBT ドライバがあれば `make quint-mbt` で適合確認する（仕様の action 名・状態変数・`nondetPicks` を変えた場合はドライバ側の写像・投影と到達性 seed も合わせて更新する）。
 
 ### Phase 3：後続モデルの段階展開（全 16 仕様の分類）
 
@@ -235,8 +242,8 @@ TypeScript 側には有力候補として `state-stream-watchdog`（`openStateSt
 | **高（次弾）** | `poller-tiers` | Rust | `backend/src/poller.rs` / `poller_stop.rs` / `mcp/tools/scoped.rs` | **導入済み**（`backend/src/poller_tiers_mbt_tests.rs`, `seed=0x41`, 100 トレース × 80 ステップ、全 11 action + `init`・全 31 witness 到達） |
 | **高（次弾）** | `decision-offline-actions` | TS | `frontend/web/src/components/decision-actions.tsx`, `decision-actions-view.tsx`, `confirm-dialog.tsx`, `frontend/web/src/state/decision-actions.ts` | **導入済み**（`frontend/web/mbt/decision-offline-actions.mbt.test.ts`, `seed=0x450`, 100 トレース、全 9 有効 action + 全 3 種別到達） |
 | **中（導入済み）** | `decision-pending-check` | Rust | `backend/src/grpc/writes.rs`（`pending_check_mbt_tests.rs`） | `pendingCheck.qnt`（`fixed`, `seed = "0x319"`, 100 トレース × 20 ステップ）を `TaktDashServiceImpl` + `StateStore` + インプロセス HTTP fake takt-mcp へ接続済み |
-| **中** | `activity-failure-events` | Rust | `backend/src/events.rs`, `poller.rs` | イベント記録遷移へ接続 |
-| **中** | `poller-event-recording` | Rust | `backend/src/events.rs`, `poller.rs` | 同上 |
-| **中** | `merge-wait-start` | Rust | `backend/src/grpc/writes.rs` 等 | 状態遷移境界を確認して接続 |
+| **中（導入済み）** | `activity-failure-events` | Rust | `backend/src/events.rs`, `poller.rs` / `poller_cycle.rs`（`poller_activity_failure_mbt_tests.rs`） | `activityFailureEvents.qnt`（`fixed`, `seed = "0x151"`, 100 トレース × 20 ステップ、全 5 action + `init` 到達）を `Poller::read_cycle_once_at` + `events` + `ActivityStore`（SQLite）+ インプロセス HTTP fake takt-mcp へ接続済み |
+| **中（導入済み）** | `poller-event-recording` | Rust | `backend/src/poller.rs`, `poller_cycle.rs`, `events.rs`（`poller_event_recording_mbt_tests.rs`） | **導入済み**（`pollerEventRecording.qnt`, `fixed`, `seed = "0x26"`, 100 トレース × 25 ステップ、全 5 action + `init` 到達、`Poller` + `StateStore` + SQLite `ActivityStore` + インプロセス HTTP fake takt-mcp へ接続済み） |
+| **中（導入済み）** | `merge-wait-start` | Rust | `backend/src/mcp/tools/goal.rs`（`merge_wait_start_mbt_tests.rs`）, `backend/src/store.rs` | **導入済み**：`mergeWaitStart.qnt`（`fixed`, `seed = "0x90"`, 100 トレース × 30 ステップ、全 9 action + `init` 到達）を `resolve_awaiting_merge_at` と `is_human_merge_wait` へ接続済み |
 | **低（外部プロセス・時間境界が重い）** | `mcp-child-process`, `mcp-http-session`, `mcp-http-session-endpoint`, `backend-shutdown-deadline`, `run-detail-deadline` | Rust | `backend/src/mcp/`, `termination.rs`, `grpc/run_detail.rs` | 子プロセス・HTTP セッション・実時間タイムアウトを抽象化する seam が必要なため、優先度高の展開後に検討 |
 | **対象外** | `review-thread-ack` | Shell | `j5ik2o/ci` の `scripts/review-thread-resolution.sh` | 実装が別リポジトリ（`j5ik2o/ci`）にあるため `takt-dash` 内の `quint-connect` 対象外 |
