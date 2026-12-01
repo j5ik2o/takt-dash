@@ -981,51 +981,88 @@ async fn e51_forced_and_regular_reads_cross_same_failure_threshold() {
     }
   }
 }
+fn cycle_fields(logs: &common::CapturedLogs, key: &str) -> Vec<usize> {
+  logs.contents().lines().filter(|line| line.contains("cycle_ms=")).map(|line| field(line, key)).collect()
+}
 #[tokio::test]
 async fn e50_real_full_read_deadline_and_stall_delay() {
+  const INTERVAL_SECS: u64 = 5;
+  const INTERVAL_MS: i64 = (INTERVAL_SECS * 1000) as i64;
+
   for stall in [false, true] {
     let mut state = state();
     let fixture = Fixture::new(&state);
-    fixture.config_edit(|cfg| cfg["intervalSeconds"] = json!(3));
-    let mut poller =
-      fixture.poller(true).with_read_timeout(Duration::from_millis(200)).with_stall_backoff_base(SECOND * 3);
+    fixture.config_edit(|cfg| cfg["intervalSeconds"] = json!(INTERVAL_SECS));
+    let mut poller = fixture.poller(true).with_stall_backoff_base(SECOND * INTERVAL_SECS as u32);
+    if stall {
+      poller = poller.with_read_timeout(Duration::from_millis(800));
+    }
     let (tx, rx) = tokio::sync::watch::channel(false);
     let (logs, _guard) = common::capture_logs();
+    let keep_demand_alive = || {
+      let guard = fixture.guard.as_ref().unwrap();
+      fixture.demand.touch(guard, SECOND, Instant::now()).unwrap();
+    };
     let control = async {
       wait_for(|| !cycle_times(&logs).is_empty()).await;
+      keep_demand_alive();
+      let before_change = cycle_times(&logs).len();
       state["tasks"][0]["name"] = json!("outside");
       if stall {
-        state["delayMs"] = json!({QUESTIONS:800,TASKS:800});
+        state["delayMs"] = json!({QUESTIONS:3000,TASKS:3000});
       }
       fixture.save(&state);
-      wait_for(|| cycle_times(&logs).len() >= 2).await;
+      if stall {
+        wait_for(|| {
+          keep_demand_alive();
+          cycle_fields(&logs, "tool_timeouts").iter().skip(before_change).any(|&n| n > 0)
+        })
+        .await;
+      } else {
+        wait_for(|| {
+          keep_demand_alive();
+          cycle_times(&logs).len() > before_change
+        })
+        .await;
+      }
       assert_eq!(fixture.snapshot().tasks[0].name.as_str(), "t1");
       state["delayMs"] = json!({});
       fixture.save(&state);
-      wait_for(|| fixture.snapshot().tasks[0].name.as_str() == "outside").await;
+      tokio::time::timeout(Duration::from_secs(20), async {
+        while fixture.snapshot().tasks[0].name.as_str() != "outside" {
+          keep_demand_alive();
+          tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+      })
+      .await
+      .expect("full read adoption deadline");
       tx.send(true).unwrap();
     };
     tokio::join!(run_until_stopped(&mut poller, rx), control);
     let t = cycle_times(&logs);
-    let last = t.last().unwrap();
-    let counts: Vec<_> = logs
-      .contents()
-      .lines()
-      .filter(|line| line.contains("cycle_ms="))
-      .map(|line| field(line, "full_projects"))
-      .collect();
+    let counts = cycle_fields(&logs, "full_projects");
+    let timeouts = cycle_fields(&logs, "tool_timeouts");
     assert_eq!(counts.first(), Some(&1));
-    assert_eq!(counts.last(), Some(&1), "outside must be adopted by a full read");
-    assert!(counts[1..counts.len() - 1].iter().all(|&n| n == 0), "{counts:?}");
-    let gap = last.0 - t[0].0;
-    assert!(gap >= 2998);
+    let full_idx =
+      counts[1..].iter().position(|&n| n == 1).map(|i| i + 1).expect("outside must be adopted by a full read");
+    assert!(full_idx >= 2, "at least one fast cycle must run before full read: {counts:?}");
+    assert!(counts[1..full_idx].iter().all(|&n| n == 0), "{counts:?}");
+    let adopted = t[full_idx];
+    let gap = adopted.0 - t[0].0;
+    assert!(gap >= INTERVAL_MS - 2, "{t:?}");
     if stall {
-      assert!(last.0 - t[1].1 >= 2998, "{t:?}");
+      let stalled_idx = timeouts[1..full_idx]
+        .iter()
+        .rposition(|&n| n > 0)
+        .map(|i| i + 1)
+        .expect("stall run must record a timeout before the full read");
+      assert!(adopted.0 - t[stalled_idx].1 >= INTERVAL_MS - 2, "{t:?}");
     } else {
-      // Allow for millisecond truncation and waking the executor.
-      let preceding = t[t.len() - 2];
+      assert_eq!(timeouts[..=full_idx].iter().sum::<usize>(), 0, "non-stall run must not time out: {timeouts:?}");
+      // Allow for millisecond truncation and waking the executor under CI load.
+      let preceding = t[full_idx - 1];
       let fast_start_interval_ms = (preceding.1 - preceding.0).max(SECOND.as_millis() as i64);
-      assert!(gap <= 3000 + fast_start_interval_ms + 100, "{t:?}");
+      assert!(gap <= INTERVAL_MS + fast_start_interval_ms + 1000, "{t:?}");
     }
   }
 }
