@@ -278,8 +278,9 @@ impl RunProgress {
       self.v1_omitted = true;
     }
     // 付随・セッションの入口の記録も、同じ窓へ同じ公開射影で足します（issue #80 A1）。
-    // 解釈できずに飛ばした行は、本体ログと同じく省略の印を立てます。
-    if session.skipped > 0 {
+    // 解釈できずに飛ばした行と、初回の末尾より前を読み飛ばした履歴は、本体ログと
+    // 同じく省略の印を立てます。
+    if session.skipped > 0 || session.skipped_head {
       self.v1_omitted = true;
     }
     for record in &session.records {

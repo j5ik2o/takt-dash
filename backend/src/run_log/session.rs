@@ -46,9 +46,12 @@ pub struct SessionRecord {
 #[derive(Debug, Clone)]
 pub struct SessionRecordBatch {
   /// 公開射影済みの記録。
-  pub records: Vec<SessionRecord>,
+  pub records:      Vec<SessionRecord>,
   /// 解釈できずに飛ばした行の件数。
-  pub skipped: usize,
+  pub skipped:      usize,
+  /// 初めて読む phase1 のファイルで、末尾64 KiB より前を読み飛ばしたか。
+  /// 読み飛ばした履歴があることを、集計側の欠落の印へ伝えます。
+  pub skipped_head: bool,
 }
 
 /// 1バッチに読む phase1-execution のファイルの上限（issue #80 A1）。
@@ -104,20 +107,28 @@ impl RunLogReader {
   /// 選びます（同時刻は相対名順）。以後はステップ間で巡回し、前回選んだステップ
   /// の次から再開して、未導入のファイルを優先します。
   pub(super) fn phase1_selection(&mut self, run_dir: &Path) -> Vec<PathBuf> {
-    if let Some(selection) = &self.phase1_batch {
-      return selection.clone();
+    // バッチの中だけ、記録と活動が同じ選択を分け合います。バッチの外の
+    // 活動の読みは呼び出しごとに列挙し直し、後から増えたファイルを
+    // 前回の空の選択で隠しません。
+    if self.batch_cap.is_some() {
+      if let Some(selection) = &self.phase1_batch {
+        return selection.clone();
+      }
+      let selection = self.compute_phase1_selection(run_dir);
+      self.phase1_batch = Some(selection.clone());
+      return selection;
     }
-    let selection = self.compute_phase1_selection(run_dir);
-    self.phase1_batch = Some(selection.clone());
-    selection
+    self.phase1_batch = None;
+    self.compute_phase1_selection(run_dir)
   }
 
   fn compute_phase1_selection(&mut self, run_dir: &Path) -> Vec<PathBuf> {
     let Some(dir) = contained_dir(run_dir, &Path::new(LOGS_DIRECTORY).join(PHASE1_DIRECTORY)) else {
       return Vec::new();
     };
-    let (page, _) = self.log_dir_page(&dir);
-    if page.is_empty() {
+    let page: Vec<PathBuf> =
+      if self.batch_cap.is_some() { self.log_dir_page(&dir).0 } else { super::regular_files(&dir) };
+    if page.is_empty() && !self.phase1_started && self.phase1_introduced.is_empty() {
       return Vec::new();
     }
     let mut files: Vec<(PathBuf, String, Option<std::time::SystemTime>)> = page
@@ -141,17 +152,16 @@ impl RunLogReader {
         }
       }
     } else {
-      let mut step_names: Vec<String> =
+      // 未導入のファイルは、今の頁にあるものだけを、更新時刻の新しい順に
+      // 1ステップにつき1ファイル選びます。
+      let mut page_steps: Vec<String> =
         files.iter().map(|(_, step, _)| step.clone()).collect::<std::collections::BTreeSet<_>>().into_iter().collect();
       if let Some(last) = &self.phase1_last_step {
-        if let Some(position) = step_names.iter().position(|step| step == last) {
-          step_names.rotate_left(position + 1);
+        if let Some(position) = page_steps.iter().position(|step| step == last) {
+          page_steps.rotate_left(position + 1);
         }
       }
-      // まず未導入のファイルを、頁の全体から探して優先します。頁は列挙の
-      // 途中の一部でも、未導入のファイルを取りこぼさず、1ステップにつき
-      // 1ファイルだけを選びます。更新時刻の新しい順に選ぶのは初回と同じです。
-      for step in &step_names {
+      for step in &page_steps {
         if picked.len() >= PHASE1_FILES_PER_BATCH {
           break;
         }
@@ -164,31 +174,44 @@ impl RunLogReader {
           picked.push((*path).clone());
         }
       }
-      // 未導入が3件に満たない分は、導入済みのファイルを安定した名前順で
-      // 巡回します。更新時刻の新しいファイルが常に勝つと、古いファイルの
-      // 追記が二度と読まれません。前回選んだファイルの次から再開します。
+      // 導入済みのファイルは、今の頁ではなく、導入済みの全体を辞書順で巡回
+      // します。頁が変わって前回のステップが今の頁に無くても、巡回位置は
+      // 全体の次のステップへ進み、各頁の先頭だけに飢餓化しません。同じ
+      // ステップでは前回選んだファイルの次から再開します。
       if picked.len() < PHASE1_FILES_PER_BATCH {
-        for step in &step_names {
+        let mut introduced_steps: Vec<String> = self
+          .phase1_introduced
+          .iter()
+          .map(|path| phase1_step_key(path))
+          .collect::<std::collections::BTreeSet<_>>()
+          .into_iter()
+          .collect();
+        if let Some(last) = &self.phase1_last_step {
+          if let Some(position) = introduced_steps.iter().position(|step| step == last) {
+            introduced_steps.rotate_left(position + 1);
+          }
+        }
+        for step in &introduced_steps {
           if picked.len() >= PHASE1_FILES_PER_BATCH {
             break;
           }
           if picked.iter().any(|path| phase1_step_key(path) == *step) {
             continue;
           }
-          let mut candidates: Vec<&(PathBuf, String, Option<std::time::SystemTime>)> =
-            files.iter().filter(|(_, candidate_step, _)| candidate_step == step).collect();
-          candidates.sort_by(|a, b| a.0.cmp(&b.0));
+          let mut candidates: Vec<&PathBuf> =
+            self.phase1_introduced.iter().filter(|path| phase1_step_key(path) == *step).collect();
+          candidates.sort();
           if candidates.is_empty() {
             continue;
           }
           let picked_index = match self.phase1_last_file.get(step) {
             | Some(last) => candidates
               .iter()
-              .position(|candidate| &candidate.0 == last)
+              .position(|candidate| *candidate == last)
               .map_or(0, |index| (index + 1) % candidates.len()),
             | None => 0,
           };
-          if let Some((path, _, _)) = candidates.get(picked_index) {
+          if let Some(path) = candidates.get(picked_index) {
             picked.push((*path).clone());
           }
         }
@@ -369,10 +392,17 @@ impl RunLogReader {
         *rounds <= observed || full.contains(path)
       });
       self.session_record_cursor_rounds.retain(|path, _| self.session_record_cursors.contains_key(path));
-      self.session_record_seek.retain(|path, _| self.session_record_cursors.contains_key(path));
+      // 末尾探索の途中経過は、まだ読み位置を持たないファイルのものです。読み位置が
+      // できたか、ファイルが消えたときだけ捨て、探索中のファイルの経過は次のバッチへ
+      // 残します。
+      self.session_record_seek.retain(|path, _| {
+        !self.session_record_cursors.contains_key(path)
+          && !matches!(fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+      });
     }
     let mut records = Vec::new();
     let mut skipped = 0usize;
+    let mut skipped_head = false;
     // 解析の作業領域の上限は、本体ログと同じく追記読みのバッチで数えます。
     // 見積もりと印はバッチで本体と分け合い、呼び出しの始めに合計を引き継いで
     // 終わりに戻します。
@@ -417,6 +447,10 @@ impl RunLogReader {
             match started {
               | Some((start, discarding)) => {
                 self.session_record_seek.remove(&path);
+                if start > 0 {
+                  // 末尾より前のバイトを読んでいないため、その履歴は欠落です。
+                  skipped_head = true;
+                }
                 cursor.offset = start;
                 cursor.discarding = discarding;
                 cursor.prefix = discarding;
@@ -495,7 +529,7 @@ impl RunLogReader {
     if in_batch {
       self.batch_work = work;
     }
-    SessionRecordBatch { records, skipped }
+    SessionRecordBatch { records, skipped, skipped_head }
   }
 }
 
