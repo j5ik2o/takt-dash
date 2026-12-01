@@ -275,6 +275,8 @@ pub struct RunLogReader {
   /// 完了していた巡回の数。完了した巡回による消失の確定は、この数より後の
   /// 周回に対してだけ行います。
   session_record_cursor_rounds: std::collections::HashMap<PathBuf, u64>,
+  /// セッション記録側の末尾探索の途中経過（活動側の状態とは別に持ちます）。
+  session_record_seek: std::collections::HashMap<PathBuf, (u64, Option<u64>)>,
   /// このバッチで読んでよい残りバイト数。本体・付随・セッション・活動集計で共有します。
   /// 既定は無制限で、追記読みのバッチ（[`RunLogReader::begin_input_batch`]）だけが
   /// 1 MiB の上限を適用します。要約・詳細の集計読みは従来どおり全体を読みます。
@@ -335,6 +337,7 @@ impl RunLogReader {
       sessions: BTreeMap::new(),
       session_record_cursors: BTreeMap::new(),
       session_record_cursor_rounds: std::collections::HashMap::new(),
+      session_record_seek: std::collections::HashMap::new(),
       input_budget: u64::MAX,
       dir_walks: BTreeMap::new(),
       phase1_started: false,

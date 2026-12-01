@@ -230,6 +230,7 @@ impl RunLogReader {
           self.source_replaced = true;
           self.session_record_cursors.remove(&path);
           self.session_record_cursor_rounds.remove(&path);
+          self.session_record_seek.remove(&path);
           fresh
         },
         | None => fresh,
@@ -278,6 +279,10 @@ impl RunLogReader {
   /// 縮小したファイルは先頭から読み直します。消えたファイルの読み位置は、巡回が
   /// 1周して全ファイルを確認できた時点で捨てます。phase1-execution のファイルは
   /// 活動と分け合う選択（1バッチに最大3件）に従います。
+  /// phase1 の記録は、正常な `provider_event`（`event` がオブジェクトの行）だけを
+  /// 返します。対象でない行は読み位置だけを進め、採番も欠落の数えも行いません。
+  /// 初めて読む phase1 のファイルは、活動と同じ末尾64 KiBの境界から読み、
+  /// 1バッチに50行までを読みます。
   /// 読みは1バッチの入力予算（本体ログと活動集計とで共有する合計1 MiB）の範囲で
   /// 行い、予算を使い切った分は読み位置を残して次回へ回します。解釈できない行と
   /// 上限より長い行は、飛ばした件数として数えます。
@@ -334,6 +339,7 @@ impl RunLogReader {
         *rounds <= observed || full.contains(path)
       });
       self.session_record_cursor_rounds.retain(|path, _| self.session_record_cursors.contains_key(path));
+      self.session_record_seek.retain(|path, _| self.session_record_cursors.contains_key(path));
     }
     let mut records = Vec::new();
     let mut skipped = 0usize;
@@ -368,7 +374,38 @@ impl RunLogReader {
           self.sessions.remove(&path);
           Cursor { offset: 0, inode, discarding: false, prefix: false, partial: Vec::new() }
         },
-        | None => Cursor { offset: 0, inode, discarding: false, prefix: false, partial: Vec::new() },
+        | None => {
+          let mut cursor = Cursor { offset: 0, inode, discarding: false, prefix: false, partial: Vec::new() };
+          if source == "session" && metadata.len() > ACTIVITY_TAIL_BYTES {
+            // 初めて読む phase1 のファイルは、活動と同じ末尾64KiBの境界から
+            // 読み始めます。境界の探索が終わるまでは読みを始めず、途中経過は
+            // 記録側だけの状態へ残して、次の読みで続きから探索します。
+            let mut progress = self.session_record_seek.get(&path).copied();
+            let started = File::open(&path).ok().and_then(|mut file| {
+              tail_start(&mut file, metadata.len(), &mut self.input_budget, &self.batch_guard, &mut progress)
+            });
+            match started {
+              | Some((start, discarding)) => {
+                self.session_record_seek.remove(&path);
+                cursor.offset = start;
+                cursor.discarding = discarding;
+                cursor.prefix = discarding;
+              },
+              | None => {
+                match progress {
+                  | Some(progress) => {
+                    self.session_record_seek.insert(path.clone(), progress);
+                  },
+                  | None => {
+                    self.session_record_seek.remove(&path);
+                  },
+                }
+                continue;
+              },
+            }
+          }
+          cursor
+        },
       };
       let Ok(mut file) = File::open(&path) else {
         continue;
@@ -384,6 +421,8 @@ impl RunLogReader {
       let base = LinePump::new(file, std::mem::take(&mut cursor.partial), cursor.discarding);
       // 先頭の部分行の読み捨ての続きは、過大行として知らせません。
       let base = if cursor.prefix { base.silent_discard() } else { base };
+      // phase1 のファイルは、活動と同じく1バッチに50行までを読みます。
+      let base = if source == "session" { base.with_max_lines(ACTIVITY_LINES_PER_FILE) } else { base };
       let mut pump = base.with_stop(self.batch_guard.clone()).with_cap(cap.clone());
       pump.run(&mut self.input_budget, &mut |line| match line {
         | PumpedLine::Oversized => skipped += 1,
@@ -402,6 +441,14 @@ impl RunLogReader {
             if work >= WORKING_TRIP_BYTES {
               cap.store(false, Ordering::SeqCst);
             }
+          }
+          // phase1 の記録は、正常な provider_event だけを窓へ入れます。対象で
+          // ない行は読み位置だけを進め、採番も欠落の数えも行いません。
+          if source == "session"
+            && !(record.get("kind").and_then(Value::as_str) == Some("provider_event")
+              && record.get("event").is_some_and(Value::is_object))
+          {
+            return;
           }
           records.push(SessionRecord { record, source, filename: filename.clone() });
         },
