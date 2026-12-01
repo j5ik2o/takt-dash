@@ -38,7 +38,7 @@
 
 ### 8 種外ファイルの遮断（PR #491 差分・付随ログ・非 JSONL）
 
-- `backend/src/run_log/session.rs::read_session_records`（`:352-358`）は現在 `SESSION_LOG_SIDECAR_SUFFIXES` から `-otel-session-shadow.jsonl` のみを除外しており、`-prompts.jsonl` と `-usage-events.phase*.jsonl` を開いている。フェーズ 1 では付随ファイルの許可を **`-provider-events.jsonl` と `-usage-events.jsonl` のホワイトリスト**へ改め、`-prompts.jsonl`・`-usage-events.phase*.jsonl`・`-otel-session-shadow.jsonl` への `open` / `metadata` を 0 回とする。欠けた使用量を 0 とみなしたり二重計上したりしない。
+- `backend/src/run_log/session.rs::read_session_records`（`:352-358`）は現在 `SESSION_LOG_SIDECAR_SUFFIXES`（`backend/src/run_log/mod.rs:62-68`）から `-otel-session-shadow.jsonl` のみを除外しており、`-prompts.jsonl` と `-usage-events.phase.jsonl`（実名表記はワイルドカードなしの `-usage-events.phase.jsonl`）を開いている。フェーズ 1 では付随ファイルの許可を **`-provider-events.jsonl` と `-usage-events.jsonl` のホワイトリスト**へ改め、`-prompts.jsonl`・`-usage-events.phase.jsonl`・`-otel-session-shadow.jsonl` への `open` / `metadata` を 0 回とする。欠けた使用量を 0 とみなしたり二重計上したりしない。
 - `latest_log_update`（`run_log/mod.rs:767`）と `phase1` 活動集計・記録構築の対象は、いずれも通常の `.jsonl` ファイルに限定する（現行の `regular_files` が拾う非 JSONL 通常ファイルを除外する）。
 - `.takt/config.yaml`・`state.json` は 8 種に含めない。会話履歴（`backend/src/conversation.rs`：要件 4 章）と taktDash 自身の設定ファイル・SQLite（`config.rs:299`, `main.rs:70`）は別系統であり `RunFileSource` へ移さない。
 
@@ -157,12 +157,12 @@
 
 ### 6.2 proto 互換設計と移行手順
 
-`proto/taktdash.proto` の `message Project`（現在フィールド 1〜8）に以下を追加する：
+`proto/taktdash.proto` の `message Project`（現在フィールド 1〜8）に以下を追加し、既存のフィールド 8 のコメントも「Local 所属の既知上限（キー無ければ既定値 1）であり、`concurrency_unknown` が `true` のときは `0`」へ更新する（フィールド番号・型は不変、生成コード `frontend/web/src/proto/taktdash.ts` も `make proto-gen` で同期する）：
 
 ```protobuf
 message Project {
   // 1..7 既存維持
-  int32 concurrency = 8;          // 既知の同時実行上限。concurrency_unknown が true のときは 0
+  int32 concurrency = 8;          // 既知の同時実行上限（Local の .takt/config.yaml、キー無ければ既定値 1）。concurrency_unknown が true のときは 0
   bool concurrency_unknown = 9;   // 接続先・所属未確定等により上限が不明なとき true
 }
 ```
@@ -173,7 +173,21 @@ message Project {
 | 新版・既知（`concurrency_unknown = false`, 正数） | 従来の正数を表示 | 同じ正数を表示 |
 | 新版・不明（`concurrency_unknown = true`, フィールド 8 は 0） | フィールド 9 を無視し 0 として表示・合計（移行時の制約） | 個別は「上限不明」。混在・全件不明ともサーバー別・全体の合計分母と割合バーを表示せず、実行中件数のみ残し、読み上げに「上限不明」を返す |
 
-- **移行順**：新 Web/BFF（`restore-state.ts`, `overview-projects.ts`, `overview-content.tsx`）を先に配備し、次に新 backend を配備する。新 Web は `concurrency_unknown === true` の値を 0 や 1 に正規化しない。
+- **移行順**：新 Web/BFF（`restore-state.ts`, `overview-projects.ts`, `dashboard.ts`, `overview-content.tsx`）を先に配備し、次に新 backend を配備する。新 Web は `concurrency_unknown === true` の値を 0 や 1 に正規化しない。
+
+### 6.3 Web 側の `RunLimit` 型変更先と複数プロジェクト合計時の分母の扱い
+
+- **型の変更先**：
+  - `frontend/web/src/state/domain-primitives.ts`：`RunLimit` 自体は既存の検証済み非負整数ブランド型（`number & { readonly __brand: "RunLimit" }`）として維持する（`0` や負数に「不明」を紛れ込ませない）。
+  - `frontend/web/src/state/restore-state.ts`：`DashboardProject.concurrency` を `RunLimit | undefined`（`undefined` = 上限不明）とし、`concurrencyUnknown: boolean` を保持する。`toProject` では `value.concurrencyUnknown === true` のとき `concurrency: undefined` とし、`toRunLimit(0)` や `1` への正規化を行わない。
+  - `frontend/web/src/state/overview-projects.ts`：`OverviewProjectView.concurrency` および `summarizeOverviewProjects` が返す `runLimit` を `RunLimit | undefined` に変更する。
+  - `frontend/web/src/state/dashboard.ts`：`OverviewView.runLimit` を `RunLimit | undefined` に変更する。
+- **複数プロジェクト合計時の分母の扱い**：
+  - 対象プロジェクトが 0 件のときは `toRunLimit(0)`、1 件以上かつ**全件が既知**のときのみ合算した `toRunLimit(sum)` を返す。
+  - 1 件でも `concurrency === undefined`（または `concurrencyUnknown === true`）を含む場合（**混在・全件不明の双方**）は、既知分だけの部分合計を分母にせず、合計の `runLimit` を **`undefined`（不明）** とする（サーバー別集計・全体集計で同一規則）。
+- **表示と読み上げ（`frontend/web/src/components/overview-content.tsx`）**：
+  - 全体 KPI カード：`view.runLimit === undefined` のとき、実行中件数（`view.runningRuns`）は残し、`/ N 件` の分母表記と割合バー（`runUsagePercent` による幅指定バー）を描画せず、「上限不明」を表示・読み上げ（`aria-label`）する。
+  - プロジェクトカード：`project.concurrency === undefined` のとき、`{project.concurrency} 件`（0 件）と出さず、「同時実行の上限は不明です。」／「実行中の run は {project.runningRuns} 件で、同時実行の上限は不明です。」を表示する。
 
 ---
 
