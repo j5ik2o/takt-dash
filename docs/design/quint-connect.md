@@ -234,7 +234,7 @@ TypeScript 側には有力候補として `state-stream-watchdog`（`openStateSt
 | **高（次弾）** | `refresh-demand` | Rust | `backend/src/refresh.rs` | 純粋な登録簿状態機械で接続コストが低い |
 | **高（次弾）** | `poller-tiers` | Rust | `backend/src/poller.rs` / `poller_cycle.rs` | ティア判定ロジックの切り出し確認のうえ接続 |
 | **高（次弾）** | `decision-offline-actions` | TS | `frontend/web/src/components/decision-actions.tsx`, `decision-actions-view.tsx`, `confirm-dialog.tsx`, `frontend/web/src/state/decision-actions.ts` | **導入済み**（`frontend/web/mbt/decision-offline-actions.mbt.test.ts`, `seed=0x450`, 100 トレース、全 9 有効 action + 全 3 種別到達） |
-| **中** | `decision-pending-check` | Rust | `backend/src/grpc/writes.rs` | ストア＋台帳の結合ドライバ |
+| **中（導入済み）** | `decision-pending-check` | Rust | `backend/src/grpc/writes.rs`（`pending_check_mbt_tests.rs`） | `pendingCheck.qnt`（`fixed`, `seed = "0x319"`, 100 トレース × 20 ステップ）を `TaktDashServiceImpl` + `StateStore` + インプロセス HTTP fake takt-mcp へ接続済み |
 | **中** | `activity-failure-events` | Rust | `backend/src/events.rs`, `poller.rs` | イベント記録遷移へ接続 |
 | **中** | `poller-event-recording` | Rust | `backend/src/events.rs`, `poller.rs` | 同上 |
 | **中** | `merge-wait-start` | Rust | `backend/src/grpc/writes.rs` 等 | 状態遷移境界を確認して接続 |
