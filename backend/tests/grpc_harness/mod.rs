@@ -52,6 +52,7 @@ pub struct GrpcHarnessBuilder {
   http_read:     bool,
   http_write:    bool,
   http_behavior: Option<&'static str>,
+  file_host:     Option<&'static str>,
 }
 
 impl Default for GrpcHarnessBuilder {
@@ -70,6 +71,7 @@ impl Default for GrpcHarnessBuilder {
       http_read:     false,
       http_write:    false,
       http_behavior: None,
+      file_host:     Some("local"),
     }
   }
 }
@@ -111,6 +113,12 @@ impl GrpcHarnessBuilder {
   /// 常駐 HTTP サーバーの mock に、障害を再現する挙動を指定する。
   pub fn http_behavior(mut self, behavior: &'static str) -> Self {
     self.http_behavior = Some(behavior);
+    self
+  }
+
+  /// 読み取りサーバーの `fileHost` 宣言を省略する（所属未確定 `ServerHost::Unknown` の検証用）。
+  pub fn without_file_host(mut self) -> Self {
+    self.file_host = None;
     self
   }
 
@@ -178,20 +186,27 @@ impl GrpcHarnessBuilder {
         "env": {}
       })
     };
+    let file_host = self.file_host;
+    let with_file_host = |mut entry: Value| -> Value {
+      if let Some(host) = file_host {
+        entry["fileHost"] = json!(host);
+      }
+      entry
+    };
     let mut mcp_servers = serde_json::Map::new();
     for server_id in servers.keys() {
       if let Some(http) = &http {
         mcp_servers.insert(
           server_id.clone(),
-          json!({
+          with_file_host(json!({
             "type": "http",
             "url": http.url(),
             "headers": { "Authorization": format!("Bearer {}", http.token()) },
-          }),
+          })),
         );
         mcp_servers.insert(format!("{server_id}-write"), stdio_entry(directory.path()));
       } else {
-        mcp_servers.insert(server_id.clone(), stdio_entry(directory.path()));
+        mcp_servers.insert(server_id.clone(), with_file_host(stdio_entry(directory.path())));
       }
     }
     let write_server_of = |project: &Project| {

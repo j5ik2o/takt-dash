@@ -308,6 +308,7 @@ async fn red_3_unknown_host_never_reads_local_config_or_run_files() {
   let harness = GrpcHarness::builder()
     .single_project(project("takt-dash", Path::new("/placeholder")), server_meta(), state)
     .http_read()
+    .without_file_host()
     .build();
 
   // ローカルに .takt/config.yaml（concurrency: 7）と別 workflow の run を配置する。
@@ -495,6 +496,7 @@ async fn red_6b_unknown_host_mcp_failure_does_not_fallback_to_local_or_unsupport
     .single_project(project("takt-dash", Path::new("/placeholder")), server_meta(), state)
     .http_read()
     .http_behavior("error-get-run")
+    .without_file_host()
     .build();
 
   // ローカルには読める run r1 が存在するが、fileHost 未宣言（Unknown）のため使ってはならない。

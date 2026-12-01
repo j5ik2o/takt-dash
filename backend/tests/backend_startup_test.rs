@@ -68,7 +68,7 @@ fn each_backend_start_is_recorded_once_in_the_activity() {
   let config_path = directory.path().join("taktdash.config.json");
   let sqlite_path = directory.path().join("events.sqlite");
   let config = json!({
-    "mcpServers": { "mac-mini": { "command": "node", "args": [mock_script().display().to_string(), "--state", state_path.display().to_string()], "env": {} } },
+    "mcpServers": { "mac-mini": { "command": "node", "args": [mock_script().display().to_string(), "--state", state_path.display().to_string()], "env": {}, "fileHost": "local" } },
     "servers": { "mac-mini": { "name": "j5ik2o-mac-mini", "kind": "Mac mini", "concurrency": 4 } },
     "projects": [ { "name": "takt-dash", "server": "mac-mini", "about": "説明", "cwd": project_dir.display().to_string() } ],
     "intervalSeconds": 1,

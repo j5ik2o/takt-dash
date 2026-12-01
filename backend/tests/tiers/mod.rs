@@ -100,7 +100,7 @@ impl Fixture {
     let db = root.join("activity.sqlite");
     let config = root.join("config.json");
     replace(&config,json!({
- "mcpServers":{"mock":{"type":"http","url":server.url(),"headers":{"Authorization":format!("Bearer {}",server.token())}}},
+ "mcpServers":{"mock":{"type":"http","url":server.url(),"headers":{"Authorization":format!("Bearer {}",server.token())},"fileHost":"local"}},
  "servers":{"mock":{"name":"mock","kind":"Mac mini","concurrency":4}},
  "projects":[{"name":"project","server":"mock","writeServer":"mock","about":"","cwd":cwd}],
  "intervalSeconds":30,"thresholds":{"pendingDecisionStaleMinutes":240,"runLogSilentMinutes":10},

@@ -353,7 +353,7 @@ fn concurrency_resolved_from_takt_config(takt_config: Option<&str>) -> i32 {
   }
   let config_path = directory.path().join("taktdash.config.json");
   let config_text = format!(
-    r#"{{ "mcpServers": {{ "mini": {{ "command": "node", "args": [] }} }},
+    r#"{{ "mcpServers": {{ "mini": {{ "command": "node", "args": [], "fileHost": "local" }} }},
          "servers": {{ "mini": {{ "name": "Mac mini", "kind": "Mac mini" }} }},
          "projects": [ {{ "name": "proj", "server": "mini", "cwd": "{}" }} ] }}"#,
     project_dir.display()
