@@ -621,3 +621,7 @@ mod tests {
     }
   }
 }
+
+#[cfg(all(test, feature = "quint-mbt"))]
+#[path = "merge_wait_start_mbt_tests.rs"]
+mod mbt_tests;
