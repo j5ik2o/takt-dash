@@ -72,6 +72,7 @@ export function degradeUnguaranteedUpdates(updates: RunUpdates): RunUpdates {
     records: [],
     oldestSequence: 0,
     nextSequence: 0,
+    historyOmitted: undefined,
     lastSuccessAt: undefined,
     tailUnconfirmed: false,
   };

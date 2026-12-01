@@ -60,6 +60,14 @@ export const toPublicUpdates = (updates: GetRunUpdatesResponse): GetRunUpdatesRe
   // 応答だけで適用する。未保証の応答では窓そのものを落とし、確定済みの表示と
   // 位置と鮮度を、検証していない世代や空の reset で上書きさせない（issue #80 A1）。
   ...(updates.recordVersion === 1
-    ? { epoch: 0, reset: false, oldestSequence: 0, nextSequence: 0, lastSuccessAt: undefined, tailUnconfirmed: false }
+    ? {
+        epoch: 0,
+        reset: false,
+        oldestSequence: 0,
+        nextSequence: 0,
+        historyOmitted: false,
+        lastSuccessAt: undefined,
+        tailUnconfirmed: false,
+      }
     : {}),
 });
