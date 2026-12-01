@@ -184,10 +184,62 @@ test("実 run 採取: scope 自体が欠落した遷移観測は確定通過に�
   assert.doesNotMatch(card.description, /戻った/);
 });
 
+test("サイズ上限（案 A）: observations が 256 件または 32 KiB を超えると history.complete=false に縮退する", () => {
+  const scope = { executionGeneration: "gen-1", callPath: [] as const };
+  const overCount: TransitionObservation[] = Array.from({ length: 257 }, (_, i) => ({
+    from: "A",
+    ruleIndex: 0,
+    fromExecution: i + 1,
+    result: { kind: "traversed", stepId: "B", execution: i + 1 },
+    scope,
+  }));
+  const longGen = `gen-${"x".repeat(4096)}`;
+  const overBytes: TransitionObservation[] = Array.from({ length: 10 }, (_, i) => ({
+    from: "A",
+    ruleIndex: 0,
+    fromExecution: i + 1,
+    result: { kind: "traversed", stepId: "B", execution: i + 1 },
+    scope: { executionGeneration: longGen, callPath: [] },
+  }));
+  const bundle = {
+    owner: RUN_ID,
+    manifestDigest: DIGEST,
+    manifestVerified: true,
+    definitionsVerified: true,
+    formatVersion: 1,
+    rootDefinitionId: "abc",
+    definition: { startId: "A", singleLevel: true, complete: true, nodes: ABC_NODES },
+  };
+  for (const [label, executionGeneration, observations] of [
+    ["件数上限(256件)超過", "gen-1", overCount],
+    ["バイト上限(32KiB)超過", longGen, overBytes],
+  ] as const) {
+    const supply = prepareWorkflowCardInput({
+      card: { run: RUN_ID, callPath: [], currentName: "B", runStatus: "running" },
+      bundle,
+      runtimeBinding: { run: RUN_ID, manifestDigest: DIGEST },
+      records: {
+        run: RUN_ID,
+        manifestDigest: DIGEST,
+        executionGeneration,
+        callPath: [],
+        current: { stepId: "B", execution: 1 },
+        history: { complete: true, observations },
+      },
+    });
+    assert.equal(supply.evidence.snapshot?.transitions?.complete, false, `${label}は complete=false に縮退する`);
+  }
+});
+
 test("proto/BFF/復元: Run の workflowProgress は field 20 で往復し、空の callPath と欠落を区別する", () => {
   const state = createDashboardState();
   const baseRun = Run.toJSON(state.runs[0]!) as Record<string, unknown>;
-  const withTopLevel = Run.fromJSON({ ...baseRun, publicProjectionVersion: 1, workflowProgress: createVerifiedPayload() });
+  const unverifiedFetched = { initialStep: "unverified_mcp_step", complete: true, steps: [] };
+  const withTopLevel = Run.fromJSON({
+    ...baseRun,
+    publicProjectionVersion: 1,
+    workflowProgress: { ...createVerifiedPayload(), fetchedDefinition: unverifiedFetched },
+  });
   const encoded = Run.encode(withTopLevel).finish();
   assert.ok(wireFieldNumbers(encoded).includes(20), "Run.workflow_progress は field 20 で符号化する");
 
@@ -196,6 +248,7 @@ test("proto/BFF/復元: Run の workflowProgress は field 20 で往復し、空
     | Record<string, unknown>
     | undefined;
   assert.ok(decodedProgress !== undefined, "decode 後に Run.workflowProgress を保持する");
+  assert.equal(decodedProgress.fetchedDefinition, undefined, "案 A: 未検証 fetchedDefinition を wire に載せない");
   assert.deepEqual((decodedProgress.targetCallPath as Record<string, unknown> | undefined)?.segments, []);
   const decodedSnap = decodedProgress.runtimeSnapshot as Record<string, unknown> | undefined;
   assert.deepEqual((decodedSnap?.callPath as Record<string, unknown> | undefined)?.segments, []);
