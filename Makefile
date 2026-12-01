@@ -1,4 +1,4 @@
-.PHONY: fmt clippy test typecheck lint proto-gen proto-check coverage done e2e e2e-build e2e-prod e2e-screenshots e2e-skip-only-check prod-check workflow-inspect takt-check
+.PHONY: fmt clippy test typecheck lint proto-gen proto-check coverage done quint-mbt e2e e2e-build e2e-prod e2e-screenshots e2e-skip-only-check prod-check workflow-inspect takt-check
 
 BASE_URL ?= http://127.0.0.1:3000
 
@@ -98,6 +98,13 @@ done:
 	$(MAKE) typecheck
 	$(MAKE) lint
 	$(MAKE) coverage
+
+# Quint MBT（quint-connect / @firfi/quint-connect）。make done には入れず、CI の quint-mbt ジョブと手元で流す。
+quint-mbt:
+	test -x node_modules/.bin/quint || npm ci
+	test -d frontend/web/node_modules || npm --prefix frontend/web ci
+	PATH="$(CURDIR)/node_modules/.bin:$$PATH" cargo test -p takt-dash-backend --locked --features quint-mbt -- mbt
+	QUINT_BIN="$(CURDIR)/node_modules/.bin/quint" npm --prefix frontend/web run test:mbt
 
 e2e-skip-only-check:
 	! grep -RInE 'test\.(skip|only)([^A-Za-z0-9_]|$$)' e2e/tests e2e/smoke
