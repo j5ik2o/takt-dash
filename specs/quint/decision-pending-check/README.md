@@ -10,6 +10,7 @@
 | --- | --- |
 | `pendingCheck.qnt` | 状態機械、不変条件、進行の条件 |
 | `pendingCheck_test.qnt` | issue の筋書きを修正前と修正案でたどるテスト |
+| `mutants.sh` | 不変条件が恒真でないことと、各 action・進行の条件の到達を確かめるスクリプト。CI には載せず、仕様を直したときに手元で流す |
 
 `pendingCheck.qnt` は遷移を 2 つの定数で切り替えます。
 
@@ -101,3 +102,15 @@ quint test pendingCheck_test.qnt --main=pendingCheck_test
 ```
 
 7 件すべて成功。`staleRevisionIsSentBeforeFixTest` と `answerToAnotherGoalIsSentBeforeFixTest` は、修正前の遷移で食い違う書き込みが takt へ送られることを固定します。`approvedRevisionIsNotReusedTest` は、承認済みの revision を表示したままの画面からの承認が、あとからできた登録案に適用されないことを固定します。
+
+## 変異検査と action 到達確認
+
+```sh
+specs/quint/decision-pending-check/mutants.sh
+```
+
+リポジトリの根から実行します（約 13 秒）。既定は `--max-steps=20 --max-samples=50000 --seed=0x319`、跡の数は 1,000 本で、`STEPS`・`SAMPLES`・`SEED`・`TRACES` で変えられます。
+
+- 原本の確認：`quint typecheck`、`quint test`（7 件）、`fixed` の `quint run`（`writesMatchPendingList and appliedRevisionIsCurrent` が違反なし、進行の条件 3 件がすべて到達）を通します。
+- 変異検査：行を 1 つ置き換えた変異を `fixed` で流し、4 つの不変条件（`sentRevisionIsListed`・`sentAnswerGoesToListedGoal`・`writesMatchPendingList`・`appliedRevisionIsCurrent`）のどれにも違反（`[violation]`、終了コード非 0）が出ることを確かめます。対照として、`TAKT_GUARD` を外した変異が `writesMatchPendingList` を破らないことも確かめます。
+- action 到達：`--mbt` で書き出した跡（1,000 本・20 手）で、`taktRevise`・`poll`・`render`・`decideRegistration`・`answer` の 5 つがすべて 1 回以上起きることを確かめます。
