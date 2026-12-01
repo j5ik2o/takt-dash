@@ -296,3 +296,7 @@ mod stop_deadline_tests {
     }
   }
 }
+
+#[cfg(all(test, feature = "quint-mbt"))]
+#[path = "poller_tiers_mbt_tests.rs"]
+mod tiers_mbt_tests;

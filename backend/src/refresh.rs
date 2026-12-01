@@ -310,3 +310,7 @@ impl Drop for DemandGuard {
     self.demand.release(&self.screen, self.id);
   }
 }
+
+#[cfg(all(test, feature = "quint-mbt"))]
+#[path = "refresh_mbt_tests.rs"]
+mod mbt_tests;
