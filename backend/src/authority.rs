@@ -94,7 +94,9 @@ impl ActivityAuthority {
   pub fn start(&mut self, scope: &str) -> io::Result<()> {
     let lock = self.open_lock()?;
     lock.lock()?;
-    let existing = read_generation(&self.authority_path);
+    // 既存ファイルが読めない・不正・未知の版なら、世代 1 へ戻さず起動を失敗させる。
+    // 初回でファイルが無い場合だけ、設計どおり世代 1 から始める。
+    let existing = read_generation(&self.authority_path)?;
     self.generation = existing.map(|value| value.saturating_add(1)).unwrap_or(1);
     self.scope = scope.to_owned();
     let result = self.write_record(STATUS_APPLYING);
@@ -239,11 +241,27 @@ pub fn authority_path(sqlite_path: &Path) -> PathBuf {
   parent.join(AUTHORITY_FILE_NAME)
 }
 
-fn read_generation(path: &Path) -> Option<u64> {
+/// 既存の権威ファイルから世代を読む。ファイルが無ければ `None`（初回起動）を返し、
+/// 読取不能・不正 JSON・未知の版・不正な世代はエラーにしてフェイルクローズさせる。
+fn read_generation(path: &Path) -> io::Result<Option<u64>> {
   let mut raw = String::new();
-  File::open(path).ok()?.read_to_string(&mut raw).ok()?;
-  let record: AuthorityRecord = serde_json::from_str(&raw).ok()?;
-  (record.version == RECORD_VERSION && record.generation >= 1).then_some(record.generation)
+  match File::open(path) {
+    | Ok(mut file) => {
+      file.read_to_string(&mut raw)?;
+    },
+    | Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
+    | Err(error) => return Err(error),
+  }
+  let record: AuthorityRecord = serde_json::from_str(&raw).map_err(|error| {
+    io::Error::new(io::ErrorKind::InvalidData, format!("activity authority record is invalid: {error}"))
+  })?;
+  if record.version != RECORD_VERSION || record.generation < 1 {
+    return Err(io::Error::new(
+      io::ErrorKind::InvalidData,
+      "activity authority record has an unsupported version or generation",
+    ));
+  }
+  Ok(Some(record.generation))
 }
 
 fn new_publisher_id(pid: u32) -> String {

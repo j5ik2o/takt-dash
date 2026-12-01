@@ -3,7 +3,7 @@
 // 参照は発行から24時間だけ有効で、期限ちょうどから失効として扱う。発行の直列化と
 // 容量判定は同一トランザクションで行い、複数の記録は依存ごと一括で確定する。
 import { randomUUID } from "node:crypto";
-import { existsSync, mkdirSync } from "node:fs";
+import { existsSync, mkdirSync, statSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
 
@@ -105,8 +105,17 @@ function assertSchemaAndIdentity(db: StoreDatabase, env: NodeJS.ProcessEnv): voi
 }
 
 export function openDatabase(path: string, env: NodeJS.ProcessEnv, create: boolean): StoreDatabase {
+  const expectedId = env[ACTIVITY_VIEWS_ID_ENV];
+  const identityRequired = expectedId !== undefined && expectedId !== "";
   if (!create && !existsSync(path)) {
     throw new ActivityViewsError("activity views database is not placed");
+  }
+  // 識別子を指定した書込オープンでは、欠落パスや空ファイルを新しい DB として
+  // 初期化しない。誤って指定した先を汚染せず、そのままフェイルクローズする。
+  if (create && identityRequired) {
+    if (!existsSync(path) || statSync(path).size === 0) {
+      throw new ActivityViewsError("activity views database is not placed");
+    }
   }
   let db: StoreDatabase;
   try {
@@ -119,6 +128,11 @@ export function openDatabase(path: string, env: NodeJS.ProcessEnv, create: boole
   }
   try {
     db.exec("PRAGMA busy_timeout = 5000");
+    // 識別子を指定した書込オープンは、スキーマ初期化より先に識別子とスキーマ版を
+    // 検査する。未知の DB を初期化・追記してから拒否することがないようにする。
+    if (create && identityRequired) {
+      assertSchemaAndIdentity(db, env);
+    }
     if (create) {
       initializeSchema(db);
     }

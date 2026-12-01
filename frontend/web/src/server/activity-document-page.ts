@@ -49,11 +49,18 @@ const shell = (loaded: LoadedActivity, children: ReactNode): ReactElement =>
   });
 
 /** 活動も概要も裏付けられないときは、行・候補・集計を出さず不通案内だけを返す。 */
-async function renderUnavailable(loaded: LoadedActivity): Promise<Response> {
+async function renderUnavailable(
+  authority: NonNullable<ReturnType<typeof readActivityAuthority>>,
+  params: URLSearchParams,
+  loaded: LoadedActivity,
+): Promise<Response> {
   const html = await renderActivityDocument(
     "アクティビティ | taktDash",
     shell(loaded, createElement(BackendUnavailableOver, { situation: loaded.situation })),
   );
+  if (!sameActivityAuthority(authority, readActivityAuthority())) {
+    return renderAuthorityUnavailable(params);
+  }
   return htmlResponse(html);
 }
 
@@ -169,12 +176,20 @@ export async function renderActivityPage(
   }
   savePartialCopies(scope, loaded, now);
   if (loaded.response === undefined || (!loaded.overviewOk && loaded.overviewCopy === undefined)) {
-    return renderUnavailable(loaded);
+    return renderUnavailable(authority, params, loaded);
   }
   const candidates = prepareCandidates(scope, loaded, now);
   const query = readActivityQuery(params);
   const candidateByPid = new Map((candidates.snapshot?.projects ?? []).map((project) => [project.pid, project]));
+  // 折畳みは選択集合の新規保存を伴うため、確定の直前にも権威を再照合する。
+  if (!sameActivityAuthority(authority, readActivityAuthority())) {
+    return renderAuthorityUnavailable(params);
+  }
   const fold = foldLargeSelection(scope, query, candidateByPid);
+  // 303 を返す直前に再照合し、世代が切り替わっていれば保存済みでも開示しない。
+  if (!sameActivityAuthority(authority, readActivityAuthority())) {
+    return renderAuthorityUnavailable(params);
+  }
   if (fold.location !== undefined) {
     return new Response(null, {
       status: 303,
