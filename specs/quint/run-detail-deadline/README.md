@@ -10,6 +10,7 @@ run 詳細の取得（GetRunDetail）が、backend の総上限と Web の gRPC 
 | --- | --- |
 | `runDetailDeadline.qnt` | 状態機械、不変条件、到達の確認 |
 | `runDetailDeadline_test.qnt` | issue の筋書きを修正前・途中の版・修正案でたどるテスト（12 件） |
+| `mutants.sh` | 不変条件が恒真でないことと、到達条件・各 action の到達を流し直す道具。CI には載せず、仕様を直したときに手元で流す |
 
 `runDetailDeadline.qnt` は遷移を 4 つの定数で切り替えます。
 
@@ -105,6 +106,59 @@ quint run runDetailDeadline.qnt --main=fixed --invariant=slowSuccessUnreachable 
 
 - `fixed` の `safety`（10 万件、60 手）：違反なし。
 - `fixed` の到達の確認 2 つ：どちらも違反として見つかる（到達できる）。
+
+### 変異検査と action 到達（`mutants.sh`）
+
+```sh
+specs/quint/run-detail-deadline/mutants.sh
+```
+
+原本（`fixed`）の `safety` が 10 万件・60 手（`seed=0x59`）で違反なし、`runDetailDeadline_test` の 12 件がすべて通り、`current` が `backendAnswersFirst` に違反することを対照として確かめたうえで、以下を検証します。
+
+#### 壊した版（1 行変異 10 件）
+
+`runDetailDeadline.qnt` の 1 行だけを置き換えた最小変異を `fixed`（2 万件・60 手・`seed=0x59`）で流し、`safety` を構成する 8 つの不変条件すべてで狙った `[violation]` が出ることを確かめます。
+
+| ID | 壊した内容 | 狙った不変条件 | 再現の seed |
+| --- | --- | --- | --- |
+| M01 | `fixed` の `BUDGET` を `WEB_DEADLINE` より大きい 55 にする | `backendAnswersFirst` | `0x59` |
+| M02 | `fixed` の `BUDGET` を `CALLS * CALL_TIMEOUT` 未満の 30 に縮める | `readyReadsWithinCallTimeoutsSucceed` | `0xb99` |
+| M03 | `endRequest` で切り離し分岐を外し打ち切りで子プロセスを捨てる | `noKillByCancel` | `0x59` |
+| M04 | `endRequest` で初期化だけを切り離し呼び出し中の打ち切りで子プロセスを捨てる | `noKillByCancel` | `0x329` |
+| M05 | `initDone` で初期化完了後に `procReady` を `true` にしない | `spawnsOnce` | `0x59` |
+| M06 | `advance` で `BUDGET` の期限を次の出来事時刻に含めない | `requestsAreBounded` | `0x329` |
+| M07 | `startRequest` で鍵待ちの `waitingTasks` を二重計上する | `waitingTasksBoundedByWaiters` | `0x329` |
+| M08 | `fixed` で `BUDGET = 15`・`CHECK_WAITER = false` にする（鍵待ち要求が期限切れ後に読み取りを始める） | `noReadsForAbandonedWaits` | `0x59` |
+| M09 | `initDone` で孤立した初期化のあとに `DETACH == "call"` で止めず呼び出しを始める | `noCallsAfterAbandon` | `0x59` |
+| M10 | `callDone` で孤立した呼び出しのあとに `DETACH == "call"` で止めず次の呼び出しを始める | `noCallsAfterAbandon` | `0x8c9` |
+
+`fixed`（`DETACH = "call"`・`BUDGET = 45`）では切り離された op の残り時間は最大 `INIT_TIMEOUT - BUDGET = 15` 秒（`< BUDGET`）のため、鍵待ちの要求が待機中に期限切れになることは起きません。M08 では `BUDGET = 15` と組み合わせて `CHECK_WAITER = false` のときの違反を確認しています。
+
+#### 到達条件（`--witnesses`）
+
+原本の `fixed`（10 万件・60 手・`seed=0x59`）で 2 つの到達条件がどちらも 1 本以上の跡で起きます。
+
+| 条件 | 到達した trace |
+| --- | --- |
+| `not(recoveryAfterInitTimeoutUnreachable)` | 24773 / 100000（24.77%） |
+| `not(slowSuccessUnreachable)` | 49512 / 100000（49.51%） |
+
+#### action 到達（`--mbt --out-itf`）
+
+1000 本・60 手（`seed=0x59`）の跡で、`step` の 9 つの action すべてが有効なモジュールで 1 回以上起き、無効なモジュールでは 0 回であることを確かめます。
+
+| モジュール | `startRequest` | `dequeue` | `abandonedDequeue` | `initDone` | `callDone` | `budgetExpires` | `webDeadlineExpires` | `advance` | `stutter` |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `fixed` | 3000 | 465 | 0 | 1000 | 7927 | 622 | 0 | 9516 | 37470 |
+| `withoutWaiterCheck` | 3000 | 711 | 8 | 1000 | 9000 | 808 | 0 | 10763 | 34710 |
+| `current` | 3000 | 0 | 0 | 1336 | 2985 | 0 | 2365 | 6626 | 43688 |
+
+### 検査規模と限界
+
+- `quint run` は乱数シミュレーションであり、全状態空間の網羅検査（モデル検査）ではありません。原本の `fixed` は 10 万サンプル・最大 60 手（`seed=0x59`）、変異体は各 2 万サンプル・最大 60 手、action 到達は各 1000 トレース・最大 60 手で検査しています。
+- モデルの規模は画面 1 つ・順次要求最大 3 件（`MAX_REQUESTS = 3`）・読み取りレーン 1 本・子プロセス 1 つ・呼び出し 3 回（`CALLS = 3`）に限定しています。
+- 初期化や呼び出しの失敗（期限切れ・輸送エラー・道具エラー）、`stepLogs` のページ読み取り、複数画面からの同時要求、プロセス停止、HTTP 接続先は対象外です（上の「モデルの範囲」を参照）。
+- 仕様と実装コードは機械的には結合していないため、定数や `ReadSource::Stdio` の切り離し実装を変えた際は本仕様と `mutants.sh` を合わせて更新・再実行する必要があります。
 
 ## 更新するタイミング
 
