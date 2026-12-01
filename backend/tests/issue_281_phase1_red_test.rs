@@ -19,12 +19,14 @@ use grpc_harness::GrpcHarness;
 use serde_json::{json, Value};
 use takt_dash_backend::{
   activity::ActivityStore,
-  domain::RunSlug,
+  domain::{RemoteHost, RunSlug, ServerHost},
   mcp::McpClientRegistry,
   poller::Poller,
-  run_log::RunLogReader,
+  run_log::{InitialRead, RunLogReader},
+  run_log_handles::RunLogHandles,
+  run_progress::RunReadFailure,
   store::StateStore,
-  takt_dash::v1::{GetOverviewRequest, GetRunDetailRequest},
+  takt_dash::v1::{get_run_content_request, GetOverviewRequest, GetRunContentRequest, GetRunDetailRequest},
 };
 
 const WORKFLOW_LOCAL: &str = "local-only-workflow";
@@ -167,12 +169,15 @@ fn red_1_static_run_fs_confinement_in_run_files_local() {
   let local_rs = src_root.join("run_files").join("local.rs");
   assert!(local_rs.is_file(), "run 系の直接読みを閉じ込める backend/src/run_files/local.rs が存在する必要があります");
 
-  // 恒久別用途（自前設定/SQLite・会話）およびフェーズ 1 暫定許可（Local 比較鍵）のみを明示許可。
+  // 恒久別用途（自前設定/SQLite・会話・#79 権限ファイル）およびフェーズ 1 暫定許可（Local
+  // 比較鍵）のみを明示許可。 run_log/bundle.rs は run 配下を直接読むため許可せず、run_files::local
+  // への閉じ込めを要求する。
   let allowed: BTreeSet<&str> = BTreeSet::from([
     "run_files/local.rs",
     "config.rs",
     "main.rs",
     "conversation.rs",
+    "authority.rs",
     "mcp/tools/read_keys.rs",
     "mcp/tools/scoped.rs",
   ]);
@@ -526,6 +531,322 @@ async fn red_6b_unknown_host_mcp_failure_does_not_fallback_to_local_or_unsupport
     "上流失敗の固定分類（upstream-failed）を保つこと"
   );
   let _ = RunSlug::try_from("r1").expect("run slug は有効です");
+  drop(client);
+  server.stop().await;
+}
+
+// ============================================================================
+// RED 項目 7（重1）：runSlug が欠落した takt_get_run 応答は補完せず拒否する
+// ============================================================================
+#[tokio::test]
+async fn red_7_takt_get_run_without_run_slug_is_rejected() {
+  let state = json!({
+    "goals": [],
+    "tasks": [
+      {
+        "name": "task-1",
+        "status": "running",
+        "runSlug": "r1",
+        "startedAt": "2026-12-01T01:00:00Z",
+        "currentStep": "implement"
+      }
+    ],
+    "runs": {
+      "r1": {
+        "workflow": WORKFLOW_REMOTE,
+        "status": "running",
+        "currentStep": "implement",
+        "currentIteration": 1,
+        "stepLogs": [],
+        "reports": []
+      }
+    }
+  });
+  let harness = GrpcHarness::builder()
+    .single_project(project("takt-dash", Path::new("/placeholder")), server_meta(), state)
+    .http_read()
+    .without_file_host()
+    .build();
+
+  let mut poller = Poller::new(
+    harness.config_path().to_path_buf(),
+    harness.activity.clone(),
+    harness.store.clone(),
+    harness.changes.clone(),
+    harness.registry.clone(),
+  );
+  poller.read_cycle_once().await.expect("定期読み取りが完了します");
+
+  let server = grpc_harness::start_server(&harness).await;
+  let mut client = grpc_harness::client(server.address).await;
+  let result = client.get_run_detail(GetRunDetailRequest { run_slug: "r1".to_owned() }).await;
+  let status = result.expect_err("runSlug が欠落した takt_get_run 応答は issue #80 A1 に従い拒否すること");
+  assert_eq!(status.code(), tonic::Code::Unavailable, "解析エラーは Unavailable（upstream-failed）として返すこと");
+  assert_eq!(
+    status.metadata().get("x-takt-dash-failure").and_then(|v| v.to_str().ok()),
+    Some("upstream-failed"),
+    "対象不明の応答は upstream-failed 分類にすること"
+  );
+  drop(client);
+  server.stop().await;
+}
+
+// ============================================================================
+// RED 項目 8（重4a）：非 Local の未対応ローカル操作は NotListed と区別し UNIMPLEMENTED 契約を持つ
+// ============================================================================
+#[test]
+fn red_8_non_local_run_files_unsupported_contract() {
+  let dir = tempfile::tempdir().expect("一時ディレクトリを作れます");
+  let slug = RunSlug::try_from("r1").expect("run slug は有効です");
+  let remote = ServerHost::Remote(RemoteHost::try_from("mac-studio").expect("接続先識別子は有効です"));
+  let mut handles = RunLogHandles::with_initial_read(InitialRead::Start);
+
+  for host in [ServerHost::Unknown, remote] {
+    let handle = handles.handle_for_host(&"takt-dash".to_owned(), dir.path(), &host);
+    let err = handle.lock().expect("ロックできます").read(&slug).expect_err("非 Local ではローカル読みが失敗します");
+    assert!(
+      !matches!(err, RunReadFailure::NotListed),
+      "非 Local 所属（{host:?}）の直接読み拒否を NotListed に潰さず、Unsupported として区別すること: got {err:?}"
+    );
+  }
+
+  let src_root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("src");
+  let unsupported_rs = src_root.join("run_files").join("unsupported.rs");
+  assert!(unsupported_rs.is_file(), "設計書 §4.2 のとおり backend/src/run_files/unsupported.rs を配置すること");
+
+  let mut grpc_files = Vec::new();
+  collect_rs_files(&src_root.join("grpc"), &mut grpc_files);
+  let grpc_sources: String = grpc_files
+    .iter()
+    .map(|path| std::fs::read_to_string(path).expect("gRPC ソースを読めます"))
+    .collect::<Vec<_>>()
+    .join("\n");
+  assert!(
+    grpc_sources.contains("unsupported_reason") && grpc_sources.contains("Unimplemented"),
+    "設計書 §5.1 のとおり gRPC 層が ServerHost::unsupported_reason() を UNIMPLEMENTED + x-takt-dash-failure で返送すること"
+  );
+}
+
+// ============================================================================
+// RED 項目 9（重4b）：非 Local の stdio 子プロセスはプロジェクトのローカル cwd に依存せず起動する
+// ============================================================================
+#[tokio::test]
+async fn red_9_non_local_stdio_spawns_without_local_project_cwd() {
+  let dir = tempfile::tempdir().expect("一時ディレクトリを作れます");
+  let nonexistent_cwd = dir.path().join("remote-only-cwd-does-not-exist");
+  assert!(!nonexistent_cwd.exists(), "対象プロジェクト cwd はローカルに存在しないこと");
+
+  let state_path = dir.path().join("state.json");
+  std::fs::write(
+    &state_path,
+    json!({
+      "goals": [
+        {
+          "id": "goal-remote-stdio-1",
+          "status": "created",
+          "executionStatus": "active",
+          "objective": "Remote stdio ゴール"
+        }
+      ],
+      "tasks": []
+    })
+    .to_string(),
+  )
+  .expect("状態ファイルを書けます");
+
+  let config_path = dir.path().join("taktdash.config.json");
+  let config = json!({
+    "mcpServers": {
+      "mac-studio": {
+        "command": "node",
+        "args": [
+          mock_script().display().to_string(),
+          "--state",
+          state_path.display().to_string(),
+        ],
+        "fileHost": "mac-studio",
+      }
+    },
+    "servers": {
+      "mac-studio": { "name": "Mac Studio", "kind": "Mac Studio" }
+    },
+    "projects": [
+      {
+        "name": "takt-dash",
+        "server": "mac-studio",
+        "about": "リモート stdio テスト用",
+        "cwd": nonexistent_cwd.display().to_string(),
+      }
+    ],
+    "intervalSeconds": 30,
+    "thresholds": {
+      "pendingDecisionStaleMinutes": 240,
+      "runLogSilentMinutes": 10,
+      "connectionFailureCount": 3,
+      "connectionDelaySeconds": 120,
+    },
+    "sqlite": { "path": "data/taktdash.sqlite" },
+  });
+  std::fs::write(&config_path, config.to_string()).expect("設定を書けます");
+
+  let store = Arc::new(StateStore::new(
+    std::collections::BTreeMap::from([("mac-studio".to_owned(), server_meta())]),
+    vec![project("takt-dash", &nonexistent_cwd)],
+    thresholds(),
+  ));
+  let activity = Arc::new(ActivityStore::open_in_memory().expect("SQLite を開けます"));
+  let (changes, _) = tokio::sync::broadcast::channel(16);
+  let mut poller = Poller::new(config_path, activity, store.clone(), changes, McpClientRegistry::new());
+
+  poller.read_cycle_once().await.expect("定期読み取りが完了します");
+  let view = &store.project_views()[0];
+  assert!(
+    view.connected && view.goals.len() == 1,
+    "Remote の stdio 子プロセスは存在しないローカル project.cwd を current_dir にせず起動・取得できること: connected={}, goals={}",
+    view.connected,
+    view.goals.len()
+  );
+}
+
+// ============================================================================
+// RED 項目 10（重4c）：所属世代切替時に ReportRegistry の旧世代別名を破棄する
+// ============================================================================
+#[tokio::test]
+async fn red_10_host_change_invalidates_report_registry_aliases() {
+  let state = json!({
+    "goals": [],
+    "tasks": [
+      {
+        "name": "task-1",
+        "status": "running",
+        "runSlug": "r1",
+        "startedAt": "2026-12-01T01:00:00Z",
+        "currentStep": "implement"
+      }
+    ],
+    "runs": {
+      "r1": {
+        "runSlug": "r1",
+        "workflow": WORKFLOW_REMOTE,
+        "status": "running",
+        "currentStep": "implement",
+        "currentIteration": 1,
+        "stepLogs": [],
+        "reports": []
+      }
+    }
+  });
+  let harness = GrpcHarness::builder()
+    .single_project(project("takt-dash", Path::new("/placeholder")), server_meta(), state)
+    .http_read()
+    .build();
+
+  let project_dir = harness.project_dir();
+  write_local_run_fixture(project_dir, "r1", WORKFLOW_LOCAL);
+  let report_path = project_dir.join(".takt").join("runs").join("r1").join("reports").join("00-plan.md");
+  std::fs::create_dir_all(report_path.parent().expect("reports 親ディレクトリ")).expect("reports を作れます");
+  std::fs::write(&report_path, "# local plan\n").expect("ローカルレポートを書けます");
+
+  let mut poller = Poller::new(
+    harness.config_path().to_path_buf(),
+    harness.activity.clone(),
+    harness.store.clone(),
+    harness.changes.clone(),
+    harness.registry.clone(),
+  );
+  poller.read_cycle_once().await.expect("Local 周期が完了します");
+
+  let server = grpc_harness::start_server(&harness).await;
+  let mut client = grpc_harness::client(server.address).await;
+  let detail = client
+    .get_run_detail(GetRunDetailRequest { run_slug: "r1".to_owned() })
+    .await
+    .expect("Local の GetRunDetail が成功します")
+    .into_inner();
+  let published_name =
+    detail.reports.first().expect("Local 世代で 00-plan.md が ReportRegistry に公開登録されます").filename.clone();
+
+  // 同じ server ID・project・cwd のまま fileHost を削除（Local → Unknown）して再読み取りする。
+  let mut config: Value =
+    serde_json::from_str(&std::fs::read_to_string(harness.config_path()).expect("設定を読めます"))
+      .expect("設定 JSON を解析できます");
+  for entry in config["mcpServers"].as_object_mut().expect("mcpServers マップ").values_mut() {
+    if let Some(obj) = entry.as_object_mut() {
+      obj.remove("fileHost");
+    }
+  }
+  std::fs::write(harness.config_path(), config.to_string()).expect("Unknown 設定を書けます");
+  poller.read_cycle_once().await.expect("Unknown 周期が完了します");
+
+  let result = client
+    .get_run_content(GetRunContentRequest {
+      run_slug: "r1".to_owned(),
+      target:   Some(get_run_content_request::Target::ReportFilename(published_name)),
+    })
+    .await;
+  let status = result.expect_err("所属切替後は旧 Local 世代の ReportRegistry 登録を破棄し 404 を返すこと");
+  assert_eq!(
+    status.code(),
+    tonic::Code::NotFound,
+    "旧世代の公開レポート名は MCP へ通さず固定 NOT_FOUND で拒否すること: got {:?} ({})",
+    status.code(),
+    status.message()
+  );
+  drop(client);
+  server.stop().await;
+}
+
+// ============================================================================
+// RED 項目 11（中1）：非 Local 経路でも GetRunDetail の期限超過を入口で拒否する
+// ============================================================================
+#[tokio::test]
+async fn red_11_non_local_get_run_detail_rejects_expired_deadline() {
+  let state = json!({
+    "goals": [],
+    "tasks": [
+      {
+        "name": "task-1",
+        "status": "running",
+        "runSlug": "r1",
+        "startedAt": "2026-12-01T01:00:00Z"
+      }
+    ],
+    "runs": {
+      "r1": {
+        "runSlug": "r1",
+        "workflow": WORKFLOW_REMOTE,
+        "status": "running",
+        "currentStep": "implement",
+        "currentIteration": 1,
+        "stepLogs": [],
+        "reports": []
+      }
+    }
+  });
+  let harness = GrpcHarness::builder()
+    .single_project(project("takt-dash", Path::new("/placeholder")), server_meta(), state)
+    .http_read()
+    .without_file_host()
+    .build();
+
+  let mut poller = Poller::new(
+    harness.config_path().to_path_buf(),
+    harness.activity.clone(),
+    harness.store.clone(),
+    harness.changes.clone(),
+    harness.registry.clone(),
+  );
+  poller.read_cycle_once().await.expect("定期読み取りが完了します");
+
+  let server = grpc_harness::start_server_with_run_detail_budget(&harness, Duration::ZERO).await;
+  let mut client = grpc_harness::client(server.address).await;
+  let result = client.get_run_detail(GetRunDetailRequest { run_slug: "r1".to_owned() }).await;
+  let status = result.expect_err("非 Local 経路でも期限超過の GetRunDetail は拒否すること");
+  assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "期限超過は DEADLINE_EXCEEDED を返すこと");
+  assert!(
+    status.metadata().get("x-takt-dash-failure").is_none(),
+    "上流呼出前のローカル期限超過には upstream-slow を付けないこと"
+  );
   drop(client);
   server.stop().await;
 }
