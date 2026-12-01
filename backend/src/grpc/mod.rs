@@ -384,6 +384,9 @@ fn run_read_failure_status(failure: RunReadFailure) -> Status {
     | RunReadFailure::Missing => Status::not_found("run の保存場所が残っていません。"),
     | RunReadFailure::Unreadable(_) => Status::unavailable("run を読めませんでした。"),
     | RunReadFailure::Rejected(_) => Status::unavailable("run の保存場所が許可された置き場の外にあります。"),
+    | RunReadFailure::Unsupported(reason) => {
+      failure::classified_status(tonic::Code::Unimplemented, "この所属では run のファイルを直接読めません。", reason)
+    },
     | RunReadFailure::InvalidMeta(_) => Status::internal("run の meta.json が不正です。"),
   }
 }

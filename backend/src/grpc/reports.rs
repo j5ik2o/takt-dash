@@ -14,7 +14,7 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use crate::model::ReportEntry;
+use crate::{domain::ServerHost, model::ReportEntry};
 
 /// 別名の予約接頭辞。
 const ALIAS_PREFIX: &str = "td-report-";
@@ -61,6 +61,9 @@ struct RunReports {
   verified_originals: HashSet<String>,
   /// 検証済み一覧を一度でも受けたか。
   has_verified:       bool,
+  /// この一覧を公開したときの所属。所属が切り替わったら、この run の別名は解決に
+  /// 使わず破棄します（issue #281 設計書 §3.3）。
+  host:               Option<ServerHost>,
 }
 
 /// サービスの間だけ生きる公開レジストリ。再起動すると一覧も別名も消えます。
@@ -89,10 +92,17 @@ impl ReportRegistry {
   ///
   /// `candidates` は元の相対名と大きさです。検証を通らない候補は一覧から落とします。
   /// 前回の一覧で発行した別名は、実ファイルと衝突していない限り同じ対象へ再利用します。
-  pub(super) fn publish(&self, project: &str, run_slug: &str, candidates: &[ReportEntry]) -> Vec<ReportEntry> {
+  pub(super) fn publish(
+    &self,
+    project: &str,
+    run_slug: &str,
+    host: &ServerHost,
+    candidates: &[ReportEntry],
+  ) -> Vec<ReportEntry> {
     let key = (project.to_owned(), run_slug.to_owned());
     let mut runs = self.runs.lock().unwrap_or_else(|error| error.into_inner());
     let entry = runs.entry(key).or_default();
+    entry.host = Some(host.clone());
     let valid: Vec<&ReportEntry> = candidates.iter().filter(|report| is_publishable(&report.filename)).collect();
     let real_names: HashSet<&str> = valid.iter().map(|report| report.filename.as_str()).collect();
     let mut current: HashMap<String, String> = HashMap::new();
@@ -198,9 +208,20 @@ impl ReportRegistry {
       .collect()
   }
 
-  /// 公開名を元の相対名へ解決する。現在の⼀覧に載っている名前だけが解決できます。
-  pub(super) fn resolve(&self, project: &str, run_slug: &str, published: &str) -> Option<String> {
-    let runs = self.runs.lock().unwrap_or_else(|error| error.into_inner());
-    runs.get(&(project.to_owned(), run_slug.to_owned()))?.current.get(published).cloned()
+  /// 公開名を元の相対名へ解決する。現在の世代の⼀覧に載っている名前だけが解決できます。
+  ///
+  /// 所属（ローカルで読めるか、どの接続先か）が公開時と変わっていたら、その run の
+  /// 旧世代の別名を破棄して `None` を返します。所属をまたいで別名を引き継ぎません
+  /// （issue #281 設計書 §3.3）。
+  pub(super) fn resolve(&self, project: &str, run_slug: &str, host: &ServerHost, published: &str) -> Option<String> {
+    let key = (project.to_owned(), run_slug.to_owned());
+    let mut runs = self.runs.lock().unwrap_or_else(|error| error.into_inner());
+    let entry = runs.get_mut(&key)?;
+    let same_generation = entry.host.as_ref() == Some(host);
+    if !same_generation {
+      runs.remove(&key);
+      return None;
+    }
+    entry.current.get(published).cloned()
   }
 }

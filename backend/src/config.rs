@@ -705,10 +705,23 @@ fn parse_server_host(id: &str, value: Option<&serde_json::Value>) -> Result<Serv
       Ok(ServerHost::Remote(host))
     },
     | serde_json::Value::Object(map) => {
+      // オブジェクト形式は `{ "remote": "<host-id>" }` だけを受理します。余剰キーを持つ
+      // オブジェクトや、接続先の識別子として予約した "local" は所属を一意に決められない
+      // ため拒否します（issue #281 フェーズ 1）。
+      if map.len() != 1 || !map.contains_key("remote") {
+        return Err(ConfigError::Invalid(format!(
+          "サーバー {id} の fileHost は \"local\"、接続先の識別子、または {{ \"remote\": \"<host-id>\" }} です。"
+        )));
+      }
       let host = map
         .get("remote")
         .and_then(serde_json::Value::as_str)
         .ok_or_else(|| ConfigError::Invalid(format!("サーバー {id} の fileHost は local か remote の識別子です。")))?;
+      if host == "local" {
+        return Err(ConfigError::Invalid(format!(
+          "サーバー {id} の fileHost の remote に \"local\" は使えません。ローカルは文字列 \"local\" で宣言します。"
+        )));
+      }
       let host = RemoteHost::try_from(host)
         .map_err(|error| ConfigError::Invalid(format!("サーバー {id} の fileHost が不正です: {error}")))?;
       Ok(ServerHost::Remote(host))

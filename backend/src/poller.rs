@@ -558,10 +558,15 @@ impl Poller {
         let Some(McpServer::Stdio(server)) = config.servers.get(server_id) else {
           continue;
         };
-        let (write_handle, write_created) =
-          self
-            .registry
-            .ensure_lanes(server_id, &project.name, config.screen_read_lanes, || client_config(server, &project.cwd));
+        let spawn_origin =
+          if config.host_for_project(project).is_local() { None } else { std::env::current_dir().ok() };
+        let (write_handle, write_created) = self.registry.ensure_lanes_with_origin(
+          server_id,
+          &project.name,
+          config.screen_read_lanes,
+          || client_config(server, &project.cwd),
+          spawn_origin,
+        );
         // 書き込みレーンを温めるのは、読み取りも stdio のプロジェクトだけです。
         // 読み取りが HTTP のプロジェクトでは、読み取りの周期で子プロセスを起動しません。
         let reads_over_stdio = matches!(config.servers.get(&project.server), Some(McpServer::Stdio(_)));

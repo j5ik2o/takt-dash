@@ -125,7 +125,12 @@ export function OverviewContent({
       <section className="tiles" aria-label="概要の集計">
         <div className="tile">
           <div className="label">実行中の run（全サーバー）</div>
-          <div className="num">
+          <div
+            className="num"
+            aria-label={
+              runLimit === undefined ? `実行中の run は ${view.runningRuns} 件で、同時実行の上限は不明です` : undefined
+            }
+          >
             {runLimit === undefined ? (
               <>{readCountText(view.runningRuns, view.coverage)}<small>上限不明</small></>
             ) : knownEmptyRuns && !partialRead && !disconnected ? <>{view.runningRuns}<small>/ {runLimit} 件</small></>

@@ -63,7 +63,7 @@ impl<K: Ord + Clone> RunLogHandles<K> {
         let logs = if host.is_local() {
           ProjectRunLogs::with_initial_read(cwd.to_path_buf(), self.initial_read)
         } else {
-          ProjectRunLogs::unsupported(cwd.to_path_buf(), self.initial_read)
+          ProjectRunLogs::unsupported(cwd.to_path_buf(), self.initial_read, host)
         };
         let handle = Arc::new(Mutex::new(logs));
         self.handles.insert(key.clone(), (cwd.to_path_buf(), host.clone(), handle.clone()));

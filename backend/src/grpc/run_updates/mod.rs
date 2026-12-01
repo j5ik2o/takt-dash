@@ -216,7 +216,7 @@ impl TaktDashServiceImpl {
         public_projection_version: super::PUBLIC_PROJECTION_VERSION,
         ..Default::default()
       }),
-      | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
+      | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_) | RunReadFailure::Unsupported(_))) => {
         // 遠隔へ切り替える直前に絶対期限を確かめます。ローカルの段で
         // 尽きていたら、遠隔の作業は始めずにローカルの分類で返します
         // （issue #80 A1、設計69・177行）。

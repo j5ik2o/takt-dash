@@ -15,6 +15,12 @@ export const BACKEND_NO_RESPONSE_MESSAGE =
 // 切れとは分ける（issue #80 A1）。
 export const BACKEND_UPSTREAM_SLOW_MESSAGE = "takt-mcp からの取得に時間がかかっています。";
 
+// 所属が Remote / Unknown のとき、直接読みが未対応であることを示す固定の文面
+// （issue #281 設計書 §5.1）。空・削除済み・404・上流の通信失敗へ化けさせない。
+export const RUN_FILES_UNSUPPORTED_REMOTE_MESSAGE = "接続先のプロジェクトの run ログは、まだ読めません。";
+export const RUN_FILES_UNSUPPORTED_UNKNOWN_MESSAGE =
+  "プロジェクトの所属が未設定のため、run ログはまだ読めません。";
+
 // 一度応答を受けた後の接続不可で、切断が短時間のうちはこの文面にする。
 // 設定は正しいはずなので、設定の確認は促さない。
 export const BACKEND_UNREACHABLE_MESSAGE = "backend に接続できません。";
@@ -35,6 +41,12 @@ export const BACKEND_UNREACHABLE_LONG_MESSAGE =
 export function backendUnavailableMessage(situation: BackendUnavailableSituation): string {
   // backend が明示した既知の分類を優先する。印なし・未知の分類は従来の
   // ローカル側の文面に落とす（issue #80 A1）。
+  if (situation.failureClass === "run-files-unsupported-remote") {
+    return RUN_FILES_UNSUPPORTED_REMOTE_MESSAGE;
+  }
+  if (situation.failureClass === "run-files-unsupported-unknown") {
+    return RUN_FILES_UNSUPPORTED_UNKNOWN_MESSAGE;
+  }
   if (situation.failureClass === "upstream-slow") {
     return BACKEND_UPSTREAM_SLOW_MESSAGE;
   }

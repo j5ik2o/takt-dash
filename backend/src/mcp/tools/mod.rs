@@ -483,16 +483,16 @@ impl<'a> ToolSetCore<'a> {
           }
           (run, workflow, progress_data)
         },
-        | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
-          match self.read_remote_run(&run_slug).await {
-            | Ok(remote) => (remote.run_entry(task), remote.workflow, None),
-            | Err(error) if matches!(error, ToolError::Parse(_)) || degrades_to_previous(&error) => {
-              tracing::warn!(run_slug = %run_slug.as_str(), local = failure.class(), error = error.class(), "run を保存場所からも takt_get_run からも読めませんでした。前回の値を使います。");
-              runs.extend(previous_run(prev, &run_slug));
-              continue;
-            },
-            | Err(error) => return Err(error),
-          }
+        | Err(
+          failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_) | RunReadFailure::Unsupported(_)),
+        ) => match self.read_remote_run(&run_slug).await {
+          | Ok(remote) => (remote.run_entry(task), remote.workflow, None),
+          | Err(error) if matches!(error, ToolError::Parse(_)) || degrades_to_previous(&error) => {
+            tracing::warn!(run_slug = %run_slug.as_str(), local = failure.class(), error = error.class(), "run を保存場所からも takt_get_run からも読めませんでした。前回の値を使います。");
+            runs.extend(previous_run(prev, &run_slug));
+            continue;
+          },
+          | Err(error) => return Err(error),
         },
         | Err(failure) => {
           tracing::warn!(run_slug = %run_slug.as_str(), error = failure.class(), "run を保存場所から読めませんでした。前回の値を使います。");
@@ -547,15 +547,8 @@ impl<'a> ToolSetCore<'a> {
   /// takt_get_run から run を読む。stepLogs は先頭のウィンドウだけが返るため、
   /// stepLogPage.nextOffset が残っていれば追加のページを取得して全件を集めます。
   pub async fn read_remote_run(&mut self, run_slug: &RunSlug) -> Result<RemoteRun, ToolError> {
-    let mut value = self.call_json("takt_get_run", json!({ "runSlug": run_slug.as_str() })).await?;
+    let value = self.call_json("takt_get_run", json!({ "runSlug": run_slug.as_str() })).await?;
     ensure_response_run(&value, run_slug)?;
-    // 古い takt-mcp が要求した runSlug を応答に含めない場合も、要求が名指しした run の
-    // 状態として解析できるよう、検証済みの要求の runSlug を補います。
-    if value.get("runSlug").and_then(Value::as_str).is_none() {
-      if let Value::Object(object) = &mut value {
-        object.insert("runSlug".to_owned(), Value::String(run_slug.as_str().to_owned()));
-      }
-    }
     let mut steps = step_entries(&value);
     let mut step_logs = step_log_entries(&value);
     let mut next_offset = step_log_next_offset(&value);

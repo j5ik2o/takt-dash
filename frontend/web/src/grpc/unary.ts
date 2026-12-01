@@ -5,7 +5,20 @@ import type { TimingSink } from "../telemetry/timing";
 import { BackendUnavailableError, markBackendResponded } from "./backend-availability";
 
 const isConnectionFailure = (error: grpc.ServiceError): boolean =>
-  error.code === grpc.status.UNAVAILABLE || error.code === grpc.status.DEADLINE_EXCEEDED;
+  error.code === grpc.status.UNAVAILABLE ||
+  error.code === grpc.status.DEADLINE_EXCEEDED ||
+  isUnsupportedFailure(error);
+
+// Remote / Unknown の所属で直接読みが未対応のとき、backend は UNIMPLEMENTED と固定の
+// 分類名（x-takt-dash-failure）を返します。通常の未実装と区別できる分類名がある場合だけ、
+// 接続できない失敗と同じく画面で扱える失敗にします（issue #281 設計書 §5.1）。
+const isUnsupportedFailure = (error: grpc.ServiceError): boolean => {
+  if (error.code !== grpc.status.UNIMPLEMENTED) {
+    return false;
+  }
+  const classified = error.metadata?.get("x-takt-dash-failure")?.[0];
+  return typeof classified === "string" && classified.startsWith("run-files-unsupported-");
+};
 
 // server が応答として UNAVAILABLE を返した場合は応答ヘッダが metadata に載る。
 // 接続自体が成立しない transport 失敗では metadata が空になる。この差で分類する。

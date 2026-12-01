@@ -28,7 +28,7 @@ pub(super) fn resolve_report_name(
   run_slug: &RunSlug,
   filename: ReportFilename,
 ) -> Result<ReportFilename, Status> {
-  match registry.resolve(resolved.project.as_str(), run_slug.as_str(), filename.as_str()) {
+  match registry.resolve(resolved.project.as_str(), run_slug.as_str(), &resolved.host, filename.as_str()) {
     | Some(original) => {
       ReportFilename::try_from(original.as_str()).map_err(|_| Status::not_found("レポートが見つかりません。"))
     },

@@ -133,8 +133,12 @@ impl TaktDashServiceImpl {
       (read, instructions)
     } else {
       // Remote / Unknown ではローカルの run ファイルを 1 回も読まず、MCP 相当の
-      // takt_get_run 経路へ直接回します。
-      (Err(RunReadFailure::NotListed), Err(RunReadFailure::NotListed))
+      // takt_get_run 経路へ直接回します。所属による未対応は NotListed に潰さず、
+      // 固定の分類名を持つ Unsupported として扱います（設計書 §5.1）。
+      let unsupported = RunReadFailure::Unsupported(
+        target.resolved.host.unsupported_reason().unwrap_or("run-files-unsupported-unknown"),
+      );
+      (Err(unsupported.clone()), Err(unsupported))
     };
     let goal_id = stored_run
       .as_ref()
@@ -201,7 +205,7 @@ impl TaktDashServiceImpl {
       // 保存場所の対応表に無い run と、対応表を読めない run（SSH 越しに扱うリモートのサーバーの
       // プロジェクトなど）は takt_get_run から読みます。takt_get_run でも読めなければ、保存場所の
       // 読み取りの失敗を返します。
-      | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
+      | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_) | RunReadFailure::Unsupported(_))) => {
         // 遠隔へ切り替える直前に絶対期限を確かめます。ローカルの段で
         // 尽きていたら、遠隔の作業は始めずにローカルの分類で返します。
         if tokio::time::Instant::now() >= deadline {
@@ -239,7 +243,7 @@ impl TaktDashServiceImpl {
       .collect();
     response.reports = self
       .report_registry
-      .publish(target.resolved.project.as_str(), run_slug.as_str(), &candidates)
+      .publish(target.resolved.project.as_str(), run_slug.as_str(), &target.resolved.host, &candidates)
       .into_iter()
       .map(|report| RunReport { filename: report.filename, size_bytes: report.size_bytes })
       .collect();

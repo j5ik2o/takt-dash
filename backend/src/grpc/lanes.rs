@@ -21,11 +21,13 @@ impl TaktDashServiceImpl {
       panic!("画面読み取りレーンは stdio 接続先だけにあります。HTTP 接続先の読み取りは ReadSource 経由で行います。");
     };
     let config = client_config(server, &resolved.cwd);
-    self.registry.screen_client(
+    let spawn_origin = if resolved.host.is_local() { None } else { std::env::current_dir().ok() };
+    self.registry.screen_client_with_origin(
       resolved.server_id.as_str(),
       resolved.project.as_str(),
       resolved.screen_read_lanes,
       || config.clone(),
+      spawn_origin,
     )
   }
 
@@ -65,11 +67,13 @@ impl WriteLane {
       },
       | McpConnection::Stdio(server) => {
         let config = client_config(server, &self.resolved.cwd);
-        let (handle, _) = self.registry.client(
+        let spawn_origin = if self.resolved.host.is_local() { None } else { std::env::current_dir().ok() };
+        let (handle, _) = self.registry.client_with_origin(
           self.resolved.write_server_id.as_str(),
           self.resolved.project.as_str(),
           Lane::Write,
           || config.clone(),
+          spawn_origin,
         );
         WriteSource::Stdio(handle)
       },

@@ -459,6 +459,8 @@ pub enum RunReadFailure {
   Unreadable(String),
   #[error("run の保存場所が許可された置き場の外にあります: {0}")]
   Rejected(String),
+  #[error("この所属では run のファイルを直接読めません: {0}")]
+  Unsupported(&'static str),
   #[error("run の meta.json が不正です: {0}")]
   InvalidMeta(String),
 }
@@ -471,6 +473,7 @@ impl RunReadFailure {
       | RunReadFailure::Missing => "missing",
       | RunReadFailure::Unreadable(_) => "unreadable",
       | RunReadFailure::Rejected(_) => "rejected",
+      | RunReadFailure::Unsupported(_) => "unsupported",
       | RunReadFailure::InvalidMeta(_) => "invalid_meta",
     }
   }

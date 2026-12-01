@@ -163,16 +163,11 @@ pub(super) fn parse_remote_run(
 /// 応答の対象 run が要求と一致するか確かめる。
 ///
 /// 一致しない応答と、対象を判断できない応答は、値を公開せず解析エラーにします
-/// （issue #80 A1）。応答に含まれていた値は診断にも出しません。
-///
-/// 古い takt-mcp は、要求した `runSlug` を応答に含めず、run の状態だけを返すことが
-/// あります。要求が1つの run を名指ししているため、run の状態を持つ応答で
-/// `runSlug` が無い場合は、その要求の run の応答として扱います。別の `runSlug` を
-/// 持つ応答は、従来どおり解析エラーにします。
+/// （issue #80 A1）。応答に含まれていた値は診断にも出しません。要求した `runSlug` を
+/// 応答が持たない場合も、対象を判断できない応答として拒否します。
 pub(super) fn ensure_response_run(value: &Value, expected: &RunSlug) -> Result<(), ToolError> {
   match value.get("runSlug").and_then(Value::as_str) {
     | Some(slug) if slug == expected.as_str() => Ok(()),
-    | None if value.get("status").is_some() => Ok(()),
     | _ => Err(ToolError::Parse("takt_get_run の応答の対象 run が要求と一致しません".to_owned())),
   }
 }

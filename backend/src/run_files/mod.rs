@@ -5,3 +5,4 @@
 //! プロジェクトは [`crate::domain::ServerHost`] で分岐し、ローカルの I/O を 0 回にします。
 
 pub(crate) mod local;
+pub(crate) mod unsupported;

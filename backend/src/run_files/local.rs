@@ -14,6 +14,11 @@ pub(crate) fn read_to_string(path: &Path) -> io::Result<String> {
   fs::read_to_string(path)
 }
 
+/// ファイルを読み、生バイト列にする。
+pub(crate) fn read(path: &Path) -> io::Result<Vec<u8>> {
+  fs::read(path)
+}
+
 /// ディレクトリの列挙を開く。
 pub(crate) fn read_dir(path: &Path) -> io::Result<ReadDir> {
   fs::read_dir(path)
