@@ -142,20 +142,20 @@ test("1280px でアクティビティの種類の列の文字が隣の本文の�
   // 先頭の1行だけを測って通ることを防ぐため、母数を固定する。
   await expect(rows).toHaveCount(3);
   // 長い種類名が実際に出ていることを確かめる（この列幅の検証の前提）。
-  await expect(rows.locator(".kl").filter({ hasText: "blocked 通知" })).toHaveCount(1);
+  await expect(rows.locator(":scope > :nth-child(2)").filter({ hasText: "blocked 通知" })).toHaveCount(1);
   const count = await rows.count();
   expect(count).toBeGreaterThan(0);
 
   // 種類の列の文字が、隣の本文の列の左端より右へはみ出していないこと。
   for (let index = 0; index < count; index += 1) {
     const row = rows.nth(index);
-    const kind = await row.locator(".kl").boundingBox();
-    const message = await row.locator(".msg").boundingBox();
+    const kind = await row.locator(":scope > :nth-child(2)").boundingBox();
+    const message = await row.locator(":scope > :nth-child(3)").boundingBox();
     expect(kind).not.toBeNull();
     expect(message).not.toBeNull();
     expect(
       kind!.x + kind!.width,
-      `種類「${await row.locator(".kl").innerText()}」の列の右端が本文の列の左端を超える`,
+      `種類「${await row.locator(":scope > :nth-child(2)").innerText()}」の列の右端が本文の列の左端を超える`,
     ).toBeLessThanOrEqual(message!.x + 1);
   }
 });

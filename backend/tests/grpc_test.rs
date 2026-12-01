@@ -434,6 +434,38 @@ async fn get_activity_returns_events_daily_summaries_and_today_counts() {
 }
 
 #[tokio::test]
+async fn get_activity_keeps_the_latest_hundred_and_breaks_boundary_ties_by_record_order() {
+  let harness = seeded_harness();
+  let boundary = time("2026-11-13T15:00:00Z");
+  let record = |occurred_at: DateTime<Utc>, body: &str| {
+    harness
+      .activity
+      .record(&event(&occurred_at.to_rfc3339(), "mac-mini", Some("takt-dash"), EventKind::Inquiry, body))
+      .expect("出来事を記録できます");
+  };
+  // 同時刻の2件を100件目と101件目に置く。最後に記録しても時刻が古い行は範囲外になる。
+  record(boundary, "境界の先の記録");
+  for second in (1..=99).rev() {
+    record(boundary + Duration::seconds(second), &format!("境界から{second}秒後"));
+  }
+  record(boundary, "境界の後の記録");
+  record(boundary - Duration::seconds(1), "古い時刻を後で記録");
+  let server = start_server_at(&harness, Arc::new(move || boundary + Duration::minutes(5))).await;
+  let mut client = client(server.address).await;
+
+  let response = client.get_activity(GetActivityRequest {}).await.expect("アクティビティを取得できます").into_inner();
+  server.stop().await;
+
+  let expected: Vec<String> = (1..=99)
+    .rev()
+    .map(|second| format!("境界から{second}秒後"))
+    .chain(std::iter::once("境界の後の記録".to_owned()))
+    .collect();
+  assert_eq!(response.events.into_iter().map(|event| event.body).collect::<Vec<_>>(), expected);
+  assert_eq!(response.daily_summaries.last().expect("当日の全体集計があります").total, 101);
+}
+
+#[tokio::test]
 async fn get_activity_maps_connection_restored_to_its_activity_kind() {
   // 復帰の出来事が GetActivity で切断と取り違えられず、ConnectionRestored として返る。
   let harness = seeded_harness();

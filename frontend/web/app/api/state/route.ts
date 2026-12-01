@@ -1,7 +1,7 @@
 import type { NextRequest } from "next/server";
 import { DashboardState, RefreshRate } from "../../../src/proto/taktdash";
 import { getBackendClient, markBackendResponded, toPublicState } from "../../../src/grpc/client";
-import { createScreenStreams } from "../../../src/server/screen-streams";
+import { sharedScreenStreams } from "../../../src/server/shared-screen-streams";
 import { relayStateStream } from "../../../src/server/state-relay";
 import { parseRefreshRateParam } from "../../../src/state/refresh-rate";
 import { parseStreamTicket } from "../../../src/state/stream-ticket";
@@ -18,8 +18,8 @@ const SSE_HEADERS = {
 const toSseEvent = (state: DashboardState): Uint8Array =>
   new TextEncoder().encode(`data: ${JSON.stringify(DashboardState.toJSON(toPublicState(state)))}\n\n`);
 
-// 画面ごとに開いている接続の登録簿。プロセスで 1 つ（issue #385）。
-const screenStreams = createScreenStreams();
+// 画面ごとに開いている接続の登録簿。プロセスで 1 つ（issue #385・#79 A1）。
+const screenStreams = sharedScreenStreams;
 
 export async function GET(request: NextRequest): Promise<Response> {
   const ticket = parseStreamTicket(request.nextUrl.searchParams);
