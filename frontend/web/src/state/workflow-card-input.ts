@@ -200,6 +200,30 @@ export function prepareWorkflowCardInput(input: WorkflowCardSupplyInput): Workfl
 
 type Passage = { from: string; to: string; ruleIndex: number; count: number };
 
+// 案 A の観測上限。件数または見積もりバイト数を超えたら、超えた分を打ち切って
+// 履歴を不完全にする（未確認の辺は回数・線種とも未指定へ縮退させる）。
+const MAX_WORKFLOW_OBSERVATIONS = 256;
+const MAX_WORKFLOW_OBSERVATION_BYTES = 32 * 1024;
+
+function selectObservations(observations: readonly TransitionObservation[]): {
+  selected: readonly TransitionObservation[];
+  exceeded: boolean;
+} {
+  const selected: TransitionObservation[] = [];
+  let bytes = 0;
+  let exceeded = false;
+  for (const observation of observations) {
+    const estimate = JSON.stringify(observation).length;
+    if (selected.length >= MAX_WORKFLOW_OBSERVATIONS || bytes + estimate > MAX_WORKFLOW_OBSERVATION_BYTES) {
+      exceeded = true;
+      break;
+    }
+    bytes += estimate;
+    selected.push(observation);
+  }
+  return { selected, exceeded };
+}
+
 type ScopeStatus = "in" | "out" | "uncertain";
 
 const sameCallPath = (
@@ -220,7 +244,9 @@ function scopeStatus(
   records: RuntimeRecordsInput,
 ): ScopeStatus {
   const scope = observation.scope;
-  if (scope === undefined) return "in";
+  // 実 run の接続では、範囲そのものを持たない観測を対象の範囲に属すると
+  // 昇格させない。既知の別範囲は除外し、範囲の一部が欠けた観測だけを未確定にする。
+  if (scope === undefined) return "uncertain";
   let uncertain = false;
   if (scope.executionGeneration === undefined) {
     uncertain = true;
@@ -264,12 +290,13 @@ function deriveTransitions(
   arrivalTransition?: CardSnapshotInput["arrivalTransition"];
 } {
   const history = records.history!;
+  const { selected: observations, exceeded: observationsExceeded } = selectObservations(history.observations);
   const nodeById = new Map(graph.nodes.map((node) => [node.id, node] as const));
 
   const uncertainEdgeKeys = new Set<string>();
   let hasUncertainty = false;
   const groups = new Map<string, Map<string, ArrivalCandidate>>();
-  for (const observation of history.observations) {
+  for (const observation of observations) {
     const result = observation.result;
     if (result === undefined || result.kind !== "traversed") continue;
     const node = nodeById.get(observation.from);
@@ -374,7 +401,10 @@ function deriveTransitions(
   }
 
   return {
-    transitions: { complete: history.complete && !hasUncertainty, passages: certainPassages },
+    transitions: {
+      complete: history.complete && !hasUncertainty && !observationsExceeded,
+      passages: certainPassages,
+    },
     arrivalTransition,
   };
 }

@@ -448,11 +448,17 @@ impl<'a> ToolSetCore<'a> {
         continue;
       };
       running.push(run_slug.clone());
-      let (mut run, workflow) = match read_run(handle, run_slug.clone()).await {
-        | Ok(view) => (view.run_entry(&run_slug, task), view.workflow),
+      let (mut run, workflow, verified_bundle) = match read_run(handle, run_slug.clone()).await {
+        | Ok(view) => {
+          // 保存場所で整合性を検証した bundle がある run は、取得時の MCP 定義で
+          // 位置を上書きしない。実行版の定義は bundle だけから決める（issue #280）。
+          let verified_bundle = view.workflow_bundle.is_some();
+          let workflow = view.workflow.clone();
+          (view.run_entry(&run_slug, task), workflow, verified_bundle)
+        },
         | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
           match self.read_remote_run(&run_slug).await {
-            | Ok(remote) => (remote.run_entry(task), remote.workflow),
+            | Ok(remote) => (remote.run_entry(task), remote.workflow, false),
             | Err(error) if matches!(error, ToolError::Parse(_)) || degrades_to_previous(&error) => {
               tracing::warn!(run_slug = %run_slug.as_str(), local = failure.class(), error = error.class(), "run を保存場所からも takt_get_run からも読めませんでした。前回の値を使います。");
               runs.extend(previous_run(prev, &run_slug));
@@ -467,9 +473,13 @@ impl<'a> ToolSetCore<'a> {
           continue;
         },
       };
-      let enriched = match workflow.as_deref().filter(|workflow| !workflow.is_empty()) {
-        | Some(workflow) => self.enrich_step_progress(&mut run, workflow).await,
-        | None => Ok(()),
+      let enriched = if verified_bundle {
+        Ok(())
+      } else {
+        match workflow.as_deref().filter(|workflow| !workflow.is_empty()) {
+          | Some(workflow) => self.enrich_step_progress(&mut run, workflow).await,
+          | None => Ok(()),
+        }
       };
       match enriched {
         | Ok(()) => runs.push(run),

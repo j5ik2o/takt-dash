@@ -334,6 +334,7 @@ impl Poller {
                   self.unrecorded_lost.remove(&project.name);
                   // 記録に成功したサイクルだけ、snapshot と差分基準を進めます。
                   self.store.record_success(&project.name, snapshot.clone(), read_at);
+                  self.refresh_workflow_progress(project, &snapshot).await;
                   self.previous.insert(project.name.clone(), snapshot);
                   if actual_scope == ReadScope::Full {
                     adopted_sequences.insert(project.name.clone(), write_sequence);

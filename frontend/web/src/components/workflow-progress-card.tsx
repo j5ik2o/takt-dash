@@ -14,7 +14,8 @@ import type { CardProjection } from "../state/workflow-progress";
 
 export type WorkflowProgressCardProps = Readonly<{
   projection: CardProjection;
-  detailHref: string;
+  /** 概要の既存リンクと重複させないときは省略する。 */
+  detailHref?: string;
 }>;
 
 const rootStyle: CSSProperties = {
@@ -93,9 +94,11 @@ export function WorkflowProgressCard({
           ))}
         </ol>
       ) : null}
-      <p>
-        <a href={detailHref}>run の詳細を見る</a>
-      </p>
+      {detailHref !== undefined && detailHref !== "" ? (
+        <p>
+          <a href={detailHref}>run の詳細を見る</a>
+        </p>
+      ) : null}
     </div>
   );
 }

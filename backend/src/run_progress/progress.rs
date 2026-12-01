@@ -22,6 +22,10 @@ use crate::{
   domain::RunSlug,
   model::{ReportEntry, RunStatus},
   run_log::{InitialRead, MetaRead, RunLocation, RunLogReader, SessionActivity},
+  workflow_progress::{
+    outcome_from_status, PendingTransition, WorkflowEvidence, WorkflowStepEvidence, WorkflowStepResult,
+    WorkflowTransitionObservation,
+  },
 };
 
 /// 開始・完了の履歴。一定件数ごとの塊に分けて持ちます。集計の複製（離脱に
@@ -104,6 +108,12 @@ pub(super) struct RunProgress {
   /// このバッチで付随・セッションの記録を本体より先に読むか。読み順の巡回に
   /// 使います（集計へ取り込む順序は変えません）。
   ingest_session_first: bool,
+  /// 同じ `workflow_start` 世代で照合した実行記録（issue #280）。
+  workflow_evidence:    WorkflowEvidence,
+  /// `step_complete` の直後に現れる次の `step_start` を遷移として結ぶための保留。
+  workflow_pending:     Option<PendingTransition>,
+  /// 観測した `workflow_start` の回数。2 回以上なら履歴を完全とは扱いません。
+  workflow_generations: u32,
 }
 
 impl RunProgress {
@@ -125,6 +135,9 @@ impl RunProgress {
       v1_omitted: false,
       input_batches: 0,
       ingest_session_first: false,
+      workflow_evidence: WorkflowEvidence::default(),
+      workflow_pending: None,
+      workflow_generations: 0,
     }
   }
 
@@ -177,6 +190,8 @@ impl RunProgress {
       current_step_execution_count,
       task_text: meta.task,
       body_log_bytes_read,
+      workflow_bundle: crate::run_log::read_verified_bundle(&run_dir),
+      workflow_evidence: self.workflow_evidence.clone(),
       completions: self.completions.to_vec(),
       latest_log_update: self.reader.latest_log_update(&run_dir),
       reports: self
@@ -206,10 +221,16 @@ impl RunProgress {
       self.completions.clear();
       self.starts.clear();
       self.clear_log_lines();
+      self.workflow_evidence.clear_generation();
+      self.workflow_pending = None;
+      if had_positions {
+        self.workflow_evidence.mark_incomplete();
+      }
     }
     if body_log.skipped_head {
       self.active = true;
       self.v1_omitted = true;
+      self.workflow_evidence.mark_incomplete();
     }
     for (record, filename) in body_log.records.iter().zip(body_log.record_files.iter()) {
       self.ingest(record);
@@ -217,6 +238,7 @@ impl RunProgress {
     }
     if body_log.skipped_after_start > 0 {
       self.v1_omitted = true;
+      self.workflow_evidence.mark_incomplete();
     }
     body_log.bytes_read
   }
@@ -253,6 +275,11 @@ impl RunProgress {
       self.completions.clear();
       self.starts.clear();
       self.clear_log_lines();
+      self.workflow_evidence.clear_generation();
+      self.workflow_pending = None;
+      if had_positions {
+        self.workflow_evidence.mark_incomplete();
+      }
     }
     // 付随・セッションの消費済みファイルが置き換わるか縮小していたら、世代を
     // 切り直します。切り直しの後で取り込むため、このバッチで読んだ置き換え後の
@@ -261,11 +288,13 @@ impl RunProgress {
     if self.reader.take_source_replaced() {
       self.clear_log_lines();
       self.v1_omitted = true;
+      self.workflow_evidence.mark_incomplete();
     }
     // 末尾から読み始めた場合は、範囲より前にある workflow_start を読めないため、ここから数える。
     if body_log.skipped_head {
       self.active = true;
       self.v1_omitted = true;
+      self.workflow_evidence.mark_incomplete();
     }
     for (record, filename) in body_log.records.iter().zip(body_log.record_files.iter()) {
       self.ingest(record);
@@ -276,12 +305,14 @@ impl RunProgress {
     // 消えてしまいます。
     if body_log.skipped_after_start > 0 {
       self.v1_omitted = true;
+      self.workflow_evidence.mark_incomplete();
     }
     // 付随・セッションの入口の記録も、同じ窓へ同じ公開射影で足します（issue #80 A1）。
     // 解釈できずに飛ばした行と、初回の末尾より前を読み飛ばした履歴は、本体ログと
     // 同じく省略の印を立てます。
     if session.skipped > 0 || session.skipped_head {
       self.v1_omitted = true;
+      self.workflow_evidence.mark_incomplete();
     }
     for record in &session.records {
       // 入口の印は読み手が付けた固定のリテラル（body か session）だけです。
@@ -503,15 +534,96 @@ impl RunProgress {
         self.active = true;
         self.completions.clear();
         self.starts.clear();
+        self.workflow_generations = self.workflow_generations.saturating_add(1);
+        self.workflow_evidence.clear_generation();
+        self.workflow_evidence.generation = Some(fresh_epoch().to_string());
+        self.workflow_pending = None;
+        if self.workflow_generations > 1 {
+          self.workflow_evidence.mark_incomplete();
+        }
       },
-      | Some("step_start") if self.active => self.starts.push(StepStart::from_record(record)),
+      | Some("step_start") if self.active => {
+        let start = StepStart::from_record(record);
+        self.ingest_workflow_start(&start);
+        self.starts.push(start);
+      },
       | Some("step_complete") if self.active => {
         let mut completion = StepCompletion::from_record(record);
         completion.model = self.start_model(&completion.step, record.get("iteration").and_then(Value::as_i64));
+        self.ingest_workflow_complete(record, &completion);
         self.completions.push(completion);
       },
       | _ => {},
     }
+  }
+
+  /// 最上位の `step_start` を、同じ世代の開始回数と遷移の到着として記録する。
+  fn ingest_workflow_start(&mut self, start: &StepStart) {
+    if !start.top_level || start.stack_depth.is_some_and(|depth| depth > 1) {
+      return;
+    }
+    let Some(step) = start.step.as_deref().filter(|step| !step.is_empty()) else {
+      return;
+    };
+    let count = self.workflow_evidence.counts.entry(step.to_owned()).or_default();
+    *count = count.saturating_add(1);
+    let execution = start.iteration.and_then(|iteration| u32::try_from(iteration).ok()).filter(|value| *value > 0);
+    if let Some(execution) = execution {
+      self
+        .workflow_evidence
+        .steps
+        .insert(step.to_owned(), WorkflowStepEvidence { latest_execution: execution, result: None });
+    }
+    let Some(pending) = self.workflow_pending.take() else {
+      return;
+    };
+    if pending.workflow.is_some() && start.workflow.is_some() && pending.workflow != start.workflow {
+      return;
+    }
+    let Some(execution) = execution else {
+      return;
+    };
+    self.workflow_evidence.observations.push(WorkflowTransitionObservation {
+      from:           pending.step,
+      rule_index:     pending.rule_index,
+      from_execution: pending.iteration,
+      to:             step.to_owned(),
+      to_execution:   execution,
+    });
+  }
+
+  /// 最上位の `step_complete` を、結果と次の到着の保留として記録する。
+  fn ingest_workflow_complete(&mut self, record: &Value, completion: &StepCompletion) {
+    self.workflow_pending = None;
+    if !record_top_level(record) {
+      return;
+    }
+    let Some(step) = (!completion.step.is_empty()).then_some(completion.step.as_str()) else {
+      return;
+    };
+    let execution = u32::try_from(completion.iteration).ok().filter(|value| *value > 0);
+    if let (Some(execution), Some(outcome)) = (execution, outcome_from_status(&completion.status)) {
+      self.workflow_evidence.steps.insert(step.to_owned(), WorkflowStepEvidence {
+        latest_execution: execution,
+        result:           Some(WorkflowStepResult { execution, outcome }),
+      });
+    }
+    let rule_index = record.get("matchedRuleIndex").and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok());
+    let Some(rule_index) = rule_index else {
+      return;
+    };
+    let Some(execution) = execution else {
+      return;
+    };
+    if completion.status != "done" {
+      return;
+    }
+    self.workflow_pending = Some(PendingTransition {
+      step: step.to_owned(),
+      iteration: execution,
+      rule_index,
+      workflow: record.get("workflow").and_then(Value::as_str).map(str::to_owned),
+    });
   }
 
   /// step_complete より前で最も新しい、同じ step（両方が iteration を持てば同じ iteration）の
@@ -593,4 +705,15 @@ impl RunProgress {
     }
     (started_at, Some(i32::try_from(count).unwrap_or(i32::MAX)))
   }
+}
+
+/// 記録が最上位の step のものか。parallel の子と、深い stack の記録は遷移の
+/// 確定に使わない。
+fn record_top_level(record: &Value) -> bool {
+  let parallel_top = match record.get("parallel") {
+    | None | Some(Value::Null) => true,
+    | Some(parallel) => parallel.get("role").and_then(Value::as_str) == Some("parent"),
+  };
+  let shallow = record.get("stack").and_then(Value::as_array).is_none_or(|stack| stack.len() <= 1);
+  parallel_top && shallow
 }

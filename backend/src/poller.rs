@@ -21,7 +21,7 @@ pub use crate::mcp::ReadScope;
 use crate::{
   activity::ActivityStore,
   config::{load_config, Config, HttpMcpServer, McpServer, Project, DEFAULT_INTERVAL_SECONDS},
-  domain::{GoalId, PullRequestNumber, PullRequestState},
+  domain::{GoalId, PullRequestNumber, PullRequestState, RunSlug},
   events::{backend_started, detect, detect_with_terminations},
   mcp::{
     client_config, tools::read_keys, AuxBudget, HttpReadHandle, McpClientRegistry, ReadToolSet, ScopedOptions,
@@ -33,7 +33,7 @@ use crate::{
   },
   pull_request::{probe_pull_request_with, PullRequestProbe},
   refresh::RefreshDemand,
-  run_progress::RunLogHandles,
+  run_progress::{read_run, RunLogHandles},
   store::{is_human_merge_wait, FinishRequest, StateStore},
   termination::request_finish_goal,
 };
@@ -301,6 +301,28 @@ impl Poller {
   pub fn with_refresh_demand(mut self, demand: RefreshDemand) -> Self {
     self.refresh_demand = demand;
     self
+  }
+
+  /// 採用した snapshot の run ごとに、検証済み bundle と観測履歴から進行図を作り、
+  /// 状態ストアへ置く（issue #280）。`assemble_runs` はストアの値を読むだけにし、
+  /// 一覧の組み立てで毎回ディスクを読まないようにします。
+  async fn refresh_workflow_progress(&mut self, project: &Project, snapshot: &ProjectSnapshot) {
+    if snapshot.runs.is_empty() {
+      return;
+    }
+    let handle = self.run_logs.handle_for(&project.name, &project.cwd);
+    for run in &snapshot.runs {
+      let Ok(run_slug) = RunSlug::try_from(run.run_slug.as_str()) else {
+        continue;
+      };
+      let progress = match read_run(&handle, run_slug.clone()).await {
+        | Ok(view) => {
+          crate::workflow_progress::build_workflow_progress(&project.server, &project.name, run_slug.as_str(), &view)
+        },
+        | Err(_) => None,
+      };
+      self.store.record_workflow_progress(&project.server, &project.name, run_slug.as_str(), progress);
+    }
   }
 
   /// 1 プロジェクトの読み取り失敗を、設定順でストア・前回値・出来事へ反映する。
