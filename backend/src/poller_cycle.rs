@@ -62,6 +62,18 @@ impl Poller {
     let config = load_config(&self.config_path)?;
     self.refresh_demand.set_min_read(config.min_read_interval);
     self.config_interval = Duration::from_secs(config.interval_seconds);
+    // 実効設定の差分は Store を触る前に「反映中」を確定する。フィンガープリントは
+    // 秘密・接続先・cwd を含むためメモリ内だけで比べ、ディスクへは出さない。
+    let authority_scope = ActivityAuthority::scope_for(&config);
+    let effective_fingerprint = ActivityAuthority::fingerprint_for(&config);
+    let config_changed =
+      self.authority.as_mut().is_some_and(|authority| authority.effective_config_changed(effective_fingerprint));
+    if config_changed {
+      if let Some(authority) = self.authority.as_mut() {
+        // 変更の開始を確定できなければ、ストアを触らずにこの周期を失敗させる。
+        authority.begin_change().map_err(|source| crate::config::ConfigError::Authority { source })?;
+      }
+    }
     let before = match self.last_signature.take() {
       | Some(signature) => signature,
       | None => StoreSignature::capture(&self.store, now),
@@ -79,6 +91,16 @@ impl Poller {
     self.sync_clients(&config);
     self.sync_reads(&config);
     self.run_logs.retain(|name| config.projects.iter().any(|project| &project.name == name));
+    if config_changed {
+      // stdio の読み取りは、次にレーンを取得したときに `rebuilt` で再構築が分かる。
+      // 新世代を有効にする前に、その旧基準の破棄まで済ませる。
+      self.discard_rebuilt_stdio_baselines(&config);
+      if let Some(authority) = self.authority.as_mut() {
+        if let Err(error) = authority.confirm_change(&authority_scope, effective_fingerprint) {
+          tracing::warn!(error = %error, "アクティビティ権威の「有効」を書けませんでした。");
+        }
+      }
+    }
     let mut report = CycleReport {
       projects_read:   0,
       projects_failed: 0,

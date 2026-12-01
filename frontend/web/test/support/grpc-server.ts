@@ -48,7 +48,7 @@ export type ServerBehavior = {
   overview?: DashboardState | ServerError;
   projects?: GetProjectsResponse;
   pendingDecisions?: { state: DashboardState };
-  activity?: GetActivityResponse;
+  activity?: GetActivityResponse | ServerError;
   runDetail?: GetRunDetailResponse | ServerError;
   runContent?: GetRunContentResponse | ServerError;
   onGetRunContent?: (request: GetRunContentRequest) => void;
@@ -207,11 +207,7 @@ export async function startTaktDashServer(behavior: ServerBehavior): Promise<Run
         hangUntilCancelled(call, callback);
         return;
       }
-      if (!behavior.activity) {
-        callback(notFound("未設定"));
-        return;
-      }
-      callback(null, behavior.activity);
+      respondUnary(behavior.activity, callback);
     },
     getRunDetail: (
       call: grpc.ServerUnaryCall<unknown, unknown>,

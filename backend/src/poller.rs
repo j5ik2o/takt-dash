@@ -20,6 +20,7 @@ use tokio::{sync::broadcast, time::Instant};
 pub use crate::mcp::ReadScope;
 use crate::{
   activity::ActivityStore,
+  authority::ActivityAuthority,
   config::{load_config, Config, HttpMcpServer, McpServer, Project, DEFAULT_INTERVAL_SECONDS},
   domain::{GoalId, PullRequestNumber, PullRequestState, RunSlug},
   events::{backend_started, detect, detect_with_terminations},
@@ -47,6 +48,8 @@ pub struct Poller {
   activity:            Arc<ActivityStore>,
   store:               Arc<StateStore>,
   registry:            McpClientRegistry,
+  /// アクティビティ閲覧範囲の権威発行者。テストでは持たない場合がある。
+  authority:           Option<ActivityAuthority>,
   reads:               BTreeMap<String, ProjectRead>,
   previous:            BTreeMap<String, ProjectSnapshot>,
   /// 最後に出来事の記録へ成功した接続状態。接続断・復帰の再検出を防ぐ比較基準。
@@ -204,6 +207,7 @@ impl Poller {
       activity,
       store,
       registry,
+      authority: None,
       reads: BTreeMap::new(),
       previous: BTreeMap::new(),
       notified: BTreeMap::new(),
@@ -282,6 +286,13 @@ impl Poller {
   /// 記録に成功した周期で1回だけ記録します。
   pub fn with_start_recorded(mut self, started_at: DateTime<Utc>) -> Self {
     self.pending_start = Some(backend_started(started_at));
+    self
+  }
+
+  /// アクティビティ閲覧範囲の権威発行者を渡す。起動時に確定したフィンガープリントを
+  /// 引き継ぎ、無変更の周期では世代を進めない。
+  pub fn with_authority(mut self, authority: ActivityAuthority) -> Self {
+    self.authority = Some(authority);
     self
   }
 
@@ -619,6 +630,23 @@ impl Poller {
     self.reads = next;
     for project in rebuilt.into_iter().chain(dropped) {
       self.reset_project_baseline(&project);
+    }
+  }
+
+  /// stdio の読み取り先で、設定の置き換えにより `rebuilt` が立ったプロジェクトの
+  /// 旧基準を破棄する。レーンの取得自体は取り消さず、次の周期の読み取りで再利用する。
+  fn discard_rebuilt_stdio_baselines(&mut self, config: &Config) {
+    for project in &config.projects {
+      if !matches!(config.servers.get(&project.server), Some(McpServer::Stdio(_))) {
+        continue;
+      }
+      let rebuilt = self
+        .registry
+        .take_for_read(&project.server, &project.name, &project.write_server)
+        .is_some_and(|read| read.rebuilt);
+      if rebuilt {
+        self.reset_project_baseline(&project.name);
+      }
     }
   }
 

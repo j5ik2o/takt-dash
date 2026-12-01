@@ -3,6 +3,7 @@
 // ダミー gRPC サーバーから取得した proto のメッセージ型を、サーバー側の
 // 読み込み処理（load*）で表示用の形へ変換し、各ページが描画に使う。
 // 描画結果は HTML 文字列として観測し、モックに沿う要素が現れることを確かめる。
+import { JSDOM } from "jsdom";
 import test from "node:test";
 import assert from "node:assert/strict";
 import { readFile } from "node:fs/promises";
@@ -819,20 +820,21 @@ test("アクティビティページは出来事を新しい順に並べ、7日�
       try {
         const response = await client.getActivity();
         const html = renderPage(ActivityPage, { state: createDashboardState(), response, now: NOW });
-        const mergeIndex = html.indexOf("人のマージ待ち");
-        const inquiryIndex = html.indexOf("問い合わせ");
-        assert.ok(mergeIndex >= 0 && inquiryIndex >= 0);
-        assert.ok(mergeIndex < inquiryIndex, "新しい出来事が先に現れる");
+        const activityRows = elementsWithClass(html, "ev");
+        assert.equal(activityRows.length, response.events.length);
+        const newestRow = activityRows[0]!.outer;
+        assert.match(activityRows[1]!.outer, /問い合わせ/, "古い問い合わせは新しいマージ待ちの次に現れる");
         assert.match(html, /2026-11-07/);
         assert.match(html, /2026-11-13/);
         assert.match(html, /Mac mini/);
 
-        const newestRowStart = html.lastIndexOf("<li", html.indexOf("ゴール「採用ページのレイアウトを直す」が人のマージ待ちになりました。"));
-        const newestRow = html.slice(newestRowStart, html.indexOf("</li>", newestRowStart));
         assert.match(newestRow, /class="ev warn"/);
         assert.match(newestRow, /16:25/);
         assert.match(newestRow, /人のマージ待ち/);
         assert.match(newestRow, /Mac mini/);
+        const summary = JSDOM.fragment(newestRow).querySelector("li")?.children.item(2)?.textContent ?? "";
+        assert.match(summary, /ゴール「採用ページのレイアウトを直す」が人のマージ待ちになりま…$/);
+        assert.doesNotMatch(newestRow, /なりました。/);
       } finally {
         await client.close();
       }
@@ -1015,14 +1017,14 @@ test("アクティビティページは切断と復帰を別の行にし、同�
         serverId: "mini",
         project: "esa",
         kind: ActivityKind.ACTIVITY_KIND_CONNECTION_RESTORED,
-        body: "接続が復帰しました。切断していた時間は 90 秒です。",
+        body: "接続が90秒で復帰しました。次の読取を待ちます。",
       },
       {
         occurredAt: new Date(NOW.getTime() - 5 * 60_000),
         serverId: "mini",
         project: "esa",
         kind: ActivityKind.ACTIVITY_KIND_CONNECTION_RESTORED,
-        body: "接続が復帰しました。切断していた時間は 150 秒です。",
+        body: "接続が150秒で復帰しました。次の読取を待ちます。",
       },
       {
         occurredAt: new Date(NOW.getTime() - 10 * 60_000),
@@ -1048,8 +1050,8 @@ test("アクティビティページは切断と復帰を別の行にし、同�
   const restoredRow = rows[0]!;
   assert.match(restoredRow, /接続の復帰/, "復帰は復帰だけの行に出す");
   assert.match(restoredRow, /2件/, "復帰も同種ならまとめた件数を出す");
-  assert.match(restoredRow, /切断していた時間は 90 秒です。/, "まとめた復帰の行は最新の出来事の本文を出す");
-  assert.doesNotMatch(restoredRow, /150 秒/, "まとめた復帰の行に古い出来事の本文は出さない");
+  assert.match(restoredRow, /接続が90秒で復帰しました。…/, "まとめた復帰の行に最新の出来事の要約を出す");
+  assert.doesNotMatch(restoredRow, /150秒|次の読取を待ちます。/, "古い出来事や最新の出来事の二文目は行に出さない");
   assert.doesNotMatch(restoredRow, /接続の状態が変わりました。/, "まとめた行に汎用の文言は出さない");
   assert.match(restoredRow, /16:25/, "復帰の期間の始まりを出す");
   assert.match(restoredRow, /16:27/, "復帰の期間の終わりを出す");
@@ -1065,7 +1067,7 @@ test("アクティビティページは切断と復帰を別の行にし、同�
   assert.ok(lostRow.indexOf("16:15") < lostRow.indexOf("16:20"), "期間を最古から最新の順に出す");
 });
 
-test("アクティビティページは接続の復帰イベントを種類と切断時間つきで描画する", () => {
+test("アクティビティページは接続の復帰イベントを種類と先頭文の要約で描画する", () => {
   const base = createActivityResponse();
   const response = {
     ...base,
@@ -1082,6 +1084,9 @@ test("アクティビティページは接続の復帰イベントを種類と�
 
   const html = renderPage(ActivityPage, { state: createDashboardState(), response, now: NOW });
 
-  assert.match(html, /接続の復帰/, "復帰イベントの種類を表示する");
-  assert.match(html, /切断していた時間は 150 秒です。/, "本文の切断時間をそのまま表示する");
+  const [row] = elementsWithClass(html, "ev");
+  assert.ok(row);
+  assert.match(row.outer, /接続の復帰/, "復帰イベントの種類を表示する");
+  assert.match(row.outer, /接続が復帰しました。…/, "最初の一文と続きがあることを表示する");
+  assert.doesNotMatch(row.outer, /切断していた時間は 150 秒です。/);
 });

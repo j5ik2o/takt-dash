@@ -9,6 +9,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use takt_dash_backend::{
   activity::ActivityStore,
+  authority::ActivityAuthority,
   config::load_config,
   conversation::{ConversationPaths, ConversationReader},
   grpc::{serve_with_listener, ServiceDeps, TaktDashServiceImpl},
@@ -73,8 +74,17 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
   // 待ち受けアドレスを先に確保する。確保に失敗したら、
   // 定期読み取りを始める前に即座にエラー終了する。
   let listener = tokio::net::TcpListener::bind(listen).await?;
+  // 待ち受けを確保できた後・状態ストアを作る前に「反映中」を確定する。重複起動は
+  // ここへ到達する前に bind で終わるため、稼働中の権威ファイルを壊さない。
+  let mut authority = ActivityAuthority::new(&sqlite_path, &arguments.config_path)?;
+  let authority_scope = ActivityAuthority::scope_for(&config);
+  authority.start(&authority_scope)?;
+  let initial_fingerprint = ActivityAuthority::fingerprint_for(&config);
   let activity = Arc::new(ActivityStore::open(&sqlite_path)?);
   let store = Arc::new(StateStore::new(config.server_meta.clone(), config.projects.clone(), config.thresholds));
+  // 初期設定はストアの構築で適用済みである。基準破棄の対象はまだ無いため、ここで
+  // 新しい世代・閲覧範囲・「有効」を確定する。
+  authority.confirm_initial(&authority_scope, initial_fingerprint)?;
   let (changes, _) = tokio::sync::broadcast::channel(16);
   let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
   let registry = McpClientRegistry::new();
@@ -93,7 +103,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
   });
   let mut poller = Poller::new(arguments.config_path.clone(), activity, store, changes, registry)
     .with_refresh_demand(refresh_demand)
-    .with_start_recorded(chrono::Utc::now());
+    .with_start_recorded(chrono::Utc::now())
+    .with_authority(authority);
   let signal_sender = stop_tx.clone();
   tokio::spawn(async move {
     let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())

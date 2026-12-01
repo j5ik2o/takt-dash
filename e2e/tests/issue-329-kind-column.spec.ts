@@ -61,23 +61,22 @@ test("1920px でアクティビティの種類の文字が列の中に収まる"
   // 先頭の1行だけを測って通ることを防ぐため、母数を固定する。
   await expect(rows).toHaveCount(3);
   // 長い種類名が実際に出ていることを確かめる（この列幅の検証の前提）。
-  await expect(rows.locator(".kl").filter({ hasText: "blocked 通知" })).toHaveCount(1);
+  await expect(rows.locator(":scope > :nth-child(2)").filter({ hasText: "blocked 通知" })).toHaveCount(1);
 
   const count = await rows.count();
   expect(count).toBeGreaterThan(0);
 
   // 種類の要素の文字が、その要素の内側の幅に収まっていること。長い種類名でも
   // scrollWidth が clientWidth を超えない（超えるなら文字が列からはみ出している）。
-  // あわせて、種類の箱そのものが隣の本文（.msg）へ広がっていないことを、行の中の
+  // あわせて、種類の箱そのものが隣の本文へ広がっていないことを、行の中の
   // getBoundingClientRect の右端と左端で測る。内側の scrollWidth だけでは、箱が
   // 本文へ重なっても通ってしまうため。右端と左端が同じ位置で接するのは許す。
   for (let index = 0; index < count; index += 1) {
-    const kind = rows.nth(index).locator(".kl");
+    const kind = rows.nth(index).locator(":scope > :nth-child(2)");
     const metrics = await kind.evaluate((element) => {
-      const row = element.closest("li.ev");
-      const message = row?.querySelector(".msg");
+      const message = element.nextElementSibling;
       if (!message) {
-        throw new Error("種類の行に本文（.msg）が見つからない");
+        throw new Error("種類の行に本文が見つからない");
       }
       const kindRect = element.getBoundingClientRect();
       const messageRect = message.getBoundingClientRect();
