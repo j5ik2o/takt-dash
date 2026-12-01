@@ -330,6 +330,7 @@ impl MergeWaitStartDriver {
       integration_branch: String::new(),
       pull_request_number: None,
       pull_request_url: None,
+      pull_request_state: None,
       awaiting_merge_at,
       paused_reason: None,
     }
