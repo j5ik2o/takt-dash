@@ -236,7 +236,7 @@ TypeScript 側には有力候補として `state-stream-watchdog`（`openStateSt
 | **高（次弾）** | `decision-offline-actions` | TS | `frontend/web/src/components/decision-actions.tsx`, `decision-actions-view.tsx`, `confirm-dialog.tsx`, `frontend/web/src/state/decision-actions.ts` | **導入済み**（`frontend/web/mbt/decision-offline-actions.mbt.test.ts`, `seed=0x450`, 100 トレース、全 9 有効 action + 全 3 種別到達） |
 | **中（導入済み）** | `decision-pending-check` | Rust | `backend/src/grpc/writes.rs`（`pending_check_mbt_tests.rs`） | `pendingCheck.qnt`（`fixed`, `seed = "0x319"`, 100 トレース × 20 ステップ）を `TaktDashServiceImpl` + `StateStore` + インプロセス HTTP fake takt-mcp へ接続済み |
 | **中（導入済み）** | `activity-failure-events` | Rust | `backend/src/events.rs`, `poller.rs` / `poller_cycle.rs`（`poller_activity_failure_mbt_tests.rs`） | `activityFailureEvents.qnt`（`fixed`, `seed = "0x151"`, 100 トレース × 20 ステップ、全 5 action + `init` 到達）を `Poller::read_cycle_once_at` + `events` + `ActivityStore`（SQLite）+ インプロセス HTTP fake takt-mcp へ接続済み |
-| **中** | `poller-event-recording` | Rust | `backend/src/events.rs`, `poller.rs` | 同上 |
+| **中** | `poller-event-recording` | Rust | `backend/src/events.rs`, `poller.rs` | イベント記録遷移へ接続 |
 | **中** | `merge-wait-start` | Rust | `backend/src/grpc/writes.rs` 等 | 状態遷移境界を確認して接続 |
 | **低（外部プロセス・時間境界が重い）** | `mcp-child-process`, `mcp-http-session`, `mcp-http-session-endpoint`, `backend-shutdown-deadline`, `run-detail-deadline` | Rust | `backend/src/mcp/`, `termination.rs`, `grpc/run_detail.rs` | 子プロセス・HTTP セッション・実時間タイムアウトを抽象化する seam が必要なため、優先度高の展開後に検討 |
 | **対象外** | `review-thread-ack` | Shell | `j5ik2o/ci` の `scripts/review-thread-resolution.sh` | 実装が別リポジトリ（`j5ik2o/ci`）にあるため `takt-dash` 内の `quint-connect` 対象外 |
