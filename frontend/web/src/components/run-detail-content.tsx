@@ -4,6 +4,8 @@ import { formatClock, formatDateTime, formatDuration } from "../state/format";
 import { LiveRunLog } from "./live-run-log";
 import { projectHref } from "../state/anchors";
 import { RunContentToggle } from "./run-content-toggle";
+import { detailWorkflowProgressSource, projectWorkflowProgress } from "../state/workflow-progress-view";
+import { WorkflowProgressCard } from "./workflow-progress-card";
 
 type RunDetailContentProps = {
   detail: GetRunDetailResponse;
@@ -45,12 +47,77 @@ const CurrentStepValue = ({ detail }: { detail: GetRunDetailResponse }): ReactEl
   </>
 );
 
+type RunSummarySectionProps = {
+  detail: GetRunDetailResponse;
+  now: Date;
+  serverName?: string;
+};
+
+const RunSummarySection = ({ detail, now, serverName }: RunSummarySectionProps): ReactElement => {
+  const elapsed =
+    detail.startedAt !== undefined ? formatDuration((now.getTime() - detail.startedAt.getTime()) / 1000) : undefined;
+  return (
+    <section className="summary" aria-label="run の要約">
+      <div className="sum-grid">
+        <div className="f">
+          <div className="k">サーバー</div>
+          <div className="v mono">{serverName ?? detail.serverId}</div>
+        </div>
+        <div className="f">
+          <div className="k">開始と経過</div>
+          <div className="v">
+            {detail.startedAt ? (
+              <>
+                <span className="mono">{formatDateTime(detail.startedAt)}</span> に始まりました。
+              </>
+            ) : (
+              "開始時刻は不明です。"
+            )}
+            {elapsed !== undefined ? `経過は ${elapsed} です。` : ""}
+          </div>
+        </div>
+        <div className="f">
+          <div className="k">今のステップ</div>
+          <div className="v">
+            <CurrentStepValue detail={detail} />
+          </div>
+        </div>
+        <div className="f">
+          <div className="k">このステップの開始</div>
+          <div className="v">
+            {detail.currentStepStartedAt ? (
+              <>
+                <span className="mono">{formatClock(detail.currentStepStartedAt)}</span> に始まりました。
+              </>
+            ) : (
+              "開始時刻は不明です。"
+            )}
+          </div>
+        </div>
+        <div className="f">
+          <div className="k">最後のログ</div>
+          <div className="v mono">
+            {detail.lastLogAt ? `${formatClock(detail.lastLogAt)}（${formatDateTime(detail.lastLogAt)}）` : "まだログはありません。"}
+          </div>
+        </div>
+        <div className="f wide">
+          <div className="k">要約</div>
+          <div className="v">{detail.summary}</div>
+        </div>
+        <div className="f wide">
+          <div className="k">タスク本文</div>
+          <div className="v">{detail.taskText}</div>
+        </div>
+      </div>
+    </section>
+  );
+};
+
 export function RunDetailContent({ detail, now, serverName }: RunDetailContentProps): ReactElement {
   const back = detail.goalId
     ? { text: "ゴール詳細に戻る", href: `/goals/${encodeURIComponent(detail.goalId)}` }
     : { text: "プロジェクトに戻る", href: projectHref(detail.project) };
-  const elapsed =
-    detail.startedAt !== undefined ? formatDuration((now.getTime() - detail.startedAt.getTime()) / 1000) : undefined;
+  const workflowProjection = projectWorkflowProgress(detailWorkflowProgressSource(detail));
   return (
     <main className="page">
       <a className="back" href={back.href}>
@@ -65,57 +132,16 @@ export function RunDetailContent({ detail, now, serverName }: RunDetailContentPr
         </div>
       </header>
 
-      <section className="summary" aria-label="run の要約">
-        <div className="sum-grid">
-          <div className="f">
-            <div className="k">サーバー</div>
-            <div className="v mono">{serverName ?? detail.serverId}</div>
-          </div>
-          <div className="f">
-            <div className="k">開始と経過</div>
-            <div className="v">
-              {detail.startedAt ? (
-                <>
-                  <span className="mono">{formatDateTime(detail.startedAt)}</span> に始まりました。
-                </>
-              ) : (
-                "開始時刻は不明です。"
-              )}
-              {elapsed !== undefined ? `経過は ${elapsed} です。` : ""}
-            </div>
-          </div>
-          <div className="f">
-            <div className="k">今のステップ</div>
-            <div className="v">
-              <CurrentStepValue detail={detail} />
-            </div>
-          </div>
-          <div className="f">
-            <div className="k">このステップの開始</div>
-            <div className="v">
-              {detail.currentStepStartedAt ? (
-                <>
-                  <span className="mono">{formatClock(detail.currentStepStartedAt)}</span> に始まりました。
-                </>
-              ) : (
-                "開始時刻は不明です。"
-              )}
-            </div>
-          </div>
-          <div className="f">
-            <div className="k">最後のログ</div>
-            <div className="v mono">{detail.lastLogAt ? `${formatClock(detail.lastLogAt)}（${formatDateTime(detail.lastLogAt)}）` : "まだログはありません。"}</div>
-          </div>
-          <div className="f wide">
-            <div className="k">要約</div>
-            <div className="v">{detail.summary}</div>
-          </div>
-          <div className="f wide">
-            <div className="k">タスク本文</div>
-            <div className="v">{detail.taskText}</div>
-          </div>
-        </div>
-      </section>
+      <RunSummarySection detail={detail} now={now} serverName={serverName} />
+
+      {workflowProjection !== undefined && workflowProjection.sections.length > 0 ? (
+        <section aria-labelledby="h-workflow-progress">
+          <h2 className="sec" id="h-workflow-progress">
+            ワークフローの進行
+          </h2>
+          <WorkflowProgressCard projection={workflowProjection} />
+        </section>
+      ) : null}
 
       <section aria-labelledby="h-steps">
         <h2 className="sec" id="h-steps">

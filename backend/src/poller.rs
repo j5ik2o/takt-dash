@@ -22,7 +22,7 @@ use crate::{
   activity::ActivityStore,
   authority::ActivityAuthority,
   config::{load_config, Config, HttpMcpServer, McpServer, Project, DEFAULT_INTERVAL_SECONDS},
-  domain::{GoalId, PullRequestNumber, PullRequestState},
+  domain::{GoalId, PullRequestNumber, PullRequestState, RunSlug},
   events::{backend_started, detect, detect_with_terminations},
   mcp::{
     client_config, tools::read_keys, AuxBudget, HttpReadHandle, McpClientRegistry, ReadToolSet, ScopedOptions,
@@ -312,6 +312,29 @@ impl Poller {
   pub fn with_refresh_demand(mut self, demand: RefreshDemand) -> Self {
     self.refresh_demand = demand;
     self
+  }
+
+  /// 採用した snapshot の run ごとに、読み取りで得た検証済み bundle と観測履歴から
+  /// 進行図を作り、状態ストアへ置く（issue #280）。保存場所は読み直しません。
+  /// 実行中でなくなった run の項目は残さず、長く動く backend でも増え続けません。
+  fn record_workflow_progress(
+    &self,
+    project: &Project,
+    snapshot: &ProjectSnapshot,
+    data: &BTreeMap<RunSlug, crate::workflow_progress::WorkflowProgressData>,
+  ) {
+    let mut running = Vec::with_capacity(snapshot.runs.len());
+    for run in &snapshot.runs {
+      let Ok(run_slug) = RunSlug::try_from(run.run_slug.as_str()) else {
+        continue;
+      };
+      let progress = data.get(&run_slug).and_then(|data| {
+        crate::workflow_progress::build_workflow_progress_from(&project.server, &project.name, run_slug.as_str(), data)
+      });
+      self.store.record_workflow_progress(&project.server, &project.name, run_slug.as_str(), progress);
+      running.push(run_slug);
+    }
+    self.store.retain_workflow_progress(&project.server, &project.name, &running);
   }
 
   /// 1 プロジェクトの読み取り失敗を、設定順でストア・前回値・出来事へ反映する。

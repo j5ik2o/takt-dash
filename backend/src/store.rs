@@ -19,6 +19,7 @@ use crate::{
     ConnectionState, ConnectionTransition, GoalStatus, InquiryRecipient, PendingDecision, PendingDecisionFilter,
     PendingDecisionType, ProjectSnapshot, ProjectView, RegistrationProposalEntry, RunEntry, TaskEntry,
   },
+  takt_dash::v1::WorkflowProgressPayload,
 };
 
 /// 1プロジェクト分の保持スロット。読み取り成功で更新し、失敗では接続状態だけを変えます。
@@ -132,6 +133,9 @@ struct StoreInner {
   questions_to_reread: BTreeMap<String, BTreeSet<GoalId>>,
   /// 自動終了のための、プロジェクトごとのゴール単位の記録（PR の状態と終了依頼）。
   terminations:        BTreeMap<String, BTreeMap<GoalId, GoalTermination>>,
+  /// Poller が検証済み bundle と観測履歴から作った進行図（issue #280）。
+  /// キーは (サーバー, プロジェクト, run)。
+  workflow_progress:   BTreeMap<(String, String, String), WorkflowProgressPayload>,
 }
 
 impl StateStore {
@@ -149,6 +153,7 @@ impl StateStore {
         slots,
         questions_to_reread: BTreeMap::new(),
         terminations: BTreeMap::new(),
+        workflow_progress: BTreeMap::new(),
       })),
     }
   }
@@ -161,6 +166,20 @@ impl StateStore {
     let inner = self.inner.lock().expect("状態ストアのロックが壊れています");
     let slot = inner.slots.get(project)?;
     Some(success_transition_of(slot, read_at))
+  }
+
+  /// プロジェクトの直近に採用した snapshot を返す。まだ一度も読めていなければ `None`。
+  ///
+  /// 再起動直後など、Poller のプロセス内に前回サイクルの基準が無いときの読みの
+  /// 縮退基準に使います。
+  pub fn snapshot_of(&self, project: &str) -> Option<ProjectSnapshot> {
+    self
+      .inner
+      .lock()
+      .expect("状態ストアのロックが壊れています")
+      .slots
+      .get(project)
+      .and_then(|slot| slot.snapshot.clone())
   }
 
   /// 読み取りが成功したプロジェクトの状態を新しい snapshot と読めた時刻で置き換える。
@@ -183,6 +202,60 @@ impl StateStore {
     Some(transition)
   }
 
+  /// Poller が検証した進行図を記録する。`None` は、その run の進行図を公開できない
+  /// （bundle を検証できない、run が消えた）ことを表し、過去の値を残しません。
+  pub fn record_workflow_progress(
+    &self,
+    server_id: &str,
+    project: &str,
+    run_slug: &str,
+    progress: Option<WorkflowProgressPayload>,
+  ) {
+    let mut inner = self.inner.lock().expect("状態ストアのロックが壊れています");
+    let key = (server_id.to_owned(), project.to_owned(), run_slug.to_owned());
+    match progress {
+      | Some(progress) => {
+        inner.workflow_progress.insert(key, progress);
+      },
+      | None => {
+        inner.workflow_progress.remove(&key);
+      },
+    }
+  }
+
+  /// 検証済みの進行図を返す。検証できていない run は `None`。
+  pub fn workflow_progress(&self, server_id: &str, project: &str, run_slug: &str) -> Option<WorkflowProgressPayload> {
+    self
+      .inner
+      .lock()
+      .expect("状態ストアのロックが壊れています")
+      .workflow_progress
+      .get(&(server_id.to_owned(), project.to_owned(), run_slug.to_owned()))
+      .cloned()
+  }
+
+  /// プロジェクトの run ごとの進行図を返す。指紋の変化判定に使います。
+  pub fn workflow_progress_by_run(&self, server_id: &str, project: &str) -> BTreeMap<String, WorkflowProgressPayload> {
+    self
+      .inner
+      .lock()
+      .expect("状態ストアのロックが壊れています")
+      .workflow_progress
+      .iter()
+      .filter(|((server, name, _), _)| server == server_id && name == project)
+      .map(|((_, _, run), progress)| (run.clone(), progress.clone()))
+      .collect()
+  }
+
+  /// 実行中でなくなった run の進行図を捨てる。`running` に無い run の項目だけを消し、
+  /// 実行中の run の進行図は保ちます。
+  pub fn retain_workflow_progress(&self, server_id: &str, project: &str, running: &[RunSlug]) {
+    let mut inner = self.inner.lock().expect("状態ストアのロックが壊れています");
+    inner.workflow_progress.retain(|(server, name, run), _| {
+      server != server_id || name != project || running.iter().any(|running| running.as_str() == run)
+    });
+  }
+
   /// 稼働中に再読み込みした設定の閾値を反映する。次の投影から新しい閾値に従う。
   pub fn set_thresholds(&self, thresholds: Thresholds) {
     let mut inner = self.inner.lock().expect("状態ストアのロックが壊れています");
@@ -199,6 +272,7 @@ impl StateStore {
     inner.slots.retain(|name, _| wanted.contains(&name.as_str()));
     inner.questions_to_reread.retain(|name, _| wanted.contains(&name.as_str()));
     inner.terminations.retain(|name, _| wanted.contains(&name.as_str()));
+    inner.workflow_progress.retain(|(_, project, _), _| wanted.contains(&project.as_str()));
     for project in &projects {
       inner.slots.entry(project.name.clone()).or_insert_with(ProjectSlot::unread);
     }
@@ -285,6 +359,7 @@ impl StateStore {
     if let Some(slot) = inner.slots.get_mut(project) {
       *slot = ProjectSlot::unread();
     }
+    inner.workflow_progress.retain(|(_, name, _), _| name != project);
   }
 
   /// 読み取りが失敗したプロジェクトの接続状態を進める。snapshot と last_read_at は保持する。

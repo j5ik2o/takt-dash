@@ -253,6 +253,150 @@ message Run {
   optional int32 current_iteration = 17;             // 現在の反復回数（不明なら省略）
   optional string current_step_name = 18;            // 今のステップ名（current_step_number と同じ step 集合。不明なら省略）
   uint32 public_projection_version = 19;             // 公開射影の保証版（issue #80 A1。1 が現行の保証）
+  optional WorkflowProgressPayload workflow_progress = 20;  // 進行図（issue #280。検証済み bundle と一致した記録だけ）
+}
+
+// workflow の呼出箇所。メッセージの存在と空の segments を「既知の最上位」、
+// メッセージの欠落を「未指定」として区別する（issue #280）。
+message WorkflowCallPath {
+  repeated string segments = 1;  // 親からの順序列（最上位は空）
+}
+
+// workflow の定義にある規則1件。条件文は公開しない。
+message WorkflowNodeRule {
+  uint32 rule_index = 1;             // 定義順の規則番号（0 始まり）
+  optional string next = 2;          // 行き先の step ID または COMPLETE / ABORT
+  optional string return_value = 3;  // 未対応の戻り値形（意味を確定できない場合だけ）
+}
+
+// workflow の定義にある step1件。
+message WorkflowNode {
+  string id = 1;                     // step ID
+  string name = 2;                   // 表示名
+  string kind = 3;                   // agent / system / workflow_call
+  repeated WorkflowNodeRule rules = 4;  // 定義順の規則
+}
+
+// run の保存先で整合性を検証した bundle の定義（issue #280）。
+message WorkflowVerifiedBundle {
+  string server_id = 1;
+  string project = 2;
+  string run_slug = 3;
+  string manifest_digest = 4;        // 検証した canonical manifest の SHA-256
+  bool manifest_verified = 5;
+  bool definitions_verified = 6;
+  uint32 format_version = 7;         // bundle の形式番号（1）
+  string root_definition_id = 8;    // manifest.root.nodeId
+  optional string start_id = 9;     // 開始 step ID
+  bool single_level = 10;           // 親子を区別できる単一階層か
+  bool complete = 11;               // 全ページ・全規則を確認できたか
+  repeated WorkflowNode nodes = 12; // 定義順の step
+}
+
+// 実行時に採取した対応記録（run と manifest の組）。bundle と4値が一致したときだけ実行版を採る。
+message WorkflowRuntimeBinding {
+  string server_id = 1;
+  string project = 2;
+  string run_slug = 3;
+  string manifest_digest = 4;
+}
+
+// step の実行結果。
+enum WorkflowStepOutcome {
+  WORKFLOW_STEP_OUTCOME_UNSPECIFIED = 0;
+  WORKFLOW_STEP_OUTCOME_COMPLETED = 1;
+  WORKFLOW_STEP_OUTCOME_FAILED = 2;
+  WORKFLOW_STEP_OUTCOME_ABORTED = 3;
+}
+
+// step の1回の実行結果。
+message WorkflowStepResult {
+  uint32 execution = 1;              // step の実行番号（1 始まり）
+  WorkflowStepOutcome outcome = 2;  // 実行結果
+}
+
+// step の直近の到達と結果。
+message WorkflowStepEvidence {
+  uint32 latest_execution = 1;       // 直近の実行番号
+  optional WorkflowStepResult result = 2;  // その実行の結果（不明なら省略）
+}
+
+// 現在の step と実行番号。
+message WorkflowCurrentStep {
+  string step_id = 1;
+  optional uint32 execution = 2;
+}
+
+// 全 step の開始回数。complete が偽なら一部だけ、または不明を含む。
+message WorkflowStepCounts {
+  bool complete = 1;
+  map<string, uint32> by_step_id = 2;
+}
+
+// 遠隔の takt_get_run が返す現在 step の開始回数。0 は開始未照合の可能性がある。
+message WorkflowRemoteCurrentCount {
+  string step_id = 1;
+  uint32 count = 2;
+}
+
+// 確定した遷移の結果の種類。
+enum WorkflowTransitionResultKind {
+  WORKFLOW_TRANSITION_RESULT_KIND_UNSPECIFIED = 0;
+  WORKFLOW_TRANSITION_RESULT_KIND_TRAVERSED = 1;
+  WORKFLOW_TRANSITION_RESULT_KIND_GATE_FAILED = 2;
+}
+
+// 確定した遷移の結果。
+message WorkflowTransitionResult {
+  WorkflowTransitionResultKind kind = 1;  // 通過した / ゲート失敗で進まなかった
+  string step_id = 2;                     // 到着した step ID
+  uint32 execution = 3;                  // 到着した実行番号
+}
+
+// 遷移観測の範囲。実行世代と呼出箇所の双方を確認できた観測だけを確定に使う。
+message WorkflowTransitionScope {
+  optional string execution_generation = 1;
+  optional WorkflowCallPath call_path = 2;
+}
+
+// 確定した遷移の観測1件。配列の順序や取得時刻は到達の識別に使わない。
+message WorkflowTransitionObservation {
+  string from = 1;                        // 出発 step ID
+  uint32 rule_index = 2;                  // 選んだ規則番号
+  uint32 from_execution = 3;              // 出発 step の実行番号
+  optional WorkflowTransitionResult result = 4;  // 確定した到着（無ければ候補のみ）
+  optional WorkflowTransitionScope scope = 5;    // 観測の範囲
+}
+
+// 確定した遷移の履歴。complete が偽なら回数・線種を未指定にする。
+message WorkflowTransitionHistory {
+  bool complete = 1;
+  repeated WorkflowTransitionObservation observations = 2;
+}
+
+// 対象 run の実行記録のスナップショット。
+message WorkflowRuntimeSnapshot {
+  string server_id = 1;
+  string project = 2;
+  string run_slug = 3;
+  optional string manifest_digest = 4;
+  optional string execution_generation = 5;
+  optional WorkflowCallPath call_path = 6;
+  optional WorkflowCurrentStep current = 7;
+  optional string stop_step_id = 8;
+  optional WorkflowStepCounts counts = 9;
+  optional WorkflowRemoteCurrentCount remote_current_count = 10;
+  map<string, WorkflowStepEvidence> steps = 11;
+  optional WorkflowTransitionHistory history = 12;
+}
+
+// 概要と run 詳細が共有する進行図の公開メッセージ（issue #280）。
+// 未検証の取得時の定義は載せず、検証済み bundle と照合済みの記録だけを運ぶ。
+message WorkflowProgressPayload {
+  optional WorkflowVerifiedBundle verified_bundle = 1;
+  optional WorkflowRuntimeBinding runtime_binding = 2;
+  optional WorkflowCallPath target_call_path = 3;
+  optional WorkflowRuntimeSnapshot runtime_snapshot = 4;
 }
 
 // 判断待ちの項目を表す。
@@ -413,6 +557,7 @@ message GetRunDetailResponse {
   google.protobuf.Timestamp server_last_read_at = 24;  // 読み先から最後に読めた時刻
   bool logs_removed = 25;                       // run の保存場所が残っていない（掃除済みの worktree など）
   uint32 public_projection_version = 32;        // 公開射影の保証版（issue #80 A1。1 が現行の保証）
+  optional WorkflowProgressPayload workflow_progress = 33;  // 進行図（issue #280。概要と同じ公開メッセージ）
 }
 
 // run のレポートまたは指示書の本文の取得を要求する。

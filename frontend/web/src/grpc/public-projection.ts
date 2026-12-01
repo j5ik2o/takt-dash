@@ -17,6 +17,8 @@ export const toPublicDetail = (detail: GetRunDetailResponse): GetRunDetailRespon
   workflow: "ワークフロー",
   currentStep: undefined,
   logTail: "",
+  // 公開射影の保証が無い詳細では、進行図も配信しない（issue #280）。
+  workflowProgress: undefined,
   stepLogs: detail.stepLogs.map((log) => ({ ...log, stepName: "ステップ", persona: "", status: "", content: "" })),
   reports: detail.reports.map((report) => ({ ...report, filename: "" })),
   instructions: detail.instructions.map((instruction) => ({ ...instruction, state: "" })),
@@ -33,6 +35,8 @@ const toPublicRun = (run: Run): Run => ({
   taskName: "タスク",
   summary: "",
   currentStepName: undefined,
+  // 公開射影の保証が無い run では、進行図も配信しない（issue #280）。
+  workflowProgress: undefined,
   steps: run.steps.map((step) => ({ ...step, stepName: "ステップ", model: "" })),
   reports: run.reports.map((report) => ({ ...report, filename: "" })),
 });

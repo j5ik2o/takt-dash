@@ -8,7 +8,9 @@ import { formatClock, formatDateTime, formatDuration, formatModel } from "../sta
 import { decisionHref, projectHref, serverAnchorId } from "../state/anchors";
 import { readCountText } from "../state/read-coverage";
 import type { BackendUnavailableSituation } from "../grpc/client";
+import { projectWorkflowProgress, workflowProgressSource } from "../state/workflow-progress-view";
 import { BackendUnavailableNotice } from "./backend-unavailable-notice";
+import { WorkflowProgressCard } from "./workflow-progress-card";
 
 type OverviewContentProps = {
   view: OverviewView;
@@ -264,6 +266,9 @@ export function OverviewContent({
                   const position = positionText(runView.stepNumber, runView.totalSteps, runView.iteration);
                   const iterationOnly =
                     position === "" && runView.iteration !== undefined ? `（反復 ${runView.iteration} 回目）` : "";
+                  const workflowProjection = projectWorkflowProgress(workflowProgressSource(runView.run));
+                  const hasWorkflowProgress =
+                    workflowProjection !== undefined && workflowProjection.sections.length > 0;
                   const lastLogText =
                     runView.elapsedSeconds !== undefined
                       ? `最後のログは ${formatDuration(runView.elapsedSeconds)}前`
@@ -285,14 +290,16 @@ export function OverviewContent({
                         <div className="task">タスク「{runView.run.summary || runView.run.taskName}」</div>
                       </td>
                       <td className="run-step" data-label="ステップ">
-                        {runView.currentStepName !== undefined || position !== "" || iterationOnly !== "" ? (
+                        {workflowProjection !== undefined && workflowProjection.sections.length > 0 ? (
+                          <WorkflowProgressCard projection={workflowProjection} />
+                        ) : runView.currentStepName !== undefined || position !== "" || iterationOnly !== "" ? (
                           <div className="stp">
                             ステップ <b>{runView.currentStepName ?? "不明"}</b>
                             {position}
                             {iterationOnly}
                           </div>
                         ) : null}
-                        {runView.stepNumber !== undefined && runView.totalSteps ? (
+                        {!hasWorkflowProgress && runView.stepNumber !== undefined && runView.totalSteps ? (
                           <div
                             className={`bar thick ${runView.state}`}
                             role="img"

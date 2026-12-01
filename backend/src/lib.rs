@@ -26,6 +26,7 @@ pub mod run_log_handles;
 pub mod run_progress;
 pub mod store;
 pub mod termination;
+pub(crate) mod workflow_progress;
 
 pub mod takt_dash {
   pub mod v1 {

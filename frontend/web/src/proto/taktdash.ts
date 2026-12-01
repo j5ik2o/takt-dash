@@ -598,6 +598,92 @@ export function refreshRateToJSON(object: RefreshRate): string {
   }
 }
 
+/** step の実行結果。 */
+export enum WorkflowStepOutcome {
+  WORKFLOW_STEP_OUTCOME_UNSPECIFIED = 0,
+  WORKFLOW_STEP_OUTCOME_COMPLETED = 1,
+  WORKFLOW_STEP_OUTCOME_FAILED = 2,
+  WORKFLOW_STEP_OUTCOME_ABORTED = 3,
+  UNRECOGNIZED = -1,
+}
+
+export function workflowStepOutcomeFromJSON(object: any): WorkflowStepOutcome {
+  switch (object) {
+    case 0:
+    case "WORKFLOW_STEP_OUTCOME_UNSPECIFIED":
+      return WorkflowStepOutcome.WORKFLOW_STEP_OUTCOME_UNSPECIFIED;
+    case 1:
+    case "WORKFLOW_STEP_OUTCOME_COMPLETED":
+      return WorkflowStepOutcome.WORKFLOW_STEP_OUTCOME_COMPLETED;
+    case 2:
+    case "WORKFLOW_STEP_OUTCOME_FAILED":
+      return WorkflowStepOutcome.WORKFLOW_STEP_OUTCOME_FAILED;
+    case 3:
+    case "WORKFLOW_STEP_OUTCOME_ABORTED":
+      return WorkflowStepOutcome.WORKFLOW_STEP_OUTCOME_ABORTED;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return WorkflowStepOutcome.UNRECOGNIZED;
+  }
+}
+
+export function workflowStepOutcomeToJSON(object: WorkflowStepOutcome): string {
+  switch (object) {
+    case WorkflowStepOutcome.WORKFLOW_STEP_OUTCOME_UNSPECIFIED:
+      return "WORKFLOW_STEP_OUTCOME_UNSPECIFIED";
+    case WorkflowStepOutcome.WORKFLOW_STEP_OUTCOME_COMPLETED:
+      return "WORKFLOW_STEP_OUTCOME_COMPLETED";
+    case WorkflowStepOutcome.WORKFLOW_STEP_OUTCOME_FAILED:
+      return "WORKFLOW_STEP_OUTCOME_FAILED";
+    case WorkflowStepOutcome.WORKFLOW_STEP_OUTCOME_ABORTED:
+      return "WORKFLOW_STEP_OUTCOME_ABORTED";
+    case WorkflowStepOutcome.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
+/** 確定した遷移の結果の種類。 */
+export enum WorkflowTransitionResultKind {
+  WORKFLOW_TRANSITION_RESULT_KIND_UNSPECIFIED = 0,
+  WORKFLOW_TRANSITION_RESULT_KIND_TRAVERSED = 1,
+  WORKFLOW_TRANSITION_RESULT_KIND_GATE_FAILED = 2,
+  UNRECOGNIZED = -1,
+}
+
+export function workflowTransitionResultKindFromJSON(object: any): WorkflowTransitionResultKind {
+  switch (object) {
+    case 0:
+    case "WORKFLOW_TRANSITION_RESULT_KIND_UNSPECIFIED":
+      return WorkflowTransitionResultKind.WORKFLOW_TRANSITION_RESULT_KIND_UNSPECIFIED;
+    case 1:
+    case "WORKFLOW_TRANSITION_RESULT_KIND_TRAVERSED":
+      return WorkflowTransitionResultKind.WORKFLOW_TRANSITION_RESULT_KIND_TRAVERSED;
+    case 2:
+    case "WORKFLOW_TRANSITION_RESULT_KIND_GATE_FAILED":
+      return WorkflowTransitionResultKind.WORKFLOW_TRANSITION_RESULT_KIND_GATE_FAILED;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return WorkflowTransitionResultKind.UNRECOGNIZED;
+  }
+}
+
+export function workflowTransitionResultKindToJSON(object: WorkflowTransitionResultKind): string {
+  switch (object) {
+    case WorkflowTransitionResultKind.WORKFLOW_TRANSITION_RESULT_KIND_UNSPECIFIED:
+      return "WORKFLOW_TRANSITION_RESULT_KIND_UNSPECIFIED";
+    case WorkflowTransitionResultKind.WORKFLOW_TRANSITION_RESULT_KIND_TRAVERSED:
+      return "WORKFLOW_TRANSITION_RESULT_KIND_TRAVERSED";
+    case WorkflowTransitionResultKind.WORKFLOW_TRANSITION_RESULT_KIND_GATE_FAILED:
+      return "WORKFLOW_TRANSITION_RESULT_KIND_GATE_FAILED";
+    case WorkflowTransitionResultKind.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
 /** operation_request への回答の種類を表す。 */
 export enum OperationAnswerReport {
   OPERATION_ANSWER_REPORT_UNSPECIFIED = 0,
@@ -812,6 +898,183 @@ export interface Run {
     | undefined;
   /** 公開射影の保証版（issue #80 A1。1 が現行の保証） */
   publicProjectionVersion: number;
+  /** 進行図（issue #280。検証済み bundle と一致した記録だけ） */
+  workflowProgress?: WorkflowProgressPayload | undefined;
+}
+
+/**
+ * workflow の呼出箇所。メッセージの存在と空の segments を「既知の最上位」、
+ * メッセージの欠落を「未指定」として区別する（issue #280）。
+ */
+export interface WorkflowCallPath {
+  /** 親からの順序列（最上位は空） */
+  segments: string[];
+}
+
+/** workflow の定義にある規則1件。条件文は公開しない。 */
+export interface WorkflowNodeRule {
+  /** 定義順の規則番号（0 始まり） */
+  ruleIndex: number;
+  /** 行き先の step ID または COMPLETE / ABORT */
+  next?:
+    | string
+    | undefined;
+  /** 未対応の戻り値形（意味を確定できない場合だけ） */
+  returnValue?: string | undefined;
+}
+
+/** workflow の定義にある step1件。 */
+export interface WorkflowNode {
+  /** step ID */
+  id: string;
+  /** 表示名 */
+  name: string;
+  /** agent / system / workflow_call */
+  kind: string;
+  /** 定義順の規則 */
+  rules: WorkflowNodeRule[];
+}
+
+/** run の保存先で整合性を検証した bundle の定義（issue #280）。 */
+export interface WorkflowVerifiedBundle {
+  serverId: string;
+  project: string;
+  runSlug: string;
+  /** 検証した canonical manifest の SHA-256 */
+  manifestDigest: string;
+  manifestVerified: boolean;
+  definitionsVerified: boolean;
+  /** bundle の形式番号（1） */
+  formatVersion: number;
+  /** manifest.root.nodeId */
+  rootDefinitionId: string;
+  /** 開始 step ID */
+  startId?:
+    | string
+    | undefined;
+  /** 親子を区別できる単一階層か */
+  singleLevel: boolean;
+  /** 全ページ・全規則を確認できたか */
+  complete: boolean;
+  /** 定義順の step */
+  nodes: WorkflowNode[];
+}
+
+/** 実行時に採取した対応記録（run と manifest の組）。bundle と4値が一致したときだけ実行版を採る。 */
+export interface WorkflowRuntimeBinding {
+  serverId: string;
+  project: string;
+  runSlug: string;
+  manifestDigest: string;
+}
+
+/** step の1回の実行結果。 */
+export interface WorkflowStepResult {
+  /** step の実行番号（1 始まり） */
+  execution: number;
+  /** 実行結果 */
+  outcome: WorkflowStepOutcome;
+}
+
+/** step の直近の到達と結果。 */
+export interface WorkflowStepEvidence {
+  /** 直近の実行番号 */
+  latestExecution: number;
+  /** その実行の結果（不明なら省略） */
+  result?: WorkflowStepResult | undefined;
+}
+
+/** 現在の step と実行番号。 */
+export interface WorkflowCurrentStep {
+  stepId: string;
+  execution?: number | undefined;
+}
+
+/** 全 step の開始回数。complete が偽なら一部だけ、または不明を含む。 */
+export interface WorkflowStepCounts {
+  complete: boolean;
+  byStepId: { [key: string]: number };
+}
+
+export interface WorkflowStepCounts_ByStepIdEntry {
+  key: string;
+  value: number;
+}
+
+/** 遠隔の takt_get_run が返す現在 step の開始回数。0 は開始未照合の可能性がある。 */
+export interface WorkflowRemoteCurrentCount {
+  stepId: string;
+  count: number;
+}
+
+/** 確定した遷移の結果。 */
+export interface WorkflowTransitionResult {
+  /** 通過した / ゲート失敗で進まなかった */
+  kind: WorkflowTransitionResultKind;
+  /** 到着した step ID */
+  stepId: string;
+  /** 到着した実行番号 */
+  execution: number;
+}
+
+/** 遷移観測の範囲。実行世代と呼出箇所の双方を確認できた観測だけを確定に使う。 */
+export interface WorkflowTransitionScope {
+  executionGeneration?: string | undefined;
+  callPath?: WorkflowCallPath | undefined;
+}
+
+/** 確定した遷移の観測1件。配列の順序や取得時刻は到達の識別に使わない。 */
+export interface WorkflowTransitionObservation {
+  /** 出発 step ID */
+  from: string;
+  /** 選んだ規則番号 */
+  ruleIndex: number;
+  /** 出発 step の実行番号 */
+  fromExecution: number;
+  /** 確定した到着（無ければ候補のみ） */
+  result?:
+    | WorkflowTransitionResult
+    | undefined;
+  /** 観測の範囲 */
+  scope?: WorkflowTransitionScope | undefined;
+}
+
+/** 確定した遷移の履歴。complete が偽なら回数・線種を未指定にする。 */
+export interface WorkflowTransitionHistory {
+  complete: boolean;
+  observations: WorkflowTransitionObservation[];
+}
+
+/** 対象 run の実行記録のスナップショット。 */
+export interface WorkflowRuntimeSnapshot {
+  serverId: string;
+  project: string;
+  runSlug: string;
+  manifestDigest?: string | undefined;
+  executionGeneration?: string | undefined;
+  callPath?: WorkflowCallPath | undefined;
+  current?: WorkflowCurrentStep | undefined;
+  stopStepId?: string | undefined;
+  counts?: WorkflowStepCounts | undefined;
+  remoteCurrentCount?: WorkflowRemoteCurrentCount | undefined;
+  steps: { [key: string]: WorkflowStepEvidence };
+  history?: WorkflowTransitionHistory | undefined;
+}
+
+export interface WorkflowRuntimeSnapshot_StepsEntry {
+  key: string;
+  value: WorkflowStepEvidence | undefined;
+}
+
+/**
+ * 概要と run 詳細が共有する進行図の公開メッセージ（issue #280）。
+ * 未検証の取得時の定義は載せず、検証済み bundle と照合済みの記録だけを運ぶ。
+ */
+export interface WorkflowProgressPayload {
+  verifiedBundle?: WorkflowVerifiedBundle | undefined;
+  runtimeBinding?: WorkflowRuntimeBinding | undefined;
+  targetCallPath?: WorkflowCallPath | undefined;
+  runtimeSnapshot?: WorkflowRuntimeSnapshot | undefined;
 }
 
 /** 判断待ちの項目を表す。 */
@@ -1101,6 +1364,8 @@ export interface GetRunDetailResponse {
   logsRemoved: boolean;
   /** 公開射影の保証版（issue #80 A1。1 が現行の保証） */
   publicProjectionVersion: number;
+  /** 進行図（issue #280。概要と同じ公開メッセージ） */
+  workflowProgress?: WorkflowProgressPayload | undefined;
 }
 
 /** run のレポートまたは指示書の本文の取得を要求する。 */
@@ -2752,6 +3017,7 @@ function createBaseRun(): Run {
     currentIteration: undefined,
     currentStepName: undefined,
     publicProjectionVersion: 0,
+    workflowProgress: undefined,
   };
 }
 
@@ -2813,6 +3079,9 @@ export const Run: MessageFns<Run> = {
     }
     if (message.publicProjectionVersion !== 0) {
       writer.uint32(152).uint32(message.publicProjectionVersion);
+    }
+    if (message.workflowProgress !== undefined) {
+      WorkflowProgressPayload.encode(message.workflowProgress, writer.uint32(162).fork()).join();
     }
     return writer;
   },
@@ -2982,6 +3251,14 @@ export const Run: MessageFns<Run> = {
             message.publicProjectionVersion = reader.uint32();
             continue;
           }
+          case 20: {
+            if (tag !== 162) {
+              break;
+            }
+
+            message.workflowProgress = WorkflowProgressPayload.decode(reader, reader.uint32());
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -3075,6 +3352,11 @@ export const Run: MessageFns<Run> = {
         : isSet(object.public_projection_version)
         ? globalThis.Number(object.public_projection_version)
         : 0,
+      workflowProgress: isSet(object.workflowProgress)
+        ? WorkflowProgressPayload.fromJSON(object.workflowProgress)
+        : isSet(object.workflow_progress)
+        ? WorkflowProgressPayload.fromJSON(object.workflow_progress)
+        : undefined,
     };
   },
 
@@ -3137,6 +3419,9 @@ export const Run: MessageFns<Run> = {
     if (message.publicProjectionVersion !== 0) {
       obj.publicProjectionVersion = Math.round(message.publicProjectionVersion);
     }
+    if (message.workflowProgress !== undefined) {
+      obj.workflowProgress = WorkflowProgressPayload.toJSON(message.workflowProgress);
+    }
     return obj;
   },
 
@@ -3164,6 +3449,2297 @@ export const Run: MessageFns<Run> = {
     message.currentIteration = object.currentIteration ?? undefined;
     message.currentStepName = object.currentStepName ?? undefined;
     message.publicProjectionVersion = object.publicProjectionVersion ?? 0;
+    message.workflowProgress = (object.workflowProgress !== undefined && object.workflowProgress !== null)
+      ? WorkflowProgressPayload.fromPartial(object.workflowProgress)
+      : undefined;
+    return message;
+  },
+};
+
+function createBaseWorkflowCallPath(): WorkflowCallPath {
+  return { segments: [] };
+}
+
+export const WorkflowCallPath: MessageFns<WorkflowCallPath> = {
+  encode(message: WorkflowCallPath, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    for (const v of message.segments) {
+      writer.uint32(10).string(v!);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowCallPath {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowCallPath();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.segments.push(reader.string());
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowCallPath {
+    return {
+      segments: globalThis.Array.isArray(object?.segments) ? object.segments.map((e: any) => globalThis.String(e)) : [],
+    };
+  },
+
+  toJSON(message: WorkflowCallPath): unknown {
+    const obj: any = {};
+    if (message.segments?.length) {
+      obj.segments = message.segments;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowCallPath>, I>>(base?: I): WorkflowCallPath {
+    return WorkflowCallPath.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowCallPath>, I>>(object: I): WorkflowCallPath {
+    const message = createBaseWorkflowCallPath();
+    message.segments = object.segments?.map((e) => e) || [];
+    return message;
+  },
+};
+
+function createBaseWorkflowNodeRule(): WorkflowNodeRule {
+  return { ruleIndex: 0, next: undefined, returnValue: undefined };
+}
+
+export const WorkflowNodeRule: MessageFns<WorkflowNodeRule> = {
+  encode(message: WorkflowNodeRule, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.ruleIndex !== 0) {
+      writer.uint32(8).uint32(message.ruleIndex);
+    }
+    if (message.next !== undefined) {
+      writer.uint32(18).string(message.next);
+    }
+    if (message.returnValue !== undefined) {
+      writer.uint32(26).string(message.returnValue);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowNodeRule {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowNodeRule();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.ruleIndex = reader.uint32();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.next = reader.string();
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.returnValue = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowNodeRule {
+    return {
+      ruleIndex: isSet(object.ruleIndex)
+        ? globalThis.Number(object.ruleIndex)
+        : isSet(object.rule_index)
+        ? globalThis.Number(object.rule_index)
+        : 0,
+      next: isSet(object.next) ? globalThis.String(object.next) : undefined,
+      returnValue: isSet(object.returnValue)
+        ? globalThis.String(object.returnValue)
+        : isSet(object.return_value)
+        ? globalThis.String(object.return_value)
+        : undefined,
+    };
+  },
+
+  toJSON(message: WorkflowNodeRule): unknown {
+    const obj: any = {};
+    if (message.ruleIndex !== 0) {
+      obj.ruleIndex = Math.round(message.ruleIndex);
+    }
+    if (message.next !== undefined) {
+      obj.next = message.next;
+    }
+    if (message.returnValue !== undefined) {
+      obj.returnValue = message.returnValue;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowNodeRule>, I>>(base?: I): WorkflowNodeRule {
+    return WorkflowNodeRule.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowNodeRule>, I>>(object: I): WorkflowNodeRule {
+    const message = createBaseWorkflowNodeRule();
+    message.ruleIndex = object.ruleIndex ?? 0;
+    message.next = object.next ?? undefined;
+    message.returnValue = object.returnValue ?? undefined;
+    return message;
+  },
+};
+
+function createBaseWorkflowNode(): WorkflowNode {
+  return { id: "", name: "", kind: "", rules: [] };
+}
+
+export const WorkflowNode: MessageFns<WorkflowNode> = {
+  encode(message: WorkflowNode, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.id !== "") {
+      writer.uint32(10).string(message.id);
+    }
+    if (message.name !== "") {
+      writer.uint32(18).string(message.name);
+    }
+    if (message.kind !== "") {
+      writer.uint32(26).string(message.kind);
+    }
+    for (const v of message.rules) {
+      WorkflowNodeRule.encode(v!, writer.uint32(34).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowNode {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowNode();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.id = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.name = reader.string();
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.kind = reader.string();
+            continue;
+          }
+          case 4: {
+            if (tag !== 34) {
+              break;
+            }
+
+            message.rules.push(WorkflowNodeRule.decode(reader, reader.uint32()));
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowNode {
+    return {
+      id: isSet(object.id) ? globalThis.String(object.id) : "",
+      name: isSet(object.name) ? globalThis.String(object.name) : "",
+      kind: isSet(object.kind) ? globalThis.String(object.kind) : "",
+      rules: globalThis.Array.isArray(object?.rules) ? object.rules.map((e: any) => WorkflowNodeRule.fromJSON(e)) : [],
+    };
+  },
+
+  toJSON(message: WorkflowNode): unknown {
+    const obj: any = {};
+    if (message.id !== "") {
+      obj.id = message.id;
+    }
+    if (message.name !== "") {
+      obj.name = message.name;
+    }
+    if (message.kind !== "") {
+      obj.kind = message.kind;
+    }
+    if (message.rules?.length) {
+      obj.rules = message.rules.map((e) => WorkflowNodeRule.toJSON(e));
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowNode>, I>>(base?: I): WorkflowNode {
+    return WorkflowNode.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowNode>, I>>(object: I): WorkflowNode {
+    const message = createBaseWorkflowNode();
+    message.id = object.id ?? "";
+    message.name = object.name ?? "";
+    message.kind = object.kind ?? "";
+    message.rules = object.rules?.map((e) => WorkflowNodeRule.fromPartial(e)) || [];
+    return message;
+  },
+};
+
+function createBaseWorkflowVerifiedBundle(): WorkflowVerifiedBundle {
+  return {
+    serverId: "",
+    project: "",
+    runSlug: "",
+    manifestDigest: "",
+    manifestVerified: false,
+    definitionsVerified: false,
+    formatVersion: 0,
+    rootDefinitionId: "",
+    startId: undefined,
+    singleLevel: false,
+    complete: false,
+    nodes: [],
+  };
+}
+
+export const WorkflowVerifiedBundle: MessageFns<WorkflowVerifiedBundle> = {
+  encode(message: WorkflowVerifiedBundle, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.serverId !== "") {
+      writer.uint32(10).string(message.serverId);
+    }
+    if (message.project !== "") {
+      writer.uint32(18).string(message.project);
+    }
+    if (message.runSlug !== "") {
+      writer.uint32(26).string(message.runSlug);
+    }
+    if (message.manifestDigest !== "") {
+      writer.uint32(34).string(message.manifestDigest);
+    }
+    if (message.manifestVerified !== false) {
+      writer.uint32(40).bool(message.manifestVerified);
+    }
+    if (message.definitionsVerified !== false) {
+      writer.uint32(48).bool(message.definitionsVerified);
+    }
+    if (message.formatVersion !== 0) {
+      writer.uint32(56).uint32(message.formatVersion);
+    }
+    if (message.rootDefinitionId !== "") {
+      writer.uint32(66).string(message.rootDefinitionId);
+    }
+    if (message.startId !== undefined) {
+      writer.uint32(74).string(message.startId);
+    }
+    if (message.singleLevel !== false) {
+      writer.uint32(80).bool(message.singleLevel);
+    }
+    if (message.complete !== false) {
+      writer.uint32(88).bool(message.complete);
+    }
+    for (const v of message.nodes) {
+      WorkflowNode.encode(v!, writer.uint32(98).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowVerifiedBundle {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowVerifiedBundle();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.serverId = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.project = reader.string();
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.runSlug = reader.string();
+            continue;
+          }
+          case 4: {
+            if (tag !== 34) {
+              break;
+            }
+
+            message.manifestDigest = reader.string();
+            continue;
+          }
+          case 5: {
+            if (tag !== 40) {
+              break;
+            }
+
+            message.manifestVerified = reader.bool();
+            continue;
+          }
+          case 6: {
+            if (tag !== 48) {
+              break;
+            }
+
+            message.definitionsVerified = reader.bool();
+            continue;
+          }
+          case 7: {
+            if (tag !== 56) {
+              break;
+            }
+
+            message.formatVersion = reader.uint32();
+            continue;
+          }
+          case 8: {
+            if (tag !== 66) {
+              break;
+            }
+
+            message.rootDefinitionId = reader.string();
+            continue;
+          }
+          case 9: {
+            if (tag !== 74) {
+              break;
+            }
+
+            message.startId = reader.string();
+            continue;
+          }
+          case 10: {
+            if (tag !== 80) {
+              break;
+            }
+
+            message.singleLevel = reader.bool();
+            continue;
+          }
+          case 11: {
+            if (tag !== 88) {
+              break;
+            }
+
+            message.complete = reader.bool();
+            continue;
+          }
+          case 12: {
+            if (tag !== 98) {
+              break;
+            }
+
+            message.nodes.push(WorkflowNode.decode(reader, reader.uint32()));
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowVerifiedBundle {
+    return {
+      serverId: isSet(object.serverId)
+        ? globalThis.String(object.serverId)
+        : isSet(object.server_id)
+        ? globalThis.String(object.server_id)
+        : "",
+      project: isSet(object.project) ? globalThis.String(object.project) : "",
+      runSlug: isSet(object.runSlug)
+        ? globalThis.String(object.runSlug)
+        : isSet(object.run_slug)
+        ? globalThis.String(object.run_slug)
+        : "",
+      manifestDigest: isSet(object.manifestDigest)
+        ? globalThis.String(object.manifestDigest)
+        : isSet(object.manifest_digest)
+        ? globalThis.String(object.manifest_digest)
+        : "",
+      manifestVerified: isSet(object.manifestVerified)
+        ? globalThis.Boolean(object.manifestVerified)
+        : isSet(object.manifest_verified)
+        ? globalThis.Boolean(object.manifest_verified)
+        : false,
+      definitionsVerified: isSet(object.definitionsVerified)
+        ? globalThis.Boolean(object.definitionsVerified)
+        : isSet(object.definitions_verified)
+        ? globalThis.Boolean(object.definitions_verified)
+        : false,
+      formatVersion: isSet(object.formatVersion)
+        ? globalThis.Number(object.formatVersion)
+        : isSet(object.format_version)
+        ? globalThis.Number(object.format_version)
+        : 0,
+      rootDefinitionId: isSet(object.rootDefinitionId)
+        ? globalThis.String(object.rootDefinitionId)
+        : isSet(object.root_definition_id)
+        ? globalThis.String(object.root_definition_id)
+        : "",
+      startId: isSet(object.startId)
+        ? globalThis.String(object.startId)
+        : isSet(object.start_id)
+        ? globalThis.String(object.start_id)
+        : undefined,
+      singleLevel: isSet(object.singleLevel)
+        ? globalThis.Boolean(object.singleLevel)
+        : isSet(object.single_level)
+        ? globalThis.Boolean(object.single_level)
+        : false,
+      complete: isSet(object.complete) ? globalThis.Boolean(object.complete) : false,
+      nodes: globalThis.Array.isArray(object?.nodes)
+        ? object.nodes.map((e: any) => WorkflowNode.fromJSON(e))
+        : [],
+    };
+  },
+
+  toJSON(message: WorkflowVerifiedBundle): unknown {
+    const obj: any = {};
+    if (message.serverId !== "") {
+      obj.serverId = message.serverId;
+    }
+    if (message.project !== "") {
+      obj.project = message.project;
+    }
+    if (message.runSlug !== "") {
+      obj.runSlug = message.runSlug;
+    }
+    if (message.manifestDigest !== "") {
+      obj.manifestDigest = message.manifestDigest;
+    }
+    if (message.manifestVerified !== false) {
+      obj.manifestVerified = message.manifestVerified;
+    }
+    if (message.definitionsVerified !== false) {
+      obj.definitionsVerified = message.definitionsVerified;
+    }
+    if (message.formatVersion !== 0) {
+      obj.formatVersion = Math.round(message.formatVersion);
+    }
+    if (message.rootDefinitionId !== "") {
+      obj.rootDefinitionId = message.rootDefinitionId;
+    }
+    if (message.startId !== undefined) {
+      obj.startId = message.startId;
+    }
+    if (message.singleLevel !== false) {
+      obj.singleLevel = message.singleLevel;
+    }
+    if (message.complete !== false) {
+      obj.complete = message.complete;
+    }
+    if (message.nodes?.length) {
+      obj.nodes = message.nodes.map((e) => WorkflowNode.toJSON(e));
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowVerifiedBundle>, I>>(base?: I): WorkflowVerifiedBundle {
+    return WorkflowVerifiedBundle.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowVerifiedBundle>, I>>(object: I): WorkflowVerifiedBundle {
+    const message = createBaseWorkflowVerifiedBundle();
+    message.serverId = object.serverId ?? "";
+    message.project = object.project ?? "";
+    message.runSlug = object.runSlug ?? "";
+    message.manifestDigest = object.manifestDigest ?? "";
+    message.manifestVerified = object.manifestVerified ?? false;
+    message.definitionsVerified = object.definitionsVerified ?? false;
+    message.formatVersion = object.formatVersion ?? 0;
+    message.rootDefinitionId = object.rootDefinitionId ?? "";
+    message.startId = object.startId ?? undefined;
+    message.singleLevel = object.singleLevel ?? false;
+    message.complete = object.complete ?? false;
+    message.nodes = object.nodes?.map((e) => WorkflowNode.fromPartial(e)) || [];
+    return message;
+  },
+};
+
+function createBaseWorkflowRuntimeBinding(): WorkflowRuntimeBinding {
+  return { serverId: "", project: "", runSlug: "", manifestDigest: "" };
+}
+
+export const WorkflowRuntimeBinding: MessageFns<WorkflowRuntimeBinding> = {
+  encode(message: WorkflowRuntimeBinding, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.serverId !== "") {
+      writer.uint32(10).string(message.serverId);
+    }
+    if (message.project !== "") {
+      writer.uint32(18).string(message.project);
+    }
+    if (message.runSlug !== "") {
+      writer.uint32(26).string(message.runSlug);
+    }
+    if (message.manifestDigest !== "") {
+      writer.uint32(34).string(message.manifestDigest);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowRuntimeBinding {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowRuntimeBinding();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.serverId = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.project = reader.string();
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.runSlug = reader.string();
+            continue;
+          }
+          case 4: {
+            if (tag !== 34) {
+              break;
+            }
+
+            message.manifestDigest = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowRuntimeBinding {
+    return {
+      serverId: isSet(object.serverId)
+        ? globalThis.String(object.serverId)
+        : isSet(object.server_id)
+        ? globalThis.String(object.server_id)
+        : "",
+      project: isSet(object.project) ? globalThis.String(object.project) : "",
+      runSlug: isSet(object.runSlug)
+        ? globalThis.String(object.runSlug)
+        : isSet(object.run_slug)
+        ? globalThis.String(object.run_slug)
+        : "",
+      manifestDigest: isSet(object.manifestDigest)
+        ? globalThis.String(object.manifestDigest)
+        : isSet(object.manifest_digest)
+        ? globalThis.String(object.manifest_digest)
+        : "",
+    };
+  },
+
+  toJSON(message: WorkflowRuntimeBinding): unknown {
+    const obj: any = {};
+    if (message.serverId !== "") {
+      obj.serverId = message.serverId;
+    }
+    if (message.project !== "") {
+      obj.project = message.project;
+    }
+    if (message.runSlug !== "") {
+      obj.runSlug = message.runSlug;
+    }
+    if (message.manifestDigest !== "") {
+      obj.manifestDigest = message.manifestDigest;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowRuntimeBinding>, I>>(base?: I): WorkflowRuntimeBinding {
+    return WorkflowRuntimeBinding.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowRuntimeBinding>, I>>(object: I): WorkflowRuntimeBinding {
+    const message = createBaseWorkflowRuntimeBinding();
+    message.serverId = object.serverId ?? "";
+    message.project = object.project ?? "";
+    message.runSlug = object.runSlug ?? "";
+    message.manifestDigest = object.manifestDigest ?? "";
+    return message;
+  },
+};
+
+function createBaseWorkflowStepResult(): WorkflowStepResult {
+  return { execution: 0, outcome: 0 };
+}
+
+export const WorkflowStepResult: MessageFns<WorkflowStepResult> = {
+  encode(message: WorkflowStepResult, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.execution !== 0) {
+      writer.uint32(8).uint32(message.execution);
+    }
+    if (message.outcome !== 0) {
+      writer.uint32(16).int32(message.outcome);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowStepResult {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowStepResult();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.execution = reader.uint32();
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.outcome = reader.int32() as any;
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowStepResult {
+    return {
+      execution: isSet(object.execution) ? globalThis.Number(object.execution) : 0,
+      outcome: isSet(object.outcome) ? workflowStepOutcomeFromJSON(object.outcome) : 0,
+    };
+  },
+
+  toJSON(message: WorkflowStepResult): unknown {
+    const obj: any = {};
+    if (message.execution !== 0) {
+      obj.execution = Math.round(message.execution);
+    }
+    if (message.outcome !== 0) {
+      obj.outcome = workflowStepOutcomeToJSON(message.outcome);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowStepResult>, I>>(base?: I): WorkflowStepResult {
+    return WorkflowStepResult.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowStepResult>, I>>(object: I): WorkflowStepResult {
+    const message = createBaseWorkflowStepResult();
+    message.execution = object.execution ?? 0;
+    message.outcome = object.outcome ?? 0;
+    return message;
+  },
+};
+
+function createBaseWorkflowStepEvidence(): WorkflowStepEvidence {
+  return { latestExecution: 0, result: undefined };
+}
+
+export const WorkflowStepEvidence: MessageFns<WorkflowStepEvidence> = {
+  encode(message: WorkflowStepEvidence, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.latestExecution !== 0) {
+      writer.uint32(8).uint32(message.latestExecution);
+    }
+    if (message.result !== undefined) {
+      WorkflowStepResult.encode(message.result, writer.uint32(18).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowStepEvidence {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowStepEvidence();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.latestExecution = reader.uint32();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.result = WorkflowStepResult.decode(reader, reader.uint32());
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowStepEvidence {
+    return {
+      latestExecution: isSet(object.latestExecution)
+        ? globalThis.Number(object.latestExecution)
+        : isSet(object.latest_execution)
+        ? globalThis.Number(object.latest_execution)
+        : 0,
+      result: isSet(object.result) ? WorkflowStepResult.fromJSON(object.result) : undefined,
+    };
+  },
+
+  toJSON(message: WorkflowStepEvidence): unknown {
+    const obj: any = {};
+    if (message.latestExecution !== 0) {
+      obj.latestExecution = Math.round(message.latestExecution);
+    }
+    if (message.result !== undefined) {
+      obj.result = WorkflowStepResult.toJSON(message.result);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowStepEvidence>, I>>(base?: I): WorkflowStepEvidence {
+    return WorkflowStepEvidence.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowStepEvidence>, I>>(object: I): WorkflowStepEvidence {
+    const message = createBaseWorkflowStepEvidence();
+    message.latestExecution = object.latestExecution ?? 0;
+    message.result = (object.result !== undefined && object.result !== null)
+      ? WorkflowStepResult.fromPartial(object.result)
+      : undefined;
+    return message;
+  },
+};
+
+function createBaseWorkflowCurrentStep(): WorkflowCurrentStep {
+  return { stepId: "", execution: undefined };
+}
+
+export const WorkflowCurrentStep: MessageFns<WorkflowCurrentStep> = {
+  encode(message: WorkflowCurrentStep, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.stepId !== "") {
+      writer.uint32(10).string(message.stepId);
+    }
+    if (message.execution !== undefined) {
+      writer.uint32(16).uint32(message.execution);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowCurrentStep {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowCurrentStep();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.stepId = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.execution = reader.uint32();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowCurrentStep {
+    return {
+      stepId: isSet(object.stepId)
+        ? globalThis.String(object.stepId)
+        : isSet(object.step_id)
+        ? globalThis.String(object.step_id)
+        : "",
+      execution: isSet(object.execution) ? globalThis.Number(object.execution) : undefined,
+    };
+  },
+
+  toJSON(message: WorkflowCurrentStep): unknown {
+    const obj: any = {};
+    if (message.stepId !== "") {
+      obj.stepId = message.stepId;
+    }
+    if (message.execution !== undefined) {
+      obj.execution = Math.round(message.execution);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowCurrentStep>, I>>(base?: I): WorkflowCurrentStep {
+    return WorkflowCurrentStep.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowCurrentStep>, I>>(object: I): WorkflowCurrentStep {
+    const message = createBaseWorkflowCurrentStep();
+    message.stepId = object.stepId ?? "";
+    message.execution = object.execution ?? undefined;
+    return message;
+  },
+};
+
+function createBaseWorkflowStepCounts(): WorkflowStepCounts {
+  return { complete: false, byStepId: {} };
+}
+
+export const WorkflowStepCounts: MessageFns<WorkflowStepCounts> = {
+  encode(message: WorkflowStepCounts, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.complete !== false) {
+      writer.uint32(8).bool(message.complete);
+    }
+    globalThis.Object.entries(message.byStepId).forEach(([key, value]: [string, number]) => {
+      WorkflowStepCounts_ByStepIdEntry.encode({ key: key as any, value }, writer.uint32(18).fork()).join();
+    });
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowStepCounts {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowStepCounts();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.complete = reader.bool();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            const entry2 = WorkflowStepCounts_ByStepIdEntry.decode(reader, reader.uint32());
+            if (entry2.value !== undefined) {
+              message.byStepId[entry2.key] = entry2.value;
+            }
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowStepCounts {
+    return {
+      complete: isSet(object.complete) ? globalThis.Boolean(object.complete) : false,
+      byStepId: isObject(object.byStepId)
+        ? (globalThis.Object.entries(object.byStepId) as [string, any][]).reduce(
+          (acc: { [key: string]: number }, [key, value]: [string, any]) => {
+            globalThis.Object.defineProperty(acc, key, {
+              value: globalThis.Number(value),
+              enumerable: true,
+              configurable: true,
+              writable: true,
+            });
+            return acc;
+          },
+          {},
+        )
+        : isObject(object.by_step_id)
+        ? (globalThis.Object.entries(object.by_step_id) as [string, any][]).reduce(
+          (acc: { [key: string]: number }, [key, value]: [string, any]) => {
+            globalThis.Object.defineProperty(acc, key, {
+              value: globalThis.Number(value),
+              enumerable: true,
+              configurable: true,
+              writable: true,
+            });
+            return acc;
+          },
+          {},
+        )
+        : {},
+    };
+  },
+
+  toJSON(message: WorkflowStepCounts): unknown {
+    const obj: any = {};
+    if (message.complete !== false) {
+      obj.complete = message.complete;
+    }
+    if (message.byStepId) {
+      const entries = globalThis.Object.entries(message.byStepId) as [string, number][];
+      if (entries.length > 0) {
+        obj.byStepId = {};
+        entries.forEach(([k, v]) => {
+          obj.byStepId[k] = Math.round(v);
+        });
+      }
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowStepCounts>, I>>(base?: I): WorkflowStepCounts {
+    return WorkflowStepCounts.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowStepCounts>, I>>(object: I): WorkflowStepCounts {
+    const message = createBaseWorkflowStepCounts();
+    message.complete = object.complete ?? false;
+    message.byStepId = (globalThis.Object.entries(object.byStepId ?? {}) as [string, number][]).reduce(
+      (acc: { [key: string]: number }, [key, value]: [string, number]) => {
+        if (value !== undefined) {
+          acc[key] = globalThis.Number(value);
+        }
+        return acc;
+      },
+      {},
+    );
+    return message;
+  },
+};
+
+function createBaseWorkflowStepCounts_ByStepIdEntry(): WorkflowStepCounts_ByStepIdEntry {
+  return { key: "", value: 0 };
+}
+
+export const WorkflowStepCounts_ByStepIdEntry: MessageFns<WorkflowStepCounts_ByStepIdEntry> = {
+  encode(message: WorkflowStepCounts_ByStepIdEntry, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.key !== "") {
+      writer.uint32(10).string(message.key);
+    }
+    if (message.value !== 0) {
+      writer.uint32(16).uint32(message.value);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowStepCounts_ByStepIdEntry {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowStepCounts_ByStepIdEntry();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.key = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.value = reader.uint32();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowStepCounts_ByStepIdEntry {
+    return {
+      key: isSet(object.key) ? globalThis.String(object.key) : "",
+      value: isSet(object.value) ? globalThis.Number(object.value) : 0,
+    };
+  },
+
+  toJSON(message: WorkflowStepCounts_ByStepIdEntry): unknown {
+    const obj: any = {};
+    if (message.key !== "") {
+      obj.key = message.key;
+    }
+    if (message.value !== 0) {
+      obj.value = Math.round(message.value);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowStepCounts_ByStepIdEntry>, I>>(
+    base?: I,
+  ): WorkflowStepCounts_ByStepIdEntry {
+    return WorkflowStepCounts_ByStepIdEntry.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowStepCounts_ByStepIdEntry>, I>>(
+    object: I,
+  ): WorkflowStepCounts_ByStepIdEntry {
+    const message = createBaseWorkflowStepCounts_ByStepIdEntry();
+    message.key = object.key ?? "";
+    message.value = object.value ?? 0;
+    return message;
+  },
+};
+
+function createBaseWorkflowRemoteCurrentCount(): WorkflowRemoteCurrentCount {
+  return { stepId: "", count: 0 };
+}
+
+export const WorkflowRemoteCurrentCount: MessageFns<WorkflowRemoteCurrentCount> = {
+  encode(message: WorkflowRemoteCurrentCount, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.stepId !== "") {
+      writer.uint32(10).string(message.stepId);
+    }
+    if (message.count !== 0) {
+      writer.uint32(16).uint32(message.count);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowRemoteCurrentCount {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowRemoteCurrentCount();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.stepId = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.count = reader.uint32();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowRemoteCurrentCount {
+    return {
+      stepId: isSet(object.stepId)
+        ? globalThis.String(object.stepId)
+        : isSet(object.step_id)
+        ? globalThis.String(object.step_id)
+        : "",
+      count: isSet(object.count) ? globalThis.Number(object.count) : 0,
+    };
+  },
+
+  toJSON(message: WorkflowRemoteCurrentCount): unknown {
+    const obj: any = {};
+    if (message.stepId !== "") {
+      obj.stepId = message.stepId;
+    }
+    if (message.count !== 0) {
+      obj.count = Math.round(message.count);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowRemoteCurrentCount>, I>>(base?: I): WorkflowRemoteCurrentCount {
+    return WorkflowRemoteCurrentCount.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowRemoteCurrentCount>, I>>(object: I): WorkflowRemoteCurrentCount {
+    const message = createBaseWorkflowRemoteCurrentCount();
+    message.stepId = object.stepId ?? "";
+    message.count = object.count ?? 0;
+    return message;
+  },
+};
+
+function createBaseWorkflowTransitionResult(): WorkflowTransitionResult {
+  return { kind: 0, stepId: "", execution: 0 };
+}
+
+export const WorkflowTransitionResult: MessageFns<WorkflowTransitionResult> = {
+  encode(message: WorkflowTransitionResult, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.kind !== 0) {
+      writer.uint32(8).int32(message.kind);
+    }
+    if (message.stepId !== "") {
+      writer.uint32(18).string(message.stepId);
+    }
+    if (message.execution !== 0) {
+      writer.uint32(24).uint32(message.execution);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowTransitionResult {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowTransitionResult();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.kind = reader.int32() as any;
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.stepId = reader.string();
+            continue;
+          }
+          case 3: {
+            if (tag !== 24) {
+              break;
+            }
+
+            message.execution = reader.uint32();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowTransitionResult {
+    return {
+      kind: isSet(object.kind) ? workflowTransitionResultKindFromJSON(object.kind) : 0,
+      stepId: isSet(object.stepId)
+        ? globalThis.String(object.stepId)
+        : isSet(object.step_id)
+        ? globalThis.String(object.step_id)
+        : "",
+      execution: isSet(object.execution) ? globalThis.Number(object.execution) : 0,
+    };
+  },
+
+  toJSON(message: WorkflowTransitionResult): unknown {
+    const obj: any = {};
+    if (message.kind !== 0) {
+      obj.kind = workflowTransitionResultKindToJSON(message.kind);
+    }
+    if (message.stepId !== "") {
+      obj.stepId = message.stepId;
+    }
+    if (message.execution !== 0) {
+      obj.execution = Math.round(message.execution);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowTransitionResult>, I>>(base?: I): WorkflowTransitionResult {
+    return WorkflowTransitionResult.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowTransitionResult>, I>>(object: I): WorkflowTransitionResult {
+    const message = createBaseWorkflowTransitionResult();
+    message.kind = object.kind ?? 0;
+    message.stepId = object.stepId ?? "";
+    message.execution = object.execution ?? 0;
+    return message;
+  },
+};
+
+function createBaseWorkflowTransitionScope(): WorkflowTransitionScope {
+  return { executionGeneration: undefined, callPath: undefined };
+}
+
+export const WorkflowTransitionScope: MessageFns<WorkflowTransitionScope> = {
+  encode(message: WorkflowTransitionScope, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.executionGeneration !== undefined) {
+      writer.uint32(10).string(message.executionGeneration);
+    }
+    if (message.callPath !== undefined) {
+      WorkflowCallPath.encode(message.callPath, writer.uint32(18).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowTransitionScope {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowTransitionScope();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.executionGeneration = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.callPath = WorkflowCallPath.decode(reader, reader.uint32());
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowTransitionScope {
+    return {
+      executionGeneration: isSet(object.executionGeneration)
+        ? globalThis.String(object.executionGeneration)
+        : isSet(object.execution_generation)
+        ? globalThis.String(object.execution_generation)
+        : undefined,
+      callPath: isSet(object.callPath)
+        ? WorkflowCallPath.fromJSON(object.callPath)
+        : isSet(object.call_path)
+        ? WorkflowCallPath.fromJSON(object.call_path)
+        : undefined,
+    };
+  },
+
+  toJSON(message: WorkflowTransitionScope): unknown {
+    const obj: any = {};
+    if (message.executionGeneration !== undefined) {
+      obj.executionGeneration = message.executionGeneration;
+    }
+    if (message.callPath !== undefined) {
+      obj.callPath = WorkflowCallPath.toJSON(message.callPath);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowTransitionScope>, I>>(base?: I): WorkflowTransitionScope {
+    return WorkflowTransitionScope.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowTransitionScope>, I>>(object: I): WorkflowTransitionScope {
+    const message = createBaseWorkflowTransitionScope();
+    message.executionGeneration = object.executionGeneration ?? undefined;
+    message.callPath = (object.callPath !== undefined && object.callPath !== null)
+      ? WorkflowCallPath.fromPartial(object.callPath)
+      : undefined;
+    return message;
+  },
+};
+
+function createBaseWorkflowTransitionObservation(): WorkflowTransitionObservation {
+  return { from: "", ruleIndex: 0, fromExecution: 0, result: undefined, scope: undefined };
+}
+
+export const WorkflowTransitionObservation: MessageFns<WorkflowTransitionObservation> = {
+  encode(message: WorkflowTransitionObservation, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.from !== "") {
+      writer.uint32(10).string(message.from);
+    }
+    if (message.ruleIndex !== 0) {
+      writer.uint32(16).uint32(message.ruleIndex);
+    }
+    if (message.fromExecution !== 0) {
+      writer.uint32(24).uint32(message.fromExecution);
+    }
+    if (message.result !== undefined) {
+      WorkflowTransitionResult.encode(message.result, writer.uint32(34).fork()).join();
+    }
+    if (message.scope !== undefined) {
+      WorkflowTransitionScope.encode(message.scope, writer.uint32(42).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowTransitionObservation {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowTransitionObservation();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.from = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 16) {
+              break;
+            }
+
+            message.ruleIndex = reader.uint32();
+            continue;
+          }
+          case 3: {
+            if (tag !== 24) {
+              break;
+            }
+
+            message.fromExecution = reader.uint32();
+            continue;
+          }
+          case 4: {
+            if (tag !== 34) {
+              break;
+            }
+
+            message.result = WorkflowTransitionResult.decode(reader, reader.uint32());
+            continue;
+          }
+          case 5: {
+            if (tag !== 42) {
+              break;
+            }
+
+            message.scope = WorkflowTransitionScope.decode(reader, reader.uint32());
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowTransitionObservation {
+    return {
+      from: isSet(object.from) ? globalThis.String(object.from) : "",
+      ruleIndex: isSet(object.ruleIndex)
+        ? globalThis.Number(object.ruleIndex)
+        : isSet(object.rule_index)
+        ? globalThis.Number(object.rule_index)
+        : 0,
+      fromExecution: isSet(object.fromExecution)
+        ? globalThis.Number(object.fromExecution)
+        : isSet(object.from_execution)
+        ? globalThis.Number(object.from_execution)
+        : 0,
+      result: isSet(object.result) ? WorkflowTransitionResult.fromJSON(object.result) : undefined,
+      scope: isSet(object.scope) ? WorkflowTransitionScope.fromJSON(object.scope) : undefined,
+    };
+  },
+
+  toJSON(message: WorkflowTransitionObservation): unknown {
+    const obj: any = {};
+    if (message.from !== "") {
+      obj.from = message.from;
+    }
+    if (message.ruleIndex !== 0) {
+      obj.ruleIndex = Math.round(message.ruleIndex);
+    }
+    if (message.fromExecution !== 0) {
+      obj.fromExecution = Math.round(message.fromExecution);
+    }
+    if (message.result !== undefined) {
+      obj.result = WorkflowTransitionResult.toJSON(message.result);
+    }
+    if (message.scope !== undefined) {
+      obj.scope = WorkflowTransitionScope.toJSON(message.scope);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowTransitionObservation>, I>>(base?: I): WorkflowTransitionObservation {
+    return WorkflowTransitionObservation.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowTransitionObservation>, I>>(
+    object: I,
+  ): WorkflowTransitionObservation {
+    const message = createBaseWorkflowTransitionObservation();
+    message.from = object.from ?? "";
+    message.ruleIndex = object.ruleIndex ?? 0;
+    message.fromExecution = object.fromExecution ?? 0;
+    message.result = (object.result !== undefined && object.result !== null)
+      ? WorkflowTransitionResult.fromPartial(object.result)
+      : undefined;
+    message.scope = (object.scope !== undefined && object.scope !== null)
+      ? WorkflowTransitionScope.fromPartial(object.scope)
+      : undefined;
+    return message;
+  },
+};
+
+function createBaseWorkflowTransitionHistory(): WorkflowTransitionHistory {
+  return { complete: false, observations: [] };
+}
+
+export const WorkflowTransitionHistory: MessageFns<WorkflowTransitionHistory> = {
+  encode(message: WorkflowTransitionHistory, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.complete !== false) {
+      writer.uint32(8).bool(message.complete);
+    }
+    for (const v of message.observations) {
+      WorkflowTransitionObservation.encode(v!, writer.uint32(18).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowTransitionHistory {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowTransitionHistory();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.complete = reader.bool();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.observations.push(WorkflowTransitionObservation.decode(reader, reader.uint32()));
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowTransitionHistory {
+    return {
+      complete: isSet(object.complete) ? globalThis.Boolean(object.complete) : false,
+      observations: globalThis.Array.isArray(object?.observations)
+        ? object.observations.map((e: any) => WorkflowTransitionObservation.fromJSON(e))
+        : [],
+    };
+  },
+
+  toJSON(message: WorkflowTransitionHistory): unknown {
+    const obj: any = {};
+    if (message.complete !== false) {
+      obj.complete = message.complete;
+    }
+    if (message.observations?.length) {
+      obj.observations = message.observations.map((e) => WorkflowTransitionObservation.toJSON(e));
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowTransitionHistory>, I>>(base?: I): WorkflowTransitionHistory {
+    return WorkflowTransitionHistory.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowTransitionHistory>, I>>(object: I): WorkflowTransitionHistory {
+    const message = createBaseWorkflowTransitionHistory();
+    message.complete = object.complete ?? false;
+    message.observations = object.observations?.map((e) => WorkflowTransitionObservation.fromPartial(e)) || [];
+    return message;
+  },
+};
+
+function createBaseWorkflowRuntimeSnapshot(): WorkflowRuntimeSnapshot {
+  return {
+    serverId: "",
+    project: "",
+    runSlug: "",
+    manifestDigest: undefined,
+    executionGeneration: undefined,
+    callPath: undefined,
+    current: undefined,
+    stopStepId: undefined,
+    counts: undefined,
+    remoteCurrentCount: undefined,
+    steps: {},
+    history: undefined,
+  };
+}
+
+export const WorkflowRuntimeSnapshot: MessageFns<WorkflowRuntimeSnapshot> = {
+  encode(message: WorkflowRuntimeSnapshot, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.serverId !== "") {
+      writer.uint32(10).string(message.serverId);
+    }
+    if (message.project !== "") {
+      writer.uint32(18).string(message.project);
+    }
+    if (message.runSlug !== "") {
+      writer.uint32(26).string(message.runSlug);
+    }
+    if (message.manifestDigest !== undefined) {
+      writer.uint32(34).string(message.manifestDigest);
+    }
+    if (message.executionGeneration !== undefined) {
+      writer.uint32(42).string(message.executionGeneration);
+    }
+    if (message.callPath !== undefined) {
+      WorkflowCallPath.encode(message.callPath, writer.uint32(50).fork()).join();
+    }
+    if (message.current !== undefined) {
+      WorkflowCurrentStep.encode(message.current, writer.uint32(58).fork()).join();
+    }
+    if (message.stopStepId !== undefined) {
+      writer.uint32(66).string(message.stopStepId);
+    }
+    if (message.counts !== undefined) {
+      WorkflowStepCounts.encode(message.counts, writer.uint32(74).fork()).join();
+    }
+    if (message.remoteCurrentCount !== undefined) {
+      WorkflowRemoteCurrentCount.encode(message.remoteCurrentCount, writer.uint32(82).fork()).join();
+    }
+    globalThis.Object.entries(message.steps).forEach(([key, value]: [string, WorkflowStepEvidence]) => {
+      WorkflowRuntimeSnapshot_StepsEntry.encode({ key: key as any, value }, writer.uint32(90).fork()).join();
+    });
+    if (message.history !== undefined) {
+      WorkflowTransitionHistory.encode(message.history, writer.uint32(98).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowRuntimeSnapshot {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowRuntimeSnapshot();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.serverId = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.project = reader.string();
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.runSlug = reader.string();
+            continue;
+          }
+          case 4: {
+            if (tag !== 34) {
+              break;
+            }
+
+            message.manifestDigest = reader.string();
+            continue;
+          }
+          case 5: {
+            if (tag !== 42) {
+              break;
+            }
+
+            message.executionGeneration = reader.string();
+            continue;
+          }
+          case 6: {
+            if (tag !== 50) {
+              break;
+            }
+
+            message.callPath = WorkflowCallPath.decode(reader, reader.uint32());
+            continue;
+          }
+          case 7: {
+            if (tag !== 58) {
+              break;
+            }
+
+            message.current = WorkflowCurrentStep.decode(reader, reader.uint32());
+            continue;
+          }
+          case 8: {
+            if (tag !== 66) {
+              break;
+            }
+
+            message.stopStepId = reader.string();
+            continue;
+          }
+          case 9: {
+            if (tag !== 74) {
+              break;
+            }
+
+            message.counts = WorkflowStepCounts.decode(reader, reader.uint32());
+            continue;
+          }
+          case 10: {
+            if (tag !== 82) {
+              break;
+            }
+
+            message.remoteCurrentCount = WorkflowRemoteCurrentCount.decode(reader, reader.uint32());
+            continue;
+          }
+          case 11: {
+            if (tag !== 90) {
+              break;
+            }
+
+            const entry11 = WorkflowRuntimeSnapshot_StepsEntry.decode(reader, reader.uint32());
+            if (entry11.value !== undefined) {
+              message.steps[entry11.key] = entry11.value;
+            }
+            continue;
+          }
+          case 12: {
+            if (tag !== 98) {
+              break;
+            }
+
+            message.history = WorkflowTransitionHistory.decode(reader, reader.uint32());
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowRuntimeSnapshot {
+    return {
+      serverId: isSet(object.serverId)
+        ? globalThis.String(object.serverId)
+        : isSet(object.server_id)
+        ? globalThis.String(object.server_id)
+        : "",
+      project: isSet(object.project) ? globalThis.String(object.project) : "",
+      runSlug: isSet(object.runSlug)
+        ? globalThis.String(object.runSlug)
+        : isSet(object.run_slug)
+        ? globalThis.String(object.run_slug)
+        : "",
+      manifestDigest: isSet(object.manifestDigest)
+        ? globalThis.String(object.manifestDigest)
+        : isSet(object.manifest_digest)
+        ? globalThis.String(object.manifest_digest)
+        : undefined,
+      executionGeneration: isSet(object.executionGeneration)
+        ? globalThis.String(object.executionGeneration)
+        : isSet(object.execution_generation)
+        ? globalThis.String(object.execution_generation)
+        : undefined,
+      callPath: isSet(object.callPath)
+        ? WorkflowCallPath.fromJSON(object.callPath)
+        : isSet(object.call_path)
+        ? WorkflowCallPath.fromJSON(object.call_path)
+        : undefined,
+      current: isSet(object.current) ? WorkflowCurrentStep.fromJSON(object.current) : undefined,
+      stopStepId: isSet(object.stopStepId)
+        ? globalThis.String(object.stopStepId)
+        : isSet(object.stop_step_id)
+        ? globalThis.String(object.stop_step_id)
+        : undefined,
+      counts: isSet(object.counts) ? WorkflowStepCounts.fromJSON(object.counts) : undefined,
+      remoteCurrentCount: isSet(object.remoteCurrentCount)
+        ? WorkflowRemoteCurrentCount.fromJSON(object.remoteCurrentCount)
+        : isSet(object.remote_current_count)
+        ? WorkflowRemoteCurrentCount.fromJSON(object.remote_current_count)
+        : undefined,
+      steps: isObject(object.steps)
+        ? (globalThis.Object.entries(object.steps) as [string, any][]).reduce(
+          (acc: { [key: string]: WorkflowStepEvidence }, [key, value]: [string, any]) => {
+            globalThis.Object.defineProperty(acc, key, {
+              value: WorkflowStepEvidence.fromJSON(value),
+              enumerable: true,
+              configurable: true,
+              writable: true,
+            });
+            return acc;
+          },
+          {},
+        )
+        : {},
+      history: isSet(object.history) ? WorkflowTransitionHistory.fromJSON(object.history) : undefined,
+    };
+  },
+
+  toJSON(message: WorkflowRuntimeSnapshot): unknown {
+    const obj: any = {};
+    if (message.serverId !== "") {
+      obj.serverId = message.serverId;
+    }
+    if (message.project !== "") {
+      obj.project = message.project;
+    }
+    if (message.runSlug !== "") {
+      obj.runSlug = message.runSlug;
+    }
+    if (message.manifestDigest !== undefined) {
+      obj.manifestDigest = message.manifestDigest;
+    }
+    if (message.executionGeneration !== undefined) {
+      obj.executionGeneration = message.executionGeneration;
+    }
+    if (message.callPath !== undefined) {
+      obj.callPath = WorkflowCallPath.toJSON(message.callPath);
+    }
+    if (message.current !== undefined) {
+      obj.current = WorkflowCurrentStep.toJSON(message.current);
+    }
+    if (message.stopStepId !== undefined) {
+      obj.stopStepId = message.stopStepId;
+    }
+    if (message.counts !== undefined) {
+      obj.counts = WorkflowStepCounts.toJSON(message.counts);
+    }
+    if (message.remoteCurrentCount !== undefined) {
+      obj.remoteCurrentCount = WorkflowRemoteCurrentCount.toJSON(message.remoteCurrentCount);
+    }
+    if (message.steps) {
+      const entries = globalThis.Object.entries(message.steps) as [string, WorkflowStepEvidence][];
+      if (entries.length > 0) {
+        obj.steps = {};
+        entries.forEach(([k, v]) => {
+          obj.steps[k] = WorkflowStepEvidence.toJSON(v);
+        });
+      }
+    }
+    if (message.history !== undefined) {
+      obj.history = WorkflowTransitionHistory.toJSON(message.history);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowRuntimeSnapshot>, I>>(base?: I): WorkflowRuntimeSnapshot {
+    return WorkflowRuntimeSnapshot.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowRuntimeSnapshot>, I>>(object: I): WorkflowRuntimeSnapshot {
+    const message = createBaseWorkflowRuntimeSnapshot();
+    message.serverId = object.serverId ?? "";
+    message.project = object.project ?? "";
+    message.runSlug = object.runSlug ?? "";
+    message.manifestDigest = object.manifestDigest ?? undefined;
+    message.executionGeneration = object.executionGeneration ?? undefined;
+    message.callPath = (object.callPath !== undefined && object.callPath !== null)
+      ? WorkflowCallPath.fromPartial(object.callPath)
+      : undefined;
+    message.current = (object.current !== undefined && object.current !== null)
+      ? WorkflowCurrentStep.fromPartial(object.current)
+      : undefined;
+    message.stopStepId = object.stopStepId ?? undefined;
+    message.counts = (object.counts !== undefined && object.counts !== null)
+      ? WorkflowStepCounts.fromPartial(object.counts)
+      : undefined;
+    message.remoteCurrentCount = (object.remoteCurrentCount !== undefined && object.remoteCurrentCount !== null)
+      ? WorkflowRemoteCurrentCount.fromPartial(object.remoteCurrentCount)
+      : undefined;
+    message.steps = (globalThis.Object.entries(object.steps ?? {}) as [string, WorkflowStepEvidence][]).reduce(
+      (acc: { [key: string]: WorkflowStepEvidence }, [key, value]: [string, WorkflowStepEvidence]) => {
+        if (value !== undefined) {
+          acc[key] = WorkflowStepEvidence.fromPartial(value);
+        }
+        return acc;
+      },
+      {},
+    );
+    message.history = (object.history !== undefined && object.history !== null)
+      ? WorkflowTransitionHistory.fromPartial(object.history)
+      : undefined;
+    return message;
+  },
+};
+
+function createBaseWorkflowRuntimeSnapshot_StepsEntry(): WorkflowRuntimeSnapshot_StepsEntry {
+  return { key: "", value: undefined };
+}
+
+export const WorkflowRuntimeSnapshot_StepsEntry: MessageFns<WorkflowRuntimeSnapshot_StepsEntry> = {
+  encode(message: WorkflowRuntimeSnapshot_StepsEntry, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.key !== "") {
+      writer.uint32(10).string(message.key);
+    }
+    if (message.value !== undefined) {
+      WorkflowStepEvidence.encode(message.value, writer.uint32(18).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowRuntimeSnapshot_StepsEntry {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowRuntimeSnapshot_StepsEntry();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.key = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.value = WorkflowStepEvidence.decode(reader, reader.uint32());
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowRuntimeSnapshot_StepsEntry {
+    return {
+      key: isSet(object.key) ? globalThis.String(object.key) : "",
+      value: isSet(object.value) ? WorkflowStepEvidence.fromJSON(object.value) : undefined,
+    };
+  },
+
+  toJSON(message: WorkflowRuntimeSnapshot_StepsEntry): unknown {
+    const obj: any = {};
+    if (message.key !== "") {
+      obj.key = message.key;
+    }
+    if (message.value !== undefined) {
+      obj.value = WorkflowStepEvidence.toJSON(message.value);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowRuntimeSnapshot_StepsEntry>, I>>(
+    base?: I,
+  ): WorkflowRuntimeSnapshot_StepsEntry {
+    return WorkflowRuntimeSnapshot_StepsEntry.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowRuntimeSnapshot_StepsEntry>, I>>(
+    object: I,
+  ): WorkflowRuntimeSnapshot_StepsEntry {
+    const message = createBaseWorkflowRuntimeSnapshot_StepsEntry();
+    message.key = object.key ?? "";
+    message.value = (object.value !== undefined && object.value !== null)
+      ? WorkflowStepEvidence.fromPartial(object.value)
+      : undefined;
+    return message;
+  },
+};
+
+function createBaseWorkflowProgressPayload(): WorkflowProgressPayload {
+  return {
+    verifiedBundle: undefined,
+    runtimeBinding: undefined,
+    targetCallPath: undefined,
+    runtimeSnapshot: undefined,
+  };
+}
+
+export const WorkflowProgressPayload: MessageFns<WorkflowProgressPayload> = {
+  encode(message: WorkflowProgressPayload, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.verifiedBundle !== undefined) {
+      WorkflowVerifiedBundle.encode(message.verifiedBundle, writer.uint32(10).fork()).join();
+    }
+    if (message.runtimeBinding !== undefined) {
+      WorkflowRuntimeBinding.encode(message.runtimeBinding, writer.uint32(18).fork()).join();
+    }
+    if (message.targetCallPath !== undefined) {
+      WorkflowCallPath.encode(message.targetCallPath, writer.uint32(26).fork()).join();
+    }
+    if (message.runtimeSnapshot !== undefined) {
+      WorkflowRuntimeSnapshot.encode(message.runtimeSnapshot, writer.uint32(34).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WorkflowProgressPayload {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWorkflowProgressPayload();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.verifiedBundle = WorkflowVerifiedBundle.decode(reader, reader.uint32());
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.runtimeBinding = WorkflowRuntimeBinding.decode(reader, reader.uint32());
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.targetCallPath = WorkflowCallPath.decode(reader, reader.uint32());
+            continue;
+          }
+          case 4: {
+            if (tag !== 34) {
+              break;
+            }
+
+            message.runtimeSnapshot = WorkflowRuntimeSnapshot.decode(reader, reader.uint32());
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WorkflowProgressPayload {
+    return {
+      verifiedBundle: isSet(object.verifiedBundle)
+        ? WorkflowVerifiedBundle.fromJSON(object.verifiedBundle)
+        : isSet(object.verified_bundle)
+        ? WorkflowVerifiedBundle.fromJSON(object.verified_bundle)
+        : undefined,
+      runtimeBinding: isSet(object.runtimeBinding)
+        ? WorkflowRuntimeBinding.fromJSON(object.runtimeBinding)
+        : isSet(object.runtime_binding)
+        ? WorkflowRuntimeBinding.fromJSON(object.runtime_binding)
+        : undefined,
+      targetCallPath: isSet(object.targetCallPath)
+        ? WorkflowCallPath.fromJSON(object.targetCallPath)
+        : isSet(object.target_call_path)
+        ? WorkflowCallPath.fromJSON(object.target_call_path)
+        : undefined,
+      runtimeSnapshot: isSet(object.runtimeSnapshot)
+        ? WorkflowRuntimeSnapshot.fromJSON(object.runtimeSnapshot)
+        : isSet(object.runtime_snapshot)
+        ? WorkflowRuntimeSnapshot.fromJSON(object.runtime_snapshot)
+        : undefined,
+    };
+  },
+
+  toJSON(message: WorkflowProgressPayload): unknown {
+    const obj: any = {};
+    if (message.verifiedBundle !== undefined) {
+      obj.verifiedBundle = WorkflowVerifiedBundle.toJSON(message.verifiedBundle);
+    }
+    if (message.runtimeBinding !== undefined) {
+      obj.runtimeBinding = WorkflowRuntimeBinding.toJSON(message.runtimeBinding);
+    }
+    if (message.targetCallPath !== undefined) {
+      obj.targetCallPath = WorkflowCallPath.toJSON(message.targetCallPath);
+    }
+    if (message.runtimeSnapshot !== undefined) {
+      obj.runtimeSnapshot = WorkflowRuntimeSnapshot.toJSON(message.runtimeSnapshot);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WorkflowProgressPayload>, I>>(base?: I): WorkflowProgressPayload {
+    return WorkflowProgressPayload.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WorkflowProgressPayload>, I>>(object: I): WorkflowProgressPayload {
+    const message = createBaseWorkflowProgressPayload();
+    message.verifiedBundle = (object.verifiedBundle !== undefined && object.verifiedBundle !== null)
+      ? WorkflowVerifiedBundle.fromPartial(object.verifiedBundle)
+      : undefined;
+    message.runtimeBinding = (object.runtimeBinding !== undefined && object.runtimeBinding !== null)
+      ? WorkflowRuntimeBinding.fromPartial(object.runtimeBinding)
+      : undefined;
+    message.targetCallPath = (object.targetCallPath !== undefined && object.targetCallPath !== null)
+      ? WorkflowCallPath.fromPartial(object.targetCallPath)
+      : undefined;
+    message.runtimeSnapshot = (object.runtimeSnapshot !== undefined && object.runtimeSnapshot !== null)
+      ? WorkflowRuntimeSnapshot.fromPartial(object.runtimeSnapshot)
+      : undefined;
     return message;
   },
 };
@@ -5199,6 +7775,7 @@ function createBaseGetRunDetailResponse(): GetRunDetailResponse {
     serverLastReadAt: undefined,
     logsRemoved: false,
     publicProjectionVersion: 0,
+    workflowProgress: undefined,
   };
 }
 
@@ -5281,6 +7858,9 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
     }
     if (message.publicProjectionVersion !== 0) {
       writer.uint32(256).uint32(message.publicProjectionVersion);
+    }
+    if (message.workflowProgress !== undefined) {
+      WorkflowProgressPayload.encode(message.workflowProgress, writer.uint32(266).fork()).join();
     }
     return writer;
   },
@@ -5506,6 +8086,14 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
             message.publicProjectionVersion = reader.uint32();
             continue;
           }
+          case 33: {
+            if (tag !== 266) {
+              break;
+            }
+
+            message.workflowProgress = WorkflowProgressPayload.decode(reader, reader.uint32());
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -5626,6 +8214,11 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
         : isSet(object.public_projection_version)
         ? globalThis.Number(object.public_projection_version)
         : 0,
+      workflowProgress: isSet(object.workflowProgress)
+        ? WorkflowProgressPayload.fromJSON(object.workflowProgress)
+        : isSet(object.workflow_progress)
+        ? WorkflowProgressPayload.fromJSON(object.workflow_progress)
+        : undefined,
     };
   },
 
@@ -5709,6 +8302,9 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
     if (message.publicProjectionVersion !== 0) {
       obj.publicProjectionVersion = Math.round(message.publicProjectionVersion);
     }
+    if (message.workflowProgress !== undefined) {
+      obj.workflowProgress = WorkflowProgressPayload.toJSON(message.workflowProgress);
+    }
     return obj;
   },
 
@@ -5743,6 +8339,9 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
     message.serverLastReadAt = object.serverLastReadAt ?? undefined;
     message.logsRemoved = object.logsRemoved ?? false;
     message.publicProjectionVersion = object.publicProjectionVersion ?? 0;
+    message.workflowProgress = (object.workflowProgress !== undefined && object.workflowProgress !== null)
+      ? WorkflowProgressPayload.fromPartial(object.workflowProgress)
+      : undefined;
     return message;
   },
 };

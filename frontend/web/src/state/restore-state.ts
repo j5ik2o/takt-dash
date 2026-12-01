@@ -49,6 +49,7 @@ import {
 } from "./domain-primitives";
 import { enumFromWire, enumFromWireOrUnrecognizedName } from "./proto-values";
 import { arrayOf, toDate } from "./restore-detail";
+import { toWorkflowProgress } from "./restore-workflow-progress";
 
 export { restoreGoalDetail, restoreTaskDetail } from "./restore-detail";
 
@@ -283,6 +284,8 @@ const toRun = (raw: unknown): DashboardRun => {
     currentStepName: asOptionalString(value.currentStepName),
     // 控えに残っていた公開射影の保証版（issue #80 A1）。欠落（古い控え）は 0（保証なし）。
     publicProjectionVersion: asNumber(value.publicProjectionVersion),
+    // 進行図（issue #280）。空の callPath と欠落を区別して復元する。
+    workflowProgress: toWorkflowProgress(value.workflowProgress),
   };
 };
 
@@ -350,6 +353,7 @@ export function degradeUnguaranteedState(state: DashboardState): DashboardState 
             taskName: toTaskName("タスク"),
             summary: "",
             currentStepName: undefined,
+            workflowProgress: undefined,
             steps: run.steps.map((step) => ({ ...step, stepName: "ステップ", model: "" })),
             reports: run.reports.map((report) => ({ ...report, filename: "" })),
           },
