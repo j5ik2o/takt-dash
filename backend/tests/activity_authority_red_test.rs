@@ -333,3 +333,64 @@ fn restart_monotonically_increments_existing_disk_generation() {
   assert_ne!(parsed["publisherId"], "previous-boot-id", "再起動で新しい publisherId を発行する");
   assert_no_secrets_and_mode_0600(&authority_path, &raw, &["SECRET_TOKEN_RESTART", "SECRET_ENV_RESTART"]);
 }
+
+fn wait_for_exit_within(child: &mut Child, timeout: Duration) -> Option<std::process::ExitStatus> {
+  let deadline = Instant::now() + timeout;
+  while Instant::now() < deadline {
+    if let Some(status) = child.try_wait().expect("子プロセスの状態を確認できます") {
+      return Some(status);
+    }
+    thread::sleep(Duration::from_millis(25));
+  }
+  None
+}
+
+#[test]
+fn corrupted_or_unknown_version_authority_fails_startup_without_reusing_generation_one() {
+  let cases = [
+    ("不正 JSON", "{broken".to_owned()),
+    (
+      "未知バージョン",
+      json!({
+        "version": 2,
+        "dashboardId": "dash-corrupt",
+        "publisherId": "future-boot",
+        "publisherPid": 99_999_999,
+        "generation": 9,
+        "status": "active",
+        "scope": "future-scope"
+      })
+      .to_string(),
+    ),
+  ];
+
+  for (label, initial_contents) in cases {
+    let dir = TempDir::new().expect("一時ディレクトリを作れます");
+    let cwd = dir.path().join("proj-corrupt");
+    fs::create_dir_all(&cwd).expect("cwd を作れます");
+    let config_path = dir.path().join("taktdash.config.json");
+    let sqlite_path = dir.path().join("taktdash.sqlite");
+    let authority_path = dir.path().join("activity-authority.json");
+    let listen = free_loopback_addr();
+
+    fs::write(&authority_path, &initial_contents).expect("破損または未知版の権威ファイルを配置できます");
+    write_config(&config_path, listen, &ConfigVariant {
+      http_url:    "http://127.0.0.1:19996/",
+      auth_token:  "SECRET_TOKEN_CORRUPT",
+      stdio_arg:   "exit 0",
+      stdio_env:   "SECRET_ENV_CORRUPT",
+      project_cwd: &cwd,
+    });
+
+    let mut guard = spawn_backend(&config_path, &sqlite_path, listen, Some(&authority_path), Some("dash-corrupt"));
+    let exit_status = wait_for_exit_within(&mut guard.0, Duration::from_secs(2));
+    guard.stop();
+
+    assert!(
+      exit_status.is_some_and(|status| !status.success()),
+      "{label} の既存権威ファイルでは generation 1 へフォールバックせず起動を失敗終了する"
+    );
+    let after = fs::read_to_string(&authority_path).expect("既存の権威ファイルが残っている");
+    assert_eq!(after, initial_contents, "{label} の既存権威ファイルを generation 1 で上書きしない");
+  }
+}

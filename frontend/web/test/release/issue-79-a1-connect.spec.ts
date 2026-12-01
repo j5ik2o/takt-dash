@@ -2,7 +2,8 @@
 // PR #491（#80 A1）合流後の最新 main 上で、未接続の契約が赤（表明失敗）に
 // なることを固定する。接続の本番実装が済むとすべて緑へ転じる。
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { existsSync, readFileSync, writeFileSync } from "node:fs";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -14,7 +15,13 @@ import { GET as getActivityChanges } from "../../app/api/activity/changes/v1/rou
 import { GET as getStateStream } from "../../app/api/state/route.ts";
 import { BACKEND_ADDR_ENV } from "../../src/grpc/client.ts";
 import { DashboardState } from "../../src/proto/taktdash.ts";
-import { ACTIVITY_VIEWS_DB_ENV, ACTIVITY_VIEWS_ID_ENV } from "../../src/state/activity-views.ts";
+import { projectPid } from "../../src/state/activity.ts";
+import {
+  ACTIVITY_VIEWS_DB_ENV,
+  ACTIVITY_VIEWS_ID_ENV,
+  ActivityViewsError,
+  storeSelection,
+} from "../../src/state/activity-views.ts";
 import { createScreenId, withStreamTicket } from "../../src/state/stream-ticket.ts";
 import { createMixedProjectionState } from "../support/fixtures.ts";
 import { startTaktDashServer, type ServerBehavior } from "../support/grpc-server.ts";
@@ -337,6 +344,92 @@ test("#79 権威接続：設定世代の切替後に障害が起きても旧世�
       },
     );
   } finally {
+    await server.shutdown();
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("#79 PR#493回帰：TAKTDASH_ACTIVITY_VIEWS_ID 指定時の書込オープンは欠落・0バイトDBを自動初期化せず汚染しない", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "issue79-pr493-empty-db-"));
+  const missingDb = join(dir, "missing.sqlite");
+  const emptyDb = join(dir, "empty.sqlite");
+  const scope = JSON.stringify([1, "dash-alpha", 1, "scope-a"]);
+  const selection = { namesByPid: { [projectPid("proj-1")]: "proj-1" }, extraNames: [] };
+  try {
+    await writeFile(emptyDb, Buffer.alloc(0));
+    assert.throws(
+      () =>
+        storeSelection(scope, selection, {
+          NODE_ENV: "test",
+          [ACTIVITY_VIEWS_DB_ENV]: missingDb,
+          [ACTIVITY_VIEWS_ID_ENV]: "expected-views-id",
+        }),
+      ActivityViewsError,
+      "識別子指定時に欠落した DB パスへの書き込みを拒否する",
+    );
+    assert.equal(existsSync(missingDb), false, "欠落パスへ新規 DB ファイルを作成しない");
+
+    assert.throws(
+      () =>
+        storeSelection(scope, selection, {
+          NODE_ENV: "test",
+          [ACTIVITY_VIEWS_DB_ENV]: emptyDb,
+          [ACTIVITY_VIEWS_ID_ENV]: "expected-views-id",
+        }),
+      ActivityViewsError,
+      "識別子指定時に 0 バイトの空 DB への書き込みを拒否する",
+    );
+    assert.equal(readFileSync(emptyDb).length, 0, "0 バイトの誤 DB を自動初期化して汚染しない");
+  } finally {
+    await rm(dir, { recursive: true, force: true });
+  }
+});
+
+test("#79 PR#493回帰：大量選択の 303 折畳み前に権威世代が切り替わったら選択を保存せずフェイルクローズする", async () => {
+  const fixture = activityFixture("long-projects");
+  const server = await startTaktDashServer({ overview: fixture.state, activity: fixture.activity });
+  const dir = await mkdtemp(join(tmpdir(), "issue79-pr493-fold-recheck-"));
+  const dbPath = join(dir, "activity-views.sqlite");
+  const authorityPath = join(dir, "activity-authority.json");
+  const params = new URLSearchParams();
+  for (const event of fixture.expected.slice(0, 7)) {
+    params.append("pid", projectPid(event.project));
+  }
+  const requestUrl = `http://localhost/activity?${params.toString()}`;
+  const originalNow = Date.now;
+  let switched = false;
+  try {
+    await writeAuthority(authorityPath, authority());
+    await withEnv(
+      {
+        [BACKEND_ADDR_ENV]: server.address,
+        [ACTIVITY_VIEWS_DB_ENV]: dbPath,
+        [ACTIVITY_VIEWS_ID_ENV]: undefined,
+        [AUTHORITY_PATH_ENV]: authorityPath,
+      },
+      async () => {
+        Date.now = () => {
+          const current = originalNow();
+          if (!switched && existsSync(dbPath)) {
+            switched = true;
+            writeFileSync(authorityPath, JSON.stringify(authority({ generation: 2, scope: "scope-b" })), "utf8");
+          }
+          return current;
+        };
+        try {
+          const res = await getActivityDocument(new Request(requestUrl));
+          assert.equal(res.status, 200, "世代切替後に 303 リダイレクトを返さずフェイルクローズする");
+          assert.equal(res.headers.get("location"), null, "世代切替後に Location ヘッダーを出さない");
+          assert.equal(res.headers.get("cache-control"), "private, no-store");
+          const parsed = parseDocument(await res.text(), requestUrl);
+          assert.match(parsed.text, /閲覧範囲を確認できません/, "フェイルクローズ案内を返す");
+        } finally {
+          Date.now = originalNow;
+        }
+      },
+    );
+  } finally {
+    Date.now = originalNow;
     await server.shutdown();
     await rm(dir, { recursive: true, force: true });
   }
