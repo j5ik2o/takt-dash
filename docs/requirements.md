@@ -41,11 +41,21 @@ taktDash は、Mac mini で動く複数プロジェクトの takt manager の状
 
 ### 2.4 データ源
 
-- バックエンドは takt-mcp の道具で状態を取る。バックエンドが取る状態は、ゴールとタスクと run と保留中の質問であり、run のログの末尾とレポートの本文も takt_get_run で取得できる。各道具は cwd でプロジェクトを選ぶ。
+- バックエンドは takt-mcp の道具で状態を取る。バックエンドが取る状態は、ゴールとタスクと run と保留中の質問であり、run のログの末尾とレポートの本文も takt_get_run で取得できる。例外として、run の状態とログの末尾とレポートの本文と指示書は、下記の一覧の範囲でファイルを直接読む。各道具は cwd でプロジェクトを選ぶ。
 - バックエンドは同じ Mac mini の上の takt-mcp と話す。接続方法は、takt-mcp を子プロセスとして起動して標準入出力で話す stdio 接続と、Mac mini 上に常駐する takt-mcp の HTTP サーバー（127.0.0.1 で待ち受ける）へつなぐ HTTP 接続の2つであり、設定で選ぶ。
 - 2026-11-24に確認した運用では、読み取りと書き込みの両方を Mac mini 上の常駐 HTTP サーバーへ向けている。HTTP サーバーの認証情報は設定ファイルにだけ持ち、文書とリポジトリには書かない。
 - 読み取りと操作を同じ接続で行うため、takt-mcp の道具の範囲は read-only ではなく操作を含む tool-set（manager または all）と、4章の追加道具を使う。
-- run 詳細ページのログ（本体・provider-events・usage-events の JSONL）と、24時間トークン集計に使う usage-events の JSONL は、バックエンドが Mac mini 上のファイルをローカルで直接読む。対象の run が worktree で動く場合は worktree 側の .takt/runs を読む。 24時間トークン集計は 2.5 のとおり作らない。
+- バックエンドがファイルを直接読む対象は、次の一覧だけとする（2026-11-18 オーナー決定・案 Y、2026-12-01 元帥裁定により (5) の境界制約と暫定経過措置を明記）。一覧に無いファイル（config.yaml、state.json、prompts、usage-events.phase、otel など）は直接読まない。一覧に無いファイルを加える場合は、この要件の一覧を改める手続きを先に行う。
+  1. run の本体ログ（`logs/` の下の JSONL）
+  2. provider-events の JSONL（`logs/<session>-provider-events.jsonl`）
+  3. usage-events の JSONL（`logs/<session>-usage-events.jsonl`。24時間トークン集計にも使えるが、集計機能は 2.5 のとおり作らない）
+  4. run の状態を記録した `meta.json`
+  5. セッションログ（`logs/phase1-execution/` の下の JSONL）。用途は道具の呼び出し件数と直近の道具名の活動集計、および v1 公開記録の構築に限る。本文・プロンプト・機密値を公開せず、`#80` で許可されたメタデータ・検証済み項目のみを抽出する
+  6. run の置き場を解決するための `.takt/tasks.yaml` の対応表
+  7. レポート（`reports/` の下の `.md` ファイルの一覧と本文）
+  8. 指示書（プロジェクト側 `.takt/runs/<slug>/interventions.jsonl` の状態の畳み込みと本文）
+- 直接読みは、対象のプロジェクトが属するサーバー上の読み手を通して行う。Mac mini 上（所属が Local）はローカルで読み、接続先のサーバー（所属が Remote）および所属未確定（Unknown）では、そのサーバーの読み手が実装されるまで「まだ読めません」と明示して失敗させる。ローカルのファイルを接続先のプロジェクトのものとして読む経路は作らない。対象の run が worktree で動く場合は worktree 側の `.takt/runs` を読む（指示書のみ書き手の保存規約に合わせ、同じ所属のプロジェクト側 `.takt/runs` を読む）。プロジェクトの `.takt/config.yaml` は run の 8 種に含めず、接続先・所属未確定では上限を「不明」として扱う。
+- 暫定経過措置（フェーズ 2 追跡 issue: `#TBD` 完了まで）：所属が Local のプロジェクトにおける HTTP 定期取得に限り、`#40` の比較鍵による省略と PR 確認早期化のための `.takt/tasks.yaml` 比較および `.takt/goals/*/goal.json` 参照を暫定的に許可する。Remote および Unknown ではフェーズ 1 の時点から比較鍵のローカル I/O を 0 回とし、`j5ik2o/takt` へ軽量変更検知ツール（`takt_get_project_digest`）を導入するフェーズ 2 の完了をもって Local の比較鍵も完全廃止する。
 - アクティビティの履歴は taktDash が Mac mini 上の SQLite に永続化する。バックエンドは読み取りのたびに検出した出来事（ゴール登録・run 開始・タスク完了・問い合わせ・マージ待ち・一時停止・blocked・接続断）を記録し、7日分の日次集計と出来事の一覧を SQLite から出す。接続の出来事も同じ仕組みで taktDash が記録する。
 - サーバーから応答がない間は、最後に読めた時点の状態をキャッシュとして保持し、読めた時点の時刻とともに画面へ表示する。
 - バックエンドが takt-mcp へつなぐ設定は、.mcp.json と同じ mcpServers 形式の設定ファイルで持つ。stdio 接続は command に node を指定して takt-mcp を直接起動し、HTTP 接続は type を http として常駐サーバーの URL と Authorization ヘッダを指定する。プロジェクトとサーバーの対応・各プロジェクトの cwd・ログを読む .takt のパス・読み取り間隔・異常判定の閾値も同じ設定ファイルに持つ。
