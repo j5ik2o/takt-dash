@@ -676,8 +676,16 @@ export interface Project {
     | undefined;
   /** 接続状態（未読は UNSPECIFIED） */
   connectionState: ConnectionState;
-  /** 同時実行の上限（.takt/config.yaml の concurrency。キーが無ければ takt の既定値1） */
+  /**
+   * 既知の同時実行上限（Local 所属の .takt/config.yaml。キーが無ければ既定値1）。
+   * concurrency_unknown が true のときは 0。
+   */
   concurrency: number;
+  /**
+   * 接続先・所属未確定などにより上限が不明なとき true。
+   * 既存の proto リテラルとの互換のため optional にし、未設定は false として扱う。
+   */
+  concurrencyUnknown?: boolean | undefined;
 }
 
 /** タスクの状態ごとの件数を表す。 */
@@ -1781,6 +1789,7 @@ function createBaseProject(): Project {
     lastReadAt: undefined,
     connectionState: 0,
     concurrency: 0,
+    concurrencyUnknown: undefined,
   };
 }
 
@@ -1809,6 +1818,9 @@ export const Project: MessageFns<Project> = {
     }
     if (message.concurrency !== 0) {
       writer.uint32(64).int32(message.concurrency);
+    }
+    if (message.concurrencyUnknown !== undefined) {
+      writer.uint32(72).bool(message.concurrencyUnknown);
     }
     return writer;
   },
@@ -1890,6 +1902,14 @@ export const Project: MessageFns<Project> = {
             message.concurrency = reader.int32();
             continue;
           }
+          case 9: {
+            if (tag !== 72) {
+              break;
+            }
+
+            message.concurrencyUnknown = reader.bool();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -1928,6 +1948,11 @@ export const Project: MessageFns<Project> = {
         ? connectionStateFromJSON(object.connection_state)
         : 0,
       concurrency: isSet(object.concurrency) ? globalThis.Number(object.concurrency) : 0,
+      concurrencyUnknown: isSet(object.concurrencyUnknown)
+        ? globalThis.Boolean(object.concurrencyUnknown)
+        : isSet(object.concurrency_unknown)
+        ? globalThis.Boolean(object.concurrency_unknown)
+        : undefined,
     };
   },
 
@@ -1957,6 +1982,9 @@ export const Project: MessageFns<Project> = {
     if (message.concurrency !== 0) {
       obj.concurrency = Math.round(message.concurrency);
     }
+    if (message.concurrencyUnknown !== undefined) {
+      obj.concurrencyUnknown = message.concurrencyUnknown;
+    }
     return obj;
   },
 
@@ -1973,6 +2001,7 @@ export const Project: MessageFns<Project> = {
     message.lastReadAt = object.lastReadAt ?? undefined;
     message.connectionState = object.connectionState ?? 0;
     message.concurrency = object.concurrency ?? 0;
+    message.concurrencyUnknown = object.concurrencyUnknown ?? undefined;
     return message;
   },
 };

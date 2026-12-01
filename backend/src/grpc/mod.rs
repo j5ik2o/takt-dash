@@ -262,10 +262,15 @@ impl TaktDashServiceImpl {
 
   /// プロジェクトの run の集計の取っ手を返す。cwd が変わったときの作り直しは [`RunLogHandles`]
   /// が決めます。
-  fn run_log_handle(&self, project: &ProjectName, cwd: &std::path::Path) -> Result<RunLogHandle, Status> {
+  fn run_log_handle(
+    &self,
+    project: &ProjectName,
+    cwd: &std::path::Path,
+    host: &crate::domain::ServerHost,
+  ) -> Result<RunLogHandle, Status> {
     let mut run_logs =
       self.run_logs.lock().map_err(|error| Status::internal(format!("run の集計を取得できませんでした: {error}")))?;
-    Ok(run_logs.handle_for(project, cwd))
+    Ok(run_logs.handle_for_host(project, cwd, host))
   }
 
   /// サービスが今回の要求で使う現在時刻を返す。
@@ -519,7 +524,7 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
     let after = parse_log_cursor(request.epoch, request.after_sequence)?;
     let target = self.resolve_run_target(&run_slug)?;
     // GetRunDetail と同じ取っ手を使い、本体ログを前回の読み位置の続きから読む。
-    let run_logs = self.run_log_handle(&target.resolved.project, &target.resolved.cwd)?;
+    let run_logs = self.run_log_handle(&target.resolved.project, &target.resolved.cwd, &target.resolved.host)?;
     // 同期の解決と取っ手の取得から戻った時点で残期限を確かめ、期限を過ぎて
     // いれば仕事を始めません。ここまでの消費はローカルの段のため、分類は
     // ローカルの期限切れのままです（issue #80 A1）。

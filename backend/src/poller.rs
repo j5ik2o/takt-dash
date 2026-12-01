@@ -21,7 +21,7 @@ pub use crate::mcp::ReadScope;
 use crate::{
   activity::ActivityStore,
   config::{load_config, Config, HttpMcpServer, McpServer, Project, DEFAULT_INTERVAL_SECONDS},
-  domain::{GoalId, PullRequestNumber, PullRequestState},
+  domain::{GoalId, PullRequestNumber, PullRequestState, ServerHost},
   events::{backend_started, detect, detect_with_terminations},
   mcp::{
     client_config, tools::read_keys, AuxBudget, HttpReadHandle, McpClientRegistry, ReadToolSet, ScopedOptions,
@@ -49,6 +49,9 @@ pub struct Poller {
   registry:            McpClientRegistry,
   reads:               BTreeMap<String, ProjectRead>,
   previous:            BTreeMap<String, ProjectSnapshot>,
+  /// 前の周期に解決したプロジェクトの所属。所属が切り替わった周期に、旧世代の
+  /// 差分基準・集計・公開別名を捨てるために使います。
+  hosts:               BTreeMap<String, ServerHost>,
   /// 最後に出来事の記録へ成功した接続状態。接続断・復帰の再検出を防ぐ比較基準。
   notified:            BTreeMap<String, ConnectionState>,
   /// 記録済みの切断から基準化したプロジェクトについて、その切断を記録した時刻。
@@ -206,6 +209,7 @@ impl Poller {
       registry,
       reads: BTreeMap::new(),
       previous: BTreeMap::new(),
+      hosts: BTreeMap::new(),
       notified: BTreeMap::new(),
       seeded_outages: BTreeMap::new(),
       seed_pending: BTreeSet::new(),

@@ -1,4 +1,5 @@
-import type { Project, Server } from "../proto/taktdash";
+import type { Server } from "../proto/taktdash";
+import type { ProjectLike } from "./project-like";
 
 export type ReadCoverage = "unread" | "partial" | "complete";
 
@@ -34,9 +35,9 @@ const earliestReadAt = (sources: ReadonlyArray<Date | undefined>): Date | undefi
 };
 
 export function partialReadSummary(
-  projects: readonly Project[],
+  projects: readonly ProjectLike[],
   unresponsiveServers: readonly Server[],
-  unresponsiveProjects: readonly Project[],
+  unresponsiveProjects: readonly ProjectLike[],
 ): {
   partialReadSubject: "サーバー" | "プロジェクト" | "サーバーとプロジェクト" | undefined;
   partialReadAt: Date | undefined;

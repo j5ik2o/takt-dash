@@ -29,7 +29,7 @@
 
 use std::{
   collections::BTreeMap,
-  fs::{self, File},
+  fs,
   io::{self, Seek, SeekFrom},
   os::unix::fs::MetadataExt,
   path::{Component, Path, PathBuf},
@@ -39,7 +39,7 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::domain::RunSlug;
+use crate::{domain::RunSlug, run_files::local};
 
 mod content;
 mod projection;
@@ -67,6 +67,9 @@ const SESSION_LOG_SIDECAR_SUFFIXES: [&str; 5] = [
   "-otel-session-shadow.jsonl",
 ];
 const PHASE1_DIRECTORY: &str = "phase1-execution";
+/// v1 公開記録と活動集計の入力に使う付随の JSONL。`-prompts.jsonl` と
+/// `-usage-events.phase.jsonl` と `-otel-session-shadow.jsonl` は開きません。
+const SESSION_RECORD_SIDECARS: [&str; 2] = ["-provider-events.jsonl", "-usage-events.jsonl"];
 const REPORTS_DIRECTORY: &str = "reports";
 /// takt の summary が一覧に載せるレポートの名前の接尾辞（takt の `isMarkdownReport` と同じ判定）。
 const REPORT_FILE_SUFFIX: &str = ".md";
@@ -412,7 +415,7 @@ impl RunLogReader {
       return (page.clone(), DirPageOutcome::Open);
     }
     if walk.pending.is_none() && !walk.exhausted {
-      match fs::read_dir(dir) {
+      match local::read_dir(dir) {
         | Ok(entries) => walk.pending = Some(std::sync::Arc::new(std::sync::Mutex::new(entries))),
         | Err(_) => {
           walk.exhausted = true;
@@ -512,7 +515,7 @@ impl RunLogReader {
       | Err(error) if error.kind() == io::ErrorKind::NotFound => return MetaRead::Missing,
       | Err(error) => return MetaRead::Unreadable(format!("meta.json を読めません: {error}")),
     };
-    let text = match fs::read_to_string(&path) {
+    let text = match local::read_to_string(&path) {
       | Ok(text) => text,
       | Err(error) if error.kind() == std::io::ErrorKind::NotFound => return MetaRead::Missing,
       | Err(error) => return MetaRead::Unreadable(format!("meta.json を読めません: {error}")),
@@ -609,7 +612,7 @@ impl RunLogReader {
         if self.input_budget == 0 || !self.batch_active() {
           break;
         }
-        let Ok(metadata) = fs::metadata(&path) else {
+        let Ok(metadata) = local::metadata(&path) else {
           continue;
         };
         let size = metadata.len();
@@ -641,7 +644,7 @@ impl RunLogReader {
         // 組み立て中の行のバイト列の分だけ先から読みます（その分は消費済みの位置に
         // 含まれません）。
         let read_from = if from_tail { start - 1 } else { start + partial.len() as u64 };
-        let Ok(mut file) = File::open(&path) else {
+        let Ok(mut file) = local::open(&path) else {
           continue;
         };
         if file.seek(SeekFrom::Start(read_from)).is_err() {
@@ -770,11 +773,13 @@ impl RunLogReader {
     let phase1_logs = contained_dir(run_dir, &Path::new(LOGS_DIRECTORY).join(PHASE1_DIRECTORY))
       .as_deref()
       .map(regular_files)
-      .unwrap_or_default();
+      .unwrap_or_default()
+      .into_iter()
+      .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some(BODY_LOG_EXTENSION));
     let mut latest: Option<DateTime<Utc>> = None;
     let paths = body_logs.into_iter().chain(phase1_logs);
     for path in paths {
-      let Ok(metadata) = fs::metadata(&path) else {
+      let Ok(metadata) = local::metadata(&path) else {
         continue;
       };
       let Ok(modified) = metadata.modified() else {
@@ -807,7 +812,7 @@ impl RunLogReader {
 
   fn read_task_entries(&self) -> Result<Vec<TaskEntry>, String> {
     let path = self.project_cwd.join(".takt").join("tasks.yaml");
-    let text = fs::read_to_string(&path).map_err(|error| format!("tasks.yaml を読めません: {error}"))?;
+    let text = local::read_to_string(&path).map_err(|error| format!("tasks.yaml を読めません: {error}"))?;
     parse_task_entries(&text)
   }
 
@@ -995,8 +1000,8 @@ fn apply_field(entry: &mut TaskEntry, key: &str, value: &str) {
 /// run_dir の下の `relative` を実パスへ正規化し、正規化した run_dir の下にあれば返す。
 /// シンボリックリンクで外を指す場合は `Ok(None)`、正規化できない場合はそのエラーを返す。
 fn contained_path(run_dir: &Path, relative: &Path) -> io::Result<Option<PathBuf>> {
-  let root = fs::canonicalize(run_dir)?;
-  let child = fs::canonicalize(run_dir.join(relative))?;
+  let root = local::canonicalize(run_dir)?;
+  let child = local::canonicalize(&run_dir.join(relative))?;
   Ok(child.starts_with(&root).then_some(child))
 }
 
@@ -1019,7 +1024,7 @@ fn body_log_files(directory: &Path) -> Vec<PathBuf> {
 }
 
 fn collect_reports(directory: &Path, prefix: &str, reports: &mut Vec<ReportFile>) {
-  let Ok(entries) = fs::read_dir(directory) else {
+  let Ok(entries) = local::read_dir(directory) else {
     return;
   };
   for entry in entries.flatten() {
@@ -1041,7 +1046,7 @@ fn collect_reports(directory: &Path, prefix: &str, reports: &mut Vec<ReportFile>
 }
 
 fn regular_files(directory: &Path) -> Vec<PathBuf> {
-  let Ok(entries) = fs::read_dir(directory) else {
+  let Ok(entries) = local::read_dir(directory) else {
     return Vec::new();
   };
   let mut files = Vec::new();
@@ -1056,7 +1061,7 @@ fn regular_files(directory: &Path) -> Vec<PathBuf> {
 }
 
 fn normalize(path: &Path) -> PathBuf {
-  fs::canonicalize(path).unwrap_or_else(|_| {
+  local::canonicalize(path).unwrap_or_else(|_| {
     let absolute = if path.is_absolute() {
       path.to_path_buf()
     } else {

@@ -487,8 +487,15 @@ impl<'a> ToolSetCore<'a> {
   /// takt_get_run から run を読む。stepLogs は先頭のウィンドウだけが返るため、
   /// stepLogPage.nextOffset が残っていれば追加のページを取得して全件を集めます。
   pub async fn read_remote_run(&mut self, run_slug: &RunSlug) -> Result<RemoteRun, ToolError> {
-    let value = self.call_json("takt_get_run", json!({ "runSlug": run_slug.as_str() })).await?;
+    let mut value = self.call_json("takt_get_run", json!({ "runSlug": run_slug.as_str() })).await?;
     ensure_response_run(&value, run_slug)?;
+    // 古い takt-mcp が要求した runSlug を応答に含めない場合も、要求が名指しした run の
+    // 状態として解析できるよう、検証済みの要求の runSlug を補います。
+    if value.get("runSlug").and_then(Value::as_str).is_none() {
+      if let Value::Object(object) = &mut value {
+        object.insert("runSlug".to_owned(), Value::String(run_slug.as_str().to_owned()));
+      }
+    }
     let mut steps = step_entries(&value);
     let mut step_logs = step_log_entries(&value);
     let mut next_offset = step_log_next_offset(&value);

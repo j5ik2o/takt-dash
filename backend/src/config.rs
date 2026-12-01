@@ -18,7 +18,7 @@ use std::{
 use serde::Deserialize;
 
 use crate::{
-  domain::{ProjectName, ScreenReadLanes, ServerId, SilentMinutes, StaleMinutes},
+  domain::{ProjectName, RemoteHost, ScreenReadLanes, ServerHost, ServerId, SilentMinutes, StaleMinutes},
   refresh::{MAX_REFRESH_MS, MIN_REFRESH_MS},
 };
 
@@ -71,6 +71,8 @@ pub enum ConfigError {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Config {
   pub servers: BTreeMap<String, McpServer>,
+  /// 読み取り server ID ごとのファイルの所属。省略された ID は `Unknown` です。
+  pub server_hosts: BTreeMap<String, ServerHost>,
   pub server_meta: BTreeMap<String, ServerMeta>,
   pub projects: Vec<Project>,
   pub interval_seconds: u64,
@@ -87,6 +89,13 @@ pub struct Config {
   /// manager 用の stdio エントリの id（`manager: true` を付けたエントリ）。複数ある場合は
   /// サーバー id 順の先頭を使います。未設定なら None で、終了依頼は行いません。
   pub manager_server: Option<String>,
+}
+
+impl Config {
+  /// プロジェクトが使う読み取り server の所属を返す。宣言が無ければ `Unknown` です。
+  pub fn host_for_project(&self, project: &Project) -> ServerHost {
+    self.server_hosts.get(&project.server).cloned().unwrap_or(ServerHost::Unknown)
+  }
 }
 
 /// takt-mcp への接続方法。stdio は子プロセスを起動する起動方法、http は常駐サーバーの接続先です。
@@ -247,17 +256,21 @@ struct RawConfig {
 #[derive(Debug, Deserialize)]
 struct RawMcpServer {
   #[serde(rename = "type")]
-  kind:    Option<String>,
-  command: Option<String>,
+  kind:      Option<String>,
+  command:   Option<String>,
   #[serde(default)]
-  args:    Vec<String>,
+  args:      Vec<String>,
   #[serde(default)]
-  env:     BTreeMap<String, String>,
-  url:     Option<String>,
+  env:       BTreeMap<String, String>,
+  url:       Option<String>,
   #[serde(default)]
-  headers: BTreeMap<String, String>,
+  headers:   BTreeMap<String, String>,
   /// manager 用の接続であることを示す任意項目。stdio に限り真にできます。
-  manager: Option<bool>,
+  manager:   Option<bool>,
+  /// 読み取り server のファイルの所属。`"local"`、検証済みの接続先識別子、
+  /// または `{ "remote": "<host-id>" }` を受け付けます。
+  #[serde(rename = "fileHost")]
+  file_host: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -300,7 +313,10 @@ pub fn load_config(path: &Path) -> Result<Config, ConfigError> {
   let base_dir = path.parent().map(Path::to_path_buf).unwrap_or_else(|| PathBuf::from("."));
   let mut config = parse_config(&text, &base_dir)?;
   for project in &mut config.projects {
-    project.concurrency = read_project_concurrency(&project.cwd);
+    // 所属が Local のときだけプロジェクトの .takt/config.yaml を開く。Remote / Unknown は
+    // ファイルを開かず、上限を 0（不明）にする。
+    let local = config.server_hosts.get(&project.server).is_some_and(ServerHost::is_local);
+    project.concurrency = if local { read_project_concurrency(&project.cwd) } else { 0 };
   }
   Ok(config)
 }
@@ -542,8 +558,11 @@ pub fn parse_config(text: &str, base_dir: &Path) -> Result<Config, ConfigError> 
   let raw: RawConfig =
     serde_json::from_str(text).map_err(|source| ConfigError::Parse { path: base_dir.display().to_string(), source })?;
   let mut servers = BTreeMap::new();
+  let mut server_hosts = BTreeMap::new();
   for (id, server) in raw.mcp_servers {
     validate_server_id(&id)?;
+    let host = parse_server_host(&id, server.file_host.as_ref())?;
+    server_hosts.insert(id.clone(), host);
     servers.insert(id.clone(), resolve_mcp_server(&id, server)?);
   }
   if servers.is_empty() {
@@ -653,6 +672,7 @@ pub fn parse_config(text: &str, base_dir: &Path) -> Result<Config, ConfigError> 
   });
   Ok(Config {
     servers,
+    server_hosts,
     server_meta,
     projects,
     interval_seconds,
@@ -664,6 +684,37 @@ pub fn parse_config(text: &str, base_dir: &Path) -> Result<Config, ConfigError> 
     auto_terminate_closed_goals: raw.auto_terminate_closed_goals,
     manager_server,
   })
+}
+
+/// 1 件の mcpServers のエントリの `fileHost` を、検証済みの所属へ解決する。
+///
+/// 省略・null は `Unknown` です。`"local"` は `Local`、それ以外の文字列と
+/// `{ "remote": "<host-id>" }` は検証済みの `Remote` です。
+fn parse_server_host(id: &str, value: Option<&serde_json::Value>) -> Result<ServerHost, ConfigError> {
+  let Some(value) = value else {
+    return Ok(ServerHost::Unknown);
+  };
+  match value {
+    | serde_json::Value::Null => Ok(ServerHost::Unknown),
+    | serde_json::Value::String(host) if host == "local" => Ok(ServerHost::Local),
+    | serde_json::Value::String(host) => {
+      let host = RemoteHost::try_from(host.as_str())
+        .map_err(|error| ConfigError::Invalid(format!("サーバー {id} の fileHost {host} が不正です: {error}")))?;
+      Ok(ServerHost::Remote(host))
+    },
+    | serde_json::Value::Object(map) => {
+      let host = map
+        .get("remote")
+        .and_then(serde_json::Value::as_str)
+        .ok_or_else(|| ConfigError::Invalid(format!("サーバー {id} の fileHost は local か remote の識別子です。")))?;
+      let host = RemoteHost::try_from(host)
+        .map_err(|error| ConfigError::Invalid(format!("サーバー {id} の fileHost が不正です: {error}")))?;
+      Ok(ServerHost::Remote(host))
+    },
+    | _ => Err(ConfigError::Invalid(format!(
+      "サーバー {id} の fileHost は \"local\"、接続先の識別子、または {{ \"remote\": \"<host-id>\" }} です。"
+    ))),
+  }
 }
 
 /// 1 件の mcpServers のエントリを、stdio 起動方法か HTTP 接続先のどちらかへ解決する。

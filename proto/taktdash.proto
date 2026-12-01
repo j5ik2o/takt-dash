@@ -183,7 +183,12 @@ message Project {
   bool connected = 5;                          // 応答の有無（プロジェクト単位）
   google.protobuf.Timestamp last_read_at = 6;  // 最後に読めた時刻
   ConnectionState connection_state = 7;        // 接続状態（未読は UNSPECIFIED）
-  int32 concurrency = 8;                       // 同時実行の上限（.takt/config.yaml の concurrency。キーが無ければ takt の既定値1）
+  // 既知の同時実行上限（Local 所属の .takt/config.yaml。キーが無ければ既定値1）。
+  // concurrency_unknown が true のときは 0。
+  int32 concurrency = 8;
+  // 接続先・所属未確定などにより上限が不明なとき true。
+  // 既存の proto リテラルとの互換のため optional にし、未設定は false として扱う。
+  optional bool concurrency_unknown = 9;
 }
 
 // タスクの状態ごとの件数を表す。

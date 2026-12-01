@@ -1,6 +1,7 @@
 import type { ReactElement } from "react";
 import Link from "next/link";
-import type { Project, Server } from "../proto/taktdash";
+import type { Server } from "../proto/taktdash";
+import type { ProjectLike } from "../state/project-like";
 import type { DashboardRun } from "../state/restore-state";
 import { serverHref } from "../state/anchors";
 import { commitsDiffer, type BuildInfo } from "../state/build-info";
@@ -23,7 +24,7 @@ type SidebarProps = {
   runs?: readonly DashboardRun[];
   // サーバー配下のプロジェクト。サーバーが応答していても配下のプロジェクトが
   // 応答していないことがあるため、状態と下端の注記に使う（issue #264）。
-  projects?: readonly Project[];
+  projects?: readonly ProjectLike[];
   frontendBuild: BuildInfo;
   backendBuild: BuildInfo;
 };

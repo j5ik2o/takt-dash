@@ -141,6 +141,66 @@ impl fmt::Display for RunSlug {
   }
 }
 
+/// 読み取り server が宣言したファイルの所属。
+///
+/// 省略された所属は `Unknown` とし、ローカルのファイルを読まない安全側へ倒します。
+/// ループバック URL、cwd の一致、輸送の種類、表示用の kind、writeServer を所属の根拠にしません。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ServerHost {
+  /// ローカルのプロジェクトのファイルを読める。
+  Local,
+  /// 接続先のプロジェクトのファイルを読む（フェーズ 1 では未対応）。
+  Remote(RemoteHost),
+  /// 所属が未宣言。ローカルのファイルを読まない。
+  Unknown,
+}
+
+impl ServerHost {
+  /// ローカルのファイルを読んでよい所属か。
+  pub fn is_local(&self) -> bool {
+    matches!(self, ServerHost::Local)
+  }
+
+  /// 所属を理由に直接読みを断るときの固定の分類名。
+  pub fn unsupported_reason(&self) -> Option<&'static str> {
+    match self {
+      | ServerHost::Local => None,
+      | ServerHost::Remote(_) => Some("run-files-unsupported-remote"),
+      | ServerHost::Unknown => Some("run-files-unsupported-unknown"),
+    }
+  }
+}
+
+/// 検証済みの接続先の識別子。空文字・制御文字・パスの区切りを含みません。
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RemoteHost(String);
+
+impl RemoteHost {
+  /// 保持している識別子を返す。
+  pub fn as_str(&self) -> &str {
+    &self.0
+  }
+}
+
+impl TryFrom<&str> for RemoteHost {
+  type Error = DomainError;
+
+  fn try_from(value: &str) -> Result<Self, Self::Error> {
+    const LABEL: &str = "接続先の識別子";
+    validate_text(LABEL, value)?;
+    if value.contains('/') || value.contains('\\') || value == "." || value == ".." {
+      return Err(DomainError::Syntax(LABEL));
+    }
+    Ok(RemoteHost(value.to_owned()))
+  }
+}
+
+impl fmt::Display for RemoteHost {
+  fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+    formatter.write_str(&self.0)
+  }
+}
+
 /// run のレポートの名前。`reports/` からの `/` 区切りの相対パスで、名前は `.md` で終わります。
 ///
 /// 絶対パス、`\`、空の区切り、`.` と `..` の区切りは受け付けません。この型は名前の書式だけを

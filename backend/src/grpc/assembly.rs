@@ -69,6 +69,7 @@ fn assemble_projects(views: &[model::ProjectView], activity: &ActivityStore, now
         about: view.about.clone(),
         server_id: view.server_id.clone(),
         concurrency: view.concurrency,
+        concurrency_unknown: Some(view.concurrency <= 0),
         completed_tasks_24h,
         connected: view.connected,
         last_read_at: optional_timestamp(view.last_read_at),
