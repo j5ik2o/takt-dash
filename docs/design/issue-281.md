@@ -16,7 +16,7 @@
 
 | フェーズ | 対象リポジトリ | 実施内容 | 完了時の到達状態 |
 | --- | --- | --- | --- |
-| **フェーズ 1（本書の本設計）** | `takt-dash` のみ | `ServerHost` 所属宣言、`backend/src/run_files/` 境界閉じ込め、Remote/Unknown のローカル I/O 0 回化、設定世代管理、`concurrency` 不明表現（proto＋Web）、A1 付随ログ遮断と `phase1` 秘密境界、静的検査 | 接続先・所属未確定への誤読経路を完全に塞ぎ、run 系の直接読みを 8 種＋境界内へ閉じ込める。Local の HTTP 比較鍵のみ暫定経過措置として維持（追跡 issue `#TBD`） |
+| **フェーズ 1（本書の本設計）** | `takt-dash` のみ | `ServerHost` 所属宣言、`backend/src/run_files/` 境界閉じ込め、Remote/Unknown のローカル I/O 0 回化、設定世代管理、`concurrency` 不明表現（proto＋Web）、A1 付随ログ遮断と `phase1` 秘密境界、静的検査 | 接続先・所属未確定への誤読経路を完全に塞ぎ、run 系の直接読みを 8 種＋境界内へ閉じ込める。Local の HTTP 比較鍵のみ暫定経過措置として維持（追跡 issue [j5ik2o/takt-dash#497](https://github.com/j5ik2o/takt-dash/issues/497)） |
 | **フェーズ 2（後続）** | `j5ik2o/takt` ＋ `takt-dash` | `j5ik2o/takt` へ軽量変更検知 MCP ツール `takt_get_project_digest` を追加し、`takt-dash` の `read_keys.rs` / `scoped.rs` の比較鍵（および任意で `config.yaml` 読み）を完全廃止 | Local / Remote 双方で用途外・対象外の直接読みが 0 回となり、1 秒級 PR 確認鮮度と #40 低負荷を維持したまま比較鍵を完全撤去 |
 
 ---
@@ -44,7 +44,7 @@
 
 ### 暫定経過措置（フェーズ 1 期間中の Local 比較鍵）
 
-- 所属が `Local` のプロジェクトの HTTP 定期取得に限り、`#40` の速い段と 1 秒級 PR 再確認を維持するため、`backend/src/mcp/tools/read_keys.rs` と `scoped.rs` による `.takt/tasks.yaml` 比較および `.takt/goals/*/goal.json` の stat/比較を暫定経過措置として残す（`docs/requirements.md` 2.4 に明記、追跡 issue `#TBD`）。
+- 所属が `Local` のプロジェクトの HTTP 定期取得に限り、`#40` の速い段と 1 秒級 PR 再確認を維持するため、`backend/src/mcp/tools/read_keys.rs` と `scoped.rs` による `.takt/tasks.yaml` 比較および `.takt/goals/*/goal.json` の stat/比較を暫定経過措置として残す（`docs/requirements.md` 2.4 に明記、追跡 issue [j5ik2o/takt-dash#497](https://github.com/j5ik2o/takt-dash/issues/497)）。
 - 所属が `Remote` または `Unknown` のプロジェクトでは、フェーズ 1 の時点から `use_keys = false`・`scope = ReadScope::Full` を強制し、比較鍵によるローカル `stat` / `read_dir` / `open`（周期末の `tasks.yaml` `symlink_metadata` を含む）を **0 回** とする。
 
 ---
@@ -141,7 +141,7 @@
 2. **`gh pr view` の PR 確認と自動終了（フェイルクローズ）**：
    - 現行の `poller_gh.rs` / `pull_request.rs` は `project.cwd` を作業ディレクトリとして `gh pr view <N> --json state` を起動する。
    - Remote / Unknown ではローカルの `project.cwd` を `gh` に渡さない。対象リポジトリを根拠付きで特定できない場合は **`PullRequestProbe::Unknown`（確認不能）** として扱い、表示は維持しつつ **manager への自動終了依頼（`takt_finish_goal`）を一切出さないフェイルクローズ** を現行互換差として受容する。
-   - `takt-mcp` が返す `pullRequest.state` を表示補正・自動終了の根拠へ昇格させる検討は、本 issue（#281）のスコープ外とし **別 issue（`#TBD`）** へ切り出す。
+   - `takt-mcp` が返す `pullRequest.state` を表示補正・自動終了の根拠へ昇格させる検討は、本 issue（#281）のスコープ外とし **別 issue（[j5ik2o/takt-dash#498](https://github.com/j5ik2o/takt-dash/issues/498)）** へ切り出す。
 
 ---
 
@@ -193,7 +193,7 @@ message Project {
 
 ## 7. フェーズ 2 仕様：`j5ik2o/takt` `takt_get_project_digest` と比較鍵完全廃止
 
-フェーズ 2（追跡 issue `#TBD`）では、`j5ik2o/takt` へ軽量変更検知 MCP ツール **`takt_get_project_digest`** を 1 本追加し、`takt-dash` の Local 比較鍵（暫定経過措置）を完全撤去する。
+フェーズ 2（追跡 issue [j5ik2o/takt-dash#497](https://github.com/j5ik2o/takt-dash/issues/497)）では、`j5ik2o/takt`（提案 issue [j5ik2o/takt#325](https://github.com/j5ik2o/takt/issues/325)）へ軽量変更検知 MCP ツール **`takt_get_project_digest`** を 1 本追加し、`takt-dash` の Local 比較鍵（暫定経過措置）を完全撤去する。
 
 ### 7.1 `takt_get_project_digest` 仕様（`j5ik2o/takt` 側）
 
