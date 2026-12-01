@@ -4,6 +4,7 @@
 
 - `activityFailureEvents.qnt`: モデル。`current` が修正前、`fixed` が修正後の遷移です。違いは定数 `RECORD_FAILURES_AND_STARTS` だけで、不変条件は同じです。
 - `activityFailureEvents_test.qnt`: 筋書きを固定したテスト。
+- `mutants.sh`: 3 つの不変条件が恒真でないこと（7 変異）と、到達条件・6 個の action に届くことを確かめるスクリプト。
 
 ## モデルの範囲
 
@@ -61,3 +62,35 @@ quint test activityFailureEvents_test.qnt --main fixedTest     # 5 passing
 `detectedThenRetried` は、修正後も届く状態です。失敗を検出した周期で記録に失敗し、記録先が復旧する前にそのタスクが再実行されると、基準も今回の状態も失敗でなくなり、差分からは失敗を再検出できません。この失敗は記録されません。記録先の失敗と再実行が重なったときだけ起きます。接続断のように検出した出来事を保持する仕組み（`Poller::unrecorded_lost`）は、失敗には入れていません。
 
 backend が止まっているあいだに起きた失敗も記録しません。起動の直後は基準が無く、止まる前の状態と比べられないためです（#181 が扱います）。
+
+## 壊した版と action 到達（`mutants.sh`）
+
+```sh
+specs/quint/activity-failure-events/mutants.sh   # リポジトリの根から。約 7 秒
+```
+
+既定は `--max-steps=30 --max-samples=10000 --seed=151`、action 到達確認の跡は 1,000 本です（`STEPS`・`SAMPLES`・`SEED`・`TRACES` で変えられます）。
+
+- **原本の対照**：`fixed` は `safety` に違反せず `recordedAfterRecovery`（22 / 10,000）・`restartedWithoutRecount`（98 / 10,000）・`detectedThenRetried`（863 / 10,000）の 3 つすべてに届くこと、筋書きテスト（`currentTest` 1 件・`fixedTest` 5 件）がすべて通ること、修正前の `current` は `startAccounted`（`0x97`）・`baseAdvancesOnlyWhenRecorded`（`0x26d`）の両方に違反することを確認します。
+- **壊した版（7 変異）**：`activityFailureEvents.qnt` の `cycle` を 1 行だけ壊した版を `fixed` で流し、3 つの不変条件すべてで狙った不変条件が `[violation]`（exit 非 0）を返すことを確認します。
+
+| ID | 壊した箇所 | 狙う不変条件 | 再現 seed（`SEED=151` 時） |
+| --- | --- | --- | --- |
+| M01 | `cycle` で `detected` の基準確認（`base == BaseNotFailed`）を外し失敗を再計上する | `noOverRecord` | `0x30b` |
+| M02 | `cycle` で検出・記録成否を見ずに毎周期 `recordedFailures` を増やす | `noOverRecord` | `0x97` |
+| M03 | `cycle` で `recordOk` を待たずに基準の失敗吸収（`absorbedFailures`）を進める | `baseAdvancesOnlyWhenRecorded` | `0x26d` |
+| M04 | `cycle` で `detected` を常に `false` にして失敗を記録せずに基準だけ進める | `baseAdvancesOnlyWhenRecorded` | `0x26d` |
+| M05 | `cycle` で記録先が落ちていても `startPending` を持ち越さず `false` にする | `startAccounted` | `0x97` |
+| M06 | `cycle` で起動を記録できても `startRecorded` を `true` にしない | `startAccounted` | `0x97` |
+| M07 | `cycle` で `startOk` を見ずに毎周期 `recordedStarts` を増やす | `startAccounted` | `0x97` |
+
+- **action 到達確認（`--mbt --out-itf`）**：`fixed` の跡 1,000 本（各 30 手、`SEED=151`）で、`init` と `step` の 5 つを含む 6 個の action すべてが 1 回以上起きることを確認します。
+
+| action | 回数（1,000 本・30 手） |
+| --- | --- |
+| `init` | 1,000 |
+| `failTask` | 4,034 |
+| `retryTask` | 3,535 |
+| `setDb` | 7,563 |
+| `restart` | 7,398 |
+| `cycle` | 7,470 |
