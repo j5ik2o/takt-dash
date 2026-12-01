@@ -332,6 +332,14 @@ impl SessionInner {
     if status == StatusCode::GATEWAY_TIMEOUT {
       // 上流が明示した期限切れ（HTTP 504）は、応答の先頭だけで決めます。本文の読み取りが
       // 失敗しても、こちらで測った時間切れと同じ期限の分類を保ちます（issue #80 A1）。
+      // ただし、応答の先頭に Mcp-Session-Id があれば、サーバーはセッションを作り
+      // 終えています。保存しないセッションを残さないよう、分類を変えずに閉じます。
+      let unsaved = response.headers().get("mcp-session-id").and_then(|value| value.to_str().ok()).map(str::to_owned);
+      if let Some(session) = unsaved {
+        if let Some(closing) = self.closing(&session) {
+          closing.await;
+        }
+      }
       return Err(ExchangeError::Transport(TransportError::Timeout(request_timeout.as_secs())));
     }
     let content_type = response.headers().get("content-type").and_then(|value| value.to_str().ok()).map(str::to_owned);
