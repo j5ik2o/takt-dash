@@ -113,10 +113,13 @@ impl TaktDashServiceImpl {
       let victim = leases
         .iter()
         .filter(|(candidate, lease)| {
+          // 確定した取得の失敗は、成功の lease（60秒）の期限と独立に、失敗から
+          // 10秒のあいだ退避の候補にしません。最後の待ち手が失敗を回収せずに
+          // 離れても保護し、期限が切れた後に初めて候補へ戻します。
           candidate.0 == project
             && lease.refs == 0
-            && (lease.until.is_some_and(|until| until <= now)
-              || (lease.until.is_none() && !failure_being_shared(&states, candidate, now)))
+            && !failure_being_shared(&states, candidate, now)
+            && (lease.until.is_some_and(|until| until <= now) || lease.until.is_none())
         })
         .min_by_key(|(candidate, lease)| (lease.until, lease.order, (*candidate).clone()))
         .map(|(candidate, _)| candidate.clone());
