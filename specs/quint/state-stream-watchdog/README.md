@@ -10,6 +10,7 @@
 | --- | --- |
 | `stateStreamWatchdog.qnt` | 単調時計・壁時計の 2 時計を持つ状態機械、実状態の 10 の安全不変条件（`safety`）、8 つの到達条件（witnesses） |
 | `stateStreamWatchdog_test.qnt` | issue #383 の筋書きを 5 構成でたどる 17 件のテスト |
+| `mutants.sh` | 10 の不変条件が恒真でないこと（11 変異）と、到達条件・各 action に届くことを確かめるスクリプト |
 
 `stateStreamWatchdog.qnt` は遷移を 5 つの定数で切り替えます。`WAKE_CUTOFF` は復帰時 `checkStale` が切断と判定する壁時計経過のしきい値で、`earlyWakeCutoff` 以外は `STALE_TIMEOUT` と同じ 8 です。
 
@@ -164,6 +165,28 @@ quint test stateStreamWatchdog_test.qnt --main=stateStreamWatchdog_test
 ```
 
 17 件すべて成功（992ms）。
+
+### 変異検査と到達確認
+
+```sh
+specs/quint/state-stream-watchdog/mutants.sh   # リポジトリの根から。約 55 秒
+```
+
+既定は `fixed` が `--max-steps=40`、`fixedOpenSession` が `--max-steps=60`、いずれも `--max-samples=20000 --seed=0x383`、action 到達確認の跡は 1,000 本です（`STEPS`・`OPEN_STEPS`・`SAMPLES`・`SEED`・`TRACES` で変えられます）。
+
+- **原本の対照**：`fixed` は `safety` に違反せず 8 つの到達条件すべてに届き、`fixedOpenSession` は `safety` に違反せず `witnessStreamClosed` 以外の 7 つに届き、筋書きテスト 17 件がすべて通ること。修正前の `current` は `silentConnectionMustDisconnect` に違反すること。
+- **不変条件の非恒真性（11 変異）**：`stateStreamWatchdog.qnt` の 1 行だけを壊した版を `fixed` で流し、変異ごとに指定された不変条件を `--invariant` で検証して全 10 の不変条件で `[violation]`（exit 非 0）が出ることを確かめます。
+  - `silentConnectionMustDisconnect`：`wakeFromSleep` で期限未満のときに残り時間で見張りを張り直さない
+  - `atMostOneUnclosedConn`：`wakeFromSleep` の切断時に現在接続を `Closed` にしない
+  - `atMostOnePendingReconnect`：`wakeFromSleep` の切断時に再接続タイマーを 2 本予約する
+  - `noReconnectWhileConnected`：`deliverError` で古い接続からの遅延エラーを無視しない
+  - `connectedImpliesValidActiveConn`：`deliverMessage` で古い・閉じた接続からの遅延受信を無視しない（切断解除）
+  - `appliedStateMatchesActiveWhenConnected`：`deliverMessage` で古い接続からの遅延受信を無視しない（状態上書き）
+  - `noPrematureWatchdogDisconnect`：`watchdogFire` の期限判定しきい値を 2 に縮める / `wakeFromSleep` の切断しきい値を 2 に縮める（2 変異）
+  - `watchdogMatchesActiveConn`：`deliverError` で現在接続を閉じても見張りタイマーを解除しない
+  - `activeConnHasWatchdog`：`reconnectFire` で開き直した接続に見張り対象を紐づけない
+  - `nothingActiveWhenClosed`：`closeStream` で見張りタイマーを止めない
+- **各 action の到達確認**：`--mbt` 出力（1,000 本）で、`fixed`（40 手）では 10 個の action すべてが、`fixedOpenSession`（60 手）では `closeStream` を除く 9 個すべてが 1 回以上起きる（`closeStream` は 0 回）ことを確かめます。
 
 ## 更新のタイミング
 
