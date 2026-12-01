@@ -58,6 +58,7 @@ from prod_log import (  # noqa: E402
     parse_iso,
     read_backend_log,
 )
+from urlcheck.foreign_origin import foreign_origin  # noqa: E402
 
 ERROR_WORDS = ("backend に接続できません", "応答なし", "コミットが不一致です")
 WRITE_PATHS = (
@@ -262,6 +263,10 @@ def first_task_name(main_checkout):
 def check_write_boundary(base_url):
     name = "書き込みの境界"
     origin = base_url
+    try:
+        rejected_origin = foreign_origin(base_url)
+    except ValueError as e:
+        return Result(name, FAIL, "別オリジンを組み立てられません: %s" % e)
     problems = []
     for path in WRITE_PATHS:
         try:
@@ -273,7 +278,7 @@ def check_write_boundary(base_url):
             elif status != 400:
                 problems.append("%s が同じオリジンで %s です（期待は 400）" % (path, status))
             status, _ = http("POST", base_url + path, timeout=10,
-                             headers={"Origin": "https://example.invalid",
+                             headers={"Origin": rejected_origin,
                                       "Content-Type": "application/json"},
                              data=b"{}")
             if status != 403:
