@@ -84,6 +84,24 @@ async fn new_phase1_records_start_at_the_tail_boundary_used_by_activity() {
   assert_eq!(iterations(&first), [2, 3]);
 }
 
+#[tokio::test]
+async fn new_phase1_tail_read_marks_history_omitted() {
+  let (harness, files) = fixture();
+  let svc = service(&harness);
+  let path = session_path(&phase_dir(&files), "plan", 1);
+  let mut input = session_row("plan", 1);
+  for i in [2, 3] {
+    let row = session_row("plan", i);
+    input.push_str(&" ".repeat(32 * 1024 - row.len()));
+    input.push_str(&row);
+  }
+  fs::write(path, input).unwrap();
+  let (first, activity) = read(&svc, None).await;
+  assert_eq!(activity, 2);
+  assert_eq!(iterations(&first), [2, 3]);
+  assert!(first.omitted, "skipping the head of a large phase1 session file sets history_omitted");
+}
+
 fn session_page(reader: &mut RunLogReader, run: &Path) -> (Vec<i64>, u64) {
   reader.begin_input_batch(None);
   let records = reader.read_session_records(run).records;
@@ -117,6 +135,54 @@ fn all_distinct_session_steps_make_progress_across_directory_pages() {
     }
   }
   assert_eq!(seen.len(), count as usize, "some steps never advanced across repeated directory walks");
+}
+
+#[test]
+fn introduced_session_steps_make_progress_across_directory_pages_after_append() {
+  let (harness, files) = fixture();
+  let run = files.run_dir(SLUG);
+  let phase = phase_dir(&files);
+  let count = 80;
+  let paths: Vec<_> = (1..=count)
+    .map(|n| {
+      let step = format!("step-{n:02}");
+      let path = session_path(&phase, &step, n);
+      fs::write(&path, session_row(&step, n)).unwrap();
+      (path, step, n)
+    })
+    .collect();
+  let mut reader = RunLogReader::new(harness.project_dir().into(), harness.home().into());
+  let mut initial_seen = BTreeSet::new();
+  for _ in 0..count * 3 {
+    let (rows, _) = session_page(&mut reader, &run);
+    initial_seen.extend(rows);
+    if initial_seen.len() == count as usize {
+      break;
+    }
+  }
+  assert_eq!(initial_seen.len(), count as usize);
+
+  for (path, step, n) in &paths {
+    fs::OpenOptions::new().append(true).open(path).unwrap().write_all(session_row(step, 100 + n).as_bytes()).unwrap();
+  }
+  let mut appended_seen = BTreeSet::new();
+  for _ in 0..count * 3 {
+    let (rows, _) = session_page(&mut reader, &run);
+    assert!(rows.len() <= 3);
+    for n in rows {
+      if n > 100 {
+        appended_seen.insert(n);
+      }
+    }
+    if appended_seen.len() == count as usize {
+      break;
+    }
+  }
+  assert_eq!(
+    appended_seen.len(),
+    count as usize,
+    "introduced steps beyond the first three of each directory page must also receive appends"
+  );
 }
 
 #[test]

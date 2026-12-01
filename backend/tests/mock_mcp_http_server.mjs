@@ -39,6 +39,7 @@ let initializeHung = false;
 const delayedFirstCalls = new Set();
 // drop-connection-once で、最初の tools/call だけ応答を返さずに接続を切ったかどうか。
 let connectionDropped = false;
+let callTimedOutWithId = false;
 const statePath = option("--state");
 const callsPath = option("--calls");
 const sessionLogPath = option("--session-log");
@@ -580,6 +581,14 @@ const server = createServer((request, response) => {
           appendFileSync(callsPath, `${JSON.stringify({ name, arguments: args })}\n`);
         }
         request.socket.destroy();
+        return;
+      }
+      if (behavior === "timeout-call-once-with-id" && !callTimedOutWithId && sessionId !== undefined) {
+        callTimedOutWithId = true;
+        if (callsPath !== undefined) {
+          appendFileSync(callsPath, `${JSON.stringify({ name, arguments: args })}\n`);
+        }
+        response.writeHead(504, { "mcp-session-id": sessionId }).end();
         return;
       }
       if (behavior === "drop-session-on-call" || behavior === "drop-session-then-refuse-initialize") {

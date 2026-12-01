@@ -297,3 +297,18 @@ fn reading_session_activity_does_not_move_the_body_log_position() {
   assert_eq!(next.records.len(), 1, "本体ログは追記分だけを返します");
   assert_eq!(next.records[0]["marker"], "second");
 }
+
+#[test]
+fn discovers_new_session_files_after_an_empty_read_outside_a_batch() {
+  let fixture = Fixture::new();
+  let mut reader = fixture.reader();
+
+  let empty = activity(&mut reader, &fixture.run_dir);
+  assert_eq!(empty.tool_use_count, 0);
+
+  append(&fixture.session_log("implement-1.jsonl"), &tool_use("Read"));
+  let found = activity(&mut reader, &fixture.run_dir);
+
+  assert_eq!(found.tool_use_count, 1, "バッチ外の再呼出しで後から増えたセッションファイルを検出します");
+  assert_eq!(found.latest_tool.as_deref(), Some("Read"));
+}

@@ -466,6 +466,44 @@ async fn initialize_504_closes_the_session_named_in_the_response_header() {
 }
 
 #[tokio::test]
+async fn tools_call_504_with_session_id_header_keeps_shared_session_alive() {
+  let directory = tempfile::tempdir().unwrap();
+  let state = write_state(
+    directory.path(),
+    json!({
+      "runs": {
+        "r1": {
+          "runSlug": "r1",
+          "status": "running",
+          "startedAt": "2026-11-13T09:00:00Z",
+          "stepLogs": []
+        }
+      }
+    }),
+  );
+  let server = HttpMockServer::start(&state, Some("timeout-call-once-with-id"));
+  let cwd = project_dir(directory.path());
+  let slug = takt_dash_backend::domain::RunSlug::try_from("r1").unwrap();
+  let session = HttpSession::new(server.connection());
+  let mut first = HttpReadHandle::with_session(session.clone(), std::time::Duration::from_secs(10));
+  let mut second = HttpReadHandle::with_session(session, std::time::Duration::from_secs(10));
+  first.connect().await.expect("shared session establishes");
+  assert_eq!(server.created_session_count(), 1);
+  assert_eq!(server.live_session_count(), 1);
+
+  let error =
+    first.read_remote_run_page(&cwd, &slug, 0, 50).await.expect_err("504 on tools/call returns a timeout error");
+  assert!(matches!(error, ToolError::Transport(TransportError::Timeout(_))));
+  assert_eq!(server.live_session_count(), 1, "504 on an established tools/call must not DELETE the shared session");
+  assert_eq!(first.session_count(), 1);
+
+  let page = second.read_remote_run_page(&cwd, &slug, 0, 50).await.expect("peer reuses the live shared session");
+  assert_eq!(page["runSlug"], "r1");
+  assert_eq!(server.created_session_count(), 1, "peer call reuses the established session without recreating it");
+  assert_eq!(server.live_session_count(), 1);
+}
+
+#[tokio::test]
 async fn closing_waits_for_an_establishment_in_flight_and_closes_its_session() {
   // backend の停止時に確立の途中だったセッションも、確立が終わるのを待ってから閉じる。
   // 待たずに閉じると、あとから保存されたセッションがサーバーに残る。

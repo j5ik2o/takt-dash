@@ -682,11 +682,49 @@ mod tail_boundary_tests {
     let end = suffix.len();
     suffix[end - 3..].copy_from_slice(b"\"}\n");
     file.write_all(&suffix).unwrap();
-    // The scan position remains in range, but its previously observed newline no longer does.
+    // The saved scan position is inside the shifted range, while the saved newline is before it.
     let mut budget = 2 * LINE_MAX_BYTES as u64;
     let fresh = tail_start(&mut file, size, &mut budget, &None, &mut None);
     assert_eq!(fresh, Some((size - ACTIVITY_TAIL_BYTES, true)));
     let mut budget = 2 * LINE_MAX_BYTES as u64;
     assert_eq!(tail_start(&mut file, size, &mut budget, &None, &mut progress), fresh);
+  }
+
+  #[test]
+  fn resumed_session_record_search_keeps_progress_across_batches() {
+    let root = tempfile::tempdir().unwrap();
+    let phase = root.path().join("logs/phase1-execution");
+    std::fs::create_dir_all(&phase).unwrap();
+    let row = format!(
+      "{}\n",
+      serde_json::json!({"kind":"provider_event","iteration":7,"event":{"type":"tool_use","data":{"tool":"Read"}}})
+    );
+    let mut input = vec![b'x'; LINE_MAX_BYTES];
+    input.extend_from_slice(b"partial\n");
+    input.extend_from_slice(row.as_bytes());
+    input.resize(LINE_MAX_BYTES + ACTIVITY_TAIL_BYTES as usize, b' ');
+    std::fs::write(phase.join("plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl"), input).unwrap();
+
+    let mut control = RunLogReader::new(root.path().into(), root.path().into());
+    control.begin_input_batch(None);
+    control.input_budget = 2 * LINE_MAX_BYTES as u64;
+    let expected = control.read_session_records(root.path());
+    assert!(control.end_input_batch());
+    assert_eq!(expected.records.len(), 1);
+    assert_eq!(expected.records[0].record["iteration"], 7);
+
+    let mut reader = RunLogReader::new(root.path().into(), root.path().into());
+    reader.begin_input_batch(None);
+    reader.input_budget = READ_CHUNK_BYTES as u64;
+    let first = reader.read_session_records(root.path());
+    assert!(reader.end_input_batch());
+    assert!(first.records.is_empty(), "the first 64 KiB budget stops inside the backward search");
+
+    reader.begin_input_batch(None);
+    reader.input_budget = (LINE_MAX_BYTES - READ_CHUNK_BYTES) as u64 + 256;
+    let resumed = reader.read_session_records(root.path());
+    assert!(reader.end_input_batch());
+    assert_eq!(resumed.records.len(), 1, "resumed tail search finishes without rescanning from offset zero");
+    assert_eq!(resumed.records[0].record["iteration"], 7);
   }
 }

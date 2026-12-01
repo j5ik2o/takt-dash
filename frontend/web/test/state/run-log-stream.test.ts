@@ -683,3 +683,20 @@ test("ブラウザー側の保証拒否では既知v1の空resetを確定しな�
     { adoptedEpoch: false, lastSuccessAt: confirmed.lastSuccessAt, lines: confirmed.lines },
   );
 });
+
+test("ブラウザー側の保証拒否では未保証 v1 の historyOmitted を落とす", () => {
+  const initial = initialRunLogView("", false);
+  const confirmed = applyRunUpdates(initial, v1({
+    epoch: 0, reset: true, oldestSequence: 1, nextSequence: 0, historyOmitted: false, records: [],
+  }));
+  assert.equal(confirmed.historyOmitted, false);
+
+  const unguaranteed = v1({
+    epoch: 8, reset: true, oldestSequence: 1, nextSequence: 0, historyOmitted: true, records: [],
+  });
+  const degraded = degradeUnguaranteedUpdates(unguaranteed);
+  assert.equal(degraded.historyOmitted, undefined);
+
+  const refused = applyRunUpdates(confirmed, degraded);
+  assert.equal(refused.historyOmitted, false);
+});
