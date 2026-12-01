@@ -490,8 +490,15 @@ export async function startStack(options: StartStackOptions = {}): Promise<Stack
       "utf8",
     );
     const lanAddress = nonLoopbackAddress();
+    const authorityPath = path.join(tempDir, "activity-authority.json");
+    const dashboardId = "e2e-taktdash";
     // 本番と同じく、許可ホストの環境変数は設定しない。実行する環境の値も引き継がない。
-    const webEnv: ProcessEnv = { ...process.env, TAKTDASH_BACKEND_ADDR: backendAddress };
+    const webEnv: ProcessEnv = {
+      ...process.env,
+      TAKTDASH_BACKEND_ADDR: backendAddress,
+      TAKTDASH_ACTIVITY_AUTHORITY_PATH: authorityPath,
+      TAKTDASH_DASHBOARD_ID: dashboardId,
+    };
     delete webEnv.TAKTDASH_ALLOWED_HOSTS;
 
     backend = spawnWithLog(
@@ -499,7 +506,12 @@ export async function startStack(options: StartStackOptions = {}): Promise<Stack
       ["--config", configPath, "--listen", backendAddress, "--sqlite", sqlitePath],
       REPO_ROOT,
       backendLog,
-      { ...process.env, HOME: homeDir },
+      {
+        ...process.env,
+        HOME: homeDir,
+        TAKTDASH_ACTIVITY_AUTHORITY_PATH: authorityPath,
+        TAKTDASH_DASHBOARD_ID: dashboardId,
+      },
     );
     if (backend.pid === undefined) {
       throw new Error("backend を起動できませんでした。");

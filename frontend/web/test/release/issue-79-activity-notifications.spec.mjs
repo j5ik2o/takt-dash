@@ -1,6 +1,6 @@
 // 本番ビルドに対し、アクティビティ専用の通知経路だけを検査する。
 import assert from "node:assert/strict";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -65,10 +65,26 @@ test("#79 アクティビティの専用通知と旧BFFでの縮退", { timeout:
 
   const directory = await mkdtemp(join(tmpdir(), "issue79-notifications-"));
   t.after(() => rm(directory, { recursive: true }));
+  const authorityPath = join(directory, "activity-authority.json");
+  await writeFile(
+    authorityPath,
+    JSON.stringify({
+      version: 1,
+      dashboardId: "test-notifications",
+      publisherId: "test-boot",
+      publisherPid: process.pid,
+      generation: 1,
+      status: "active",
+      scope: "default",
+    }),
+    { encoding: "utf8", mode: 0o600 },
+  );
   const environment = {
     [BACKEND_ADDR_ENV]: backend.address,
     [ACTIVITY_VIEWS_DB_ENV]: join(directory, "activity-views.sqlite"),
     [ACTIVITY_VIEWS_ID_ENV]: undefined,
+    TAKTDASH_ACTIVITY_AUTHORITY_PATH: authorityPath,
+    TAKTDASH_DASHBOARD_ID: "test-notifications",
   };
   for (const [name, value] of Object.entries(environment)) {
     const previous = process.env[name];

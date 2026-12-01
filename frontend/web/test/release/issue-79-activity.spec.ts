@@ -2,10 +2,14 @@
 // Chrome の観測には e2e のインストール済み依存と Chrome を使う。
 // 通常のコンポーネント試験には含めない。
 import assert from "node:assert/strict";
+import { mkdtemp, rm, writeFile } from "node:fs/promises";
 import { get } from "node:http";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
 import { JSDOM } from "jsdom";
 import { BACKEND_ADDR_ENV } from "../../src/grpc/client.ts";
+import { ACTIVITY_VIEWS_DB_ENV, ACTIVITY_VIEWS_ID_ENV } from "../../src/state/activity-views.ts";
 import type { AnswerInquiryRequest } from "../../src/proto/taktdash.ts";
 import { NOW } from "../support/fixtures.ts";
 import { activityFixture, activityStateCases, LAST_ROW, profiles, ROW_COUNT } from "../support/issue-79-activity-fixtures.ts";
@@ -65,12 +69,38 @@ test("#79 公開判定は本番の初回HTMLと判断待ちへの導線を検査
   };
   const backend = await startTaktDashServer(behavior);
   t.after(() => backend.shutdown());
-  const previousAddress = process.env[BACKEND_ADDR_ENV];
-  process.env[BACKEND_ADDR_ENV] = backend.address;
-  t.after(() => {
-    if (previousAddress === undefined) delete process.env[BACKEND_ADDR_ENV];
-    else process.env[BACKEND_ADDR_ENV] = previousAddress;
-  });
+  const directory = await mkdtemp(join(tmpdir(), "issue79-activity-"));
+  t.after(() => rm(directory, { recursive: true, force: true }));
+  const authorityPath = join(directory, "activity-authority.json");
+  await writeFile(
+    authorityPath,
+    JSON.stringify({
+      version: 1,
+      dashboardId: "test-activity",
+      publisherId: "test-boot",
+      publisherPid: process.pid,
+      generation: 1,
+      status: "active",
+      scope: "default",
+    }),
+    { encoding: "utf8", mode: 0o600 },
+  );
+  const envOverrides: Record<string, string | undefined> = {
+    [BACKEND_ADDR_ENV]: backend.address,
+    [ACTIVITY_VIEWS_DB_ENV]: join(directory, "activity-views.sqlite"),
+    [ACTIVITY_VIEWS_ID_ENV]: undefined,
+    TAKTDASH_ACTIVITY_AUTHORITY_PATH: authorityPath,
+    TAKTDASH_DASHBOARD_ID: "test-activity",
+  };
+  for (const [name, value] of Object.entries(envOverrides)) {
+    const previous = process.env[name];
+    if (value === undefined) delete process.env[name];
+    else process.env[name] = value;
+    t.after(() => {
+      if (previous === undefined) delete process.env[name];
+      else process.env[name] = previous;
+    });
+  }
 
   const { origin, close } = await startProductionWeb();
   t.after(close);

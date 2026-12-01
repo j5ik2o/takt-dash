@@ -79,9 +79,7 @@
 3. サーバーとプロジェクトを設定し、`sync_clients`、`sync_reads`、削除・再構築対象すべての旧基準の破棄まで済ませる。stdio の取得時に再構築が分かる対象もここに含める。旧世代で開始した読み取りは反映直前に世代も照合し、失効していればストア、控え、差分イベントのいずれにも反映しない。現行の書込通し番号の照合は引き続き必要になる。すでに SQLite に記録した正当な履歴は一覧の対象に保つ。
 4. 新しい所属から旧基準が見えず、変更対象が未読または新しい読み先の状態だけを示す時点で、書込ロックの下で新世代・範囲・「有効」を一括確定する。これが反映時点である。外部の読み取り成功を全件待つ必要はない。途中停止なら「反映中」のまま復旧する。BFF だけの再起動は世代を進めない。Rust 再起動時に前の確定以降の適用履歴と読み先の連続性を確認できれば、旧基準の破棄後に現在の起動で同じ世代を再確認できる。確認不能なら新しい番号を発行し、以前の参照には再取得を案内する。A→B→A も別々の番号を発行するため、最初の A の参照で最後の A を開くことはできない。
 
-**BFF が応答を引き渡す時点。** 一覧・候補・適用・再試行の各要求で開始時に世代を取得し、RPC と本文の組み立てはロック外で済ませる。完成した HTML は送信前にバッファーへ置く。全 BFF と Rust が同じ固定のロックファイルを開き、BFF は共有読取ロック、Rust の世代切替は排他書込ロックを取る。プロセス内の mutex には依存しない。BFF は読取ロックを取った後、現在の発行者・世代・ダッシュボード・範囲・用途・版・期限を再照合する。不一致なら旧本文を破棄し、新しい参照も保存しない。
-
-読取ロックは参照 DB の確定後も保ち、引渡し直前の時計でも期限内かを検査する。応答のヘッダーと完成した本文を HTTP 送信側が取り消し不能な形で引き受けた時点で解放する。たとえば Node の HTTP 応答なら、全量を一度の `end(buffer)` で渡す。Route Handler で `Response` を組み立てた時点や、後で本文を生成するストリームを返した時点では解放できない。この境界を実装する送信側アダプターを隔離試験で確認する。クライアントが読み終えるまでロックを保持する必要はない。引渡しが先なら確定済みの旧応答が届き得る。世代切替が先なら、どの BFF からも旧応答を新たに引き渡せない。
+**BFF が応答を引き渡す時点（元帥裁定 案 A により更新）。** 当初の作業案では BFF と Rust 間で共有読取ロック（`flock`）を HTTP 送信完了まで保持する案を記していたが、Next.js Route Handler の実装境界に合わせて以下の契約へ確定した。Rust 側だけが排他ロックの下で一時ファイルを権限 `0600` で作成し原子的リネームで権威ファイルを更新する。BFF 側は要求開始時と専用 DB 確定・応答返却直前の 2 点で権威ファイルを再照合し、不一致・`applying`・発行者停止を検知したら即座にフェイルクローズ（開示 0・DB 保存 0）とする。最終照合を通過して HTTP 応答へ引き渡された直後に世代切替が競合した場合に限り、その進行中応答 1 件が直前の有効世代のまま完了し得ることを許容範囲とし、切替後の新規要求および DB 確定は一切通さない。詳細は後節「#491 合流後の残接続設計」に集約する。
 
 権威を読めない、反映中、発行元を確認できない場合は「閲覧範囲を確認できません」と同条件の再試行だけを返す。行・正式名・集計・控えを開示せず、読み取りの成功値や新しい参照も保存しない。用途違い・範囲外・未知の参照は同じ HTTP 状態と本文を返し、再試行 URL も同じ明示条件から作る。投入された不明な参照の値や他区画の情報を再掲しない。応答は `Cache-Control: private, no-store` とする。権威を同一ホストのメタデータで提供できない配置では、同じ原子的な判定をする Rust 側の専用照会が必要になる。通常の GetOverview や時限キャッシュで代用できない。いずれの方式でも権威の実装と試験が製品公開の前提となる。
 
@@ -309,9 +307,13 @@ DB 自体を読めない場合は一時障害として表示し、失効や候�
 
 現行の `activity-document/route.ts` と `activity/projects/route.ts` は `resolveBackendAddress(process.env)` をそのまま `activity-views.ts` の `scope` に渡しているため、別ダッシュボード識別・設定世代の更新・閲覧範囲の変更・発行者の途中停止を区別できない。契約 `ctx_03202f966101` に従い、同一ホスト上の権威記録を唯一の真実源とする。
 
-#### 権威ファイルと環境変数
+#### 権威ファイル・既定パス解決・秘密非混入（元帥裁定 案 A）
 
-- 配置の既定は `taktdash.sqlite`・`activity-views.sqlite` と同じ `data/` 配下の `data/activity-authority.json`（ロックファイルは `data/activity-authority.lock`）とし、環境変数 `TAKTDASH_ACTIVITY_AUTHORITY_PATH` でパスを差し替えられる。配備固定のダッシュボード識別子は `TAKTDASH_DASHBOARD_ID`（未設定時は設定ファイル基準の固定識別子）から決める。
+- **既定パス解決の統一**：環境変数 `TAKTDASH_ACTIVITY_AUTHORITY_PATH` が明示されていれば backend・frontend ともその絶対パスを使う。未設定時の既定は、backend は `--sqlite` の親ディレクトリの `activity-authority.json`（排他ロックは同ディレクトリの `activity-authority.lock`）、frontend（`next start` の `cwd=frontend/web` を含む）は `data/activity-authority.json` が存在しなければリポジトリ／配置先ルート側の `../../data/activity-authority.json` を解決する。本番配備では両 launchd plist に同一の絶対パスを明示する。配備固定のダッシュボード識別子は `TAKTDASH_DASHBOARD_ID`（未設定時は設定ファイル基準の固定識別子）から決める。
+- **秘密非混入と権限 `0600` の原子的更新**：権威ファイル（`activity-authority.json`）には秘密・接続先 URL・認証ヘッダー・トークン・`command`・`args`・`env`・`cwd` 由来情報を一切出力しない。Rust 発行者は一時ファイル作成段階から権限 `0600`（`OpenOptionsExt::mode(0o600)`）で書き込み、フラッシュ後に原子的リネームで差し替える。
+- **`scope` 算出と実効設定フィンガープリントの分離**：
+  - 公開される `scope` は閲覧範囲集合（正規化した `server_id` と対象プロジェクト名一覧等の非秘密情報のみ）のハッシュとする。
+  - 接続先・認証・`command`・`args`・`env`・`cwd`・接続方式を含む実効設定変更の検知用フィンガープリントは Rust backend のメモリ内のみで別管理し、ディスクや外部へは一切出力しない。このメモリ内フィンガープリントに差分があれば `generation` を単調増加させる。
 - 権威ファイルの JSON 形式（版 1）：
   ```json
   {
@@ -321,22 +323,23 @@ DB 自体を読めない場合は一時障害として表示し、失効や候�
     "publisherPid": 12345,
     "generation": 1,
     "status": "active",
-    "scope": "<実効閲覧範囲の正規化ダイジェストまたは識別子>"
+    "scope": "<非秘密の閲覧範囲集合の正規化ハッシュ>"
   }
   ```
   - `version` は `1` 固定、`dashboardId`・`publisherId`・`scope` は非空文字列、`publisherPid` と `generation` は 1 以上の安全な整数とする。
-  - `status` は `"applying"` または `"active"` とする。接続設定・方式・`cwd` などの機微・内部経路は権威ファイルへ出力せず、Rust 側で実効値の差分を検出したときに `generation` を単調増加（再利用しない）させる。A → B → A でも `1 → 2 → 3` と別番号になる。
+  - `status` は `"applying"` または `"active"` とする。実効設定の差分を検出したときは `generation` を単調増加（再利用しない）させ、A → B → A でも `1 → 2 → 3` と別番号になる。
   - BFF は `publisherPid` の生存を同一ホストで確認する（`ESRCH` は停止済みとして拒否、`EPERM` は他ユーザー実行中の生存とみなす）。
 
 #### Rust 発行者の更新順序
 
-- [起動処理](../../backend/src/main.rs) と [定期読み取りの周期](../../backend/src/poller_cycle.rs) が排他ロック（`activity-authority.lock`）の下で権威ファイルを書き換える。
+- [起動処理](../../backend/src/main.rs) と [定期読み取りの周期](../../backend/src/poller_cycle.rs) が排他ロック（`activity-authority.lock`）の下で一時ファイル（`0600`）の作成と原子的リネームにより権威ファイルを書き換える。
   1. 起動時は [起動処理](../../backend/src/main.rs) で `TcpListener::bind` に成功した後・`StateStore::new` より前に `status: "applying"` と新しい `publisherId`・`publisherPid` を永続化する。待ち受け確保より前には書き換えないため、重複起動による `EADDRINUSE` 終了で稼働中プロセスの権威ファイルを破壊しない。再起動時は排他ロックの下でディスク上の既存 `generation` を読み取り、存在すれば `generation + 1`（初回は `1`）へ単調増加させて、24 時間 TTL 内の旧参照との世代衝突を防ぐ。初期設定の適用と基準破棄が終わった時点で `status: "active"` と新しい `generation`・`scope` を一括確定する。
-  2. 稼働中の周期でサーバー・プロジェクト・接続方式・接続先・`cwd` の実効設定が変わった場合は、`StateStore` の更新前に `status: "applying"` を永続化し、`set_servers`・`set_projects`・`sync_clients`・`sync_reads` に加え、実効設定差分から生じる `stdio` レーンの `rebuilt` による旧基準破棄までを `status: "active"` の確定前に完了させる。そのうえで `generation + 1` と `status: "active"` を一括確定する。実効設定が変わらなければ世代を維持する。
+  2. 稼働中の周期でサーバー・プロジェクト・接続方式・接続先・認証・`command`・`args`・`env`・`cwd` の実効設定が変わった場合は、`StateStore` の更新前に `status: "applying"` を永続化し、`set_servers`・`set_projects`・`sync_clients`・`sync_reads` に加え、実効設定差分から生じる `stdio` レーンの `rebuilt` による旧基準破棄までを `status: "active"` の確定前に完了させる。そのうえで `generation + 1` と `status: "active"` を一括確定する。実効設定が変わらなければ世代を維持する。
 
-#### BFF の照合・複合スコープ鍵・フェイルクローズ
+#### BFF の照合・ロック契約・複合スコープ鍵・フェイルクローズ（元帥裁定 案 A）
 
-- [一覧文書ルート](../../frontend/web/app/activity-document/route.ts) と [候補画面ルート](../../frontend/web/app/activity/projects/route.ts) は、要求開始時および応答の確定・引渡し前に権威ファイルを検証する。
+- **ロック契約と競合許容範囲**：Rust 側が排他ロック＋権限 `0600` 原子的リネームを担い、BFF 側はクロスプロセス `flock` を持たず、要求開始時および専用 DB 確定・応答返却直前の 2 点で権威ファイルを再照合する。不整合・`applying`・発行者停止を検知した時点で fail-closed とし、開示・保存とも 0 にする。最終照合を通過して HTTP 応答へ引き渡された直後に世代切替が走った場合のみ、その進行中応答 1 件が直前の有効世代で完了し得ることを競合許容範囲とする。
+- [一覧文書ルート](../../frontend/web/app/activity-document/route.ts) と [候補画面ルート](../../frontend/web/app/activity/projects/route.ts) は、上記の 2 点照合を行う。
 - [専用 DB ストア](../../frontend/web/src/state/activity-views.ts) の `scope` には `resolveBackendAddress` ではなく、検証済み権威から組み立てた区切り衝突しない複合鍵 `JSON.stringify([1, dashboardId, generation, scope])` を用いる。候補表・選択集合・概要控え・活動控えの 4 種すべてにこの複合鍵を適用する。
   - これにより、同じバックエンドアドレスと同一の `activity-views.sqlite` を共有していても、別ダッシュボード ID・別世代（A → B → A 含む）・別閲覧範囲の参照や控えは一切解決されず、未知参照と同一の公開応答（HTTP ステータス・本文・`Cache-Control: private, no-store`）で拒否される。
   - 世代切替後の障害時にも、旧世代の `activity-copy`・`overview-copy` は開示されない。
@@ -344,6 +347,13 @@ DB 自体を読めない場合は一時障害として表示し、失効や候�
   - `Cache-Control: private, no-store` の HTML で「閲覧範囲を確認できません」と明示条件（`kind`・`server`・`project`・`pid` のみ。不明な参照値や他区画の情報は再掲しない）を保った再試行リンクだけを返す。
   - アクティビティ行・候補正式名・全体集計・控え（`activity-copy`・`overview-copy`）を一切開示しない（0 行・0 候補）。
   - `activity-views.sqlite` への新規保存（参照発行・控え更新）を一切行わない。
+
+#### 本番 launchd 配備手順（元帥裁定 案 A）
+
+1. 両 plist（`~/Library/LaunchAgents/com.ideoplus.taktdash-backend.plist` と `~/Library/LaunchAgents/com.ideoplus.taktdash-web.plist`）の `EnvironmentVariables` に同一の `TAKTDASH_ACTIVITY_AUTHORITY_PATH`（`<配置先>/data/activity-authority.json`）および `TAKTDASH_DASHBOARD_ID` を設定し、`plutil -lint` で検証する。
+2. 先に backend（`com.ideoplus.taktdash-backend`）を `launchctl bootout`＋`launchctl bootstrap` で再起動し、`activity-authority.json` が権限 `0600`・`status: "active"` で生成されたことを確認する。
+3. 続けて web（`com.ideoplus.taktdash-web`）を `launchctl bootout`＋`launchctl bootstrap` で再起動する。
+4. スモーク確認（`GET /activity`、`GET /activity/projects`、`GET /api/activity/changes/v1`、および `tools/prod-check/prod_check.py`）で正常表示と通知接続を確認する。
 
 ### 2. 通常 `/api/state` と専用通知 `/api/activity/changes/v1` の共有経路接続
 
@@ -362,5 +372,5 @@ DB 自体を読めない場合は一時障害として表示し、失効や候�
 
 ### 3. 固定赤テストの配置
 
-上記の 2 系統の未接続契約は [接続固定赤テスト](../../frontend/web/test/release/issue-79-a1-connect.spec.ts) に固定する。既存の公開 49 件・通知 6 件・単体・対象 E2E は緑を保ったまま、本ファイルのみが実装前の赤（表明失敗）を示す状態で実装担当へ引き渡す。また、既存の `frontend/web/test/release/issue-79-activity-references.spec.mjs`（`用途違いと範囲外を拒否し、未知参照と公開応答が同じになる`）も、権威ファイル接続と試験アダプターの `dashboard`・`setScope` 配線完了により緑へ転じる。
+上記の 2 系統の未接続契約は、Web 側の [接続固定赤テスト](../../frontend/web/test/release/issue-79-a1-connect.spec.ts)（7 件）と Rust backend 側の [権威発行固定赤テスト](../../backend/tests/activity_authority_red_test.rs)（4 件：起動時 `applying`→`active`・権限 `0600`・秘密/`cwd`/接続先非混入、重複起動 `EADDRINUSE` での稼働中権威非破壊、実効設定変更・A→B→A での世代単調増加と無変更周期維持、再起動時の既存 `generation + 1` 単調増加）に固定する。既存の公開 49 件・通知 6 件・単体・対象 E2E は緑を保ったまま、これらの赤テスト群のみが実装前の赤（表明失敗）を示す状態で実装担当へ引き渡す。また、既存の `frontend/web/test/release/issue-79-activity-references.spec.mjs`（`用途違いと範囲外を拒否し、未知参照と公開応答が同じになる`）も、試験アダプターの権威ファイル配線と製品側の権威照合実装により緑へ転じる。
 

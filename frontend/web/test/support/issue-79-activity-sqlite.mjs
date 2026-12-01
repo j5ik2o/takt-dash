@@ -1,4 +1,7 @@
 import assert from "node:assert/strict";
+import { randomUUID } from "node:crypto";
+import { rename, rm, writeFile } from "node:fs/promises";
+import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import * as isolated from "./issue-79-activity-adapter.mjs";
 
@@ -58,8 +61,29 @@ const configureFault = (database, fault, enabled) => {
   }
 };
 
-export async function start({ database, maxRecords, ...options }) {
-  const env = { TAKTDASH_ACTIVITY_VIEWS_DB: database.path };
+const writeAuthorityAtomically = async (authorityPath, record) => {
+  const tempPath = `${authorityPath}.${randomUUID()}.tmp`;
+  await writeFile(tempPath, JSON.stringify(record), { encoding: "utf8", mode: 0o600 });
+  await rename(tempPath, authorityPath);
+};
+
+export async function start({ database, maxRecords, dashboard = "default-dashboard", scope = "default-scope", ...options }) {
+  const authorityPath = join(dirname(database.path), `activity-authority-${randomUUID()}.json`);
+  let generation = 1;
+  await writeAuthorityAtomically(authorityPath, {
+    version: 1,
+    dashboardId: dashboard,
+    publisherId: `test-publisher-${dashboard}`,
+    publisherPid: process.pid,
+    generation,
+    status: "active",
+    scope,
+  });
+  const env = {
+    TAKTDASH_ACTIVITY_VIEWS_DB: database.path,
+    TAKTDASH_ACTIVITY_AUTHORITY_PATH: authorityPath,
+    TAKTDASH_DASHBOARD_ID: dashboard,
+  };
   if (database.id !== undefined) env.TAKTDASH_ACTIVITY_VIEWS_ID = database.id;
   if (maxRecords !== undefined) env.TAKTDASH_ACTIVITY_VIEWS_MAX_RECORDS = String(maxRecords);
   const app = await isolated.start({ ...options, database, env });
@@ -77,12 +101,25 @@ export async function start({ database, maxRecords, ...options }) {
     databaseFaults.set(database.path, true);
     activeFault = fault;
   };
+  const setScope = async (nextScope) => {
+    generation += 1;
+    await writeAuthorityAtomically(authorityPath, {
+      version: 1,
+      dashboardId: dashboard,
+      publisherId: `test-publisher-${dashboard}`,
+      publisherPid: process.pid,
+      generation,
+      status: "active",
+      scope: nextScope,
+    });
+  };
   const close = async () => {
     try {
       await app.close();
     } finally {
       await setFault(null);
+      await rm(authorityPath, { force: true });
     }
   };
-  return { ...app, close, setFault };
+  return { ...app, close, setFault, setScope };
 }
