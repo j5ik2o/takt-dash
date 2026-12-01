@@ -1,4 +1,5 @@
-import type { AnomalyThresholds, Goal, Project, Run, Server } from "../proto/taktdash";
+import type { AnomalyThresholds, Goal, Run, Server } from "../proto/taktdash";
+import type { ProjectLike } from "./project-like";
 import { formatClock } from "./format";
 import { goalDisplayName } from "./goal-summary";
 import { CONNECTION_STATE } from "./proto-values";
@@ -32,7 +33,7 @@ export function toRunView(
   thresholds: AnomalyThresholds,
   now: Date,
   goalsById?: ReadonlyMap<string, Goal>,
-  projectByKey?: ReadonlyMap<string, Project>,
+  projectByKey?: ReadonlyMap<string, ProjectLike>,
 ): RunView {
   const server = serverById.get(run.serverId);
   const lastStep = run.steps.at(-1);

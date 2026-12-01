@@ -14,8 +14,10 @@
 //! ステップ間で巡回し、未導入のファイルから再開します。活動の読みでは、初めて
 //! 読むファイルだけ末尾64 KiBから読み、1ファイルあたり50行までを数えます。
 
+#[cfg(test)]
+use std::fs;
 use std::{
-  fs::{self, File},
+  fs::File,
   io::{Read, Seek, SeekFrom},
   os::unix::fs::MetadataExt,
   path::{Path, PathBuf},
@@ -28,9 +30,9 @@ use serde_json::Value;
 use super::{
   contained_dir, projection::record_kind, public_kind, public_tool_name, record_work_estimate, sanitize, Cursor,
   LinePump, PumpedLine, RunLogReader, SessionActivity, SessionFileState, SessionRecordSeek, LINE_MAX_BYTES,
-  LOGS_DIRECTORY, PHASE1_DIRECTORY, READ_CHUNK_BYTES, SESSION_LOG_SIDECAR_SUFFIXES, TOOL_USE_MARKER,
-  WORKING_TRIP_BYTES,
+  LOGS_DIRECTORY, PHASE1_DIRECTORY, READ_CHUNK_BYTES, SESSION_RECORD_SIDECARS, TOOL_USE_MARKER, WORKING_TRIP_BYTES,
 };
+use crate::run_files::local;
 
 /// 付随・セッションの入口から読んだ公開記録1件（issue #80 A1）。
 #[derive(Debug, Clone)]
@@ -129,13 +131,19 @@ impl RunLogReader {
     };
     let page: Vec<PathBuf> =
       if self.batch_cap.is_some() { self.log_dir_page(&dir).0 } else { super::regular_files(&dir) };
+    // phase1-execution の活動集計と記録は通常の `.jsonl` だけを対象にする。
+    // 非 JSONL の通常ファイルは開かない。
+    let page: Vec<PathBuf> = page
+      .into_iter()
+      .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some("jsonl"))
+      .collect();
     if page.is_empty() && !self.phase1_started && self.phase1_introduced.is_empty() {
       return Vec::new();
     }
     let mut files: Vec<(PathBuf, String, Option<std::time::SystemTime>)> = page
       .iter()
       .map(|path| {
-        let modified = fs::metadata(path).and_then(|metadata| metadata.modified()).ok();
+        let modified = local::metadata(path).and_then(|metadata| metadata.modified()).ok();
         (path.clone(), phase1_step_key(path), modified)
       })
       .collect();
@@ -241,12 +249,12 @@ impl RunLogReader {
   /// 続きを読みます。
   pub fn read_session_activity(&mut self, run_dir: &Path) -> SessionActivity {
     let files = self.phase1_selection(run_dir);
-    if let Ok(root) = fs::canonicalize(run_dir) {
+    if let Ok(root) = local::canonicalize(run_dir) {
       // 消えたファイルの件数は、その場で捨てます。巡回が1周する前でも、また
       // バッチの外の読みでも、現存するファイルの合計を返します。
       self.sessions.retain(|path, _| {
         !path.starts_with(&root)
-          || !matches!(fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+          || !matches!(local::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
       });
     }
 
@@ -254,7 +262,7 @@ impl RunLogReader {
       if !self.batch_active() {
         break;
       }
-      let Ok(metadata) = fs::metadata(&path) else {
+      let Ok(metadata) = local::metadata(&path) else {
         continue;
       };
       let modified = metadata.modified().ok().map(DateTime::<Utc>::from);
@@ -302,7 +310,7 @@ impl RunLogReader {
 
     // 活動の印は、この run の全ファイルの保持状態から組み立てます。
     let mut activity = SessionActivity::default();
-    if let Ok(root) = fs::canonicalize(run_dir) {
+    if let Ok(root) = local::canonicalize(run_dir) {
       let mut latest_tool_modified: Option<DateTime<Utc>> = None;
       for (_, state) in self.sessions.iter().filter(|(path, _)| path.starts_with(&root)) {
         activity.tool_use_count += state.tool_uses;
@@ -349,9 +357,7 @@ impl RunLogReader {
         let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
           continue;
         };
-        let sidecar = SESSION_LOG_SIDECAR_SUFFIXES
-          .iter()
-          .any(|suffix| name.ends_with(suffix) && *suffix != "-otel-session-shadow.jsonl");
+        let sidecar = SESSION_RECORD_SIDECARS.iter().any(|suffix| name.ends_with(suffix));
         if sidecar {
           targets.push((path, "body"));
         }
@@ -364,7 +370,7 @@ impl RunLogReader {
         phase1_dir = contained_dir(run_dir, &Path::new(LOGS_DIRECTORY).join(PHASE1_DIRECTORY));
       }
     }
-    if let Ok(root) = fs::canonicalize(run_dir) {
+    if let Ok(root) = local::canonicalize(run_dir) {
       // 消えたファイルの読み位置は、そのファイルを最後に観測した周回より後に
       // 正常に完了した周回が、そのファイルを含まない場合にだけ捨てます。
       // 周回の途中で、前に完了した周回の集合だけを見て捨てると、今回の周回で
@@ -398,7 +404,7 @@ impl RunLogReader {
       // 残します。
       self.session_record_seek.retain(|path, _| {
         !self.session_record_cursors.contains_key(path)
-          && !matches!(fs::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
+          && !matches!(local::metadata(path), Err(error) if error.kind() == std::io::ErrorKind::NotFound)
       });
     }
     let mut records = Vec::new();
@@ -414,7 +420,7 @@ impl RunLogReader {
       if self.input_budget == 0 || !self.batch_active() {
         break;
       }
-      let Ok(metadata) = fs::metadata(&path) else {
+      let Ok(metadata) = local::metadata(&path) else {
         continue;
       };
       let inode = metadata.ino();
@@ -447,7 +453,7 @@ impl RunLogReader {
             let mut progress = self.session_record_seek.get(&path).and_then(|seek| {
               (seek.inode == inode && metadata.len() >= seek.size).then_some((seek.position, seek.last_newline))
             });
-            let started = File::open(&path).ok().and_then(|mut file| {
+            let started = local::open(&path).ok().and_then(|mut file| {
               tail_start(&mut file, metadata.len(), &mut self.input_budget, &self.batch_guard, &mut progress)
             });
             match started {
@@ -478,7 +484,7 @@ impl RunLogReader {
           cursor
         },
       };
-      let Ok(mut file) = File::open(&path) else {
+      let Ok(mut file) = local::open(&path) else {
         continue;
       };
       let read_from = cursor.offset + if cursor.discarding { 0 } else { cursor.partial.len() as u64 };
@@ -553,7 +559,7 @@ fn read_session_file(
   first: bool,
   size: u64,
 ) {
-  let Ok(mut file) = File::open(path) else {
+  let Ok(mut file) = local::open(path) else {
     return;
   };
   if first && state.offset == 0 && !state.discarding && state.partial.is_empty() && size > ACTIVITY_TAIL_BYTES {

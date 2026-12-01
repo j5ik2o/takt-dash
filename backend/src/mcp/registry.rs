@@ -17,6 +17,7 @@
 
 use std::{
   collections::{BTreeMap, BTreeSet},
+  path::PathBuf,
   sync::{Arc, Mutex},
   time::Duration,
 };
@@ -110,8 +111,10 @@ pub(crate) struct ClientRead {
 
 /// 1 レーン分のクライアントと、その起動設定。
 struct Entry {
-  config: McpClientConfig,
-  client: ClientHandle,
+  config:       McpClientConfig,
+  /// 子プロセスの起動位置。Remote / Unknown ではプロジェクト外の信頼した起点です。
+  spawn_origin: Option<PathBuf>,
+  client:       ClientHandle,
 }
 
 /// 常駐 HTTP サーバー 1 台分のセッションと、その接続先。
@@ -180,7 +183,29 @@ impl McpClientRegistry {
       // 画面読み取りを本数で選ぶ場合は screen_client を使います。ここでは1本目を返します。
       | Lane::Screen => LaneKey::Screen(0),
     };
-    self.client_for_key(server_id, project, lane_key, make())
+    self.client_for_key(server_id, project, lane_key, make(), None)
+  }
+
+  /// 子プロセスの起動位置を指定して、レーンのクライアントを取得または作成する。
+  ///
+  /// Remote / Unknown のプロジェクトで、存在しないローカルの project.cwd を
+  /// `current_dir` にしないために使います。起動位置が変わったプロジェクトは、
+  /// 設定が同じでも旧クライアントを外して作り直します。
+  pub fn client_with_origin(
+    &self,
+    server_id: &str,
+    project: &str,
+    lane: Lane,
+    make: impl FnOnce() -> McpClientConfig,
+    spawn_origin: Option<PathBuf>,
+  ) -> (ClientHandle, bool) {
+    let lane_key = match lane {
+      | Lane::Poller => LaneKey::Poller,
+      | Lane::Write => LaneKey::Write,
+      | Lane::Manager => LaneKey::Manager,
+      | Lane::Screen => LaneKey::Screen(0),
+    };
+    self.client_for_key(server_id, project, lane_key, make(), spawn_origin)
   }
 
   /// 画面読み取りレーンのクライアントを、要求ごとにラウンドロビンで1本選んで返す。
@@ -203,7 +228,28 @@ impl McpClientRegistry {
       *next = next.wrapping_add(1);
       index
     };
-    self.client_for_key(server_id, project, LaneKey::Screen(index), make()).0
+    self.client_for_key(server_id, project, LaneKey::Screen(index), make(), None).0
+  }
+
+  /// 画面読み取りレーンのクライアントを、起動位置を指定して取得または作成する。
+  pub fn screen_client_with_origin(
+    &self,
+    server_id: &str,
+    project: &str,
+    lanes: ScreenReadLanes,
+    make: impl FnOnce() -> McpClientConfig,
+    spawn_origin: Option<PathBuf>,
+  ) -> ClientHandle {
+    let lanes = lanes.get();
+    let index = {
+      let mut inner = self.inner.lock().expect("takt-mcp レジストリのロックが壊れています");
+      let project_key = (server_id.to_owned(), project.to_owned());
+      let next = inner.screen_next.entry(project_key).or_insert(0);
+      let index = *next % lanes;
+      *next = next.wrapping_add(1);
+      index
+    };
+    self.client_for_key(server_id, project, LaneKey::Screen(index), make(), spawn_origin).0
   }
 
   /// 常駐 HTTP サーバーのセッションを返す。画面の読み取りと書き込みの要求が共有します。
@@ -249,11 +295,23 @@ impl McpClientRegistry {
     screen_lanes: ScreenReadLanes,
     make: impl Fn() -> McpClientConfig,
   ) -> (ClientHandle, bool) {
-    self.client_for_key(server_id, project, LaneKey::Poller, make());
+    self.ensure_lanes_with_origin(server_id, project, screen_lanes, make, None)
+  }
+
+  /// 所属を考慮した起動位置で、プロジェクトの全レーンのクライアントをそろえる。
+  pub fn ensure_lanes_with_origin(
+    &self,
+    server_id: &str,
+    project: &str,
+    screen_lanes: ScreenReadLanes,
+    make: impl Fn() -> McpClientConfig,
+    spawn_origin: Option<PathBuf>,
+  ) -> (ClientHandle, bool) {
+    self.client_for_key(server_id, project, LaneKey::Poller, make(), spawn_origin.clone());
     for index in 0..screen_lanes.get() {
-      self.client_for_key(server_id, project, LaneKey::Screen(index), make());
+      self.client_for_key(server_id, project, LaneKey::Screen(index), make(), spawn_origin.clone());
     }
-    let write = self.client_for_key(server_id, project, LaneKey::Write, make());
+    let write = self.client_for_key(server_id, project, LaneKey::Write, make(), spawn_origin);
     self.prune_surplus_screen_lanes(server_id, project, screen_lanes);
     write
   }
@@ -289,9 +347,14 @@ impl McpClientRegistry {
     project: &str,
     lane_key: LaneKey,
     wanted: McpClientConfig,
+    spawn_origin: Option<PathBuf>,
   ) -> (ClientHandle, bool) {
     let key = (server_id.to_owned(), project.to_owned(), lane_key.clone());
-    let make_handle = || Arc::new(AsyncMutex::new(McpClient::with_lane(wanted.clone(), &lane_key.label())));
+    let make_handle = || {
+      Arc::new(AsyncMutex::new(
+        McpClient::with_lane(wanted.clone(), &lane_key.label()).with_spawn_origin(spawn_origin.clone()),
+      ))
+    };
     let (handle, created, replaced) = {
       let mut inner = self.inner.lock().expect("takt-mcp レジストリのロックが壊れています");
       if inner.http_endpoints.contains_key(server_id) {
@@ -299,12 +362,16 @@ impl McpClientRegistry {
         return (make_handle(), true);
       }
       if let Some(entry) = inner.clients.get(&key) {
-        if entry.config == wanted {
+        if entry.config == wanted && entry.spawn_origin == spawn_origin {
           return (entry.client.clone(), false);
         }
       }
       let handle = make_handle();
-      let replaced = inner.clients.insert(key, Entry { config: wanted, client: handle.clone() });
+      let replaced = inner.clients.insert(key, Entry {
+        config:       wanted,
+        spawn_origin: spawn_origin.clone(),
+        client:       handle.clone(),
+      });
       // 作り直しの記録は、既存のクライアントを設定の違いで置き換えた場合だけに残します。
       // 新しいレーンの追加（画面読み取りレーンの増設など）では定期読み取りの接続先は
       // 変わっていないため、差分基準をリセットしません。

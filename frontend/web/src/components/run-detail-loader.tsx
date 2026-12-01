@@ -26,6 +26,27 @@ type LoadResult =
 // 前に読めた run なら、見出しと内容を残してその上に通知を出す（issue #309）。
 const lastRunDetails = createLastLoaded<GetRunDetailResponse>();
 
+// 控えを出してよい世代か確かめる。いまの概要が同じプロジェクトを同じ所属サーバー・
+// 同じ所属世代（fileHost）で示しているときだけ、前に読めた詳細を出す。サーバーや
+// 所属世代が切り替わっていたら、旧世代の控えを再表示しない（issue #281 設計書 §3.3）。
+// 概要を読めず世代を確認できないときは、issue #309 のとおり控えを残す。
+const canRestore = async (detail: GetRunDetailResponse): Promise<boolean> => {
+  let loaded;
+  try {
+    loaded = await loadServerState();
+  } catch {
+    return true;
+  }
+  if (!loaded.snapshotLoaded) {
+    return true;
+  }
+  const project = loaded.state.projects.find((entry) => entry.name === detail.project);
+  if (project === undefined || project.serverId !== detail.serverId) {
+    return false;
+  }
+  return (project.fileHost ?? "") === (detail.fileHost ?? "");
+};
+
 export async function RunDetailLoader({ params }: RunDetailLoaderProps): Promise<ReactElement> {
   const { slug } = await params;
   let result: LoadResult;
@@ -42,10 +63,17 @@ export async function RunDetailLoader({ params }: RunDetailLoaderProps): Promise
     }
   }
   if (result.kind === "unavailable") {
-    const last = lastRunDetails.recall(slug);
+    const isUnsupported = result.error.failureClass?.startsWith("run-files-unsupported-") === true;
+    if (isUnsupported) {
+      // 未対応の所属へ移った時点で旧世代の控えを破棄し、後続の一時通信断＋概要取得失敗でも
+      // 旧 Local 詳細が復活しないようにする（issue #281 設計書 §3.3）。
+      lastRunDetails.forget(slug);
+    }
+    const last = isUnsupported ? undefined : lastRunDetails.recall(slug);
+    const restore = last !== undefined && (await canRestore(last)) ? last : undefined;
     return (
       <BackendUnavailableOver situation={backendUnavailableSituation(result.error)}>
-        {last === undefined ? null : <RunDetailContent detail={last} now={new Date()} />}
+        {restore === undefined ? null : <RunDetailContent detail={restore} now={new Date()} />}
       </BackendUnavailableOver>
     );
   }

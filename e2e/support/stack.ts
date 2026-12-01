@@ -306,6 +306,7 @@ const buildConfig = (input: StackConfigInput): Record<string, unknown> => ({
         input.mockPidPath,
       ],
       env: {},
+      fileHost: "local",
     },
   },
   servers: {

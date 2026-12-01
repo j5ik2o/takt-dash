@@ -7,6 +7,7 @@
 //! 返した場合は道具エラーとして区別します。
 
 mod client;
+pub(crate) use client::non_local_spawn_origin;
 mod http;
 mod metrics;
 mod protocol;

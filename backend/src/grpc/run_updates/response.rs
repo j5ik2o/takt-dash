@@ -91,7 +91,7 @@ pub(in crate::grpc) async fn read_updates_response(
     | Err(RunReadFailure::Missing) => {
       Ok(GetRunUpdatesResponse { run_slug: run_slug.as_str().to_owned(), logs_removed: true, ..Default::default() })
     },
-    | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
+    | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_) | RunReadFailure::Unsupported(_))) => {
       let updates = remote_run_updates(source, cwd, &run_slug, after, failure, deadline).await?;
       Ok(run_updates_response(&run_slug, updates))
     },

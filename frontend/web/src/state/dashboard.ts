@@ -5,14 +5,14 @@ import type {
   Goal,
   GoalStatus,
   PendingDecision,
-  Project,
   Server,
   TaskStatus,
 } from "../proto/taktdash";
 import { projectKey, toRunView, type RunInput, type RunView } from "./run-view";
 import { goalSection } from "./goal-badge";
 import { readCoverage, partialReadSummary, type ReadCoverage } from "./read-coverage";
-import { summarizeOverviewProjects, type OverviewProjectView } from "./overview-projects";
+import { summarizeOverviewProjects, type OverviewProjectInput, type OverviewProjectView } from "./overview-projects";
+import type { ProjectLike } from "./project-like";
 import {
   toRunCount,
   toSilentMinutes,
@@ -76,7 +76,7 @@ type OverviewServerView = {
   stateLabel: string;
   // 配下で応答していないプロジェクト。サーバー単位の読み取り時刻（配下の最新）だけでは
   // 正常に見えてしまうため、サーバーの1行にプロジェクトごとの状態を併記する（issue #264）。
-  notRespondingProjects: Project[];
+  notRespondingProjects: ProjectLike[];
 };
 
 export type OverviewView = {
@@ -90,11 +90,12 @@ export type OverviewView = {
   runs: RunView[];
   thresholds: ValidatedAnomalyThresholds;
   runningRuns: number;
-  runLimit: RunLimit;
+  // 全プロジェクトの上限が既知のときだけ合計する。1 件でも不明なら undefined。
+  runLimit: RunLimit | undefined;
   completedTasks24h: number;
   silentRunCount: number;
   unresponsiveServers: Server[];
-  unresponsiveProjects: Project[];
+  unresponsiveProjects: ProjectLike[];
   partialReadSubject?: "サーバー" | "プロジェクト" | "サーバーとプロジェクト";
   partialReadAt?: Date;
   hasAnomalies: boolean;
@@ -108,7 +109,8 @@ export type SortOptions = {
 
 // 概要と判断待ちの表示は、SSE の JSON 復元結果・RSC の proto 初期状態・proto の応答の
 // いずれも同じ関数へ渡せるようにする。未指定を許す runs / pendingDecisions だけを入力型で表す。
-export type OverviewStateInput = Omit<DashboardState, "runs" | "pendingDecisions"> & {
+export type OverviewStateInput = Omit<DashboardState, "runs" | "pendingDecisions" | "projects"> & {
+  projects: readonly OverviewProjectInput[];
   runs: readonly RunInput[];
   pendingDecisions: readonly PendingDecisionInput[];
 };
@@ -117,7 +119,7 @@ export type DecisionsStateInput = {
   thresholds: AnomalyThresholds | undefined;
   pendingDecisions: readonly PendingDecisionInput[];
   servers: readonly Server[];
-  projects: readonly Project[];
+  projects: readonly ProjectLike[];
 };
 
 const minutesSince = (from: Date, now: Date): number => Math.max(0, (now.getTime() - from.getTime()) / 60_000);
@@ -188,7 +190,7 @@ export function isWriteOnlyServer(server: Server): boolean {
 export function serverDisplayState(
   server: Server,
   runCount: RunCount,
-  projects: readonly Project[],
+  projects: readonly ProjectLike[],
 ): OverviewServerView["state"] {
   if (isWriteOnlyServer(server)) {
     return "writeOnly";
@@ -226,7 +228,7 @@ export const serverStateLabel = (state: OverviewServerView["state"]): string => 
 // 照合できるようにする（issue #260）。
 export const FAILED_TASK_KINDS_LABEL = "失敗・上限超過・PR 失敗";
 
-const isUnresponsiveProject = (project: Project): boolean =>
+const isUnresponsiveProject = (project: ProjectLike): boolean =>
   project.connectionState === CONNECTION_STATE.UNRESPONSIVE;
 
 // 応答していないプロジェクト。読み取りが失敗し続けている（応答なし）プロジェクトと、
@@ -234,7 +236,7 @@ const isUnresponsiveProject = (project: Project): boolean =>
 // 表示（サーバーカードとサイドバー）が全体が正常であるかのように見える問題
 // （issue #264）を避けるため、この両方を応答していないものとして扱う。
 // 概要バナーの unresponsiveProjects は応答なしだけを数えるため、名前を分ける。
-export function notRespondingProjects(projects: readonly Project[]): Project[] {
+export function notRespondingProjects(projects: readonly ProjectLike[]): ProjectLike[] {
   return projects.filter(
     (project) => isUnresponsiveProject(project) || project.lastReadAt === undefined,
   );
@@ -242,7 +244,7 @@ export function notRespondingProjects(projects: readonly Project[]): Project[] {
 
 // 応答していないプロジェクトの文言。応答なしと未読では言い方を分ける。
 // サーバーカードとサイドバーで同じ文言を使う。
-export function notRespondingProjectText(project: Project): string {
+export function notRespondingProjectText(project: ProjectLike): string {
   if (isUnresponsiveProject(project)) {
     return `${project.name} から応答がありません。`;
   }

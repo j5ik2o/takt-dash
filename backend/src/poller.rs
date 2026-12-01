@@ -22,7 +22,7 @@ use crate::{
   activity::ActivityStore,
   authority::ActivityAuthority,
   config::{load_config, Config, HttpMcpServer, McpServer, Project, DEFAULT_INTERVAL_SECONDS},
-  domain::{GoalId, PullRequestNumber, PullRequestState, RunSlug},
+  domain::{GoalId, PullRequestNumber, PullRequestState, RunSlug, ServerHost},
   events::{backend_started, detect, detect_with_terminations},
   mcp::{
     client_config, tools::read_keys, AuxBudget, HttpReadHandle, McpClientRegistry, ReadToolSet, ScopedOptions,
@@ -52,6 +52,9 @@ pub struct Poller {
   authority:           Option<ActivityAuthority>,
   reads:               BTreeMap<String, ProjectRead>,
   previous:            BTreeMap<String, ProjectSnapshot>,
+  /// 前の周期に解決したプロジェクトの所属。所属が切り替わった周期に、旧世代の
+  /// 差分基準・集計・公開別名を捨てるために使います。
+  hosts:               BTreeMap<String, ServerHost>,
   /// 最後に出来事の記録へ成功した接続状態。接続断・復帰の再検出を防ぐ比較基準。
   notified:            BTreeMap<String, ConnectionState>,
   /// 記録済みの切断から基準化したプロジェクトについて、その切断を記録した時刻。
@@ -210,6 +213,7 @@ impl Poller {
       authority: None,
       reads: BTreeMap::new(),
       previous: BTreeMap::new(),
+      hosts: BTreeMap::new(),
       notified: BTreeMap::new(),
       seeded_outages: BTreeMap::new(),
       seed_pending: BTreeSet::new(),
@@ -554,10 +558,14 @@ impl Poller {
         let Some(McpServer::Stdio(server)) = config.servers.get(server_id) else {
           continue;
         };
-        let (write_handle, write_created) =
-          self
-            .registry
-            .ensure_lanes(server_id, &project.name, config.screen_read_lanes, || client_config(server, &project.cwd));
+        let spawn_origin = (!config.host_for_project(project).is_local()).then(crate::mcp::non_local_spawn_origin);
+        let (write_handle, write_created) = self.registry.ensure_lanes_with_origin(
+          server_id,
+          &project.name,
+          config.screen_read_lanes,
+          || client_config(server, &project.cwd),
+          spawn_origin,
+        );
         // 書き込みレーンを温めるのは、読み取りも stdio のプロジェクトだけです。
         // 読み取りが HTTP のプロジェクトでは、読み取りの周期で子プロセスを起動しません。
         let reads_over_stdio = matches!(config.servers.get(&project.server), Some(McpServer::Stdio(_)));

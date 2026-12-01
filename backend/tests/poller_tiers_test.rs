@@ -1056,7 +1056,7 @@ async fn e38_e49_stdio_reads_goals_on_every_cycle() {
   let calls_path = fixture.cwd.join("stdio.calls");
   fixture.config_edit(|cfg| {
     cfg["mcpServers"]["mock"] = json!({
-      "command":"node", "args":[common::mock_script(),"--state",fixture.state_path,"--calls",calls_path], "env":{}
+      "command":"node", "args":[common::mock_script(),"--state",fixture.state_path,"--calls",calls_path], "env":{}, "fileHost":"local"
     });
   });
   let mut poller = fixture.poller(true);

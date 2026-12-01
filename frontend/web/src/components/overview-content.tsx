@@ -74,6 +74,9 @@ export function OverviewContent({
   const hiddenProjectCount = view.projects.length - shownProjects.length;
   const knownEmptyRuns = view.coverage === "complete" && view.runs.length === 0;
   const hasConfiguration = view.projects.length > 0 || view.snapshotLoaded;
+  // 1 件でも上限不明のプロジェクトがあれば、view.runLimit は undefined になる。
+  // そのときは分母と割合バーを描画せず、実行中件数だけを残す。
+  const runLimit = view.runLimit;
   return (
     <main className="page overview">
       {disconnected ? <BackendUnavailableNotice situation={unavailableSituation} /> : null}
@@ -122,18 +125,27 @@ export function OverviewContent({
       <section className="tiles" aria-label="概要の集計">
         <div className="tile">
           <div className="label">実行中の run（全サーバー）</div>
-          <div className="num">
-            {knownEmptyRuns && !partialRead && !disconnected ? <>{view.runningRuns}<small>/ {view.runLimit} 件</small></>
-              : knownEmptyRuns ? <>上限 {view.runLimit}<small>件</small></>
-                : view.coverage === "complete" ? <>{view.runningRuns}<small>/ {view.runLimit} 件</small></>
-                  : <>{readCountText(view.runningRuns, view.coverage)}{hasConfiguration ? <small>上限 {view.runLimit} 件</small> : null}</>}
+          <div
+            className="num"
+            aria-label={
+              runLimit === undefined
+                ? `実行中の run は ${readCountText(view.runningRuns, view.coverage)}で、同時実行の上限は不明です`
+                : undefined
+            }
+          >
+            {runLimit === undefined ? (
+              <>{readCountText(view.runningRuns, view.coverage)}<small>上限不明</small></>
+            ) : knownEmptyRuns && !partialRead && !disconnected ? <>{view.runningRuns}<small>/ {runLimit} 件</small></>
+              : knownEmptyRuns ? <>上限 {runLimit}<small>件</small></>
+                : view.coverage === "complete" ? <>{view.runningRuns}<small>/ {runLimit} 件</small></>
+                  : <>{readCountText(view.runningRuns, view.coverage)}{hasConfiguration ? <small>上限 {runLimit} 件</small> : null}</>}
           </div>
-          {view.coverage === "complete" && !knownEmptyRuns ? <div
+          {view.coverage === "complete" && !knownEmptyRuns && runLimit !== undefined ? <div
             className="bar live"
             role="img"
-            aria-label={`実行上限 ${view.runLimit} 件に対して ${view.runningRuns} 件`}
+            aria-label={`実行上限 ${runLimit} 件に対して ${view.runningRuns} 件`}
           >
-            <i style={{ width: `${runUsagePercent(view.runningRuns, view.runLimit)}%` }} />
+            <i style={{ width: `${runUsagePercent(view.runningRuns, runLimit)}%` }} />
           </div> : null}
           {partialRead && view.coverage !== "complete" ? (
             <div className="t-note">応答のない{partialReadSubject}があります（{partialReadTime}）。</div>
@@ -353,14 +365,18 @@ export function OverviewContent({
                 {project.lastReadAt === undefined ? (
                   <>
                     <p>{project.completedTasks24h > 0 ? "まだ読めていないため、run の件数は不明です。" : "まだ読めていないため、完了タスクと run の件数は不明です。"}</p>
-                    <p>同時実行の上限は {project.concurrency} 件です。</p>
+                    {project.concurrency === undefined ? (
+                      <p>同時実行の上限は不明です。</p>
+                    ) : (
+                      <p>同時実行の上限は {project.concurrency} 件です。</p>
+                    )}
                   </>
+                ) : project.concurrency === undefined ? (
+                  <p>実行中の run は {project.runningRuns} 件で、同時実行の上限は不明です。</p>
                 ) : (
-                  <>
-                    <p>
-                      実行中の run は {project.runningRuns} 件で、同時実行の上限は {project.concurrency} 件です。
-                    </p>
-                  </>
+                  <p>
+                    実行中の run は {project.runningRuns} 件で、同時実行の上限は {project.concurrency} 件です。
+                  </p>
                 )}
               </Link>
               <a className="view" href={`/goals?project=${encodeURIComponent(project.name)}`}>

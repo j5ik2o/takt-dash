@@ -38,6 +38,7 @@ pub(crate) struct StoreSignature {
 struct ProjectSignature {
   name:              String,
   concurrency:       i32,
+  host:              crate::domain::ServerHost,
   connection_state:  Option<ConnectionState>,
   snapshot:          Option<ProjectSnapshot>,
   /// run ごとの進行図。`workflow_progress` だけが変わったサイクルも
@@ -68,6 +69,7 @@ impl StoreSignature {
         ProjectSignature {
           name: view.name,
           concurrency: view.concurrency,
+          host: view.host,
           connection_state: view.connection_state,
           snapshot: view
             .snapshot

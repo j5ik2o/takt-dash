@@ -227,7 +227,7 @@ pub struct McpClientConfig {
   pub command:         String,
   pub args:            Vec<String>,
   pub env:             BTreeMap<String, String>,
-  /// 子プロセスを起動する作業ディレクトリ。takt-mcp はこの cwd を許可済みの根として扱います。
+  /// 子プロセスが道具の引数として扱う対象の cwd。
   pub cwd:             PathBuf,
   /// 1呼び出しあたりのタイムアウト。
   pub request_timeout: Duration,
@@ -284,6 +284,10 @@ pub struct McpClient {
   /// 起動とエラーのログで、どのレーンの子プロセスかを識別するために使います。
   /// レジストリ経由で作るクライアントだけが持ち、直接作る場合は空です。
   lane: String,
+  /// 子プロセスを起動する作業ディレクトリ。`None` なら [`McpClientConfig::cwd`] を
+  /// 起動位置にします。Remote / Unknown ではプロジェクトの cwd がローカルに無いことが
+  /// あるため、プロジェクト外の信頼した起点をここに持たせます（設計書 §5.3.1）。
+  spawn_origin: Option<PathBuf>,
 }
 
 /// 起動に失敗したときに、次の起動を抑えるか。
@@ -316,9 +320,29 @@ impl McpClient {
       consecutive_spawn_failures: 0,
       next_spawn_at: None,
       lane: lane.to_owned(),
+      spawn_origin: None,
     }
   }
 
+  /// 子プロセスの起動位置を、プロジェクト外の信頼した起点に変える。
+  ///
+  /// Remote / Unknown のプロジェクトで、存在しないローカルの project.cwd を
+  /// `current_dir` にしないために使います。対象の cwd は道具の引数として別に渡します。
+  pub(crate) fn with_spawn_origin(mut self, origin: Option<PathBuf>) -> Self {
+    self.spawn_origin = origin;
+    self
+  }
+}
+
+/// Remote / Unknown の stdio 子プロセスを起動するプロジェクト外の信頼した起点。
+///
+/// プロセスの作業ディレクトリを取得できない環境でも `project.cwd` へフォールバックしないよう、
+/// 失敗時は一時ディレクトリ（`std::env::temp_dir()`）へ倒します（issue #281 設計書 §5.3.1）。
+pub(crate) fn non_local_spawn_origin() -> PathBuf {
+  std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir())
+}
+
+impl McpClient {
   /// 子プロセスの起動と初期化だけを行い、道具は呼ばない。
   ///
   /// 書き込みレーンのように、最初の利用が利用者の操作で遅延がそのまま見えるレーンを
@@ -407,7 +431,7 @@ impl McpClient {
       .map_err(|_| TransportError::Spawn("起動の許可を待つ間にセマフォが閉じました".to_owned()))?;
     let mut command = Command::new(&self.config.command);
     command.args(&self.config.args);
-    command.current_dir(&self.config.cwd);
+    command.current_dir(self.spawn_origin.as_deref().unwrap_or(&self.config.cwd));
     for (key, value) in &self.config.env {
       command.env(key, value);
     }

@@ -73,7 +73,7 @@ export type DashboardServer = Omit<ProtoServer, "serverId"> & {
 export type DashboardProject = Omit<ProtoProject, "name" | "serverId" | "concurrency"> & {
   name: ProjectName;
   serverId: ServerId;
-  concurrency: RunLimit;
+  concurrency: RunLimit | undefined;
 };
 
 export type DashboardGoal = Omit<
@@ -198,13 +198,17 @@ const toServer = (raw: unknown): DashboardServer => {
 
 const toProject = (raw: unknown): DashboardProject => {
   const value = recordOf(raw);
+  const concurrencyUnknown = value.concurrencyUnknown === true;
   return {
     name: toProjectName(value.name),
     about: String(value.about ?? ""),
     serverId: toServerId(value.serverId),
     completedTasks24h: asNumber(value.completedTasks24h),
-    // wire が 0 を省略するため、欠落は 0 として復元する。負数・上限超・非整数は拒否する。
-    concurrency: toRunLimit(value.concurrency ?? 0),
+    // 上限が不明なときは 0 や 1 へ正規化せず undefined にする。既知の 0 は
+    // 従来どおり検証済みの RunLimit として残す。
+    concurrency: concurrencyUnknown ? undefined : toRunLimit(value.concurrency ?? 0),
+    concurrencyUnknown,
+    fileHost: typeof value.fileHost === "string" ? value.fileHost : undefined,
     connected: value.connected === true,
     lastReadAt: toDate(value.lastReadAt),
     connectionState:

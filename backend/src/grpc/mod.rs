@@ -164,7 +164,7 @@ pub struct TaktDashServiceImpl {
   /// 遠隔 run の v1 の共有取得（issue #80 A1）。(プロジェクト, run) ごとに1組だけ走ります。
   remote_v1_jobs:    run_updates::V1Jobs,
   /// v1 窓の入場記録（issue #80 A1）。(プロジェクト, run) ごとの lease と参照数です。
-  v1_leases:         Arc<Mutex<std::collections::HashMap<(String, String), run_updates::V1Lease>>>,
+  v1_leases:         Arc<Mutex<std::collections::HashMap<run_updates::V1Key, run_updates::V1Lease>>>,
   /// v1 の閲覧保護の集合（issue #80 A1）。プロジェクトごとに集計と共有します。
   v1_protected:      run_updates::V1ProtectedSets,
   /// 入場の整理で lease が切れて外れた遠隔窓の鍵（issue #80 A1）。入場と一体で
@@ -262,10 +262,16 @@ impl TaktDashServiceImpl {
 
   /// プロジェクトの run の集計の取っ手を返す。cwd が変わったときの作り直しは [`RunLogHandles`]
   /// が決めます。
-  fn run_log_handle(&self, project: &ProjectName, cwd: &std::path::Path) -> Result<RunLogHandle, Status> {
+  fn run_log_handle(
+    &self,
+    project: &ProjectName,
+    cwd: &std::path::Path,
+    host: &crate::domain::ServerHost,
+  ) -> Result<RunLogHandle, Status> {
+    let generation = self.store.project_generation(project.as_str());
     let mut run_logs =
       self.run_logs.lock().map_err(|error| Status::internal(format!("run の集計を取得できませんでした: {error}")))?;
-    Ok(run_logs.handle_for(project, cwd))
+    Ok(run_logs.handle_for_host_generation(project, cwd, host, generation))
   }
 
   /// サービスが今回の要求で使う現在時刻を返す。
@@ -316,7 +322,7 @@ fn assemble_runs(
         current_step_name:         None,
         last_log_at:               optional_timestamp(run.last_log_at),
         reports:                   report_registry
-          .publish_merging(&view.name, &run.run_slug, &run.reports)
+          .publish_merging(&view.name, &run.run_slug, &view.host, &run.reports)
           .iter()
           .map(|report| v1::ReportSummary { filename: report.filename.clone(), size_bytes: report.size_bytes })
           .collect(),
@@ -379,6 +385,9 @@ fn run_read_failure_status(failure: RunReadFailure) -> Status {
     | RunReadFailure::Missing => Status::not_found("run の保存場所が残っていません。"),
     | RunReadFailure::Unreadable(_) => Status::unavailable("run を読めませんでした。"),
     | RunReadFailure::Rejected(_) => Status::unavailable("run の保存場所が許可された置き場の外にあります。"),
+    | RunReadFailure::Unsupported(reason) => {
+      failure::classified_status(tonic::Code::Unimplemented, "この所属では run のファイルを直接読めません。", reason)
+    },
     | RunReadFailure::InvalidMeta(_) => Status::internal("run の meta.json が不正です。"),
   }
 }
@@ -520,7 +529,7 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
     let after = parse_log_cursor(request.epoch, request.after_sequence)?;
     let target = self.resolve_run_target(&run_slug)?;
     // GetRunDetail と同じ取っ手を使い、本体ログを前回の読み位置の続きから読む。
-    let run_logs = self.run_log_handle(&target.resolved.project, &target.resolved.cwd)?;
+    let run_logs = self.run_log_handle(&target.resolved.project, &target.resolved.cwd, &target.resolved.host)?;
     // 同期の解決と取っ手の取得から戻った時点で残期限を確かめ、期限を過ぎて
     // いれば仕事を始めません。ここまでの消費はローカルの段のため、分類は
     // ローカルの期限切れのままです（issue #80 A1）。

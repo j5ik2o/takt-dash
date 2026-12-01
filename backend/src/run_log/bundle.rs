@@ -5,15 +5,13 @@
 //! 定義オブジェクトの生バイト列の SHA-256 が manifest の宣言値と一致したときだけ、
 //! 公開してよい定義として返します。manifest の全文、条件文、リソース本文は返しません。
 
-use std::{
-  fs,
-  path::{Path, PathBuf},
-};
+use std::path::{Path, PathBuf};
 
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 
 use super::contained_path;
+use crate::run_files::local;
 
 const BUNDLE_DIRECTORY: &str = "workflow-bundle";
 const MANIFEST_FILE: &str = "manifest.json";
@@ -59,10 +57,10 @@ pub(crate) struct VerifiedBundle {
 pub(crate) fn read_verified_bundle(run_dir: &Path) -> Option<VerifiedBundle> {
   let bundle_dir = Path::new(BUNDLE_DIRECTORY);
   let manifest_path = contained_path(run_dir, &bundle_dir.join(MANIFEST_FILE)).ok().flatten()?;
-  if fs::metadata(&manifest_path).ok()?.len() > MAX_BUNDLE_FILE_BYTES {
+  if local::metadata(&manifest_path).ok()?.len() > MAX_BUNDLE_FILE_BYTES {
     return None;
   }
-  let manifest_bytes = fs::read(&manifest_path).ok()?;
+  let manifest_bytes = local::read(&manifest_path).ok()?;
   let manifest: Value = serde_json::from_slice(&manifest_bytes).ok()?;
   let format_version =
     manifest.get("formatVersion").and_then(Value::as_u64).filter(|value| *value == FORMAT_VERSION)?;
@@ -72,10 +70,10 @@ pub(crate) fn read_verified_bundle(run_dir: &Path) -> Option<VerifiedBundle> {
   let declared = root.get("sha256").and_then(Value::as_str).filter(|value| !value.is_empty())?;
 
   let object_path = bundle_relative_path(run_dir, object)?;
-  if fs::metadata(&object_path).ok()?.len() > MAX_BUNDLE_FILE_BYTES {
+  if local::metadata(&object_path).ok()?.len() > MAX_BUNDLE_FILE_BYTES {
     return None;
   }
-  let definition_bytes = fs::read(&object_path).ok()?;
+  let definition_bytes = local::read(&object_path).ok()?;
   if sha256_hex(&definition_bytes) != declared.to_ascii_lowercase() {
     return None;
   }

@@ -544,6 +544,8 @@ pub struct ProjectView {
   pub write_server_id:  String,
   /// 同時実行の上限（プロジェクトの .takt/config.yaml 由来）。
   pub concurrency:      i32,
+  /// 読み取り server が宣言したファイルの所属。
+  pub host:             crate::domain::ServerHost,
   pub connected:        bool,
   /// 接続状態。まだ一度も読めていない場合は None。
   pub connection_state: Option<ConnectionState>,

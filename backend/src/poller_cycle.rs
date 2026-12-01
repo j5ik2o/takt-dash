@@ -85,6 +85,17 @@ impl Poller {
         self.reset_project_baseline(&previous.name);
       }
     }
+    // 所属を含む設定世代を照合する。同じ server ID・プロジェクト名・cwd でも所属が
+    // 切り替わったら、前の世代の snapshot・比較鍵・workflow の覚え・読み位置・
+    // 公開レポート別名を残さない。
+    for project in &config.projects {
+      let host = config.host_for_project(project);
+      if self.hosts.get(&project.name).is_some_and(|known| known != &host) {
+        self.reset_project_baseline(&project.name);
+      }
+      self.hosts.insert(project.name.clone(), host);
+    }
+    self.hosts.retain(|name, _| config.projects.iter().any(|project| &project.name == name));
     self.store.set_projects(config.projects.clone());
     #[cfg(test)]
     self.pause_read(rebuild_tests::ReadBoundary::AfterProjectsPublished).await;
@@ -146,6 +157,8 @@ impl Poller {
       self.seed_connection_baseline(project);
       self.forget_answered_terminal_questions(&project.name);
       let prev = self.previous.get(&project.name).cloned();
+      let host = config.host_for_project(project);
+      let local = host.is_local();
       // 再起動直後など、このプロセスに前回サイクルの基準が無い場合は、直近に
       // 採用した store の snapshot を読みの縮退基準にする。検証済み bundle を
       // 持つ run では、MCP の補完が縮退対象外の輸送エラーで失敗しても、前回の
@@ -154,20 +167,26 @@ impl Poller {
       let http_read =
         self.reads.get(&project.name).map(|read| (read.handle.clone(), read.cwd.clone(), read.server.endpoint.url()));
       // 段の決め方。鍵を使えるのは HTTP の読みで、最後の読みで写しが合っていた
-      // プロジェクトだけです（stdio は毎周期全部読み）。
-      let usable_keys = match &http_read {
-        | Some(_) => self.keys_usable.get(&project.name).copied().unwrap_or(true),
-        | None => false,
+      // プロジェクトだけです（stdio は毎周期全部読み）。Remote / Unknown は
+      // 速い段も鍵も使わず、毎周期 MCP から全部読みます。
+      let usable_keys = local
+        && match &http_read {
+          | Some(_) => self.keys_usable.get(&project.name).copied().unwrap_or(true),
+          | None => false,
+        };
+      let scope = if local {
+        read_scope(
+          prev.is_some(),
+          self.full_reads.get(&project.name).map(|full| (full.started, full.write_sequence)),
+          report.interval,
+          self.config_interval,
+          instant,
+          write_sequence_at_start,
+          usable_keys,
+        )
+      } else {
+        ReadScope::Full
       };
-      let scope = read_scope(
-        prev.is_some(),
-        self.full_reads.get(&project.name).map(|full| (full.started, full.write_sequence)),
-        report.interval,
-        self.config_interval,
-        instant,
-        write_sequence_at_start,
-        usable_keys,
-      );
       let (workflows, workflow_backup, workflow_refresh) = if scope == ReadScope::Fast {
         let taken = self.workflows_cache.remove(&project.name).unwrap_or_default();
         let cached_at = self.workflows_cached_at.get(&project.name).copied();
@@ -191,7 +210,7 @@ impl Poller {
           .cloned()
           .or_else(|| self.read_permits.get(&url).map(|(_, semaphore)| semaphore.clone()));
         let budget = Arc::new(AuxBudget::new());
-        let run_logs = self.run_logs.handle_for(&project.name, &cwd);
+        let run_logs = self.run_logs.handle_for_host(&project.name, &cwd, &host);
         let task = ReadTask::spawn(async move {
           let read_at = Utc::now();
           let mut forks: Vec<HttpReadHandle> = {
@@ -204,8 +223,8 @@ impl Poller {
           let (main_set, branch_sets) = sets.split_at_mut(1);
           let opts = ScopedOptions {
             scope,
-            use_keys: true,
-            tasks_skip: tasks_skip_flag,
+            use_keys: local,
+            tasks_skip: local && tasks_skip_flag,
             key_settle,
             file_key: file_key_fn,
             workflows,
@@ -223,7 +242,7 @@ impl Poller {
       }
       match acquired {
         | Some(read) => {
-          let run_logs = self.run_logs.handle_for(&project.name, &read.cwd);
+          let run_logs = self.run_logs.handle_for_host(&project.name, &read.cwd, &host);
           let cwd = read.cwd;
           let handle = read.client;
           let task = ReadTask::spawn(async move {
@@ -255,6 +274,7 @@ impl Poller {
     let mut adopted_sequences: BTreeMap<String, u64> = BTreeMap::new();
     for (index, (project, handle)) in config.projects.iter().zip(handles).enumerate() {
       let prev = self.previous.get(&project.name).cloned();
+      let local = config.host_for_project(project).is_local();
       let Some((handle, write_sequence_at_start)) = handle else {
         let error = ToolError::Parse(format!("プロジェクト {} の子プロセスがありません", project.name));
         self.apply_failure(project, &error, prev.as_ref(), Utc::now(), &mut report, &mut record_error);
@@ -330,7 +350,7 @@ impl Poller {
               // 巻き戻し先を取っておきます（採用した周期だけが観測を進めます）。
               let probe_backup = (actual_scope == ReadScope::Full)
                 .then(|| (self.gh_last_probe.clone(), self.store.terminations(&project.name)));
-              if actual_scope == ReadScope::Full {
+              if actual_scope == ReadScope::Full && local {
                 let verified = verified_pr.entry(project.name.clone()).or_default();
                 self.refresh_pull_request_states(project, &snapshot, prev.as_ref(), verified).await;
               }
@@ -382,7 +402,7 @@ impl Poller {
                   counters.goals_upgraded += usize::from(goals_upgraded);
                   counters.forced_tasks += usize::from(forced_tasks);
                   counters.local_mismatch += usize::from(local_mismatch);
-                  if self.reads.contains_key(&project.name) {
+                  if local && self.reads.contains_key(&project.name) {
                     self.keys_usable.insert(project.name.clone(), scoped_keys_usable);
                   }
                   self.workflows_cache.insert(project.name.clone(), workflows);

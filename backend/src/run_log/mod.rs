@@ -29,7 +29,7 @@
 
 use std::{
   collections::BTreeMap,
-  fs::{self, File},
+  fs::ReadDir,
   io::{self, Seek, SeekFrom},
   os::unix::fs::MetadataExt,
   path::{Component, Path, PathBuf},
@@ -39,13 +39,14 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 use serde_json::Value;
 
-use crate::domain::RunSlug;
+use crate::{domain::RunSlug, run_files::local};
 
 mod bundle;
 mod content;
 mod projection;
 mod pump;
 mod session;
+mod tasks;
 
 pub(crate) use bundle::{read_verified_bundle, VerifiedBundle};
 pub use content::{
@@ -55,6 +56,7 @@ pub use content::{
 pub(crate) use projection::{mask_text, project_known_fields, public_kind, public_text, public_tool_name, sanitize};
 use pump::{record_work_estimate, Cursor, LinePump, PumpedLine, LINE_MAX_BYTES, READ_CHUNK_BYTES};
 pub use session::{SessionRecord, SessionRecordBatch};
+pub(crate) use tasks::{parse_task_entries, TaskEntry};
 
 const META_FILE: &str = "meta.json";
 const LOGS_DIRECTORY: &str = "logs";
@@ -69,6 +71,9 @@ const SESSION_LOG_SIDECAR_SUFFIXES: [&str; 5] = [
   "-otel-session-shadow.jsonl",
 ];
 const PHASE1_DIRECTORY: &str = "phase1-execution";
+/// v1 公開記録と活動集計の入力に使う付随の JSONL。`-prompts.jsonl` と
+/// `-usage-events.phase.jsonl` と `-otel-session-shadow.jsonl` は開きません。
+const SESSION_RECORD_SIDECARS: [&str; 2] = ["-provider-events.jsonl", "-usage-events.jsonl"];
 const REPORTS_DIRECTORY: &str = "reports";
 /// takt の summary が一覧に載せるレポートの名前の接尾辞（takt の `isMarkdownReport` と同じ判定）。
 const REPORT_FILE_SUFFIX: &str = ".md";
@@ -232,7 +237,7 @@ pub(super) enum DirPageOutcome {
 struct DirWalk {
   /// 列挙の続き。イテレータの位置としてだけ持ち越します。読み取りの複製では
   /// 共有します（位置の前進は、複製を捨てても戻りません）。
-  pending:   Option<std::sync::Arc<std::sync::Mutex<fs::ReadDir>>>,
+  pending:   Option<std::sync::Arc<std::sync::Mutex<ReadDir>>>,
   /// 取り出した頁。バッチの中では全入口が同じ頁を使い、バッチが確定するまで
   /// 残します。途中で取り消されたバッチの頁は、次のバッチがそのまま再生します。
   page:      Option<Vec<PathBuf>>,
@@ -248,13 +253,6 @@ struct DirWalk {
   /// 完了した周回の数。読み位置を最後に観測した周回と、完了した周回との
   /// 前後関係を判定するために数えます。
   rounds:    u64,
-}
-
-#[derive(Debug, Clone, Default)]
-struct TaskEntry {
-  run_slug:        Option<String>,
-  source_run_slug: Option<String>,
-  worktree_path:   Option<PathBuf>,
 }
 
 /// `.takt` 配下の run を読む読み取り。読んだ位置はこのインスタンスの中だけで保持する。
@@ -414,7 +412,7 @@ impl RunLogReader {
       return (page.clone(), DirPageOutcome::Open);
     }
     if walk.pending.is_none() && !walk.exhausted {
-      match fs::read_dir(dir) {
+      match local::read_dir(dir) {
         | Ok(entries) => walk.pending = Some(std::sync::Arc::new(std::sync::Mutex::new(entries))),
         | Err(_) => {
           walk.exhausted = true;
@@ -514,7 +512,7 @@ impl RunLogReader {
       | Err(error) if error.kind() == io::ErrorKind::NotFound => return MetaRead::Missing,
       | Err(error) => return MetaRead::Unreadable(format!("meta.json を読めません: {error}")),
     };
-    let text = match fs::read_to_string(&path) {
+    let text = match local::read_to_string(&path) {
       | Ok(text) => text,
       | Err(error) if error.kind() == std::io::ErrorKind::NotFound => return MetaRead::Missing,
       | Err(error) => return MetaRead::Unreadable(format!("meta.json を読めません: {error}")),
@@ -611,7 +609,7 @@ impl RunLogReader {
         if self.input_budget == 0 || !self.batch_active() {
           break;
         }
-        let Ok(metadata) = fs::metadata(&path) else {
+        let Ok(metadata) = local::metadata(&path) else {
           continue;
         };
         let size = metadata.len();
@@ -643,7 +641,7 @@ impl RunLogReader {
         // 組み立て中の行のバイト列の分だけ先から読みます（その分は消費済みの位置に
         // 含まれません）。
         let read_from = if from_tail { start - 1 } else { start + partial.len() as u64 };
-        let Ok(mut file) = File::open(&path) else {
+        let Ok(mut file) = local::open(&path) else {
           continue;
         };
         if file.seek(SeekFrom::Start(read_from)).is_err() {
@@ -772,11 +770,13 @@ impl RunLogReader {
     let phase1_logs = contained_dir(run_dir, &Path::new(LOGS_DIRECTORY).join(PHASE1_DIRECTORY))
       .as_deref()
       .map(regular_files)
-      .unwrap_or_default();
+      .unwrap_or_default()
+      .into_iter()
+      .filter(|path| path.extension().and_then(|extension| extension.to_str()) == Some(BODY_LOG_EXTENSION));
     let mut latest: Option<DateTime<Utc>> = None;
     let paths = body_logs.into_iter().chain(phase1_logs);
     for path in paths {
-      let Ok(metadata) = fs::metadata(&path) else {
+      let Ok(metadata) = local::metadata(&path) else {
         continue;
       };
       let Ok(modified) = metadata.modified() else {
@@ -809,7 +809,7 @@ impl RunLogReader {
 
   fn read_task_entries(&self) -> Result<Vec<TaskEntry>, String> {
     let path = self.project_cwd.join(".takt").join("tasks.yaml");
-    let text = fs::read_to_string(&path).map_err(|error| format!("tasks.yaml を読めません: {error}"))?;
+    let text = local::read_to_string(&path).map_err(|error| format!("tasks.yaml を読めません: {error}"))?;
     parse_task_entries(&text)
   }
 
@@ -863,142 +863,12 @@ struct RawMeta {
   task:              Option<String>,
 }
 
-/// ブロックスカラーの印。値がこれなら、本文を読まずに値を空にする。
-const BLOCK_SCALAR_INDICATORS: [&str; 6] = [">", ">-", ">+", "|", "|-", "|+"];
-
-/// `tasks.yaml` の `tasks` の項目を、run の場所の解決に使うキーだけ読む。
-///
-/// `tools/project-status/task_context.py` の `parse_tasks_yaml`
-/// と同じ手順で読む。手順を変えるときは 両方を直す（`run_log_tasks_yaml_tests.rs`
-/// が、同じ入力で両方の結果を比べる）。
-///
-/// - 最初の `- ` 行（または `-` だけの行）の字下げを項目の境界の基準にし、同じ字下げのその行だけを
-///   項目の先頭にする。
-/// - 項目の中で、基準より深い行を同じ項目のキーとして読む。
-/// - キーと値の前後の空白と引用符を外す。空、`~`、`null` の値は無いものとして扱う。
-/// - 値がブロックスカラーの印なら、値を空にし、キーの桁より深い行を本文として読み飛ばす。
-///
-/// `tasks:` の行が無いときは、空のファイルや壊れたファイルを一覧に無い run と区別するため
-/// `Err` を返す。
-fn parse_task_entries(text: &str) -> Result<Vec<TaskEntry>, String> {
-  let mut entries = Vec::new();
-  let mut current: Option<TaskEntry> = None;
-  let mut entry_indent: Option<usize> = None;
-  let mut block_indent: Option<usize> = None;
-  let mut saw_tasks = false;
-
-  for line in python_lines(text) {
-    let stripped = python_strip(line);
-    if stripped == "tasks:" {
-      saw_tasks = true;
-    }
-    let indent = indent_of(line);
-    if let Some(block) = block_indent {
-      if stripped.is_empty() || indent > block {
-        continue;
-      }
-      block_indent = None;
-    }
-    if stripped.is_empty() || stripped.starts_with('#') || stripped == "tasks:" {
-      continue;
-    }
-    let item = stripped.strip_prefix("- ").or((stripped == "-").then_some(""));
-    let (body, key_column) = match item {
-      | Some(body) if entry_indent.is_none_or(|base| base == indent) => {
-        entries.extend(current.take());
-        entry_indent.get_or_insert(indent);
-        current = Some(TaskEntry::default());
-        (body, indent + 2 + indent_of(body))
-      },
-      | _ if current.is_some() && entry_indent.is_some_and(|base| indent > base) => (stripped, indent),
-      | _ => continue,
-    };
-    let Some(entry) = current.as_mut() else {
-      continue;
-    };
-    let Some((key, value)) = body.split_once(':') else {
-      continue;
-    };
-    let key = python_strip(key).trim_matches(['\'', '"']);
-    let value = if BLOCK_SCALAR_INDICATORS.contains(&python_strip(value)) {
-      block_indent = Some(key_column);
-      ""
-    } else {
-      clean_value(value)
-    };
-    apply_field(entry, key, value);
-  }
-  entries.extend(current);
-  if !saw_tasks {
-    return Err("tasks の一覧がありません".to_owned());
-  }
-  Ok(entries)
-}
-
-/// Python の `str.splitlines` と同じ区切りで行に分ける。
-fn python_lines(text: &str) -> Vec<&str> {
-  let mut lines = Vec::new();
-  let mut start = 0;
-  let mut chars = text.char_indices().peekable();
-  while let Some((index, character)) = chars.next() {
-    if !matches!(
-      character,
-      '\n' | '\r' | '\u{0b}' | '\u{0c}' | '\u{1c}' | '\u{1d}' | '\u{1e}' | '\u{85}' | '\u{2028}' | '\u{2029}'
-    ) {
-      continue;
-    }
-    lines.push(&text[start..index]);
-    start = index + character.len_utf8();
-    if character == '\r' && chars.peek().is_some_and(|(_, next)| *next == '\n') {
-      chars.next();
-      start += 1;
-    }
-  }
-  if start < text.len() {
-    lines.push(&text[start..]);
-  }
-  lines
-}
-
-/// Python の `str.strip` と同じ空白（`char::is_whitespace` と `\x1c`〜`\x1f`）を前後から除く。
-fn python_strip(text: &str) -> &str {
-  text.trim_matches(|character: char| character.is_whitespace() || ('\u{1c}'..='\u{1f}').contains(&character))
-}
-
-/// 行の先頭の半角空白の数。
-fn indent_of(line: &str) -> usize {
-  line.len() - line.trim_start_matches(' ').len()
-}
-
-/// 値の前後の空白を除き、前後が同じ引用符なら外す。空、`~`、`null` は空にする。
-fn clean_value(raw: &str) -> &str {
-  let text = python_strip(raw);
-  if matches!(text, "~" | "null" | "Null" | "NULL") {
-    return "";
-  }
-  let mut characters = text.chars();
-  match (characters.next(), characters.next_back()) {
-    | (Some(first), Some(last)) if first == last && matches!(first, '\'' | '"') => characters.as_str(),
-    | _ => text,
-  }
-}
-
-fn apply_field(entry: &mut TaskEntry, key: &str, value: &str) {
-  let value = (!value.is_empty()).then(|| value.to_owned());
-  match key {
-    | "run_slug" => entry.run_slug = value,
-    | "source_run_slug" => entry.source_run_slug = value,
-    | "worktree_path" => entry.worktree_path = value.map(PathBuf::from),
-    | _ => {},
-  }
-}
-
 /// 公開射影で置き換えた秘密の値の印。
 /// run_dir の下の `relative` を実パスへ正規化し、正規化した run_dir の下にあれば返す。
 /// シンボリックリンクで外を指す場合は `Ok(None)`、正規化できない場合はそのエラーを返す。
 fn contained_path(run_dir: &Path, relative: &Path) -> io::Result<Option<PathBuf>> {
-  let root = fs::canonicalize(run_dir)?;
-  let child = fs::canonicalize(run_dir.join(relative))?;
+  let root = local::canonicalize(run_dir)?;
+  let child = local::canonicalize(&run_dir.join(relative))?;
   Ok(child.starts_with(&root).then_some(child))
 }
 
@@ -1021,7 +891,7 @@ fn body_log_files(directory: &Path) -> Vec<PathBuf> {
 }
 
 fn collect_reports(directory: &Path, prefix: &str, reports: &mut Vec<ReportFile>) {
-  let Ok(entries) = fs::read_dir(directory) else {
+  let Ok(entries) = local::read_dir(directory) else {
     return;
   };
   for entry in entries.flatten() {
@@ -1043,7 +913,7 @@ fn collect_reports(directory: &Path, prefix: &str, reports: &mut Vec<ReportFile>
 }
 
 fn regular_files(directory: &Path) -> Vec<PathBuf> {
-  let Ok(entries) = fs::read_dir(directory) else {
+  let Ok(entries) = local::read_dir(directory) else {
     return Vec::new();
   };
   let mut files = Vec::new();
@@ -1058,7 +928,7 @@ fn regular_files(directory: &Path) -> Vec<PathBuf> {
 }
 
 fn normalize(path: &Path) -> PathBuf {
-  fs::canonicalize(path).unwrap_or_else(|_| {
+  local::canonicalize(path).unwrap_or_else(|_| {
     let absolute = if path.is_absolute() {
       path.to_path_buf()
     } else {
