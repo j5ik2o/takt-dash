@@ -124,6 +124,11 @@ impl Poller {
       self.seed_connection_baseline(project);
       self.forget_answered_terminal_questions(&project.name);
       let prev = self.previous.get(&project.name).cloned();
+      // 再起動直後など、このプロセスに前回サイクルの基準が無い場合は、直近に
+      // 採用した store の snapshot を読みの縮退基準にする。検証済み bundle を
+      // 持つ run では、MCP の補完が縮退対象外の輸送エラーで失敗しても、前回の
+      // run を引けるため進行図と位置を落とさずに済む。
+      let read_baseline = prev.clone().or_else(|| self.store.snapshot_of(&project.name));
       let http_read =
         self.reads.get(&project.name).map(|read| (read.handle.clone(), read.cwd.clone(), read.server.endpoint.url()));
       // 段の決め方。鍵を使えるのは HTTP の読みで、最後の読みで写しが合っていた
@@ -184,7 +189,7 @@ impl Poller {
             workflows,
             budget,
           };
-          let result = main_set[0].read_snapshot_scoped(prev.as_ref(), &run_logs, branch_sets, opts).await;
+          let result = main_set[0].read_snapshot_scoped(read_baseline.as_ref(), &run_logs, branch_sets, opts).await;
           let mut metrics = ToolCallMetrics::default();
           for set in sets.iter_mut() {
             metrics.merge(set.take_metrics());
@@ -213,7 +218,7 @@ impl Poller {
               budget: Arc::new(AuxBudget::new()),
             };
             let mut branches: Vec<ReadToolSet> = Vec::new();
-            let result = tools.read_snapshot_scoped(prev.as_ref(), &run_logs, &mut branches, opts).await;
+            let result = tools.read_snapshot_scoped(read_baseline.as_ref(), &run_logs, &mut branches, opts).await;
             let metrics = tools.take_metrics();
             (read_at, result, metrics)
           });

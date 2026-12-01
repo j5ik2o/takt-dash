@@ -262,14 +262,16 @@ pub(crate) fn build_workflow_progress_from(
     target_call_path: Some(v1::WorkflowCallPath { segments: Vec::new() }),
     runtime_snapshot: Some(snapshot),
   };
-  Some(trim_payload(payload))
+  trim_payload(payload)
 }
 
 /// 符号化後の大きさが上限を超えた場合、公開に不要な順に落として 64 KiB に収める。
 /// 落とした応答は `complete = false` として、未確認の辺を回数・線種とも未指定にする。
-fn trim_payload(mut payload: WorkflowProgressPayload) -> WorkflowProgressPayload {
+/// 全 node を削っても上限を超える（`root.nodeId` が極端に大きいなど）場合は、
+/// 上限を厳守するため `None` へ縮退する。
+fn trim_payload(mut payload: WorkflowProgressPayload) -> Option<WorkflowProgressPayload> {
   if payload.encoded_len() <= MAX_WORKFLOW_PROGRESS_BYTES {
-    return payload;
+    return Some(payload);
   }
   if let Some(snapshot) = payload.runtime_snapshot.as_mut() {
     if let Some(history) = snapshot.history.as_mut() {
@@ -278,7 +280,7 @@ fn trim_payload(mut payload: WorkflowProgressPayload) -> WorkflowProgressPayload
     }
   }
   if payload.encoded_len() <= MAX_WORKFLOW_PROGRESS_BYTES {
-    return payload;
+    return Some(payload);
   }
   if let Some(snapshot) = payload.runtime_snapshot.as_mut() {
     snapshot.steps.clear();
@@ -289,7 +291,7 @@ fn trim_payload(mut payload: WorkflowProgressPayload) -> WorkflowProgressPayload
     snapshot.remote_current_count = None;
   }
   if payload.encoded_len() <= MAX_WORKFLOW_PROGRESS_BYTES {
-    return payload;
+    return Some(payload);
   }
   if let Some(bundle) = payload.verified_bundle.as_mut() {
     bundle.complete = false;
@@ -300,7 +302,7 @@ fn trim_payload(mut payload: WorkflowProgressPayload) -> WorkflowProgressPayload
       break;
     }
   }
-  payload
+  (payload.encoded_len() <= MAX_WORKFLOW_PROGRESS_BYTES).then_some(payload)
 }
 
 /// `step_complete` の status を公開する結果の分類へ寄せる。

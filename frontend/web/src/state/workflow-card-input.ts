@@ -220,6 +220,7 @@ type Passage = { from: string; to: string; ruleIndex: number; count: number };
 // 履歴を不完全にする（未確認の辺は回数・線種とも未指定へ縮退させる）。
 const MAX_WORKFLOW_OBSERVATIONS = 256;
 const MAX_WORKFLOW_OBSERVATION_BYTES = 32 * 1024;
+const utf8 = new TextEncoder();
 
 function selectObservations(observations: readonly TransitionObservation[]): {
   selected: readonly TransitionObservation[];
@@ -229,7 +230,8 @@ function selectObservations(observations: readonly TransitionObservation[]): {
   let bytes = 0;
   let exceeded = false;
   for (const observation of observations) {
-    const estimate = JSON.stringify(observation).length;
+    // UTF-16 の `.length` ではなく UTF-8 バイト数で上限を判定する。
+    const estimate = utf8.encode(JSON.stringify(observation)).length;
     if (selected.length >= MAX_WORKFLOW_OBSERVATIONS || bytes + estimate > MAX_WORKFLOW_OBSERVATION_BYTES) {
       exceeded = true;
       break;
@@ -320,18 +322,18 @@ function deriveTransitions(
     if (rule === undefined || rule.next === undefined || rule.next !== result.stepId) continue;
     const status = scopeStatus(observation, records);
     if (status === "out") continue;
-    // 実行番号は照合済みの正の整数だけを採用する。0や小数の観測は
-    // 確定通過にも今回の戻りにもせず、対象の辺を未確定とする。
-    if (
-      !Number.isInteger(observation.fromExecution) ||
-      observation.fromExecution <= 0 ||
-      !Number.isInteger(result.execution) ||
-      result.execution <= 0
-    ) {
+    // 到着（到着 step と到着実行番号）が正の整数でない観測は、到達の照合にも
+    // 使えないため対象の辺を未確定にして捨てる。
+    if (!Number.isInteger(result.execution) || result.execution <= 0) {
       uncertainEdgeKeys.add(JSON.stringify([observation.from, result.stepId, observation.ruleIndex]));
       hasUncertainty = true;
       continue;
     }
+    // 出発の実行番号は照合済みの正の整数だけを確定に使う。ただし出発番号が
+    // 不正でも到着が正の整数なら、同じ到達の競合候補として残す。捨てると
+    // 別辺の一意な差し戻しを誤って確定してしまう。
+    const fromValid = Number.isInteger(observation.fromExecution) && observation.fromExecution > 0;
+    const candidateStatus: ScopeStatus = fromValid ? status : "uncertain";
     const arrivalKey = JSON.stringify([result.stepId, result.execution]);
     let group = groups.get(arrivalKey);
     if (group === undefined) {
@@ -346,10 +348,10 @@ function deriveTransitions(
         to: result.stepId,
         ruleIndex: observation.ruleIndex,
         toExecution: result.execution,
-        status,
+        status: candidateStatus,
       });
-    } else if (existing.status === "in" && status !== "in") {
-      existing.status = status;
+    } else if (existing.status === "in" && candidateStatus !== "in") {
+      existing.status = candidateStatus;
     }
   }
 
@@ -384,7 +386,9 @@ function deriveTransitions(
 
   let arrivalTransition: CardSnapshotInput["arrivalTransition"];
   const current = records.current;
-  if (current !== undefined && current.execution !== undefined) {
+  // 打ち切った観測の外側に競合候補があり得るため、上限超過時は現在の
+  // 差し戻しを確定しない。
+  if (!observationsExceeded && current !== undefined && current.execution !== undefined) {
     const layout = classifyWorkflow(graph);
     if (layout.kind === "classified") {
       const selectedKeys = new Set(
@@ -419,7 +423,8 @@ function deriveTransitions(
   return {
     transitions: {
       complete: history.complete && !hasUncertainty && !observationsExceeded,
-      passages: certainPassages,
+      // 打ち切った履歴の部分件数を通過の総数として渡さない。
+      passages: observationsExceeded ? [] : certainPassages,
     },
     arrivalTransition,
   };

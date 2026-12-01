@@ -56,6 +56,7 @@ export type ClassifiedWorkflowLayout = Readonly<{
   kind: "classified";
   definitionId: string;
   version: string;
+  stepNamesById: Readonly<Record<string, string>>;
   mainPath: readonly string[];
   selectedEdges: readonly WorkflowEdge[];
   directEdges: readonly WorkflowEdge[];
@@ -67,6 +68,7 @@ export type FallbackWorkflowLayout = Readonly<{
   kind: "fallback";
   definitionId: string;
   version: string;
+  stepNamesById: Readonly<Record<string, string>>;
   orderedStepIds: readonly string[];
   reason: string;
 }>;
@@ -278,7 +280,8 @@ function partitionBranches(
     }
     const from = [...entries][0]!;
     const to = [...exits][0]!;
-    const key = `${from}\u0000${to}`;
+    // NUL を含む ID 同士でも衝突しないよう、配列の JSON 表現をキーにする。
+    const key = JSON.stringify([from, to]);
     const existing = branchGroups.get(key);
     if (existing) existing.stepIds.push(...component);
     else branchGroups.set(key, { from, to, stepIds: [...component] });
@@ -299,10 +302,15 @@ function partitionBranches(
 }
 
 export function classifyWorkflow(graph: WorkflowGraph): WorkflowLayout {
+  // 表示名（node.name）を本番の投影へ伝えるため、分類結果にも ID と名前の対応を残す。
+  const stepNamesById: Readonly<Record<string, string>> = Object.fromEntries(
+    graph.nodes.map((node) => [node.id, node.name] as const),
+  );
   const fallback = (reason: string): FallbackWorkflowLayout => ({
     kind: "fallback",
     definitionId: graph.definitionId,
     version: graph.version,
+    stepNamesById,
     orderedStepIds: graph.nodes.map((node) => node.id),
     reason,
   });
@@ -329,6 +337,7 @@ export function classifyWorkflow(graph: WorkflowGraph): WorkflowLayout {
     kind: "classified",
     definitionId: graph.definitionId,
     version: graph.version,
+    stepNamesById,
     mainPath,
     selectedEdges,
     directEdges,

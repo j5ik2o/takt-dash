@@ -168,6 +168,20 @@ impl StateStore {
     Some(success_transition_of(slot, read_at))
   }
 
+  /// プロジェクトの直近に採用した snapshot を返す。まだ一度も読めていなければ `None`。
+  ///
+  /// 再起動直後など、Poller のプロセス内に前回サイクルの基準が無いときの読みの
+  /// 縮退基準に使います。
+  pub fn snapshot_of(&self, project: &str) -> Option<ProjectSnapshot> {
+    self
+      .inner
+      .lock()
+      .expect("状態ストアのロックが壊れています")
+      .slots
+      .get(project)
+      .and_then(|slot| slot.snapshot.clone())
+  }
+
   /// 読み取りが成功したプロジェクトの状態を新しい snapshot と読めた時刻で置き換える。
   ///
   /// 応答なしから戻った場合は、応答なしだった時間を `outage` に入れた遷移を返します。
@@ -218,6 +232,19 @@ impl StateStore {
       .workflow_progress
       .get(&(server_id.to_owned(), project.to_owned(), run_slug.to_owned()))
       .cloned()
+  }
+
+  /// プロジェクトの run ごとの進行図を返す。指紋の変化判定に使います。
+  pub fn workflow_progress_by_run(&self, server_id: &str, project: &str) -> BTreeMap<String, WorkflowProgressPayload> {
+    self
+      .inner
+      .lock()
+      .expect("状態ストアのロックが壊れています")
+      .workflow_progress
+      .iter()
+      .filter(|((server, name, _), _)| server == server_id && name == project)
+      .map(|((_, _, run), progress)| (run.clone(), progress.clone()))
+      .collect()
   }
 
   /// 実行中でなくなった run の進行図を捨てる。`running` に無い run の項目だけを消し、

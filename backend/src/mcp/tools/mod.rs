@@ -513,8 +513,21 @@ impl<'a> ToolSetCore<'a> {
         },
         // 検証済み bundle があれば、MCP の定義を読めなくても bundle の定義順で
         // 旧クライアント向けの位置と総数を維持する。進行図の材料も捨てない。
-        | Err(error) if progress_data.is_some() => {
+        // 縮退対象外の輸送エラー（`ProcessExited` など）は、前回の同じ run が無く
+        // bundle だけでは run の状態を裏付けられない場合に伝播させる。前回の run が
+        // ある場合は、その値へ縮退して進行図を保つ。
+        | Err(error)
+          if progress_data.is_some() && (degrades_to_previous(&error) || previous_run(prev, &run_slug).is_some()) =>
+        {
           tracing::warn!(run_slug = %run_slug.as_str(), error = error.class(), "run のステップ位置を MCP から補えませんでした。検証済み bundle の定義順を使います。");
+          // bundle の定義に現在ステップが無い（入れ子 step など）場合は位置・総数を
+          // 埋められないため、前回サイクルの値を落とさず引き継ぐ。
+          if run.current_step_number.is_none() || run.total_steps.is_none() {
+            if let Some(previous) = previous_run(prev, &run_slug) {
+              run.current_step_number = run.current_step_number.or(previous.current_step_number);
+              run.total_steps = run.total_steps.or(previous.total_steps);
+            }
+          }
           if let Some(data) = progress_data {
             self.workflow_progress.insert(run_slug.clone(), data);
           }

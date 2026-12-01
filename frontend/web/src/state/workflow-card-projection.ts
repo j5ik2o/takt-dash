@@ -127,8 +127,12 @@ function sameCallPath(
   return left.every((value, index) => value === right[index]);
 }
 
+// 区切り文字の衝突を避けるため、配列の JSON 表現をキーにする。
 const edgeKey = (edge: WorkflowEdge): string =>
-  [edge.from, edge.to, String(edge.ruleIndex)].join("|");
+  JSON.stringify([edge.from, edge.to, edge.ruleIndex]);
+
+const ownValue = <T>(record: Readonly<Record<string, T>> | undefined, key: string): T | undefined =>
+  record !== undefined && Object.hasOwn(record, key) ? record[key] : undefined;
 
 function textOnlyProjection(card: CardTargetInput, statusLabel: string): CardProjection {
   const projection: {
@@ -171,7 +175,7 @@ function isSnapshotMatched(
 function countForStep(snapshot: CardSnapshotInput, stepId: string): number | undefined {
   const counts = snapshot.counts;
   if (counts !== undefined) {
-    const explicit = counts.byStepId[stepId];
+    const explicit = ownValue(counts.byStepId, stepId);
     if (explicit !== undefined) return explicit;
   }
   const remote = snapshot.remoteCurrentCount;
@@ -206,7 +210,7 @@ function resolveSectionState(
   const isCurrent = snapshot.current !== undefined && snapshot.current.stepId === stepId;
   const isBranchOrigin = branchOfCurrent !== undefined && branchOfCurrent.from === stepId;
   if (card.runStatus === "running" && (isCurrent || isBranchOrigin)) return "running";
-  const info = snapshot.steps?.[stepId];
+  const info = ownValue(snapshot.steps, stepId);
   if (info !== undefined && info.result !== undefined && info.result.execution === info.latestExecution) {
     return info.result.outcome;
   }
@@ -260,20 +264,20 @@ function projectBranches(
   snapshot: CardSnapshotInput,
 ): ProjectedBranch[] {
   return layoutBranches.map((branch) => {
+    // counts が未定義でも、remoteCurrentCount などから全メンバーの回数が
+    // 分かる枝は合計する。1つでも不明なら合計は出さない。
     let total: number | undefined;
-    if (snapshot.counts !== undefined) {
-      let sum = 0;
-      let allKnown = true;
-      for (const stepId of branch.stepIds) {
-        const count = countForStep(snapshot, stepId);
-        if (count === undefined) {
-          allKnown = false;
-          break;
-        }
-        sum += count;
+    let sum = 0;
+    let allKnown = true;
+    for (const stepId of branch.stepIds) {
+      const count = countForStep(snapshot, stepId);
+      if (count === undefined) {
+        allKnown = false;
+        break;
       }
-      if (allKnown) total = sum;
+      sum += count;
     }
+    if (allKnown) total = sum;
     const projected: { from: string; to: string; totalCount?: number; description: string } = {
       from: branch.from,
       to: branch.to,
@@ -312,8 +316,8 @@ export function projectCard(
     return textOnlyProjection(card, statusLabel);
   }
 
-  const names = layout.stepNamesById ?? {};
-  const nameOf = (stepId: string): string => names[stepId] ?? stepId;
+  const names = layout.stepNamesById;
+  const nameOf = (stepId: string): string => ownValue(names, stepId) ?? stepId;
   const isClassified = layout.kind === "classified";
   const mainPath: readonly string[] = isClassified ? (layout.mainPath ?? []) : [];
   const mainIndex = new Map(mainPath.map((id, index) => [id, index] as const));
