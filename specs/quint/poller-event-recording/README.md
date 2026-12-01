@@ -4,6 +4,7 @@
 
 - `pollerEventRecording.qnt`: モデル。`current` が修正前、`fixed` が修正後の遷移です。違いは定数 `HOLD_UNRECORDED_LOST` だけで、不変条件は同じです。
 - `pollerEventRecording_test.qnt`: 筋書きを固定したテスト。
+- `mutants.sh`: 3 つの不変条件が恒真でないこと（7 変異）と、到達条件・6 個の action に届くことを確かめるスクリプト。
 
 ## モデルの範囲
 
@@ -45,3 +46,52 @@ held was witnessed in 5604 trace(s) out of 10000 explored (56.04%)
 quint test pollerEventRecording_test.qnt --main currentTest   # 1 passing（修正前に0件で失われる筋書き）
 quint test pollerEventRecording_test.qnt --main fixedTest     # 3 passing
 ```
+
+## 壊した版と action 到達（`mutants.sh`）
+
+```sh
+specs/quint/poller-event-recording/mutants.sh   # リポジトリの根から。約 5 秒
+```
+
+既定は `--max-steps=30 --max-samples=10000 --seed=26`、action 到達確認の跡は 1,000 本です（`STEPS`・`SAMPLES`・`SEED`・`TRACES` で変えられます）。
+
+- **原本の対照**：`fixed` は `safety` に違反せず `recoveredAndRecorded`（1,196 / 10,000）・`held`（5,604 / 10,000）の両方に届くこと、筋書きテスト（`currentTest` 1 件・`fixedTest` 3 件）がすべて通ること、修正前の `current` は `noLoss` に違反する（再現 seed `0x1a`）ことを確認します。
+- **壊した版（7 変異）**：`pollerEventRecording.qnt` の 1 行だけを壊した版を `fixed` で流し、3 つの不変条件（`noLoss`・`atMostOnce`・`restoredIsPaired`）すべてで狙った不変条件が `[violation]`（exit 非 0）を返すことを確認します。
+
+| ID | 壊した箇所 | 狙う不変条件 | 再現 seed（`SEED=26` 時） |
+| --- | --- | --- | --- |
+| P01 | `failedCycle` で記録失敗時に未記録の接続断を保持しない（`held' = false`） | `noLoss` | `0x1a` |
+| P02 | `succeededCycle` で保持中の接続断の再試行（`retried`）を外す（`val retried = false`） | `noLoss` | `0x1a` |
+| P03 | `succeededCycle` で記録失敗時に保持（`held`）を消してしまう（`held' = false`） | `noLoss` | `0x67d` |
+| P04 | `failedCycle` で `hasLost` を見ずに記録成功のたび `recordedLost` を増やす | `atMostOnce` | `0x1a` |
+| P05 | `succeededCycle` で `retried` を見ずに記録成功のたび `recordedLost` を増やす | `atMostOnce` | `0x1a` |
+| P06 | `succeededCycle` で再試行の接続断を記録せず復帰だけ記録する（`recordedLost' = recordedLost`） | `restoredIsPaired` | `0x67d` |
+| P07 | `succeededCycle` で `restored` を見ずに記録成功のたび `recordedRestored` を増やす | `restoredIsPaired` | `0x1a` |
+
+- **action 到達確認（`--mbt --out-itf`）**：`fixed` の跡 1,000 本（各 30 手、`SEED=26`）で、6 個の action すべてが 1 回以上起きることを確認します。
+
+| action | 回数（1,000 本・30 手） |
+| --- | ---: |
+| `init` | 1,000 |
+| `setMcp` | 7,503 |
+| `setDb` | 7,293 |
+| `failedCycle` | 3,195 |
+| `succeededCycle` | 4,374 |
+| `rebuild` | 7,635 |
+
+## 本番対応表
+
+| モデルの要素 | 本番コードの対応先 |
+| --- | --- |
+| `notified` | `backend/src/poller.rs` の `Poller::notified`（最後に記録へ成功した接続状態） |
+| `held` | `backend/src/poller.rs` の `Poller::unrecorded_lost`（記録失敗時に保持する接続断イベント） |
+| `failedCycle` | `backend/src/poller.rs` の `Poller::apply_failure` |
+| `succeededCycle` | `backend/src/poller.rs` の `Poller::read_cycle_once_at`（成功側） |
+| `rebuild` | `backend/src/poller.rs` の `Poller::reset_project_baseline` |
+
+## 検査規模と限界
+
+- **検査規模**：1 プロジェクト・2 状態（`Connected` / `Unresponsive`）のモデルを、ランダムシミュレーション（`--max-steps=30 --max-samples=10000 --seed=26`）で探索しています。全状態網羅（モデル検査器による完全探索）ではないため、30 手超や極端に稀な経路での反例がないことの数学的証明ではありません。
+- **モデル化の限界**：
+  - 仕様と Rust コードは機械的には結合していません（実装側の回帰は `backend/tests/poller_test.rs` が担います）。
+  - 遅延（`Delayed`）としきい値、記録照会の保留（`seed_pending`・`deferred_lost`）、複数プロジェクトの同時巡回、およびプロセスの再起動はモデルに含めていません。
