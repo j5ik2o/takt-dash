@@ -1,6 +1,8 @@
 import type { NextRequest } from "next/server";
 import { getBackendClient, markBackendResponded } from "@/src/grpc/client";
+import { sharedScreenStreams } from "@/src/server/shared-screen-streams";
 import { relayStateStream } from "@/src/server/state-relay";
+import { parseStreamTicket } from "@/src/state/stream-ticket";
 
 export const dynamic = "force-dynamic";
 
@@ -15,17 +17,26 @@ const SSE_HEADERS = {
 const ACTIVITY_CHANGED_FRAME = new TextEncoder().encode('data: {"v":1,"type":"activity-changed"}\n\n');
 
 // 既存の通知源（WatchState）を購読し、固定フレームだけを流す専用経路。
-// 通常の /api/state へは rewrite・redirect せず、画面の登録簿（共有購読）
-// にも登録しない。旧 BFF ではこのパス自体が未実装として購読不成立になる。
+// 通常の /api/state と同じ画面接続の登録簿を共有し、同じ画面のより新しい試行が
+// どちらの経路に届いても、古い WatchState を閉じて解放する（#79 A1）。
 export function GET(request: NextRequest): Response {
+  const ticket = parseStreamTicket(request.nextUrl.searchParams);
   const body = relayStateStream({
     // 共有クライアントはストリームを閉じても破棄しない。SSE ごとに作成・close しない。
-    openStream: () => getBackendClient().watchState({ refreshRate: 0, screen: "", attempt: 0 }),
+    openStream: () =>
+      getBackendClient().watchState({
+        refreshRate: 0,
+        screen: ticket?.screen ?? "",
+        attempt: ticket?.attempt ?? 0,
+      }),
     signal: request.signal,
+    admit: ticket === undefined ? undefined : (close) => sharedScreenStreams.admit(ticket, close),
+    ticket,
     encode: () => ACTIVITY_CHANGED_FRAME,
     onState: markBackendResponded,
   });
   if (body === undefined) {
+    // 同じ画面のもっと新しい試行が別の経路で開いている。WatchState は開かない。
     return new Response(null, { status: 204, headers: { "Cache-Control": "no-cache, no-transform" } });
   }
   return new Response(body, { headers: SSE_HEADERS });

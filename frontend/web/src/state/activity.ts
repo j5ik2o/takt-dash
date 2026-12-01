@@ -48,7 +48,7 @@ export function groupActivityEvents(events: readonly ActivityEvent[]): ActivityG
   return groups;
 }
 
-// ---- #79 先行実装: 絞り込み・種類の固定名・要約 ----
+// 絞り込み・種類の固定名・要約は、#79 の一覧文書からも使う。
 
 export type ActivityFilter = {
   kind?: string[];
@@ -154,8 +154,9 @@ const textEncoder = new TextEncoder();
 const byteLength = (text: string): number => textEncoder.encode(text).length;
 
 type SegmenterLike = { segment: (text: string) => Iterable<{ segment: string }> };
+type SegmenterCtor = new (locale: string, opts: { granularity: string }) => SegmenterLike;
 const graphemeSegmenter: SegmenterLike | undefined = (() => {
-  const ctor = (Intl as unknown as { Segmenter?: new (locale: string, opts: { granularity: string }) => SegmenterLike }).Segmenter;
+  const ctor = Reflect.get(Intl, "Segmenter") as SegmenterCtor | undefined;
   return ctor === undefined ? undefined : new ctor("ja", { granularity: "grapheme" });
 })();
 
