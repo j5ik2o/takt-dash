@@ -86,7 +86,7 @@ specs/quint/poller-event-recording/mutants.sh   # リポジトリの根から。
 | `notified` | `backend/src/poller.rs` の `Poller::notified`（最後に記録へ成功した接続状態） |
 | `held` | `backend/src/poller.rs` の `Poller::unrecorded_lost`（記録失敗時に保持する接続断イベント） |
 | `failedCycle` | `backend/src/poller.rs` の `Poller::apply_failure` |
-| `succeededCycle` | `backend/src/poller.rs` の `Poller::read_cycle_once_at`（成功側） |
+| `succeededCycle` | `backend/src/poller_cycle.rs` の `Poller::read_cycle_once_at`（成功側） |
 | `rebuild` | `backend/src/poller.rs` の `Poller::reset_project_baseline` |
 
 ## 検査規模と限界
