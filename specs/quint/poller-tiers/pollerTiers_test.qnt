@@ -25,6 +25,7 @@ module pollerTiers_test {
   import pollerTiers(MUTANT = "staleDropsTaskChange") as mStaleDropsTaskChange from "./pollerTiers"
   import pollerTiers(MUTANT = "noGoalsSettle") as mNoGoalsSettle from "./pollerTiers"
   import pollerTiers(MUTANT = "goalsReupgrade") as mGoalsReupgrade from "./pollerTiers"
+  import pollerTiers(MUTANT = "idleWhileBusy") as mIdleWhileBusy from "./pollerTiers"
 
   // 前提の数値：詰まりの後の待ちは 3・6・10・10 秒（上限は intervalSeconds）。
   run stallWaitSequenceTest =
@@ -537,4 +538,57 @@ module pollerTiers_test {
       .then(after::tick(1))
       .then(after::finish(false))
       .expect(after::s.shownGoals == after::s.goalsVer and after::safety)
+
+  // アイドル状態（稼働タスク・判断待ち 0 件）で要求が無ければ IDLE_CONFIG（20 秒）まで待ち、
+  // 途中で画面の要求が来たら即座に切り上げて読む。
+  run idleWaitExtendsIntervalAndWakesOnDemandTest =
+    after::init
+      .then(after::idleChange)
+      .then(after::begin)
+      .then(after::tick(1))
+      .then(after::finish(false))
+      .expect(after::s.idleWait and after::pollerDue(after::s) == 20)
+      .then(after::tick(5))
+      .then(after::tick(5))
+      .then(after::tick(5))
+      .then(after::tick(5))
+      .expect(after::s.now == 20 and after::safety)
+      .then(after::begin)
+      .then(after::tick(1))
+      .then(after::finish(false))
+      .expect(after::s.idleWait and after::pollerDue(after::s) == 40)
+      .then(after::tick(5))
+      .then(after::demandChange)
+      .expect(after::pollerDue(after::s) == 21)
+      .then(after::begin)
+      .expect(after::fired.idleWaits == 1 and after::fired.idleWakeByDemand == 1 and after::safety)
+
+  // アイドル中に時間切れが起きた周期の後は idleWait を落とし、通常の間隔（CONFIG）へ戻す。
+  run idleClearedOnStallTest =
+    after::init
+      .then(after::idleChange)
+      .then(after::begin)
+      .then(after::tick(1))
+      .then(after::finish(false))
+      .expect(after::s.idleWait)
+      .then(after::tick(5))
+      .then(after::tick(5))
+      .then(after::tick(5))
+      .then(after::tick(5))
+      .then(after::begin)
+      .then(after::tick(5))
+      .then(after::finishStalled)
+      .expect(not(after::s.idleWait) and after::pollerDue(after::s) == 30 and after::safety)
+
+  // 非アイドル状態でも IDLE_CONFIG で待つ版は neverLaterThanToday に違反する。
+  run idleWhileBusyViolatesNeverLaterThanTodayTest =
+    mIdleWhileBusy::init
+      .then(mIdleWhileBusy::begin)
+      .then(mIdleWhileBusy::tick(1))
+      .then(mIdleWhileBusy::finish(false))
+      .expect(mIdleWhileBusy::s.idleWait and not(mIdleWhileBusy::s.shownIdle))
+      .then(mIdleWhileBusy::tick(5))
+      .then(mIdleWhileBusy::tick(5))
+      .then(mIdleWhileBusy::tick(5))
+      .expect(not(mIdleWhileBusy::neverLaterThanToday))
 }

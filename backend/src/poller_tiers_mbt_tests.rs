@@ -33,6 +33,7 @@ use crate::{
 };
 
 const CONFIG_SECS: i64 = 10;
+const IDLE_CONFIG_SECS: i64 = 20;
 const FAST_SECS: i64 = 1;
 const STALL_BASE_SECS: i64 = 3;
 const SETTLE_SECS: i64 = 2;
@@ -137,6 +138,10 @@ struct PollerTiersRecord {
   shown_goal_task_ver: i64,
   #[serde(rename = "goalsBasisVer")]
   goals_basis_ver:     i64,
+  #[serde(rename = "shownIdle")]
+  shown_idle:          bool,
+  #[serde(rename = "idleWait")]
+  idle_wait:           bool,
   #[serde(rename = "recTasks")]
   rec_tasks:           bool,
   #[serde(rename = "recGoals")]
@@ -337,6 +342,10 @@ struct PollerTiersDriver {
   takt_notifs:          i64,
   takt_notifs_at_start: u64,
   goal_task_ver:        i64,
+  world_idle:           bool,
+  s_idle:               bool,
+  shown_idle:           bool,
+  idle_wait:            bool,
 }
 
 impl Default for PollerTiersDriver {
@@ -377,6 +386,10 @@ impl Default for PollerTiersDriver {
       takt_notifs: 0,
       takt_notifs_at_start: 0,
       goal_task_ver: 0,
+      world_idle: false,
+      s_idle: false,
+      shown_idle: false,
+      idle_wait: false,
     };
     driver.reset();
     driver
@@ -393,8 +406,16 @@ impl PollerTiersDriver {
     instant.saturating_duration_since(self.instant_origin).as_secs() as i64 - CONFIG_SECS
   }
 
+  fn base_interval(&self) -> Duration {
+    Duration::from_secs(if self.idle_wait { IDLE_CONFIG_SECS } else { CONFIG_SECS } as u64)
+  }
+
   fn effective_interval(&self) -> Duration {
-    Duration::from_secs(if self.demand { FAST_SECS } else { CONFIG_SECS } as u64)
+    if self.demand {
+      Duration::from_secs(FAST_SECS as u64)
+    } else {
+      self.base_interval()
+    }
   }
 
   fn poller_due(&self) -> i64 {
@@ -403,7 +424,7 @@ impl PollerTiersDriver {
       self.instant_at(self.last_end),
       self.effective_interval(),
       self.stall_count,
-      Duration::from_secs(CONFIG_SECS as u64),
+      self.base_interval(),
       Duration::from_secs(STALL_BASE_SECS as u64),
     );
     self.tick_from_instant(due)
@@ -488,6 +509,10 @@ impl PollerTiersDriver {
     self.takt_notifs = 0;
     self.takt_notifs_at_start = 0;
     self.goal_task_ver = 0;
+    self.world_idle = false;
+    self.s_idle = false;
+    self.shown_idle = false;
+    self.idle_wait = false;
 
     let anchor_ns = SystemTime::now().duration_since(UNIX_EPOCH).expect("UNIX 時刻").as_nanos() as i128;
     let tasks_ino = self.write_tasks_file();
@@ -541,6 +566,7 @@ impl PollerTiersDriver {
     self.last_start = self.now;
     self.start_write_seq = self.write_seq;
     self.takt_notifs_at_start = self.takt_notifs as u64;
+    self.s_idle = self.world_idle;
 
     let world = CycleWorld {
       tasks_ver:     self.tasks_ver,
@@ -617,6 +643,10 @@ impl PollerTiersDriver {
       }
       self.keys_usable = scoped.keys_usable;
       self.previous = Some(scoped.snapshot);
+      self.shown_idle = self.s_idle;
+      self.idle_wait = self.s_idle;
+    } else {
+      self.idle_wait = false;
     }
 
     self.phase = Phase::Idle;
@@ -639,6 +669,7 @@ impl PollerTiersDriver {
     self.last_end = self.now;
     self.last_stalled = true;
     self.stall_count = self.stall_count.saturating_add(1).min(MAX_STALLS);
+    self.idle_wait = false;
   }
 
   fn demand_change(&mut self) {
@@ -696,6 +727,10 @@ impl PollerTiersDriver {
     let tasks_ino = self.write_tasks_file();
     let goals_ino = fs::symlink_metadata(self.goal_path()).expect("goal.json stat").ino();
     self.sync_file_key_table(tasks_ino, goals_ino);
+  }
+
+  fn idle_change(&mut self) {
+    self.world_idle = !self.world_idle;
   }
 
   fn tick(&mut self, d: i64) {
@@ -772,6 +807,8 @@ impl State<PollerTiersDriver> for PollerTiersState {
         shown_notifs,
         shown_goal_task_ver,
         goals_basis_ver,
+        shown_idle: driver.shown_idle,
+        idle_wait: driver.idle_wait,
         rec_tasks,
         rec_goals,
       },
@@ -797,6 +834,7 @@ impl Driver for PollerTiersDriver {
       tasksWrite(changes, sameGrain) => self.tasks_write(changes, sameGrain),
       outsideChange => self.outside_change(),
       taskChange => self.task_change(),
+      idleChange => self.idle_change(),
       tick(d) => self.tick(d),
     })
   }
