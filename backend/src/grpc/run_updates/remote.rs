@@ -403,10 +403,19 @@ pub(super) async fn fetch_remote_v1(
           state.hint_total = seen_total.or(state.hint_total);
           let row_json = if page.rows.len() == 1 { page.rows[0].to_string() } else { String::new() };
           if page.total == confirmed.total && page.rows.len() == 1 && row_json == confirmed.last_row_json {
-            if identity_usable(&page) && !confirmed.tail_reduced {
-              let mut adopted = confirmed.clone();
-              adopted.last_success_at = (clock)();
-              let outcome = state.confirm(adopted);
+            if identity_usable(&page) {
+              if !confirmed.tail_reduced {
+                let mut adopted = confirmed.clone();
+                adopted.last_success_at = (clock)();
+                let outcome = state.confirm(adopted);
+                return (state, Ok(outcome));
+              }
+              // 前回の末尾は縮約済みで、今は縮約のない完全な末尾が得られました。
+              // 縮約済みの旧窓へは連結せず、完全な末尾だけの新しい世代として
+              // 確定します（issue #80 A1 の N04）。両側が不明な場合は下で保持します。
+              let records = vec![remote_record(&page.rows[0], page.total - 1)];
+              state.hint_total = Some(page.total);
+              let outcome = confirm_remote(&mut state, records, page.total, row_json, false, (clock)());
               return (state, Ok(outcome));
             }
             // 末尾の表示値が一致しても、どちらかの時点で識別値に縮約が
@@ -658,10 +667,16 @@ async fn fetch_remote_v1_hint(
   let row_json = page.rows[0].to_string();
   if let Some(confirmed) = &state.confirmed {
     if confirmed.total == hint && confirmed.last_row_json == row_json {
-      if identity_usable(&page) && !confirmed.tail_reduced {
-        let mut adopted = confirmed.clone();
-        adopted.last_success_at = now;
-        return Ok(state.confirm(adopted));
+      if identity_usable(&page) {
+        if !confirmed.tail_reduced {
+          let mut adopted = confirmed.clone();
+          adopted.last_success_at = now;
+          return Ok(state.confirm(adopted));
+        }
+        // 縮約済みの旧末尾より、縮約のない完全な末尾が得られました。旧窓へ
+        // 連結せず、完全な末尾だけの新しい世代として確定します。
+        let records = vec![remote_record(&page.rows[0], hint - 1)];
+        return Ok(confirm_remote(state, records, hint, row_json, false, now));
       }
       // 表示値が一致しても、縮約のため同一行とは確定できません。
       return Ok(state.mark_unconfirmed(now));
