@@ -16,6 +16,7 @@ import { buildOverviewView } from "../../src/state/dashboard.ts";
 import { degradeUnguaranteedState, restoreDashboardState } from "../../src/state/restore-state.ts";
 import { prepareWorkflowCardInput, type TransitionObservation } from "../../src/state/workflow-card-input.ts";
 import { classifyWorkflow, projectCard, type WorkflowNode } from "../../src/state/workflow-progress.ts";
+import { projectWorkflowProgress, workflowProgressSource } from "../../src/state/workflow-progress-view.ts";
 import { createDashboardState, createRunDetailResponse, NOW } from "../support/fixtures.ts";
 
 const DIGEST = "sha256:verified-taktdash-change-v1";
@@ -432,4 +433,79 @@ test("run 詳細画面: 検証済み workflowProgress はリンクなしで進�
   assert.match(html, /data-workflow-edge=/, "主経路の接続線を描画する");
   assert.doesNotMatch(html, /run の詳細を見る/, "run 詳細画面では自分自身への詳細リンクを出さない");
   assert.doesNotMatch(html, /href="\/runs\/run-aaa"/, "run 詳細画面では自己リンクを重複させない");
+});
+
+test("重2: payload の verifiedBundle/runtimeBinding/runtimeSnapshot が別 run を指す場合は拒否する", () => {
+  const baseRun = createDashboardState().runs[0]!;
+  const base = createVerifiedPayload();
+  for (const [label, payload] of [
+    ["verifiedBundle.runSlug 不一致", { ...base, verifiedBundle: { ...base.verifiedBundle, runSlug: "other-run" } }],
+    ["runtimeBinding.project 不一致", { ...base, runtimeBinding: { ...base.runtimeBinding, project: "other-project" } }],
+    ["runtimeSnapshot.serverId 不一致", { ...base, runtimeSnapshot: { ...base.runtimeSnapshot, serverId: "other-server" } }],
+  ] as const) {
+    const spoofed = Run.fromJSON({
+      ...(Run.toJSON(baseRun) as Record<string, unknown>),
+      publicProjectionVersion: 1,
+      workflowProgress: payload,
+    });
+    const projection = projectWorkflowProgress(workflowProgressSource(spoofed));
+    assert.equal(projection?.sections.length ?? 0, 0, `${label}は進行図の区画を表示しない`);
+    assert.equal(projection?.stage, undefined, `${label}は段階を表示しない`);
+  }
+});
+
+test("重3: Run.toJSON の文字列 enum を restoreDashboardState しても NaN にならず遷移観測を保持する", () => {
+  const state = createDashboardState();
+  const baseRun = Run.toJSON(state.runs[0]!) as Record<string, unknown>;
+  const payload = {
+    ...createVerifiedPayload(),
+    runtimeSnapshot: {
+      ...createVerifiedPayload().runtimeSnapshot,
+      steps: { mark_in_progress: { latestExecution: 1, result: { execution: 1, outcome: 1 } } },
+    },
+  };
+  const run = Run.fromJSON({ ...baseRun, publicProjectionVersion: 1, workflowProgress: payload });
+  const restored = restoreDashboardState({
+    ...((state as unknown) as Record<string, unknown>),
+    runs: [Run.toJSON(run)],
+  });
+  const snap = restored.runs[0]?.workflowProgress?.runtimeSnapshot;
+  const restoredKind = snap?.history?.observations[0]?.result?.kind;
+  assert.equal(Number.isNaN(restoredKind), false, "遷移結果 kind が NaN にならない");
+  assert.equal(restoredKind, 1, "WORKFLOW_TRANSITION_RESULT_KIND_TRAVERSED が数値 1 に復元される");
+  assert.equal(snap?.steps.mark_in_progress?.result?.outcome, 1, "step outcome も数値 1 に復元される");
+  const projection = projectWorkflowProgress(workflowProgressSource(restored.runs[0]!));
+  const edge = projection?.edges.find((e) => e.from === "mark_in_progress" && e.to === "develop");
+  assert.equal(edge?.lineStyle, "solid", "SSE 復元後も確定通過の辺が実線として投影される");
+  assert.equal(edge?.passageCount, 1, "SSE 復元後も通過回数 1 を保持する");
+});
+
+test("中1: verified snapshot の counts / stopStepId / steps を進行図投影へ正しく転送する", () => {
+  const baseRun = Run.toJSON(createDashboardState().runs[0]!) as Record<string, unknown>;
+  const payload = {
+    ...createVerifiedPayload(),
+    runtimeSnapshot: {
+      ...createVerifiedPayload().runtimeSnapshot,
+      counts: { complete: true, byStepId: { mark_in_progress: 1, develop: 2, machine_gate: 3, fix_machine_gate_fmt: 1 } },
+      steps: { mark_in_progress: { latestExecution: 1, result: { execution: 1, outcome: 1 } } },
+    },
+  };
+  const running = Run.fromJSON({ ...baseRun, publicProjectionVersion: 1, workflowProgress: payload });
+  const runningProj = projectWorkflowProgress(workflowProgressSource(running));
+  assert.ok(runningProj !== undefined);
+  assert.equal(runningProj.sections.find((s) => s.stepId === "mark_in_progress")?.state, "completed", "steps の完了結果を反映する");
+  assert.equal(runningProj.sections.find((s) => s.stepId === "machine_gate")?.count, 3, "counts の回数を区画へ反映する");
+  assert.equal(runningProj.branches[0]?.totalCount, 1, "counts から枝の合計回数を算出する");
+
+  const failed = Run.fromJSON({
+    ...baseRun,
+    status: 4,
+    publicProjectionVersion: 1,
+    workflowProgress: {
+      ...payload,
+      runtimeSnapshot: { ...payload.runtimeSnapshot, stopStepId: "develop" },
+    },
+  });
+  const failedProj = projectWorkflowProgress(workflowProgressSource(failed));
+  assert.equal(failedProj?.sections.find((s) => s.stepId === "develop")?.state, "failed", "stopStepId を失敗区画へ反映する");
 });

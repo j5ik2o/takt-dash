@@ -310,3 +310,131 @@ async fn group4_grpc_projection_hides_non_public_fields_and_degrades_without_run
     "GetOverview（field 20）と GetRunDetail（field 33）の双方で公開射影済み workflow_progress を返す"
   );
 }
+
+#[tokio::test]
+async fn regression_severe1_unverified_log_step_not_leaked_in_counts_steps_or_observations() {
+  const UNVERIFIED_LOG_STEP: &str = "UNVERIFIED_LOG_STEP_MARKER_280";
+  let harness = seeded_harness(json!({}));
+  let fixture = setup_local_run(&harness);
+  write_bundle(&fixture.run_dir("run-1"), DEF_JSON, DEF_SHA256);
+  fixture.append_records("run-1", &[
+    step_start_record(UNVERIFIED_LOG_STEP, WORKFLOW, 3, "2026-11-13T09:04:00Z", &[UNVERIFIED_LOG_STEP]),
+    json!({
+      "type": "step_complete",
+      "step": UNVERIFIED_LOG_STEP,
+      "persona": "coder",
+      "status": "done",
+      "iteration": 3,
+      "matchedRuleIndex": 0,
+      "workflow": WORKFLOW,
+      "timestamp": "2026-11-13T09:05:00Z"
+    }),
+    step_start_record("develop", WORKFLOW, 4, "2026-11-13T09:06:00Z", &["develop"]),
+  ]);
+
+  let (_, detail) = fetch_overview_and_detail(&harness).await;
+  let snapshot = detail
+    .workflow_progress
+    .as_ref()
+    .and_then(|progress| progress.runtime_snapshot.as_ref())
+    .expect("runtime_snapshot が返る");
+  assert!(
+    !snapshot.counts.as_ref().is_some_and(|counts| counts.by_step_id.contains_key(UNVERIFIED_LOG_STEP)),
+    "重1: bundle.nodes 外の未確認 step 名を counts.by_step_id に露出しない"
+  );
+  assert!(
+    !snapshot.steps.contains_key(UNVERIFIED_LOG_STEP),
+    "重1: bundle.nodes 外の未確認 step 名を steps に露出しない"
+  );
+  assert!(
+    !snapshot.history.as_ref().is_some_and(|history| history
+      .observations
+      .iter()
+      .any(|obs| obs.from == UNVERIFIED_LOG_STEP
+        || obs.result.as_ref().is_some_and(|res| res.step_id == UNVERIFIED_LOG_STEP))),
+    "重1: bundle.nodes 外の未確認 step 名を observations に露出しない"
+  );
+}
+
+#[tokio::test]
+async fn regression_severe4_verified_bundle_preserves_legacy_step_progress_fields() {
+  let state = json!({
+    "tasks": [
+      { "name": "develop", "goalId": "g1", "status": "running", "startedAt": "2026-11-13T09:00:00Z", "runSlug": "run-1", "currentStep": "develop" }
+    ],
+    "workflows": {
+      "taktdash-change": {
+        "initialStep": "mark_in_progress",
+        "steps": [
+          { "name": "mark_in_progress", "kind": "system", "rules": [{ "next": "develop" }] },
+          { "name": "develop", "kind": "workflow_call", "rules": [{ "next": "COMPLETE" }] }
+        ]
+      }
+    }
+  });
+  let harness = seeded_harness(state);
+  let fixture = setup_local_run(&harness);
+  write_bundle(&fixture.run_dir("run-1"), DEF_JSON, DEF_SHA256);
+
+  let mut poller = Poller::new(
+    harness.config_path().to_path_buf(),
+    harness.activity.clone(),
+    harness.store.clone(),
+    harness.changes.clone(),
+    harness.registry.clone(),
+  );
+  poller.read_cycle_once().await.expect("1サイクルを実行できます");
+  poller.shutdown().await;
+
+  let (overview, _) = fetch_overview_and_detail(&harness).await;
+  let run = overview.runs.first().expect("run-1 が含まれる");
+  assert_eq!(
+    run.current_step_number,
+    Some(2),
+    "重4: workflow-bundle がある run でも従来の current_step_number を維持する"
+  );
+  assert_eq!(run.total_steps, Some(2), "重4: workflow-bundle がある run でも従来の total_steps を維持する");
+}
+
+#[tokio::test]
+async fn regression_severe5_adjacent_step_records_not_proved_traversed_and_execution_units_match() {
+  let harness = seeded_harness(json!({}));
+  let fixture = RunFixture::new(harness.project_dir());
+  fixture.write_tasks(&[RunTaskLine { run_slug: Some("run-1"), source_run_slug: None }]);
+  fixture.write_meta("run-1", &running_meta("develop", 2, WORKFLOW, "2026-11-13T09:00:00Z"));
+  fixture.append_records("run-1", &[
+    workflow_start_record(WORKFLOW),
+    step_start_record("mark_in_progress", WORKFLOW, 1, "2026-11-13T09:01:00Z", &["mark_in_progress"]),
+    json!({
+      "type": "step_complete",
+      "step": "mark_in_progress",
+      "persona": "system",
+      "status": "done",
+      "iteration": 1,
+      "matchedRuleIndex": 0,
+      "workflow": WORKFLOW,
+      "timestamp": "2026-11-13T09:02:00Z"
+    }),
+    step_start_record("develop", WORKFLOW, 2, "2026-11-13T09:03:00Z", &["develop"]),
+  ]);
+  write_bundle(&fixture.run_dir("run-1"), DEF_JSON, DEF_SHA256);
+
+  let (_, detail) = fetch_overview_and_detail(&harness).await;
+  let snapshot = detail
+    .workflow_progress
+    .as_ref()
+    .and_then(|progress| progress.runtime_snapshot.as_ref())
+    .expect("runtime_snapshot が返る");
+  let history = snapshot.history.as_ref().expect("history が返る");
+  let claims_proved_traversal = history.complete && !history.observations.is_empty();
+  assert!(
+    !claims_proved_traversal,
+    "重5: 本体ログの step_complete 直後の step_start だけで Traversed かつ history.complete=true と認定しない"
+  );
+  let current_exec = snapshot.current.as_ref().and_then(|current| current.execution);
+  let step_exec = snapshot.steps.get("develop").map(|step| step.latest_execution);
+  assert_eq!(
+    step_exec, current_exec,
+    "重5: current.execution（step 実行回数）と steps.develop.latest_execution の単位が一致する"
+  );
+}
