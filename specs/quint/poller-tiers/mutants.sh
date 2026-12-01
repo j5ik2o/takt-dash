@@ -64,6 +64,7 @@ mutants=(
   "staleDropsTaskChange|"
   "noGoalsSettle|goalsFresh"
   "goalsReupgrade|goalsNotOverRead"
+  "idleWhileBusy|neverLaterThanToday"
 )
 
 # 1 回流して violation・none・error のどれかを出す。

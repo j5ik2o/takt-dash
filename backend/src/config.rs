@@ -78,6 +78,10 @@ pub struct Config {
   pub server_meta: BTreeMap<String, ServerMeta>,
   pub projects: Vec<Project>,
   pub interval_seconds: u64,
+  /// 全プロジェクトの稼働タスクが 0
+  /// 件・画面需要なしのアイドル時に使う読み取り間隔（`idleIntervalSeconds`）。
+  /// 省略時は `interval_seconds` と同値です。
+  pub idle_interval_seconds: u64,
   /// 画面の要求へ掛ける読み取り間隔の下限（`minReadIntervalMs`）。
   pub min_read_interval: std::time::Duration,
   /// 画面からの読み取りに使う takt-mcp 接続レーンの本数（プロジェクトごと、1〜3）。
@@ -244,6 +248,8 @@ struct RawConfig {
   projects: Vec<RawProject>,
   #[serde(rename = "intervalSeconds")]
   interval_seconds: Option<u64>,
+  #[serde(rename = "idleIntervalSeconds")]
+  idle_interval_seconds: Option<u64>,
   #[serde(rename = "minReadIntervalMs")]
   min_read_interval_ms: Option<serde_json::Value>,
   #[serde(rename = "screenReadLanes")]
@@ -630,6 +636,10 @@ pub fn parse_config(text: &str, base_dir: &Path) -> Result<Config, ConfigError> 
   if interval_seconds == 0 {
     return Err(ConfigError::Invalid("intervalSeconds は1秒以上である必要があります。".to_owned()));
   }
+  let idle_interval_seconds = raw.idle_interval_seconds.unwrap_or(interval_seconds);
+  if idle_interval_seconds < interval_seconds {
+    return Err(ConfigError::Invalid("idleIntervalSeconds は intervalSeconds 以上である必要があります。".to_owned()));
+  }
   // 画面の要求へ掛ける下限は、画面が選べるレートの範囲の中の整数ミリ秒だけを受ける。
   let min_read_interval_ms = match raw.min_read_interval_ms {
     | None => DEFAULT_MIN_READ_INTERVAL_MS,
@@ -682,6 +692,7 @@ pub fn parse_config(text: &str, base_dir: &Path) -> Result<Config, ConfigError> 
     server_meta,
     projects,
     interval_seconds,
+    idle_interval_seconds,
     min_read_interval,
     screen_read_lanes,
     thresholds,

@@ -5,7 +5,8 @@ backend の poller（`backend/src/poller.rs` の `read_cycle_once_at`、`backend
 - ゴールの一覧と通知は全部読みで読む。全部読みは、要求が無いとき・前の全部読みの開始から `intervalSeconds` 以上・画面からの書き込みの後・goal.json の鍵が変わったとき・ゴールに属すタスクが変わったとき。
 - 速い段は、tasks.yaml の stat の鍵が落ち着いた記録と同じか、中身が記録と同じなら `takt_list_tasks` を省く。全部読みは省かない（逃げ道）。
 - 通知は件数が変わったときだけ読む。
-- takt-mcp の時間切れの後は待ちを空ける。要求が無いときは、今の本番（前の開始 + `intervalSeconds`）より遅く始めない。
+- takt-mcp の時間切れの後は待ちを空ける。要求が無いときは、今の本番（前の開始 + `intervalSeconds`、アイドル時は `idleIntervalSeconds`）より遅く始めない。
+- 全プロジェクトで稼働タスクと判断待ちが 0 件かつ障害・タイムアウト無しのアイドル状態で要求が無いときは、`idleIntervalSeconds`（モデル上 `IDLE_CONFIG = 20`）で待機する。画面の要求が到着すれば即座に起床する。
 
 仕様とコードは機械的にはつながっていません。実装の挙動は、設計の「読みを減らす PR」の「テストの観点」にある `backend/tests/poller_test.rs`、`backend/tests/poller_tiers_test.rs`（予定）が確かめます。登録簿・送信の間隔・寿命は `specs/quint/refresh-demand/` の範囲で、この仕様は要求を「有る・無い」だけで表します。
 
@@ -48,6 +49,7 @@ backend の poller（`backend/src/poller.rs` の `read_cycle_once_at`、`backend
 | `staleDropsTaskChange` | 書き込みで捨てた周期の後に、読んだゴールに属すタスクの変化の印を戻さない（書き込みの規則で守られ、違反しない） |
 | `noGoalsSettle` | 落ち着く前の goal.json の記録でも stat だけを信じる |
 | `goalsReupgrade` | 落ち着く前の goal.json の記録では、中身が同じでも必ず上げる（410592b の版の振る舞い） |
+| `idleWhileBusy` | 非アイドル状態（稼働タスク・判断待ちあり）でも `IDLE_CONFIG` で待つ |
 
 ## モデルの範囲と前提
 
@@ -132,6 +134,7 @@ specs/quint/poller-tiers/mutants.sh --matrix  # 変異 20 × 不変条件 10 の
 | `staleDropsTaskChange` | （なし。書き込みで捨てた周期の後は、決め方の 5 で全部読みになる） |
 | `noGoalsSettle` | `goalsFresh` |
 | `goalsReupgrade` | `goalsNotOverRead` |
+| `idleWhileBusy` | `neverLaterThanToday` |
 
 `pollerTiers_test.qnt` の 36 件のうち 19 件は、変異が違反に至る筋書き、1 件は `staleDropsTaskChange` が書き込みの規則で守られる筋書きです（`m` の別名を使うもの）。
 

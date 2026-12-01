@@ -628,6 +628,9 @@ const handleToolCall = (name, args) => {
       return asText(runResponse(state, args));
     case "takt_get_goal": {
       if (args.path === "notifications") {
+        if ((state.missingNotificationGoals ?? []).includes(args.goalId)) {
+          return goalFieldMissing();
+        }
         return asText(paged((state.notifications ?? {})[args.goalId] ?? [], "items", args.offset));
       }
       const detail = (state.goalDetails ?? {})[args.goalId] ?? {};

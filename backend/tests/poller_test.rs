@@ -3453,3 +3453,73 @@ async fn a_cycle_that_cannot_read_the_config_keeps_the_previous_floor_and_waits_
   };
   tokio::join!(run_until_stopped(&mut poller, stop_rx), control);
 }
+
+#[tokio::test(start_paused = true)]
+async fn idle_interval_waits_longer_without_demand_and_wakes_immediately_on_demand() {
+  let harness = harness_without_projects(|value| {
+    value["intervalSeconds"] = json!(30);
+    value["idleIntervalSeconds"] = json!(120);
+  });
+  let (logs, _guard) = capture_logs();
+  let demand = RefreshDemand::new();
+  let mut poller = harness.poller().with_refresh_demand(demand.clone());
+  let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+  let start = tokio::time::Instant::now();
+  let at = |millis: u64| start + Duration::from_millis(millis);
+
+  let control = async {
+    // 0 秒の初回周期の後、稼働タスク 0・需要なしなので 30 秒ではなく 120 秒待つ。
+    tokio::time::sleep_until(at(35_000)).await;
+    assert_eq!(cycle_count(&logs), 1, "アイドル時は intervalSeconds(30s) を過ぎても待機を続けます");
+
+    tokio::time::sleep_until(at(120_500)).await;
+    assert_eq!(cycle_count(&logs), 2, "idleIntervalSeconds(120s) で次の周期を実行します");
+
+    // 130 秒で画面需要（1 秒）が到着。前の周期（120 秒）から 1 秒以上経過しているため即時起床する。
+    tokio::time::sleep_until(at(130_000)).await;
+    let guard = demand_for(&demand, DEMAND_SCREEN, 1, Duration::from_secs(1));
+    tokio::time::sleep_until(at(130_500)).await;
+    assert_eq!(cycle_count(&logs), 3, "画面需要の到着でアイドル待機を即時切り上げます");
+
+    // 需要を解放すると、アイドル状態なので再び 120 秒待機に戻る（130 + 30 = 160 秒では読まない）。
+    drop(guard);
+    tokio::time::sleep_until(at(165_000)).await;
+    assert_eq!(cycle_count(&logs), 3, "需要解放後は再び idleIntervalSeconds で待ちます");
+
+    tokio::time::sleep_until(at(250_500)).await;
+    assert_eq!(cycle_count(&logs), 4, "前の周期から 120 秒後に次のアイドル周期を実行します");
+
+    stop_tx.send(true).expect("停止を送れます");
+  };
+  tokio::join!(run_until_stopped(&mut poller, stop_rx), control);
+}
+
+#[tokio::test]
+async fn stdio_missing_notifications_field_commits_zero_and_skips_next_cycle() {
+  let mut state = state_with_goal("g1");
+  state["listNotificationCount"] = json!(true);
+  state["missingNotificationGoals"] = json!(["g1"]);
+  let harness = Harness::new(state);
+  let (logs, _guard) = capture_logs();
+  let mut poller = harness.poller();
+
+  let first = poller.read_cycle_once().await.expect("1 周期目を実行できます");
+  assert_eq!((first.projects_read, first.projects_failed), (1, 0));
+
+  let second = poller.read_cycle_once().await.expect("2 周期目を実行できます");
+  assert_eq!((second.projects_read, second.projects_failed), (1, 0));
+  poller.shutdown().await;
+
+  let lines: Vec<String> = logs
+    .contents()
+    .lines()
+    .filter(|line| line.contains("定期読み取りの1サイクルを終えました。") && line.contains("cycle_ms="))
+    .map(str::to_owned)
+    .collect();
+  assert_eq!(lines.len(), 2, "2 周期分のログが出ます: {lines:?}");
+  assert!(
+    !lines[1].contains("takt_get_goal("),
+    "2 周期目は notificationCount=0 が確定済みのため takt_get_goal を呼びません: {}",
+    lines[1]
+  );
+}

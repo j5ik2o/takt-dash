@@ -95,6 +95,10 @@ pub struct Poller {
   refresh_demand:      RefreshDemand,
   /// 最後に設定から解決した読み取り間隔。周期の待ちを `effective` で計算し直すときに使います。
   config_interval:     Duration,
+  /// 全プロジェクトがアイドルかつ異常が無いときに使う読み取り間隔（`idleIntervalSeconds`）。
+  idle_interval:       Duration,
+  /// 直前のサイクル終了時点でアイドル待機条件を満たしたか。
+  idle_wait:           bool,
   /// 採用した全部読みの記録（開始時刻と、その開始時の書き込みの通し番号）。
   /// 速い段にするかの決め方（[`read_scope`]）に使います。
   full_reads:          BTreeMap<String, FullRead>,
@@ -228,6 +232,8 @@ impl Poller {
       gh_program: PathBuf::from("gh"),
       refresh_demand: RefreshDemand::new(),
       config_interval: Duration::from_secs(DEFAULT_INTERVAL_SECONDS),
+      idle_interval: Duration::from_secs(DEFAULT_INTERVAL_SECONDS),
+      idle_wait: false,
       full_reads: BTreeMap::new(),
       keys_usable: BTreeMap::new(),
       read_permits: BTreeMap::new(),
