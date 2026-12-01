@@ -515,3 +515,7 @@ impl Poller {
     }
   }
 }
+
+#[cfg(all(test, feature = "quint-mbt"))]
+#[path = "poller_activity_failure_mbt_tests.rs"]
+mod activity_failure_mbt_tests;
