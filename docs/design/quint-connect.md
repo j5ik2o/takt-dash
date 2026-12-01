@@ -231,7 +231,7 @@ TypeScript 側には有力候補として `state-stream-watchdog`（`openStateSt
 | **パイロット** | `decision-write-retry` | Rust | `backend/src/grpc/write_ledger.rs` | Phase 1 対象 |
 | **パイロット** | `state-stream-watchdog` | TS | `frontend/web/src/components/state-stream.ts` | Phase 1 対象 |
 | **高（次弾）** | `state-stream-relay` | TS | `frontend/web/src/server/state-relay.ts`, `screen-streams.ts` | `ReadableStream` の非同期 `pull` 調停アダプタを整備して追加 |
-| **高（次弾）** | `refresh-demand` | Rust | `backend/src/refresh.rs` | 純粋な登録簿状態機械で接続コストが低い |
+| **高（次弾）** | `refresh-demand` | Rust | `backend/src/refresh.rs`（`backend/src/refresh_mbt_tests.rs`） | 導入済み（`--main=fixed`, `max_samples=50`, `max_steps=150`, `seed="0x40"`。全 14 action + `init` 到達確認済み） |
 | **高（次弾）** | `poller-tiers` | Rust | `backend/src/poller.rs` / `poller_cycle.rs` | ティア判定ロジックの切り出し確認のうえ接続 |
 | **高（次弾）** | `decision-offline-actions` | TS | `frontend/web/src/state/decision-actions.ts`, `state-provider.tsx` | 純粋リデューサと確認ダイアログ状態へ接続 |
 | **中** | `decision-pending-check` | Rust | `backend/src/grpc/writes.rs` | ストア＋台帳の結合ドライバ |
