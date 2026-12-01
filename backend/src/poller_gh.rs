@@ -106,6 +106,11 @@ impl Poller {
     };
     let manager = manager.clone();
     for project in &config.projects {
+      // Remote / Unknown ではローカルの cwd で gh を起動しない。対象リポジトリを
+      // 根拠付きで特定できないため確認不能とし、自動終了依頼を出さない。
+      if !config.host_for_project(project).is_local() {
+        continue;
+      }
       let Some(adopted_sequence) = adopted_sequences.get(&project.name) else {
         continue;
       };

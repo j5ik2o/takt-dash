@@ -5,7 +5,6 @@
 //! 内側にあることを確かめてから読みます。
 
 use std::{
-  fs::{self, File},
   io::{self, Read},
   path::Path,
 };
@@ -14,7 +13,10 @@ use chrono::{DateTime, Utc};
 use serde::Deserialize;
 
 use super::{contained_dir, contained_path, REPORTS_DIRECTORY, REPORT_FILE_SUFFIX};
-use crate::domain::{InstructionId, ReportFilename, RunSlug};
+use crate::{
+  domain::{InstructionId, ReportFilename, RunSlug},
+  run_files::local,
+};
 
 /// takt の LiveInterventionFileStore が指示書のイベントを書くファイル名。
 const INTERVENTIONS_FILE: &str = "interventions.jsonl";
@@ -54,7 +56,7 @@ pub fn read_report(run_dir: &Path, filename: &ReportFilename, max_bytes: u64) ->
   let Some(reports_dir) = contained_dir(run_dir, Path::new(REPORTS_DIRECTORY)) else {
     return ContentRead::Missing;
   };
-  let path = match fs::canonicalize(reports_dir.join(filename.as_str())) {
+  let path = match local::canonicalize(&reports_dir.join(filename.as_str())) {
     | Ok(path) => path,
     | Err(error) if error.kind() == io::ErrorKind::NotFound => return ContentRead::Missing,
     | Err(error) => return ContentRead::Unreadable(format!("レポートを解決できません: {error}")),
@@ -64,7 +66,7 @@ pub fn read_report(run_dir: &Path, filename: &ReportFilename, max_bytes: u64) ->
   if !path.starts_with(&reports_dir) || !is_report || !path.is_file() {
     return ContentRead::Missing;
   }
-  let file = match File::open(&path) {
+  let file = match local::open(&path) {
     | Ok(file) => file,
     | Err(error) => return ContentRead::Unreadable(format!("レポートを開けません: {error}")),
   };
@@ -148,7 +150,7 @@ pub fn read_instructions(project_cwd: &Path, run_slug: &RunSlug) -> Instructions
     | Err(error) if error.kind() == io::ErrorKind::NotFound => return InstructionsRead::Found(Vec::new()),
     | Err(error) => return InstructionsRead::Unreadable(format!("{INTERVENTIONS_FILE} を解決できません: {error}")),
   };
-  let text = match fs::read_to_string(&path) {
+  let text = match local::read_to_string(&path) {
     | Ok(text) => text,
     | Err(error) if error.kind() == io::ErrorKind::NotFound => return InstructionsRead::Found(Vec::new()),
     | Err(error) => return InstructionsRead::Unreadable(format!("{INTERVENTIONS_FILE} を読めません: {error}")),

@@ -163,7 +163,8 @@ pub(super) fn parse_remote_run(
 /// 応答の対象 run が要求と一致するか確かめる。
 ///
 /// 一致しない応答と、対象を判断できない応答は、値を公開せず解析エラーにします
-/// （issue #80 A1）。応答に含まれていた値は診断にも出しません。
+/// （issue #80 A1）。応答に含まれていた値は診断にも出しません。要求した `runSlug` を
+/// 応答が持たない場合も、対象を判断できない応答として拒否します。
 pub(super) fn ensure_response_run(value: &Value, expected: &RunSlug) -> Result<(), ToolError> {
   match value.get("runSlug").and_then(Value::as_str) {
     | Some(slug) if slug == expected.as_str() => Ok(()),

@@ -73,6 +73,8 @@ fn sample_overview_projects() -> Vec<Project> {
     last_read_at:        Some(ts(1_731_599_000)),
     connection_state:    v1::ConnectionState::Connected as i32,
     concurrency:         2,
+    concurrency_unknown: None,
+    file_host:           None,
   }]
 }
 

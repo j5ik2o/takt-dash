@@ -226,7 +226,7 @@ impl Harness {
     write_json(
       &config_path,
       &json!({
-        "mcpServers": { "mac-mini": { "command": "node", "args": [mock_script().display().to_string(), "--state", state_path.display().to_string(), "--call-log", call_log_path.display().to_string()], "env": {} } },
+        "mcpServers": { "mac-mini": { "command": "node", "args": [mock_script().display().to_string(), "--state", state_path.display().to_string(), "--call-log", call_log_path.display().to_string()], "env": {}, "fileHost": "local" } },
         "servers": { "mac-mini": { "name": "j5ik2o-mac-mini", "kind": "Mac mini", "concurrency": 4 } },
         "projects": [ { "name": "takt-dash", "server": "mac-mini", "about": "説明", "cwd": project_dir.display().to_string() } ],
         "intervalSeconds": 30,
@@ -318,7 +318,8 @@ impl Harness {
     config["mcpServers"][&server_key] = json!({
       "command": "node",
       "args": [mock_script().display().to_string(), "--state", state_path.display().to_string()],
-      "env": {}
+      "env": {},
+      "fileHost": "local"
     });
     config["servers"][&server_key] = json!({ "name": format!("j5ik2o-{name}"), "kind": "Mac mini", "concurrency": 4 });
     config["projects"].as_array_mut().expect("プロジェクト一覧があります").push(json!({
@@ -611,7 +612,8 @@ async fn two_projects_read_independently_and_one_failure_does_not_stop_the_other
   config["mcpServers"]["mini-two"] = json!({
     "command": "node",
     "args": [mock_script().display().to_string(), "--state", state_two.display().to_string()],
-    "env": {}
+    "env": {},
+    "fileHost": "local"
   });
   config["servers"]["mini-two"] = json!({ "name": "j5ik2o-mac-mini-2", "kind": "Mac mini", "concurrency": 4 });
   config["projects"].as_array_mut().unwrap().push(json!({
@@ -2132,7 +2134,8 @@ async fn failed_event_record_does_not_stop_the_remaining_projects() {
   config["mcpServers"]["mini-two"] = json!({
     "command": "node",
     "args": [mock_script().display().to_string(), "--state", state_two.display().to_string()],
-    "env": {}
+    "env": {},
+    "fileHost": "local"
   });
   config["servers"]["mini-two"] = json!({ "name": "j5ik2o-mac-mini-2", "kind": "Mac mini", "concurrency": 4 });
   config["projects"].as_array_mut().unwrap().push(json!({
@@ -2564,7 +2567,8 @@ async fn changing_the_project_server_assignment_reads_the_new_server_state() {
     value["mcpServers"]["mini-two"] = json!({
       "command": "node",
       "args": [mock_script().display().to_string(), "--state", state_two.display().to_string()],
-      "env": {}
+      "env": {},
+      "fileHost": "local"
     });
     value["servers"]["mini-two"] = json!({ "name": "j5ik2o-mac-mini-2", "kind": "Mac mini", "concurrency": 4 });
   });

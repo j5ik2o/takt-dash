@@ -66,6 +66,7 @@ impl Harness {
             "type": "http",
             "url": server_url,
             "headers": { "Authorization": format!("Bearer {token}") },
+            "fileHost": "local",
           },
           "mac-mini-write": {
             "command": "node",
@@ -114,6 +115,7 @@ impl Harness {
             "command": "node",
             "args": [mock_script().display().to_string(), "--state", state_path.display().to_string()],
             "env": {},
+            "fileHost": "local",
           },
           "write-stdio": {
             "command": "node",
@@ -178,6 +180,7 @@ impl Harness {
             "type": "http",
             "url": server_url,
             "headers": { "Authorization": format!("Bearer {token}") },
+            "fileHost": "local",
           },
         },
         "servers": {

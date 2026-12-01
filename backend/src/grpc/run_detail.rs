@@ -117,17 +117,29 @@ impl TaktDashServiceImpl {
       .find(|task| task.run_slug.as_ref() == Some(&run_slug))
       .or_else(|| target.view.tasks.iter().find(|task| task.source_run_slug.as_deref() == Some(run_slug.as_str())))
       .cloned();
-    let run_logs = self.run_log_handle(&target.resolved.project, &target.resolved.cwd)?;
-    // 同期の解決と取っ手の取得から戻った時点で残期限を確かめ、期限を過ぎて
-    // いれば仕事を始めません。ここまでの消費はローカルの段のため、分類は
-    // ローカルの期限切れのままです（issue #80 A1）。
-    if tokio::time::Instant::now() >= deadline {
-      return Err(Status::deadline_exceeded("詳細の取得に時間がかかっています。"));
-    }
-    let read = read_run(&run_logs, run_slug.clone()).await;
-    // 指示書も run の保存場所から読みます。保存場所を読めない run は takt_get_run から
-    // 読む経路へ回るため、失敗はここで確定させず、保存場所から読めた場合にだけ返します。
-    let instructions = read_run_instructions(target.resolved.cwd.clone(), run_slug.clone()).await;
+    let local = target.resolved.host.is_local();
+    let (read, instructions) = if local {
+      let run_logs = self.run_log_handle(&target.resolved.project, &target.resolved.cwd, &target.resolved.host)?;
+      // 同期の解決と取っ手の取得から戻った時点で残期限を確かめ、期限を過ぎて
+      // いれば仕事を始めません。ここまでの消費はローカルの段のため、分類は
+      // ローカルの期限切れのままです（issue #80 A1）。
+      if tokio::time::Instant::now() >= deadline {
+        return Err(Status::deadline_exceeded("詳細の取得に時間がかかっています。"));
+      }
+      let read = read_run(&run_logs, run_slug.clone()).await;
+      // 指示書も run の保存場所から読みます。保存場所を読めない run は takt_get_run から
+      // 読む経路へ回るため、失敗はここで確定させず、保存場所から読めた場合にだけ返します。
+      let instructions = read_run_instructions(target.resolved.cwd.clone(), run_slug.clone()).await;
+      (read, instructions)
+    } else {
+      // Remote / Unknown ではローカルの run ファイルを 1 回も読まず、MCP 相当の
+      // takt_get_run 経路へ直接回します。所属による未対応は NotListed に潰さず、
+      // 固定の分類名を持つ Unsupported として扱います（設計書 §5.1）。
+      let unsupported = RunReadFailure::Unsupported(
+        target.resolved.host.unsupported_reason().unwrap_or("run-files-unsupported-unknown"),
+      );
+      (Err(unsupported.clone()), Err(unsupported))
+    };
     let goal_id = stored_run
       .as_ref()
       .and_then(|run| run.goal_id.clone())
@@ -150,6 +162,7 @@ impl TaktDashServiceImpl {
       server_connected: target.view.connected,
       server_last_read_at: optional_timestamp(target.view.last_read_at),
       public_projection_version: super::PUBLIC_PROJECTION_VERSION,
+      file_host: Some(target.resolved.host.generation_key()),
       ..Default::default()
     };
     match read {
@@ -193,7 +206,7 @@ impl TaktDashServiceImpl {
       // 保存場所の対応表に無い run と、対応表を読めない run（SSH 越しに扱うリモートのサーバーの
       // プロジェクトなど）は takt_get_run から読みます。takt_get_run でも読めなければ、保存場所の
       // 読み取りの失敗を返します。
-      | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
+      | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_) | RunReadFailure::Unsupported(_))) => {
         // 遠隔へ切り替える直前に絶対期限を確かめます。ローカルの段で
         // 尽きていたら、遠隔の作業は始めずにローカルの分類で返します。
         if tokio::time::Instant::now() >= deadline {
@@ -231,7 +244,7 @@ impl TaktDashServiceImpl {
       .collect();
     response.reports = self
       .report_registry
-      .publish(target.resolved.project.as_str(), run_slug.as_str(), &candidates)
+      .publish(target.resolved.project.as_str(), run_slug.as_str(), &target.resolved.host, &candidates)
       .into_iter()
       .map(|report| RunReport { filename: report.filename, size_bytes: report.size_bytes })
       .collect();

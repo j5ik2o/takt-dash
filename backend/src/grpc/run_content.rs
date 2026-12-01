@@ -28,7 +28,7 @@ pub(super) fn resolve_report_name(
   run_slug: &RunSlug,
   filename: ReportFilename,
 ) -> Result<ReportFilename, Status> {
-  match registry.resolve(resolved.project.as_str(), run_slug.as_str(), filename.as_str()) {
+  match registry.resolve(resolved.project.as_str(), run_slug.as_str(), &resolved.host, filename.as_str()) {
     | Some(original) => {
       ReportFilename::try_from(original.as_str()).map_err(|_| Status::not_found("レポートが見つかりません。"))
     },
@@ -49,6 +49,13 @@ pub(super) async fn read_report_body(
   filename: &ReportFilename,
   max_bytes: u64,
 ) -> Result<ContentRead, Status> {
+  if !resolved.host.is_local() {
+    // Remote / Unknown ではローカルのファイルを開かず、MCP の view report へ直接回します。
+    return match source.read_remote_report(&resolved.cwd, run_slug, filename, max_bytes).await {
+      | Ok(content) => Ok(ContentRead::Found(content)),
+      | Err(error) => Err(remote_failure_status(RunReadFailure::NotListed, &error)),
+    };
+  }
   match read_report_content(resolved.cwd.clone(), run_slug.clone(), filename.clone(), max_bytes).await {
     | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
       match source.read_remote_report(&resolved.cwd, run_slug, filename, max_bytes).await {
@@ -76,6 +83,13 @@ pub(super) async fn read_instruction_body(
   instruction_id: InstructionId,
   max_bytes: u64,
 ) -> Result<ContentRead, Status> {
+  if !resolved.host.is_local() {
+    // Remote / Unknown ではローカルの指示書を開かず、MCP の view instructions へ直接回します。
+    return match source.read_remote_instruction(&resolved.cwd, run_slug, instruction_id, max_bytes).await {
+      | Ok(content) => Ok(ContentRead::Found(content)),
+      | Err(error) => Err(remote_failure_status(RunReadFailure::NotListed, &error)),
+    };
+  }
   match run_progress::read_instruction_body(resolved.cwd.clone(), run_slug.clone(), instruction_id, max_bytes).await {
     | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
       match source.read_remote_instruction(&resolved.cwd, run_slug, instruction_id, max_bytes).await {

@@ -483,16 +483,16 @@ impl<'a> ToolSetCore<'a> {
           }
           (run, workflow, progress_data)
         },
-        | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
-          match self.read_remote_run(&run_slug).await {
-            | Ok(remote) => (remote.run_entry(task), remote.workflow, None),
-            | Err(error) if matches!(error, ToolError::Parse(_)) || degrades_to_previous(&error) => {
-              tracing::warn!(run_slug = %run_slug.as_str(), local = failure.class(), error = error.class(), "run を保存場所からも takt_get_run からも読めませんでした。前回の値を使います。");
-              runs.extend(previous_run(prev, &run_slug));
-              continue;
-            },
-            | Err(error) => return Err(error),
-          }
+        | Err(
+          failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_) | RunReadFailure::Unsupported(_)),
+        ) => match self.read_remote_run(&run_slug).await {
+          | Ok(remote) => (remote.run_entry(task), remote.workflow, None),
+          | Err(error) if matches!(error, ToolError::Parse(_)) || degrades_to_previous(&error) => {
+            tracing::warn!(run_slug = %run_slug.as_str(), local = failure.class(), error = error.class(), "run を保存場所からも takt_get_run からも読めませんでした。前回の値を使います。");
+            runs.extend(previous_run(prev, &run_slug));
+            continue;
+          },
+          | Err(error) => return Err(error),
         },
         | Err(failure) => {
           tracing::warn!(run_slug = %run_slug.as_str(), error = failure.class(), "run を保存場所から読めませんでした。前回の値を使います。");

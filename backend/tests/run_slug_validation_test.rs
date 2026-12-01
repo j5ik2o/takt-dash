@@ -34,7 +34,7 @@ async fn a_task_run_slug_that_is_not_a_single_directory_name_fails_the_project_r
   write_json(
     &config_path,
     &json!({
-      "mcpServers": { "mac-mini": { "command": "node", "args": [mock_script().display().to_string(), "--state", state_path.display().to_string()], "env": {} } },
+      "mcpServers": { "mac-mini": { "command": "node", "args": [mock_script().display().to_string(), "--state", state_path.display().to_string()], "env": {}, "fileHost": "local" } },
       "servers": { "mac-mini": { "name": "j5ik2o-mac-mini", "kind": "Mac mini", "concurrency": 4 } },
       "projects": [ { "name": "takt-dash", "server": "mac-mini", "about": "説明", "cwd": project_dir.display().to_string() } ],
       "intervalSeconds": 30,

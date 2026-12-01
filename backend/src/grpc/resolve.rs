@@ -13,7 +13,7 @@ use crate::{
   config::{load_config, Config, McpConnection},
   domain::{
     ConversationId, GoalId, InquiryId, MergeUntil, ProjectName, PullRequestNumber, RegistrationRevision, RunSlug,
-    ScreenReadLanes, ServerId, TaskName,
+    ScreenReadLanes, ServerHost, ServerId, TaskName,
   },
   mcp::{
     ApproveGoalRegistrationResult, ClientHandle, HttpReadHandle, MergeGoalPrResult, ReadToolSet, RemoteRun, ToolError,
@@ -32,6 +32,8 @@ pub(super) struct ResolvedProject {
   /// 書き込み接続先（`write_server` の接続方法）。
   pub(super) write_connection:  McpConnection,
   pub(super) cwd:               PathBuf,
+  /// 読み取り server が宣言したファイルの所属。
+  pub(super) host:              ServerHost,
   /// 画面読み取りレーンの本数。設定から解決します。
   pub(super) screen_read_lanes: ScreenReadLanes,
 }
@@ -77,6 +79,7 @@ pub(super) fn resolve_project_in(
     connection: server,
     write_connection,
     cwd: entry.cwd.clone(),
+    host: config.host_for_project(entry),
     screen_read_lanes: config.screen_read_lanes,
   })
 }

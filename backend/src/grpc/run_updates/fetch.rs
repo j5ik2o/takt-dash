@@ -12,7 +12,10 @@ use std::{
 
 use tonic::Status;
 
-use super::remote::{fetch_remote_v1, RemoteV1State, V1Outcome};
+use super::{
+  admission::V1Key,
+  remote::{fetch_remote_v1, RemoteV1State, V1Outcome},
+};
 use crate::{domain::RunSlug, grpc::resolve::ReadSource, run_progress::RunReadFailure};
 
 /// 共有取得の組の世代番号。
@@ -47,14 +50,14 @@ pub(in crate::grpc) struct V1JobEntry {
   pub(super) outcome:    tokio::sync::watch::Receiver<Option<Arc<V1JobResult>>>,
 }
 
-/// 実行中の共有取得の表。(プロジェクト, run) ごとにサービスが持ちます。
-pub(in crate::grpc) type V1Jobs = Arc<Mutex<HashMap<(String, String), V1JobEntry>>>;
+/// 実行中の共有取得の表。(プロジェクト, 所属世代, run) ごとにサービスが持ちます。
+pub(in crate::grpc) type V1Jobs = Arc<Mutex<HashMap<V1Key, V1JobEntry>>>;
 
 /// 共有取得への参加を表すガード。落ちると自分の参照だけを外し、最後の待ち手が
 /// 離れたら実行中の取得を片付けます（後続ページも遅着結果の反映も行いません）。
 pub(super) struct V1Waiter {
   pub(super) jobs:       V1Jobs,
-  pub(super) key:        (String, String),
+  pub(super) key:        V1Key,
   pub(super) generation: u64,
 }
 
@@ -81,7 +84,7 @@ impl Drop for V1Waiter {
 /// 共有取得の組1回分。開始から45秒の予算を持ち、遅い参加者は期限を延ばしません。
 pub(super) struct V1Job {
   pub(super) jobs:          V1Jobs,
-  pub(super) key:           (String, String),
+  pub(super) key:           V1Key,
   pub(super) generation:    u64,
   pub(super) state_slot:    Arc<Mutex<RemoteV1State>>,
   pub(super) snapshot:      RemoteV1State,

@@ -12,7 +12,11 @@ use super::{
   types::{LogCursor, RunLogView, RunReadFailure, RunUpdates, RunUpdatesV1},
   MAX_TRACKED_RUNS, WORKTREES_DIRECTORY,
 };
-use crate::{domain::RunSlug, run_log::InitialRead};
+use crate::{
+  domain::{RunSlug, ServerHost},
+  run_files::unsupported::UnsupportedRunFileSource,
+  run_log::InitialRead,
+};
 
 /// 1プロジェクトの run の集計。プロジェクトの cwd と、run ごとの集計を持ちます。
 ///
@@ -25,6 +29,9 @@ pub struct ProjectRunLogs {
   project_cwd:    PathBuf,
   worktrees_root: PathBuf,
   initial_read:   InitialRead,
+  /// ローカルのファイルを読まない所属の直接読み元。`Local` なら `None` で、Remote /
+  /// Unknown ではローカル I/O を行わず未対応を返して MCP 経路へ委ねます。
+  unsupported:    Option<UnsupportedRunFileSource>,
   runs:           BTreeMap<RunSlug, RunProgress>,
   v1_runs:        BTreeMap<RunSlug, RunProgress>,
   read_sequence:  u64,
@@ -47,16 +54,34 @@ impl ProjectRunLogs {
 
   /// 読み位置を持たない本体ログの読み始めを指定して集計を作る。
   pub fn with_initial_read(project_cwd: PathBuf, initial_read: InitialRead) -> Self {
+    Self::with_local_readable(project_cwd, initial_read, true)
+  }
+
+  /// ローカルのファイルを読まない集計を作る。Remote / Unknown の所属で使い、
+  /// どの読みもローカル I/O を行わず未対応（`Unsupported`）を返します。
+  pub(crate) fn unsupported(project_cwd: PathBuf, initial_read: InitialRead, host: &ServerHost) -> Self {
+    let mut logs = Self::with_local_readable(project_cwd, initial_read, false);
+    logs.unsupported = Some(UnsupportedRunFileSource::new(host.clone()));
+    logs
+  }
+
+  fn with_local_readable(project_cwd: PathBuf, initial_read: InitialRead, local_readable: bool) -> Self {
     let worktrees_root = worktrees_root(&project_cwd);
     ProjectRunLogs {
       project_cwd,
       worktrees_root,
       initial_read,
+      unsupported: if local_readable { None } else { Some(UnsupportedRunFileSource::new(ServerHost::Unknown)) },
       runs: BTreeMap::new(),
       v1_runs: BTreeMap::new(),
       read_sequence: 0,
       v1_protected: None,
     }
+  }
+
+  /// 直接読みを断る所属のときの失敗。ローカルで読める所属では `None` です。
+  fn unsupported_failure(&self) -> Option<RunReadFailure> {
+    self.unsupported.as_ref().map(UnsupportedRunFileSource::read_failure)
   }
 
   /// v1 の閲覧保護の集合を取り付ける。既に取り付けてある場合はそのままにします。
@@ -78,12 +103,18 @@ impl ProjectRunLogs {
 
   /// run を読み、前回の続きを集計へ足して現在の状態を返す。
   pub fn read(&mut self, run_slug: &RunSlug) -> Result<RunLogView, RunReadFailure> {
+    if let Some(failure) = self.unsupported_failure() {
+      return Err(failure);
+    }
     self.with_progress(run_slug, |progress| progress.read(run_slug))
   }
 
   /// run の追記分を読み、`after` の続きの行と活動の印を返す。集計の取り出し方と追い出しは
   /// [`ProjectRunLogs::read`] と同じです。
   pub fn read_updates(&mut self, run_slug: &RunSlug, after: Option<LogCursor>) -> Result<RunUpdates, RunReadFailure> {
+    if let Some(failure) = self.unsupported_failure() {
+      return Err(failure);
+    }
     self.with_progress(run_slug, |progress| progress.read_updates(run_slug, after))
   }
 
@@ -95,6 +126,9 @@ impl ProjectRunLogs {
     after: Option<LogCursor>,
     guard: Option<Arc<AtomicBool>>,
   ) -> Result<RunUpdatesV1, RunReadFailure> {
+    if let Some(failure) = self.unsupported_failure() {
+      return Err(failure);
+    }
     let protected = self.v1_protected_snapshot();
     let runs = std::mem::take(&mut self.v1_runs);
     let (result, runs) =

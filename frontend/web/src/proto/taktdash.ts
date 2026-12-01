@@ -762,8 +762,23 @@ export interface Project {
     | undefined;
   /** 接続状態（未読は UNSPECIFIED） */
   connectionState: ConnectionState;
-  /** 同時実行の上限（.takt/config.yaml の concurrency。キーが無ければ takt の既定値1） */
+  /**
+   * 既知の同時実行上限（Local 所属の .takt/config.yaml。キーが無ければ既定値1）。
+   * concurrency_unknown が true のときは 0。
+   */
   concurrency: number;
+  /**
+   * 接続先・所属未確定などにより上限が不明なとき true。
+   * 既存の proto リテラルとの互換のため optional にし、未設定は false として扱う。
+   */
+  concurrencyUnknown?:
+    | boolean
+    | undefined;
+  /**
+   * 読み取り server が宣言した所属世代の識別子（"local" / "unknown" / "remote:<host-id>"）。
+   * 既存の proto リテラルとの互換のため optional とする。
+   */
+  fileHost?: string | undefined;
 }
 
 /** タスクの状態ごとの件数を表す。 */
@@ -1365,7 +1380,11 @@ export interface GetRunDetailResponse {
   /** 公開射影の保証版（issue #80 A1。1 が現行の保証） */
   publicProjectionVersion: number;
   /** 進行図（issue #280。概要と同じ公開メッセージ） */
-  workflowProgress?: WorkflowProgressPayload | undefined;
+  workflowProgress?:
+    | WorkflowProgressPayload
+    | undefined;
+  /** この詳細を取得した時点の所属世代の識別子（"local" / "unknown" / "remote:<host-id>"）。 */
+  fileHost?: string | undefined;
 }
 
 /** run のレポートまたは指示書の本文の取得を要求する。 */
@@ -2046,6 +2065,8 @@ function createBaseProject(): Project {
     lastReadAt: undefined,
     connectionState: 0,
     concurrency: 0,
+    concurrencyUnknown: undefined,
+    fileHost: undefined,
   };
 }
 
@@ -2074,6 +2095,12 @@ export const Project: MessageFns<Project> = {
     }
     if (message.concurrency !== 0) {
       writer.uint32(64).int32(message.concurrency);
+    }
+    if (message.concurrencyUnknown !== undefined) {
+      writer.uint32(72).bool(message.concurrencyUnknown);
+    }
+    if (message.fileHost !== undefined) {
+      writer.uint32(82).string(message.fileHost);
     }
     return writer;
   },
@@ -2155,6 +2182,22 @@ export const Project: MessageFns<Project> = {
             message.concurrency = reader.int32();
             continue;
           }
+          case 9: {
+            if (tag !== 72) {
+              break;
+            }
+
+            message.concurrencyUnknown = reader.bool();
+            continue;
+          }
+          case 10: {
+            if (tag !== 82) {
+              break;
+            }
+
+            message.fileHost = reader.string();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -2193,6 +2236,16 @@ export const Project: MessageFns<Project> = {
         ? connectionStateFromJSON(object.connection_state)
         : 0,
       concurrency: isSet(object.concurrency) ? globalThis.Number(object.concurrency) : 0,
+      concurrencyUnknown: isSet(object.concurrencyUnknown)
+        ? globalThis.Boolean(object.concurrencyUnknown)
+        : isSet(object.concurrency_unknown)
+        ? globalThis.Boolean(object.concurrency_unknown)
+        : undefined,
+      fileHost: isSet(object.fileHost)
+        ? globalThis.String(object.fileHost)
+        : isSet(object.file_host)
+        ? globalThis.String(object.file_host)
+        : undefined,
     };
   },
 
@@ -2222,6 +2275,12 @@ export const Project: MessageFns<Project> = {
     if (message.concurrency !== 0) {
       obj.concurrency = Math.round(message.concurrency);
     }
+    if (message.concurrencyUnknown !== undefined) {
+      obj.concurrencyUnknown = message.concurrencyUnknown;
+    }
+    if (message.fileHost !== undefined) {
+      obj.fileHost = message.fileHost;
+    }
     return obj;
   },
 
@@ -2238,6 +2297,8 @@ export const Project: MessageFns<Project> = {
     message.lastReadAt = object.lastReadAt ?? undefined;
     message.connectionState = object.connectionState ?? 0;
     message.concurrency = object.concurrency ?? 0;
+    message.concurrencyUnknown = object.concurrencyUnknown ?? undefined;
+    message.fileHost = object.fileHost ?? undefined;
     return message;
   },
 };
@@ -7776,6 +7837,7 @@ function createBaseGetRunDetailResponse(): GetRunDetailResponse {
     logsRemoved: false,
     publicProjectionVersion: 0,
     workflowProgress: undefined,
+    fileHost: undefined,
   };
 }
 
@@ -7861,6 +7923,9 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
     }
     if (message.workflowProgress !== undefined) {
       WorkflowProgressPayload.encode(message.workflowProgress, writer.uint32(266).fork()).join();
+    }
+    if (message.fileHost !== undefined) {
+      writer.uint32(274).string(message.fileHost);
     }
     return writer;
   },
@@ -8094,6 +8159,14 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
             message.workflowProgress = WorkflowProgressPayload.decode(reader, reader.uint32());
             continue;
           }
+          case 34: {
+            if (tag !== 274) {
+              break;
+            }
+
+            message.fileHost = reader.string();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -8219,6 +8292,11 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
         : isSet(object.workflow_progress)
         ? WorkflowProgressPayload.fromJSON(object.workflow_progress)
         : undefined,
+      fileHost: isSet(object.fileHost)
+        ? globalThis.String(object.fileHost)
+        : isSet(object.file_host)
+        ? globalThis.String(object.file_host)
+        : undefined,
     };
   },
 
@@ -8305,6 +8383,9 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
     if (message.workflowProgress !== undefined) {
       obj.workflowProgress = WorkflowProgressPayload.toJSON(message.workflowProgress);
     }
+    if (message.fileHost !== undefined) {
+      obj.fileHost = message.fileHost;
+    }
     return obj;
   },
 
@@ -8342,6 +8423,7 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
     message.workflowProgress = (object.workflowProgress !== undefined && object.workflowProgress !== null)
       ? WorkflowProgressPayload.fromPartial(object.workflowProgress)
       : undefined;
+    message.fileHost = object.fileHost ?? undefined;
     return message;
   },
 };

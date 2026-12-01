@@ -136,6 +136,9 @@ struct StoreInner {
   /// Poller が検証済み bundle と観測履歴から作った進行図（issue #280）。
   /// キーは (サーバー, プロジェクト, run)。
   workflow_progress:   BTreeMap<(String, String, String), WorkflowProgressPayload>,
+  /// プロジェクトごとのリセット世代番号。所属や接続先が変わるたびに進み、
+  /// `Local → Remote → Local` の往復でも gRPC 側の旧取っ手を破棄させる（issue #281）。
+  project_generations: BTreeMap<String, u64>,
 }
 
 impl StateStore {
@@ -154,6 +157,7 @@ impl StateStore {
         questions_to_reread: BTreeMap::new(),
         terminations: BTreeMap::new(),
         workflow_progress: BTreeMap::new(),
+        project_generations: BTreeMap::new(),
       })),
     }
   }
@@ -360,6 +364,13 @@ impl StateStore {
       *slot = ProjectSlot::unread();
     }
     inner.workflow_progress.retain(|(_, name, _), _| name != project);
+    let generation = inner.project_generations.entry(project.to_owned()).or_insert(0);
+    *generation = generation.saturating_add(1);
+  }
+
+  /// プロジェクトのリセット世代番号を返す。所属や接続先が切り替わるたびに増えます。
+  pub fn project_generation(&self, project: &str) -> u64 {
+    self.inner.lock().expect("状態ストアのロックが壊れています").project_generations.get(project).copied().unwrap_or(0)
   }
 
   /// 読み取りが失敗したプロジェクトの接続状態を進める。snapshot と last_read_at は保持する。
@@ -403,6 +414,7 @@ impl StateStore {
           server_id: project.server.clone(),
           write_server_id: project.write_server.clone(),
           concurrency: project.concurrency,
+          host: project.host.clone(),
           connected: slot.is_connected(),
           connection_state: slot.connection_state,
           last_read_at: slot.last_read_at,

@@ -72,7 +72,7 @@ impl Harness {
     write_json(
       &config_path,
       &json!({
-        "mcpServers": { "mac-mini": { "command": "node", "args": [mock_script().display().to_string(), "--state", state_path.display().to_string()], "env": {} } },
+        "mcpServers": { "mac-mini": { "command": "node", "args": [mock_script().display().to_string(), "--state", state_path.display().to_string()], "env": {}, "fileHost": "local" } },
         "servers": { "mac-mini": { "name": "j5ik2o-mac-mini", "kind": "Mac mini", "concurrency": 4 } },
         "projects": [ { "name": PROJECT, "server": "mac-mini", "about": "説明", "cwd": project_dir.display().to_string() } ],
         "intervalSeconds": 30,
