@@ -10,7 +10,8 @@ import {
   type RecordEntry,
   type RecordRow,
   type StoreDatabase,
-} from "./activity-views-store";import {
+} from "./activity-views-store";
+import {
   activityCopyPayload,
   copyRef,
   overviewCopyPayload,

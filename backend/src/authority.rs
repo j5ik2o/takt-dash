@@ -124,10 +124,12 @@ impl ActivityAuthority {
     }
   }
 
-  /// 稼働中の実効設定変更で、ストアを触る前に「反映中」を確定し、世代を 1 つ進める。
+  /// 稼働中の実効設定変更で、ストアを触る前に「反映中」を確定し、成功したときだけ
+  /// 世代を 1 つ進める。確定できなければ変更を開始しない（設計 L78）。
   pub fn begin_change(&mut self) -> io::Result<()> {
+    self.write_status(STATUS_APPLYING)?;
     self.generation = self.generation.saturating_add(1);
-    self.write_status(STATUS_APPLYING)
+    Ok(())
   }
 
   /// 世代・閲覧範囲・「有効」を一括確定する。フィンガープリントは確定後だけ更新する。

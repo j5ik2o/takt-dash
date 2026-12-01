@@ -104,7 +104,7 @@ async function finish(
 function backLink(params: URLSearchParams, fromForm: boolean): ReactNode {
   return createElement(
     "p",
-    null,
+    { key: "back" },
     createElement("a", { href: listingHref(appliedParams(params, fromForm)) }, "一覧に戻る"),
   );
 }

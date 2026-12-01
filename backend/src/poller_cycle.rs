@@ -70,9 +70,8 @@ impl Poller {
       self.authority.as_mut().is_some_and(|authority| authority.effective_config_changed(effective_fingerprint));
     if config_changed {
       if let Some(authority) = self.authority.as_mut() {
-        if let Err(error) = authority.begin_change() {
-          tracing::warn!(error = %error, "アクティビティ権威の「反映中」を書けませんでした。");
-        }
+        // 変更の開始を確定できなければ、ストアを触らずにこの周期を失敗させる。
+        authority.begin_change().map_err(|source| crate::config::ConfigError::Authority { source })?;
       }
     }
     let before = match self.last_signature.take() {

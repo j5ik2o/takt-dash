@@ -121,8 +121,10 @@ function buildPicker(
 
 /** 選択集合を復元できないときに、失効した参照を持ち越さず選び直しへ案内する。 */
 async function renderSelectionLost(
+  authority: NonNullable<ReturnType<typeof readActivityAuthority>>,
   loaded: LoadedActivity,
   query: ActivityQuery,
+  params: URLSearchParams,
   snapshotRef: string | undefined,
 ): Promise<Response> {
   const retry = new URLSearchParams();
@@ -147,7 +149,11 @@ async function renderSelectionLost(
         )
       : createElement("p", null, createElement("a", { href: listingUrl(retry) }, "一覧へ戻る")),
   );
-  return htmlResponse(await renderActivityDocument("アクティビティ | taktDash", shell(loaded, notice)));
+  const html = await renderActivityDocument("アクティビティ | taktDash", shell(loaded, notice));
+  if (!sameActivityAuthority(authority, readActivityAuthority())) {
+    return renderAuthorityUnavailable(params);
+  }
+  return htmlResponse(html);
 }
 
 /** 権威照合済みの一覧文書を返す。応答直前の再照合で不一致なら何も開示しない。 */
@@ -177,7 +183,7 @@ export async function renderActivityPage(
   }
   const selection = resolveSelection(scope, query, candidateByPid, params);
   if (selection.lost) {
-    return renderSelectionLost(loaded, query, candidates.snapshotRef);
+    return renderSelectionLost(authority, loaded, query, params, candidates.snapshotRef);
   }
   const content = createElement(
     BackendUnavailableOver,
