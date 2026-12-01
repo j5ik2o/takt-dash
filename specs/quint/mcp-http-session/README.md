@@ -10,6 +10,7 @@ backend が takt-mcp の HTTP サーバーに作るセッションが、画面�
 | --- | --- |
 | `httpSession.qnt` | 状態機械、不変条件、進行の条件 |
 | `httpSession_test.qnt` | issue の筋書きを修正前と修正案でたどるテスト |
+| `mutants.sh` | 不変条件が恒真でないことと、各 action・進行の条件の到達を確かめる変異検査スクリプト |
 
 `httpSession.qnt` は遷移を 2 つの定数で切り替えます。
 
@@ -107,6 +108,29 @@ quint test httpSession_test.qnt --main=httpSession_test
 ```
 
 10 件すべて成功。`screenReadsLeaveSessionsBeforeFixTest` は、修正前の遷移で 3 回の読み取りが 3 つのセッションを残すことを固定します。`unsentWriteBecomesUnknownWithoutClassificationTest` は、共有だけの版で、届いていない書き込みが結果不明になることを固定します。
+
+### 変異検査（`mutants.sh`）
+
+```sh
+specs/quint/mcp-http-session/mutants.sh
+```
+
+リポジトリの根から実行します（既定は `STEPS=30`・`SAMPLES=50000`・`SEED=0x310`・`TRACES=1000`）。次をまとめて確かめます。
+
+- 対照：原本（`fixed`）の `safety` に違反が出ず、進行の条件 6 件すべてが 1 本以上の trace で到達すること。
+- 変異検査：6 つの不変条件すべてに対応する 8 件の 1 行変異（M01〜M08）を `fixed` で流し、全件が対象の不変条件に違反（`[violation]`、終了コード非 0）すること。
+- action 到達：`--mbt` で書き出した trace で、全 6 つの action（`arrive`・`acquire`・`call`・`lostResponse`・`stop`・`start`）が 1 回以上起きること。
+
+| 変異 | 壊す箇所 | 違反する不変条件 |
+| --- | --- | --- |
+| M01 | `acquire` で共有 slot を使わず要求ごとに新規セッションを作る | `sessionsDoNotGrowWithRequests` |
+| M02 | `acquire` で新規作成したセッションを slot に記録しない | `onlySlotSessionLives` |
+| M03 | `call` の 404 で自分の使ったセッション以外でも slot を空ける | `onlySlotSessionLives` |
+| M04 | `lostResponse` で応答を失った書き込みを結果不明にせず送り直す | `writeDeliveredAtMostOnce` |
+| M05 | `call` で停止中で届いていない書き込みを分類せず結果不明にする | `unknownMeansDelivered` |
+| M06 | `acquire` で 404 後の作り直し失敗の書き込みを結果不明にする | `unknownMeansDelivered` |
+| M07 | `lostResponse` で応答を失った書き込みを結果不明ではなく失敗として返す | `rejectedWriteNotDelivered` |
+| M08 | `lostResponse` で応答を失った読み取りの再送上限（`resent` / `retried`）を外す | `readDeliveredAtMostThreeTimes` |
 
 ## 実物で確かめたこと
 
