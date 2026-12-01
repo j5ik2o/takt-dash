@@ -105,7 +105,7 @@ test("ゴール一覧の各行は状態の文面・状態別のタスク件数�
     status: GoalStatus.GOAL_STATUS_AWAITING_MERGE,
     executionStatus: ExecutionStatus.EXECUTION_STATUS_ACTIVE,
     taskCounts: { pending: 0, running: 0, completed: 13, failed: 0, exceeded: 0, prFailed: 0 },
-    pullRequest: { number: 418, url: "https://example.test/pr/418" },
+    pullRequest: { number: 418, url: "https://example.test/pr/418", state: 0 },
   });
   const failedLast = createGoal({
     goalId: "goal-failed-last",
@@ -113,7 +113,7 @@ test("ゴール一覧の各行は状態の文面・状態別のタスク件数�
     status: GoalStatus.GOAL_STATUS_AWAITING_MERGE,
     taskCounts: { pending: 0, running: 0, completed: 7, failed: 1, exceeded: 0, prFailed: 0 },
     mergeTaskLast: TaskStatus.TASK_STATUS_FAILED,
-    pullRequest: { number: 419, url: "https://example.test/pr/419" },
+    pullRequest: { number: 419, url: "https://example.test/pr/419", state: 0 },
   });
   const running = createGoal({
     goalId: "goal-running",
@@ -128,7 +128,7 @@ test("ゴール一覧の各行は状態の文面・状態別のタスク件数�
     status: GoalStatus.GOAL_STATUS_AWAITING_MERGE,
     taskCounts: { pending: 0, running: 0, completed: 7, failed: 0, exceeded: 1, prFailed: 0 },
     mergeTaskLast: TaskStatus.TASK_STATUS_EXCEEDED,
-    pullRequest: { number: 420, url: "https://example.test/pr/420" },
+    pullRequest: { number: 420, url: "https://example.test/pr/420", state: 0 },
   });
   const prFailedLast = createGoal({
     goalId: "goal-pr-failed-last",
@@ -237,7 +237,7 @@ test("ゴール一覧はプルリクエストが無いゴールにプルリク�
         name: "リリースを準備するゴール",
         status: GoalStatus.GOAL_STATUS_AWAITING_MERGE,
         taskCounts: { pending: 0, running: 0, completed: 5, failed: 0, exceeded: 0, prFailed: 0 },
-        pullRequest: { number: 418, url: "https://example.test/pr/418" },
+        pullRequest: { number: 418, url: "https://example.test/pr/418", state: 0 },
       }),
     ],
   });

@@ -6,7 +6,7 @@ use chrono::{DateTime, Utc};
 use serde_json::json;
 
 use super::{
-  goal::parse_notification,
+  goal::{is_missing_goal_field, parse_notification},
   parse::Page,
   previous::{degrades_to_previous, inherit_previous_notifications, is_terminal, is_unchanged_terminal_goal},
   ToolError, ToolSetCore, MAX_PAGES,
@@ -128,9 +128,16 @@ impl<'a> ToolSetCore<'a> {
     let mut awaiting_merge_at: Option<DateTime<Utc>> = None;
     let mut offset = 0;
     for _ in 0..MAX_PAGES {
-      let value = self
+      let value = match self
         .call_json("takt_get_goal", json!({ "goalId": goal_id.as_str(), "path": "notifications", "offset": offset }))
-        .await?;
+        .await
+      {
+        | Ok(value) => value,
+        | Err(ToolError::Tool(error)) if is_missing_goal_field(&error) => {
+          return Ok((notifications, awaiting_merge_at));
+        },
+        | Err(error) => return Err(error),
+      };
       let page = Page::from_value(&value, "items")?;
       for item in &page.items {
         let notification = parse_notification(goal_id, item, &page.shortened)?;

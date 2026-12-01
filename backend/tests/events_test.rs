@@ -421,7 +421,10 @@ fn awaiting_merge_event_still_emits_for_open_pull_request() {
   let next = snapshot(vec![merge_goal("g1", 42)], vec![], vec![], vec![], vec![]);
   let mut terminated: std::collections::BTreeMap<GoalId, GoalTermination> = std::collections::BTreeMap::new();
   terminated.insert(GoalId::try_from("g1").expect("有効なゴール ID"), GoalTermination {
-    pull_request:   Some(PullRequestState::Open),
+    pull_request:   Some(takt_dash_backend::store::ConfirmedPullRequest {
+      number: takt_dash_backend::domain::PullRequestNumber::try_from(42).expect("有効な PR 番号"),
+      state:  PullRequestState::Open,
+    }),
     finish_request: FinishRequest::NotRequested,
   });
 

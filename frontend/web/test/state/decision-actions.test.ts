@@ -134,12 +134,12 @@ test("操作の結果に出す項目名はサーバーと対象の識別子を�
   const firstMerge: PendingDecision = {
     ...merge(),
     serverId: "mini",
-    pullRequest: { number: 418, url: "https://example.test/pr/418" },
+    pullRequest: { number: 418, url: "https://example.test/pr/418", state: 0 },
   };
   const secondMerge: PendingDecision = {
     ...merge(),
     serverId: "mini",
-    pullRequest: { number: 419, url: "https://example.test/pr/419" },
+    pullRequest: { number: 419, url: "https://example.test/pr/419", state: 0 },
   };
 
   const firstLabel = decisionLabel(firstMerge);
@@ -349,7 +349,7 @@ test("開いた後に別の PR へ変わったら送信せず再確認を促す"
   const target = openDecisionDialog(merge(), "merge");
   const changed: PendingDecision = {
     ...merge(),
-    pullRequest: { number: 419, url: "https://example.test/pr/419" },
+    pullRequest: { number: 419, url: "https://example.test/pr/419", state: 0 },
   };
 
   const resolution = resolveDecisionIntent(changed, { type: "confirm", dialog: "merge" }, { text: "" }, target);
@@ -438,7 +438,7 @@ test("開いた後に PR が変わったら、保持した対象との確認は�
   const target = opened.kind === "open" ? opened.target ?? undefined : undefined;
   const changed: PendingDecision = {
     ...merge(),
-    pullRequest: { number: 419, url: "https://example.test/pr/419" },
+    pullRequest: { number: 419, url: "https://example.test/pr/419", state: 0 },
   };
 
   const resolution = resolveDecisionIntent(changed, { type: "confirm", dialog: "merge" }, { text: "" }, target);

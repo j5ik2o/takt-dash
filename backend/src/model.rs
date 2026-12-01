@@ -11,7 +11,8 @@ use std::{
 use chrono::{DateTime, Utc};
 
 use crate::domain::{
-  ConversationId, GoalId, InquiryId, ProjectName, PullRequestNumber, RegistrationRevision, RunSlug, TaskName,
+  ConversationId, GoalId, InquiryId, ProjectName, PullRequestNumber, PullRequestState, RegistrationRevision, RunSlug,
+  TaskName,
 };
 
 /// 切り詰めた文の末尾に付ける省略記号。
@@ -221,6 +222,8 @@ pub struct GoalEntry {
   pub integration_branch:  String,
   pub pull_request_number: Option<PullRequestNumber>,
   pub pull_request_url:    Option<String>,
+  /// takt-mcp の `pullRequest.state` から確認できた状態。欠損・未知値は `None`。
+  pub pull_request_state:  Option<PullRequestState>,
   /// マージ待ちの起点（`resolve_awaiting_merge_at`）。
   /// awaiting_merge のゴールでは人のマージ待ちの起点です。awaiting_merge 通知の記録時刻と、
   /// 仕上げタスクの終了時刻と、前回の起点のうち最も遅いもので、
@@ -491,6 +494,8 @@ pub struct PendingDecision {
   pub options:             Vec<String>,
   pub pull_request_number: Option<PullRequestNumber>,
   pub pull_request_url:    Option<String>,
+  /// takt-mcp の `pullRequest.state` から確認できた状態。欠損・未知値は `None`。
+  pub pull_request_state:  Option<PullRequestState>,
   pub stale:               bool,
   /// 問い合わせの識別子。マージ待ちと承認待ちは問い合わせではないため持ちません。
   pub inquiry_id:          Option<InquiryId>,

@@ -1167,7 +1167,7 @@ async fn assert_finish_needs_current_pr(k: u64, gh_state: &str, new_pr: bool) {
   fixture.cycle(&mut poller, 0).await;
   let goal = &fixture.snapshot().goals[0].goal_id;
   assert_eq!(
-    fixture.store.termination("project", goal).unwrap().pull_request,
+    fixture.store.termination("project", goal).unwrap().pull_request.map(|pr| pr.state),
     Some(takt_dash_backend::domain::PullRequestState::Closed)
   );
   assert_eq!(count(&timeline(&manager), "takt_finish_goal"), 0);
@@ -1293,7 +1293,7 @@ async fn review_488_discarded_cycle_preserves_pr_state_and_probe_time() {
   let mut poller = fixture.poller(false).with_gh_program(fake_gh(&fixture, "OPEN"));
   fixture.cycle(&mut poller, 0).await;
   let goal = fixture.snapshot().goals[0].goal_id.clone();
-  let pr = || fixture.store.termination("project", &goal).unwrap().pull_request;
+  let pr = || fixture.store.termination("project", &goal).unwrap().pull_request.map(|pr| pr.state);
   assert_eq!(pr(), Some(PullRequestState::Open));
   let db = rusqlite::Connection::open(&fixture.db).unwrap();
   db.execute_batch("CREATE TRIGGER reject_events BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'test'); END;")
@@ -1556,7 +1556,7 @@ async fn closed_pr_is_visible_only_after_the_cycle_is_adopted() {
   let mut poller = fixture.poller(false).with_gh_program(gh.clone());
   fixture.cycle(&mut poller, 0).await;
   let goal = fixture.snapshot().goals.iter().find(|g| g.goal_id.as_str() == "g1").unwrap().goal_id.clone();
-  let pr = || fixture.store.termination("project", &goal).unwrap().pull_request;
+  let pr = || fixture.store.termination("project", &goal).unwrap().pull_request.map(|pr| pr.state);
   assert_eq!(pr(), Some(PullRequestState::Open));
   let pending = || {
     fixture
@@ -1688,4 +1688,138 @@ async fn completed_goal_drops_observation_only_merge_time() {
   let snapshot = fixture.snapshot();
   assert_eq!(snapshot.goals[0].status, GoalStatus::Completed);
   assert!(snapshot.goals[0].awaiting_merge_at.is_none());
+}
+
+#[tokio::test]
+async fn missing_notifications_field_commits_zero_count_and_preserves_goal_key() {
+  let mut state = state();
+  state["listNotificationCount"] = json!(true);
+  state["missingNotificationGoals"] = json!(["g1"]);
+  let mut fixture = Fixture::new(&state);
+  let mut poller = fixture.poller(true);
+
+  // Cycle 0 (Full): Selected field does not exist is treated as empty notifications,
+  // committing notificationCount=0 and preserving goals_key.
+  let calls0 = fixture.cycle(&mut poller, 0).await;
+  assert_eq!(count(&calls0, NOTICES), 1);
+  assert!(fixture.snapshot().notifications.is_empty());
+
+  // Cycle 1 (Fast with demand): goals_key was recorded, so no unnecessary Full upgrade.
+  let calls1 = fixture.cycle(&mut poller, 1).await;
+  assert_eq!((count(&calls1, GOALS), count(&calls1, NOTICES)), (0, 0));
+
+  // Drop demand -> Cycle 2 (Full): notificationCount=0 matches committed 0, so takt_get_goal is
+  // skipped.
+  fixture.guard.take();
+  let calls2 = fixture.cycle(&mut poller, 2).await;
+  assert_eq!((count(&calls2, GOALS), count(&calls2, NOTICES)), (1, 0));
+
+  // Later a notification is appended -> notificationCount becomes 1 -> takt_get_goal is called and
+  // reads it.
+  state["missingNotificationGoals"] = json!([]);
+  state["notifications"] = json!({"g1":[notice("n1")]});
+  fixture.save(&state);
+  let calls3 = fixture.cycle(&mut poller, 3).await;
+  assert_eq!((count(&calls3, GOALS), count(&calls3, NOTICES)), (1, 1));
+  assert_eq!(fixture.snapshot().notifications.len(), 1);
+}
+
+#[tokio::test]
+async fn idle_interval_applies_only_when_all_projects_have_no_active_tasks_and_no_failures() {
+  let mut state = state();
+  let mut fixture = Fixture::new(&state);
+  fixture.guard.take();
+  fixture.config_edit(|cfg| {
+    cfg["intervalSeconds"] = json!(30);
+    cfg["idleIntervalSeconds"] = json!(300);
+  });
+  let mut poller = fixture.poller(false);
+
+  // Pending task exists -> not idle -> stays at intervalSeconds (30s).
+  fixture.cycle(&mut poller, 0).await;
+  assert_eq!(poller.wait_interval(), Duration::from_secs(30));
+
+  // Running task exists -> not idle -> stays at intervalSeconds (30s).
+  state["tasks"] = json!([{"name":"t1","status":"running"}]);
+  fixture.sync_tasks(&state);
+  fixture.cycle(&mut poller, 1).await;
+  assert_eq!(poller.wait_interval(), Duration::from_secs(30));
+
+  // Only completed tasks (0 active tasks) and no failures -> idle -> uses idleIntervalSeconds
+  // (300s).
+  state["tasks"] = json!([{"name":"t1","status":"completed"}]);
+  fixture.sync_tasks(&state);
+  fixture.cycle(&mut poller, 2).await;
+  assert_eq!(poller.wait_interval(), Duration::from_secs(300));
+
+  // Project read failure -> not idle -> falls back to intervalSeconds (30s) so outage detection is
+  // not delayed.
+  state["isError"] = json!(["takt_list_tasks"]);
+  fixture.save(&state);
+  let failed = fixture.read(&mut poller, 3).await;
+  assert_eq!((failed.projects_read, failed.projects_failed), (0, 1));
+  assert_eq!(poller.wait_interval(), Duration::from_secs(30));
+
+  // Recovers with 0 active tasks -> idle again -> 300s.
+  state["isError"] = json!([]);
+  fixture.save(&state);
+  fixture.cycle(&mut poller, 4).await;
+  assert_eq!(poller.wait_interval(), Duration::from_secs(300));
+
+  // Unanswered goal question -> not idle -> 30s.
+  state["goalQuestions"] = json!({"g1": [question()]});
+  fixture.save(&state);
+  fixture.cycle(&mut poller, 5).await;
+  assert_eq!(poller.wait_interval(), Duration::from_secs(30));
+
+  // Answered goal question -> idle again -> 300s.
+  state["goalQuestions"]["g1"][0]["status"] = json!("answered");
+  fixture.save(&state);
+  fixture.cycle(&mut poller, 6).await;
+  assert_eq!(poller.wait_interval(), Duration::from_secs(300));
+
+  // Unanswered standalone inquiry -> not idle -> 30s.
+  state["standaloneInquiries"] = json!([question()]);
+  fixture.save(&state);
+  fixture.cycle(&mut poller, 7).await;
+  assert_eq!(poller.wait_interval(), Duration::from_secs(30));
+
+  // Clear standalone inquiries -> idle again -> 300s.
+  state["standaloneInquiries"] = json!([]);
+  fixture.save(&state);
+  fixture.cycle(&mut poller, 8).await;
+  assert_eq!(poller.wait_interval(), Duration::from_secs(300));
+
+  // Registration proposal present -> not idle -> 30s.
+  state["proposals"] = json!([{
+    "conversationId": "conv-1",
+    "revision": 1,
+    "repositoryDirectory": fixture.cwd.to_str().unwrap(),
+    "summary": "新ゴール提案",
+    "status": "pending",
+    "createdAt": "2026-11-13T09:00:00Z"
+  }]);
+  fixture.save(&state);
+  fixture.cycle(&mut poller, 9).await;
+  assert_eq!(poller.wait_interval(), Duration::from_secs(30));
+
+  // Clear proposals -> idle again -> 300s.
+  state["proposals"] = json!([]);
+  fixture.save(&state);
+  fixture.cycle(&mut poller, 10).await;
+  assert_eq!(poller.wait_interval(), Duration::from_secs(300));
+
+  // Goal in awaiting_merge -> not idle -> 30s.
+  state["goals"][0]["status"] = json!("awaiting_merge");
+  replace(&goal_file(&fixture.cwd, "g1"), state["goals"][0].to_string());
+  fixture.save(&state);
+  fixture.cycle(&mut poller, 11).await;
+  assert_eq!(poller.wait_interval(), Duration::from_secs(30));
+
+  // Goal completed -> idle again -> 300s.
+  state["goals"][0]["status"] = json!("completed");
+  replace(&goal_file(&fixture.cwd, "g1"), state["goals"][0].to_string());
+  fixture.save(&state);
+  fixture.cycle(&mut poller, 12).await;
+  assert_eq!(poller.wait_interval(), Duration::from_secs(300));
 }

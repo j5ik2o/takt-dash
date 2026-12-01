@@ -48,6 +48,7 @@ import {
   type ValidatedAnomalyThresholds,
 } from "./domain-primitives";
 import { enumFromWire, enumFromWireOrUnrecognizedName } from "./proto-values";
+import { pullRequestStateFromWire } from "./pull-request";
 import { arrayOf, toDate } from "./restore-detail";
 import { toWorkflowProgress } from "./restore-workflow-progress";
 
@@ -165,6 +166,7 @@ const toPullRequest = (raw: unknown): DashboardPullRequest | undefined => {
   return {
     number: toPullRequestNumber(value.number),
     url: String(value.url ?? ""),
+    state: pullRequestStateFromWire(value.state),
   };
 };
 

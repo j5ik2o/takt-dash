@@ -120,8 +120,9 @@ fn detect_goals(
         // 対象を仕上げタスクに絞ってから判定します。
         let prev_tasks: Vec<&crate::model::TaskEntry> = prev.tasks.iter().filter(|task| task.merge_task).collect();
         let next_tasks: Vec<&crate::model::TaskEntry> = next.tasks.iter().filter(|task| task.merge_task).collect();
-        let suppressed =
-          terminations.and_then(|records| records.get(&goal.goal_id)).is_some_and(GoalTermination::suppresses_display);
+        let suppressed = terminations
+          .and_then(|records| records.get(&goal.goal_id))
+          .is_some_and(|record| record.suppresses_display_for(goal.pull_request_number));
         let previous_wait = is_human_merge_wait(previous.status, &goal.goal_id, &prev_tasks);
         let current_wait = !suppressed && is_human_merge_wait(goal.status, &goal.goal_id, &next_tasks);
         if !previous_wait && current_wait {

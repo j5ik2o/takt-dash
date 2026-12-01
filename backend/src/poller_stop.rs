@@ -61,6 +61,18 @@ impl<T> Drop for ReadTask<T> {
   }
 }
 
+impl Poller {
+  /// 次の周期までの待機に使う基準間隔。全プロジェクトがアイドルかつ異常が無いときは
+  /// `idleIntervalSeconds`、それ以外は `intervalSeconds` を返します。
+  pub fn wait_interval(&self) -> Duration {
+    if self.idle_wait {
+      self.idle_interval
+    } else {
+      self.config_interval
+    }
+  }
+}
+
 /// 詰まりの後の待ち（#40 の設計 4）：`min(読み取り間隔, 基数 × 2^(n−1))`。
 pub(super) fn stall_wait(stalls: u32, base: Duration, config_interval: Duration) -> Duration {
   if stalls == 0 {
@@ -134,7 +146,7 @@ pub async fn run_until_stopped(poller: &mut Poller, mut stop: watch::Receiver<bo
           events_recorded = report.events_recorded,
           "定期読み取りの1サイクルを終えました。"
         );
-        poller.config_interval
+        poller.wait_interval()
       },
       | Err(error) => {
         tracing::warn!(error = %error, "定期読み取りの1サイクルを完了できませんでした。");
@@ -284,3 +296,7 @@ mod stop_deadline_tests {
     }
   }
 }
+
+#[cfg(all(test, feature = "quint-mbt"))]
+#[path = "poller_tiers_mbt_tests.rs"]
+mod tiers_mbt_tests;

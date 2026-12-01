@@ -1043,6 +1043,36 @@ test("判断待ちのページで送信中は、ボタンが無効で見出し�
   }
 });
 
+// 送信中に PR リンクへフォーカスを移した状態で SSE が切断・再接続しても、リンクのフォーカスを
+// 見出しへ奪わない（ConfirmDialog の [busy] と [disconnected] の useEffect 分離の回帰）。
+test("判断待ちのページでマージ確認の送信中にリンクへフォーカスがある状態で切断・再接続しても、リンクのフォーカスを維持する", async () => {
+  const page = await mountOperationPage(merge());
+  try {
+    await page.click(page.trigger("マージする"));
+    await page.wait(CONFIRM_DELAY_MS);
+    await page.click(page.dialogButton("confirm"));
+    assert.equal(page.sent.length, 1, "確定で1回送る");
+
+    const link = page.dialog()?.querySelector<HTMLAnchorElement>("a[href]") ?? null;
+    assert.ok(link !== null, "マージ確認ダイアログに PR リンクがある");
+    await act(async () => {
+      link.focus();
+    });
+    assertSameElement(document.activeElement, link, "送信中に PR リンクへフォーカスできる");
+
+    await page.setDisconnected(true);
+    assertSameElement(document.activeElement, link, "送信中の切断で PR リンクのフォーカスを奪わない");
+
+    await page.setDisconnected(false);
+    assertSameElement(document.activeElement, link, "送信中の再接続で PR リンクのフォーカスを奪わない");
+
+    await page.settle();
+    assert.equal(page.dialog(), null, "結果が返ったら閉じる");
+  } finally {
+    await page.unmount();
+  }
+});
+
 // 種を決めた疑似乱数（mulberry32）。失敗したときに、種と操作の列から同じ列を作り直せる。
 const random = (seed: number): (() => number) => {
   let state = seed >>> 0;

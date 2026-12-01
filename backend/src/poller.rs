@@ -95,6 +95,10 @@ pub struct Poller {
   refresh_demand:      RefreshDemand,
   /// 最後に設定から解決した読み取り間隔。周期の待ちを `effective` で計算し直すときに使います。
   config_interval:     Duration,
+  /// 全プロジェクトがアイドルかつ異常が無いときに使う読み取り間隔（`idleIntervalSeconds`）。
+  idle_interval:       Duration,
+  /// 直前のサイクル終了時点でアイドル待機条件を満たしたか。
+  idle_wait:           bool,
   /// 採用した全部読みの記録（開始時刻と、その開始時の書き込みの通し番号）。
   /// 速い段にするかの決め方（[`read_scope`]）に使います。
   full_reads:          BTreeMap<String, FullRead>,
@@ -104,8 +108,8 @@ pub struct Poller {
   read_permits:        BTreeMap<String, (usize, Arc<tokio::sync::Semaphore>)>,
   /// 試験が差し替えた接続先ごとの許可。
   permit_overrides:    BTreeMap<String, Arc<tokio::sync::Semaphore>>,
-  /// ゴールごとに最後に `gh` で確かめた周期の開始時刻（確かめの間引き）。
-  gh_last_probe:       BTreeMap<(String, GoalId), Instant>,
+  /// ゴール・PR 番号ごとに最後に `gh` で確かめた周期の開始時刻（確かめの間引き）。
+  gh_last_probe:       BTreeMap<(String, GoalId, PullRequestNumber), Instant>,
   /// プロジェクトごとの workflow の覚え（速い段だけ周期をまたいで持ちます）。
   workflows_cache:     BTreeMap<String, WorkflowCache>,
   /// workflow の覚えを最後に読み直した周期の開始時刻（覚えの期限の起点）。
@@ -228,6 +232,8 @@ impl Poller {
       gh_program: PathBuf::from("gh"),
       refresh_demand: RefreshDemand::new(),
       config_interval: Duration::from_secs(DEFAULT_INTERVAL_SECONDS),
+      idle_interval: Duration::from_secs(DEFAULT_INTERVAL_SECONDS),
+      idle_wait: false,
       full_reads: BTreeMap::new(),
       keys_usable: BTreeMap::new(),
       read_permits: BTreeMap::new(),
@@ -681,7 +687,7 @@ impl Poller {
     self.keys_usable.remove(project);
     self.workflows_cache.remove(project);
     self.workflows_cached_at.remove(project);
-    self.gh_last_probe.retain(|(name, _), _| name != project);
+    self.gh_last_probe.retain(|(name, _, _), _| name != project);
     self.previous.remove(project);
     self.run_logs.remove(project);
     self.notified.remove(project);

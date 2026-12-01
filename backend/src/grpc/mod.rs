@@ -605,7 +605,7 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
   }
 
   async fn get_goals(&self, _request: Request<GetGoalsRequest>) -> Result<Response<GetGoalsResponse>, Status> {
-    let goals = assemble_goals(&self.store.project_views());
+    let goals = assemble_goals(&self.store, &self.store.project_views());
     Ok(Response::new(GetGoalsResponse { goals }))
   }
 
