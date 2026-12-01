@@ -761,4 +761,138 @@ mod tail_boundary_tests {
     assert_eq!(resumed.records.len(), 1, "resumed tail search finishes without rescanning from offset zero");
     assert_eq!(resumed.records[0].record["iteration"], 7);
   }
+
+  fn boundary_spanning_session_file(size: usize, iteration: i64) -> Vec<u8> {
+    let boundary = size - ACTIVITY_TAIL_BYTES as usize;
+    let mut bytes = b"head\n".to_vec();
+    let prefix = format!(
+      r#"{{"kind":"provider_event","iteration":{iteration},"event":{{"type":"tool_use","data":{{"tool":"Read","text":""#
+    );
+    bytes.extend_from_slice(prefix.as_bytes());
+    assert!(bytes.len() < boundary);
+    bytes.resize(boundary, b'a');
+    bytes.extend_from_slice(b"\"}}}\n");
+    assert!(bytes.len() <= size);
+    bytes.resize(size, b' ');
+    bytes
+  }
+
+  fn initial_seek_fixture(size: usize) -> Vec<u8> {
+    let mut bytes = b"0123456789\nxxxxx".to_vec();
+    bytes.resize(size, b'x');
+    bytes
+  }
+
+  #[test]
+  fn replaced_session_file_resets_pending_record_tail_search() {
+    let root = tempfile::tempdir().unwrap();
+    let phase = root.path().join("logs/phase1-execution");
+    std::fs::create_dir_all(&phase).unwrap();
+    let size = 2 * ACTIVITY_TAIL_BYTES as usize;
+    let path = phase.join("plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl");
+    std::fs::write(&path, initial_seek_fixture(size)).unwrap();
+    let kept_old_file = File::open(&path).unwrap();
+    let old_inode = fs::metadata(&path).unwrap().ino();
+
+    let mut reader = RunLogReader::new(root.path().into(), root.path().into());
+    reader.begin_input_batch(None);
+    reader.input_budget = 16;
+    let first = reader.read_session_records(root.path());
+    assert!(reader.end_input_batch());
+    assert!(first.records.is_empty());
+
+    let replacement = root.path().join("replacement.jsonl");
+    std::fs::write(&replacement, boundary_spanning_session_file(size, 42)).unwrap();
+    fs::rename(&replacement, &path).unwrap();
+    drop(kept_old_file);
+    let new_meta = fs::metadata(&path).unwrap();
+    assert_ne!(new_meta.ino(), old_inode, "replacement creates a new inode");
+    assert_eq!(new_meta.len() as usize, size);
+
+    let mut control = RunLogReader::new(root.path().into(), root.path().into());
+    control.begin_input_batch(None);
+    control.input_budget = 2 * LINE_MAX_BYTES as u64;
+    let expected = control.read_session_records(root.path());
+    assert!(control.end_input_batch());
+    assert_eq!(expected.records.len(), 1);
+    assert_eq!(expected.skipped, 0);
+
+    reader.begin_input_batch(None);
+    reader.input_budget = 2 * LINE_MAX_BYTES as u64;
+    let resumed = reader.read_session_records(root.path());
+    assert!(reader.end_input_batch());
+    assert_eq!(resumed.skipped, 0, "replacing the inode must discard the stale seek newline");
+    assert_eq!(resumed.records.len(), 1, "the replacement file's provider_event must not be lost");
+    assert_eq!(resumed.records[0].record["iteration"], 42);
+  }
+
+  #[test]
+  fn shrunk_session_file_resets_pending_record_tail_search() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let phase = root.path().join("logs/phase1-execution");
+    std::fs::create_dir_all(&phase).unwrap();
+    let old_size = 2 * ACTIVITY_TAIL_BYTES as usize + 4096;
+    let new_size = 2 * ACTIVITY_TAIL_BYTES as usize;
+    let path = phase.join("plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl");
+    std::fs::write(&path, initial_seek_fixture(old_size)).unwrap();
+    let old_inode = fs::metadata(&path).unwrap().ino();
+
+    let mut reader = RunLogReader::new(root.path().into(), root.path().into());
+    reader.begin_input_batch(None);
+    reader.input_budget = 16;
+    let first = reader.read_session_records(root.path());
+    assert!(reader.end_input_batch());
+    assert!(first.records.is_empty());
+
+    let mut file = fs::OpenOptions::new().write(true).truncate(true).open(&path).unwrap();
+    file.write_all(&boundary_spanning_session_file(new_size, 43)).unwrap();
+    drop(file);
+    let new_meta = fs::metadata(&path).unwrap();
+    assert_eq!(new_meta.ino(), old_inode, "in-place truncation keeps the inode");
+    assert!(new_meta.len() < old_size as u64);
+
+    reader.begin_input_batch(None);
+    reader.input_budget = 2 * LINE_MAX_BYTES as u64;
+    let resumed = reader.read_session_records(root.path());
+    assert!(reader.end_input_batch());
+    assert_eq!(resumed.skipped, 0, "shrinking the file must discard the stale seek newline");
+    assert_eq!(resumed.records.len(), 1, "the truncated file's provider_event must not be lost");
+    assert_eq!(resumed.records[0].record["iteration"], 43);
+  }
+
+  #[test]
+  fn appended_session_file_keeps_pending_record_tail_search_progress() {
+    use std::io::Write;
+    let root = tempfile::tempdir().unwrap();
+    let phase = root.path().join("logs/phase1-execution");
+    std::fs::create_dir_all(&phase).unwrap();
+    let row = format!(
+      "{}\n",
+      serde_json::json!({"kind":"provider_event","iteration":9,"event":{"type":"tool_use","data":{"tool":"Read"}}})
+    );
+    let old_size = LINE_MAX_BYTES + ACTIVITY_TAIL_BYTES as usize;
+    let mut input = vec![b'x'; LINE_MAX_BYTES + 255];
+    input.push(b'\n');
+    input.extend_from_slice(row.as_bytes());
+    input.resize(old_size, b' ');
+    let path = phase.join("plan-1-550e8400-e29b-41d4-a716-446655440000.jsonl");
+    std::fs::write(&path, input).unwrap();
+
+    let mut reader = RunLogReader::new(root.path().into(), root.path().into());
+    reader.begin_input_batch(None);
+    reader.input_budget = READ_CHUNK_BYTES as u64;
+    let first = reader.read_session_records(root.path());
+    assert!(reader.end_input_batch());
+    assert!(first.records.is_empty());
+
+    fs::OpenOptions::new().append(true).open(&path).unwrap().write_all(&vec![b' '; 256]).unwrap();
+
+    reader.begin_input_batch(None);
+    reader.input_budget = (LINE_MAX_BYTES - READ_CHUNK_BYTES) as u64 + 512;
+    let resumed = reader.read_session_records(root.path());
+    assert!(reader.end_input_batch());
+    assert_eq!(resumed.records.len(), 1, "same-inode append keeps the saved seek progress");
+    assert_eq!(resumed.records[0].record["iteration"], 9);
+  }
 }
