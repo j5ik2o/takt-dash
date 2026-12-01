@@ -9,6 +9,7 @@ import { readFile } from "node:fs/promises";
 import { fileURLToPath } from "node:url";
 import { createElement, type ComponentType, type ReactElement } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
+import { JSDOM } from "jsdom";
 import {
   createActivityResponse,
   createDashboardState,
@@ -608,13 +609,8 @@ test("prefers-reduced-motion では全画面の実行中の点を静止させる
   }
 });
 
-test("アクティビティの出来事行の点は静止させる", async () => {
-  const css = await readCss();
-  const animation = requireDeclaration(css, /^\.ev\s+\.kl\s+\.dot$/, "animation", ".ev .kl .dot");
-  assert.equal(animation.toLowerCase(), "none", "出来事行の点はアニメーションしない");
-});
-
-const activityRowFor = (kind: ActivityKind): string => {
+// 状態点の色と動きは #79 の本番 Chrome 検査で観測する。ここでは読み上げる種類を照合する。
+const activityRowFor = (kind: ActivityKind): Element => {
   const base = createActivityResponse();
   const response: GetActivityResponse = {
     ...base,
@@ -629,28 +625,21 @@ const activityRowFor = (kind: ActivityKind): string => {
     ],
   };
   const html = renderPage(ActivityPage, { state: createDashboardState(), response, now: NOW });
-  const row = /<li class="ev[\s\S]*?<\/li>/.exec(html)?.[0];
-  if (row === undefined) {
-    assert.fail(`kind ${kind} の出来事行が描画されていない`);
-  }
+  const row = JSDOM.fragment(html).querySelector("ul.events > li.ev");
+  assert.ok(row, `kind ${kind} の出来事行が描画されている`);
   return row;
 };
 
-test("アクティビティの出来事行は種類ごとの状態を点とラベルへ描画する", () => {
-  const live = activityRowFor(ActivityKind.ACTIVITY_KIND_RUN_STARTED);
-  assert.match(live, /class="dot live"/, "run の開始は実行中の点にする");
-  assert.doesNotMatch(live, /class="kl warn"/, "run の開始は警告のラベルにしない");
-  assert.doesNotMatch(live, /class="ev warn"/, "run の開始は注意の行にしない");
-
-  const warn = activityRowFor(ActivityKind.ACTIVITY_KIND_INQUIRY);
-  assert.match(warn, /class="ev warn"/, "問い合わせは注意の行にする");
-  assert.match(warn, /class="kl warn"/, "問い合わせは警告のラベルにする");
-  assert.match(warn, /class="dot warn"/, "問い合わせは警告の点にする");
-
-  const idle = activityRowFor(ActivityKind.ACTIVITY_KIND_PAUSED);
-  assert.match(idle, /class="dot idle"/, "一時停止は待機の点にする");
-  assert.doesNotMatch(idle, /class="kl warn"/, "一時停止は警告のラベルにしない");
-  assert.doesNotMatch(idle, /class="ev warn"/, "一時停止は注意の行にしない");
+test("アクティビティの出来事行は種類名と要対応の区別を保つ", () => {
+  for (const [kind, label, warning] of [
+    [ActivityKind.ACTIVITY_KIND_RUN_STARTED, "run の開始", false],
+    [ActivityKind.ACTIVITY_KIND_INQUIRY, "問い合わせ", true],
+    [ActivityKind.ACTIVITY_KIND_PAUSED, "一時停止", false],
+  ] as const) {
+    const row = activityRowFor(kind);
+    assert.equal(row.children.item(1)?.textContent, label);
+    assert.equal(row.classList.contains("warn"), warning);
+  }
 });
 
 test("接続の切断と復帰は別の行になり、それぞれの種類の状態で表示する", () => {
@@ -675,16 +664,7 @@ test("接続の切断と復帰は別の行になり、それぞれの種類の�
     ],
   };
   const html = renderPage(ActivityPage, { state: createDashboardState(), response, now: NOW });
-  const rows = html.match(/<li class="ev[\s\S]*?<\/li>/g) ?? [];
-  assert.equal(rows.length, 2, "切断と復帰は別の行になる");
-  const restoredRow = rows[0]!;
-  assert.match(restoredRow, /接続の復帰/, "復帰の行は復帰の種類で出す");
-  assert.doesNotMatch(restoredRow, /class="ev warn"/, "復帰の行は注意の行にしない");
-  assert.doesNotMatch(restoredRow, /class="kl warn"/, "復帰の行は警告のラベルにしない");
-  assert.match(restoredRow, /class="dot live"/, "復帰の行は実行中の点にする");
-  const lostRow = rows[1]!;
-  assert.match(lostRow, /接続の切断/, "切断の行は切断の種類で出す");
-  assert.match(lostRow, /class="ev warn"/, "切断の行は注意の行にする");
-  assert.match(lostRow, /class="kl warn"/, "切断の行は警告のラベルにする");
-  assert.match(lostRow, /class="dot warn"/, "切断の行は警告の点にする");
+  const rows = [...JSDOM.fragment(html).querySelectorAll("ul.events > li.ev")];
+  assert.deepEqual(rows.map((row) => [row.children.item(1)?.textContent, row.classList.contains("warn")]),
+    [["接続の復帰", false], ["接続の切断", true]]);
 });

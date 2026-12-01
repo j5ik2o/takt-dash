@@ -117,7 +117,7 @@ const daysOf = (document: Document): RenderedDay[] =>
     rows: Array.from(day.querySelectorAll("ul.events > li.ev"), (row) => ({
       time: normalize(row.querySelector("time")?.textContent),
       dateTime: row.querySelector("time")?.getAttribute("datetime") ?? null,
-      message: normalize(row.querySelector(".msg")?.textContent),
+      message: normalize(row.children.item(2)?.textContent),
     })),
   }));
 
