@@ -197,6 +197,21 @@ struct SessionFileState {
   seek:       Option<(u64, Option<u64>)>,
 }
 
+/// セッション記録側の末尾探索の途中経過。探索を再開する前に現在のファイルの
+/// 識別情報と照合し、置き換え（inode の変化）や縮小の後は、古い経過を捨てて
+/// 最初から探索し直します。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct SessionRecordSeek {
+  /// 探索を始めたときのファイルの inode。
+  inode:        u64,
+  /// そのとき確認したファイルの大きさ。これより縮んだら置き換えとして扱います。
+  size:         u64,
+  /// 探索済みの位置。
+  position:     u64,
+  /// そこまでで最後に見た改行の位置。
+  last_newline: Option<u64>,
+}
+
 /// ディレクトリ巡回の1頁が返る時点の周回の状態。`Completed` は正常終了、
 /// `Failed` は列挙のエラーがあったままの終了、`Open` は周回の途中です。
 /// 消失の確定に使えるのは、正常終了した周回だけです。
@@ -254,7 +269,7 @@ pub struct RunLogReader {
   /// 周回に対してだけ行います。
   session_record_cursor_rounds: std::collections::HashMap<PathBuf, u64>,
   /// セッション記録側の末尾探索の途中経過（活動側の状態とは別に持ちます）。
-  session_record_seek: std::collections::HashMap<PathBuf, (u64, Option<u64>)>,
+  session_record_seek: std::collections::HashMap<PathBuf, SessionRecordSeek>,
   /// このバッチで読んでよい残りバイト数。本体・付随・セッション・活動集計で共有します。
   /// 既定は無制限で、追記読みのバッチ（[`RunLogReader::begin_input_batch`]）だけが
   /// 1 MiB の上限を適用します。要約・詳細の集計読みは従来どおり全体を読みます。

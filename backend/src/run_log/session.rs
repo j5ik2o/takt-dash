@@ -27,8 +27,9 @@ use serde_json::Value;
 
 use super::{
   contained_dir, projection::record_kind, public_kind, public_tool_name, record_work_estimate, sanitize, Cursor,
-  LinePump, PumpedLine, RunLogReader, SessionActivity, SessionFileState, LINE_MAX_BYTES, LOGS_DIRECTORY,
-  PHASE1_DIRECTORY, READ_CHUNK_BYTES, SESSION_LOG_SIDECAR_SUFFIXES, TOOL_USE_MARKER, WORKING_TRIP_BYTES,
+  LinePump, PumpedLine, RunLogReader, SessionActivity, SessionFileState, SessionRecordSeek, LINE_MAX_BYTES,
+  LOGS_DIRECTORY, PHASE1_DIRECTORY, READ_CHUNK_BYTES, SESSION_LOG_SIDECAR_SUFFIXES, TOOL_USE_MARKER,
+  WORKING_TRIP_BYTES,
 };
 
 /// 付随・セッションの入口から読んだ公開記録1件（issue #80 A1）。
@@ -440,7 +441,12 @@ impl RunLogReader {
             // 初めて読む phase1 のファイルは、活動と同じ末尾64KiBの境界から
             // 読み始めます。境界の探索が終わるまでは読みを始めず、途中経過は
             // 記録側だけの状態へ残して、次の読みで続きから探索します。
-            let mut progress = self.session_record_seek.get(&path).copied();
+            // 途中経過は、同じ inode のまま縮んでいないファイルのときだけ
+            // 引き継ぎます。置き換えや縮小の後は、保存した探索位置と改行位置が
+            // 新しい内容のものではないため、捨てて最初から探索し直します。
+            let mut progress = self.session_record_seek.get(&path).and_then(|seek| {
+              (seek.inode == inode && metadata.len() >= seek.size).then_some((seek.position, seek.last_newline))
+            });
             let started = File::open(&path).ok().and_then(|mut file| {
               tail_start(&mut file, metadata.len(), &mut self.input_budget, &self.batch_guard, &mut progress)
             });
@@ -457,8 +463,9 @@ impl RunLogReader {
               },
               | None => {
                 match progress {
-                  | Some(progress) => {
-                    self.session_record_seek.insert(path.clone(), progress);
+                  | Some((position, last_newline)) => {
+                    let seek = SessionRecordSeek { inode, size: metadata.len(), position, last_newline };
+                    self.session_record_seek.insert(path.clone(), seek);
                   },
                   | None => {
                     self.session_record_seek.remove(&path);
