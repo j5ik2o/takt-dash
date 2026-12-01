@@ -272,10 +272,25 @@ async fn group3_run_progress_generation_skipped_head_restarted_and_observation_c
 
 #[tokio::test]
 async fn group4_grpc_projection_hides_non_public_fields_and_degrades_without_runtime_binding() {
-  let harness = seeded_harness(json!({}));
+  let state = json!({
+    "tasks": [
+      { "name": "develop", "goalId": "g1", "status": "running", "startedAt": "2026-11-13T09:00:00Z", "runSlug": "run-1", "currentStep": "develop" }
+    ]
+  });
+  let harness = seeded_harness(state);
   let fixture = setup_local_run(&harness);
   let manifest_path = write_bundle(&fixture.run_dir("run-1"), DEF_JSON, DEF_SHA256);
   let raw_path_bytes = manifest_path.to_string_lossy().into_owned().into_bytes();
+
+  let mut poller = Poller::new(
+    harness.config_path().to_path_buf(),
+    harness.activity.clone(),
+    harness.store.clone(),
+    harness.changes.clone(),
+    harness.registry.clone(),
+  );
+  poller.read_cycle_once().await.expect("1サイクルを実行できます");
+  poller.shutdown().await;
 
   let (overview, detail) = fetch_overview_and_detail(&harness).await;
   let run_bytes = overview.runs.first().expect("run-1 が含まれる").encode_to_vec();
