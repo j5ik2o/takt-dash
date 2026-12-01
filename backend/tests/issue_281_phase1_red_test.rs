@@ -296,6 +296,7 @@ async fn red_3_unknown_host_never_reads_local_config_or_run_files() {
     ],
     "runs": {
       "r1": {
+        "runSlug": "r1",
         "workflow": WORKFLOW_REMOTE,
         "status": "running",
         "currentStep": "implement",
