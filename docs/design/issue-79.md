@@ -331,8 +331,8 @@ DB 自体を読めない場合は一時障害として表示し、失効や候�
 #### Rust 発行者の更新順序
 
 - [起動処理](../../backend/src/main.rs) と [定期読み取りの周期](../../backend/src/poller_cycle.rs) が排他ロック（`activity-authority.lock`）の下で権威ファイルを書き換える。
-  1. 起動時は `StateStore::new`・gRPC 待ち受け・poller 開始より前に `status: "applying"` と新しい `publisherId`・`publisherPid` を永続化する。初期設定の適用と基準破棄が終わった時点で `status: "active"` と `generation`・`scope` を一括確定する。
-  2. 稼働中の周期でサーバー・プロジェクト・接続方式・接続先・`cwd` の実効設定が変わった場合は、`StateStore` の更新前に `status: "applying"` を永続化し、`set_servers`・`set_projects`・`sync_clients`・`sync_reads`・旧基準の破棄を終えた時点で `generation + 1` と `status: "active"` を一括確定する。実効設定が変わらなければ世代を維持する。
+  1. 起動時は [起動処理](../../backend/src/main.rs) で `TcpListener::bind` に成功した後・`StateStore::new` より前に `status: "applying"` と新しい `publisherId`・`publisherPid` を永続化する。待ち受け確保より前には書き換えないため、重複起動による `EADDRINUSE` 終了で稼働中プロセスの権威ファイルを破壊しない。再起動時は排他ロックの下でディスク上の既存 `generation` を読み取り、存在すれば `generation + 1`（初回は `1`）へ単調増加させて、24 時間 TTL 内の旧参照との世代衝突を防ぐ。初期設定の適用と基準破棄が終わった時点で `status: "active"` と新しい `generation`・`scope` を一括確定する。
+  2. 稼働中の周期でサーバー・プロジェクト・接続方式・接続先・`cwd` の実効設定が変わった場合は、`StateStore` の更新前に `status: "applying"` を永続化し、`set_servers`・`set_projects`・`sync_clients`・`sync_reads` に加え、実効設定差分から生じる `stdio` レーンの `rebuilt` による旧基準破棄までを `status: "active"` の確定前に完了させる。そのうえで `generation + 1` と `status: "active"` を一括確定する。実効設定が変わらなければ世代を維持する。
 
 #### BFF の照合・複合スコープ鍵・フェイルクローズ
 

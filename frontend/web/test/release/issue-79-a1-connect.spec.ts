@@ -2,130 +2,38 @@
 // PR #491（#80 A1）合流後の最新 main 上で、未接続の契約が赤（表明失敗）に
 // なることを固定する。接続の本番実装が済むとすべて緑へ転じる。
 import assert from "node:assert/strict";
-import { existsSync } from "node:fs";
-import { mkdtemp, rm, writeFile } from "node:fs/promises";
-import { createRequire } from "node:module";
+import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
 import { status } from "@grpc/grpc-js";
-import { JSDOM } from "jsdom";
 import { NextRequest } from "next/server";
 import { GET as getActivityDocument } from "../../app/activity-document/route.ts";
 import { GET as getActivityProjects } from "../../app/activity/projects/route.ts";
 import { GET as getActivityChanges } from "../../app/api/activity/changes/v1/route.ts";
 import { GET as getStateStream } from "../../app/api/state/route.ts";
-import { BACKEND_ADDR_ENV, closeBackendClient } from "../../src/grpc/client.ts";
+import { BACKEND_ADDR_ENV } from "../../src/grpc/client.ts";
 import { DashboardState } from "../../src/proto/taktdash.ts";
 import { ACTIVITY_VIEWS_DB_ENV, ACTIVITY_VIEWS_ID_ENV } from "../../src/state/activity-views.ts";
 import { createScreenId, withStreamTicket } from "../../src/state/stream-ticket.ts";
 import { createMixedProjectionState } from "../support/fixtures.ts";
 import { startTaktDashServer, type ServerBehavior } from "../support/grpc-server.ts";
+import {
+  ACTIVITY_FRAME,
+  AUTHORITY_PATH_ENV,
+  assertFailClosed,
+  authority,
+  countStoredRecords,
+  extractViewRef,
+  parseDocument,
+  readFirstEvent,
+  runChangesScript,
+  waitUntil,
+  withEnv,
+  writeAuthority,
+  type AuthorityRecord,
+} from "../support/issue-79-a1-connect-helpers.ts";
 import { activityFixture, QUESTION_TAIL } from "../support/issue-79-activity-fixtures.ts";
-
-const AUTHORITY_PATH_ENV = "TAKTDASH_ACTIVITY_AUTHORITY_PATH";
-const ACTIVITY_FRAME = 'data: {"v":1,"type":"activity-changed"}';
-
-type AuthorityRecord = {
-  version: 1;
-  dashboardId: string;
-  publisherId: string;
-  publisherPid: number;
-  generation: number;
-  status: "applying" | "active";
-  scope: string;
-};
-
-type SqliteDb = { prepare(sql: string): { get(): unknown }; close(): void };
-const { DatabaseSync } = createRequire(import.meta.url)("../../src/state/activity-store.mjs") as {
-  DatabaseSync: new (path: string, options?: { readOnly?: boolean }) => SqliteDb;
-};
-
-const authority = (overrides: Partial<AuthorityRecord> = {}): AuthorityRecord => ({
-  version: 1,
-  dashboardId: "dash-alpha",
-  publisherId: "boot-1",
-  publisherPid: process.pid,
-  generation: 1,
-  status: "active",
-  scope: "scope-a",
-  ...overrides,
-});
-
-const readFirstEvent = async (reader: ReadableStreamDefaultReader<Uint8Array>): Promise<string> => {
-  const decoder = new TextDecoder();
-  let buffer = "";
-  while (!buffer.includes("\n\n")) {
-    const { value, done } = await reader.read();
-    if (done) throw new Error("イベントが届く前にストリームが終了しました");
-    buffer += decoder.decode(value, { stream: true });
-  }
-  return buffer.slice(0, buffer.indexOf("\n\n"));
-};
-
-const waitUntil = async (predicate: () => boolean, timeoutMs = 1_500): Promise<boolean> => {
-  const deadline = Date.now() + timeoutMs;
-  while (!predicate() && Date.now() < deadline) {
-    await new Promise((resolve) => setTimeout(resolve, 15));
-  }
-  return predicate();
-};
-
-const withEnv = async <T>(overrides: Record<string, string | undefined>, run: () => Promise<T>): Promise<T> => {
-  await closeBackendClient();
-  const previous = new Map<string, string | undefined>();
-  for (const [key, value] of Object.entries(overrides)) {
-    previous.set(key, process.env[key]);
-    if (value === undefined) delete process.env[key];
-    else process.env[key] = value;
-  }
-  try {
-    return await run();
-  } finally {
-    await closeBackendClient();
-    for (const [key, value] of previous) {
-      if (value === undefined) delete process.env[key];
-      else process.env[key] = value;
-    }
-  }
-};
-
-const writeAuthority = (path: string, record: AuthorityRecord): Promise<void> =>
-  writeFile(path, JSON.stringify(record), "utf8");
-
-const countStoredRecords = (dbPath: string): number => {
-  if (!existsSync(dbPath)) return 0;
-  const db = new DatabaseSync(dbPath, { readOnly: true });
-  try {
-    const row = db.prepare("SELECT COUNT(*) AS count FROM records").get() as { count: number };
-    return row.count;
-  } finally {
-    db.close();
-  }
-};
-
-const parseDocument = (html: string, url: string) => {
-  const dom = new JSDOM(html, { url });
-  const doc = dom.window.document;
-  const rows = doc.querySelectorAll("ul.events > li.ev").length;
-  const candidateNames = [...doc.querySelectorAll('input[type="checkbox"][name="pid"]')]
-    .map((input) => (input as HTMLInputElement).labels?.[0]?.textContent ?? "")
-    .sort();
-  const text = (doc.body.textContent ?? "").replace(/\s+/g, " ").trim();
-  const links = [...doc.querySelectorAll("a[href]")].map((a) => a.getAttribute("href") ?? "");
-  const scripts = [...doc.querySelectorAll("script")].map((script) => script.textContent ?? "");
-  dom.window.close();
-  return { rows, candidateNames, text, links, scripts };
-};
-
-const extractViewRef = (links: readonly string[]): string => {
-  for (const href of links) {
-    if (!href.startsWith("/activity/projects?")) continue;
-    const view = new URL(href, "http://localhost").searchParams.get("view");
-    if (view !== null && view !== "") return view;
-  }
-  throw new Error("候補画面への view 参照が見つかりません");
-};
 
 test("#79 共有経路接続：/api/state から /api/activity/changes/v1 への同一画面切替で旧 WatchState を閉じる", async () => {
   const fixture = activityFixture("normal");
@@ -147,7 +55,7 @@ test("#79 共有経路接続：/api/state から /api/activity/changes/v1 への
       const stateReader = stateRes.body!.getReader();
       await readFirstEvent(stateReader);
 
-      const activityRes = getActivityChanges(
+      const activityRes = await getActivityChanges(
         new NextRequest(withStreamTicket("http://localhost/api/activity/changes/v1", { screen, attempt: 2 }), { signal: activityAbort.signal }),
       );
       assert.equal(activityRes.status, 200);
@@ -184,7 +92,7 @@ test("#79 共有経路接続：/api/activity/changes/v1 から /api/state への
   const stateAbort = new AbortController();
   try {
     await withEnv({ [BACKEND_ADDR_ENV]: server.address }, async () => {
-      const activityRes = getActivityChanges(
+      const activityRes = await getActivityChanges(
         new NextRequest(withStreamTicket("http://localhost/api/activity/changes/v1", { screen, attempt: 1 }), { signal: activityAbort.signal }),
       );
       assert.equal(activityRes.status, 200);
@@ -232,7 +140,7 @@ test("#79 共有経路接続：経路をまたいだ古い attempt は HTTP 204 
       const readerA = activeState.body!.getReader();
       await readFirstEvent(readerA);
       const watchesBeforeA = server.watchRequests.length;
-      const staleActivity = getActivityChanges(
+      const staleActivity = await getActivityChanges(
         new NextRequest(withStreamTicket("http://localhost/api/activity/changes/v1", { screen: screenA, attempt: 1 })),
       );
       assert.equal(staleActivity.status, 204, "通常経路に新しい試行があれば古い専用通知を 204 で拒否する");
@@ -242,7 +150,7 @@ test("#79 共有経路接続：経路をまたいだ古い attempt は HTTP 204 
 
       const screenB = createScreenId();
       const abortB = new AbortController();
-      const activeActivity = getActivityChanges(
+      const activeActivity = await getActivityChanges(
         new NextRequest(withStreamTicket("http://localhost/api/activity/changes/v1", { screen: screenB, attempt: 2 }), { signal: abortB.signal }),
       );
       const readerB = activeActivity.body!.getReader();
@@ -261,7 +169,7 @@ test("#79 共有経路接続：経路をまたいだ古い attempt は HTTP 204 
   }
 });
 
-test("#79 共有経路接続：専用通知のクライアントスクリプトは ticket（screen・attempt）と離脱時解放を備える", async () => {
+test("#79 共有経路接続：専用通知のクライアントスクリプトは getRandomValues・再接続 attempt 増加・pagehide 解放を備える", async () => {
   const fixture = activityFixture("normal");
   const server = await startTaktDashServer({ overview: fixture.state, activity: fixture.activity });
   const dir = await mkdtemp(join(tmpdir(), "issue79-connect-script-"));
@@ -277,10 +185,29 @@ test("#79 共有経路接続：専用通知のクライアントスクリプト�
       },
       async () => {
         const res = await getActivityDocument(new Request("http://localhost/activity"));
-        const script = parseDocument(await res.text(), "http://localhost/activity").scripts.join("\n");
-        assert.match(script, /screen=/, "専用通知スクリプトが screen チケットを付与する");
-        assert.match(script, /attempt=/, "専用通知スクリプトが attempt チケットを付与する");
-        assert.match(script, /pagehide/, "画面離脱時に EventSource を閉じて購読を解放する");
+        const runtime = runChangesScript(await res.text());
+        try {
+          assert.ok(runtime.getRandomCalls() >= 1, "LAN 互換のため crypto.getRandomValues で screen を生成する");
+          assert.equal(runtime.opened.length, 1);
+          const firstUrl = new URL(runtime.opened[0]!.url, "http://localhost");
+          assert.equal(firstUrl.pathname, "/api/activity/changes/v1");
+          assert.match(firstUrl.searchParams.get("screen") ?? "", /^[0-9a-f]{32}$/, "32桁16進の screen を付与する");
+          assert.equal(firstUrl.searchParams.get("attempt"), "1", "初回接続の attempt は 1");
+
+          runtime.opened[0]!.fireError();
+          runtime.flushTimers();
+          assert.equal(runtime.opened[0]!.closed, true, "再接続前に旧 EventSource を閉じる");
+          assert.equal(runtime.opened.length, 2, "切断後に専用通知へ再接続する");
+          const secondUrl = new URL(runtime.opened[1]!.url, "http://localhost");
+          assert.equal(secondUrl.pathname, "/api/activity/changes/v1", "再接続先も専用通知に限定する");
+          assert.equal(secondUrl.searchParams.get("screen"), firstUrl.searchParams.get("screen"));
+          assert.equal(secondUrl.searchParams.get("attempt"), "2", "再接続で attempt が 2 へ増える");
+
+          runtime.dispatchPagehide();
+          assert.equal(runtime.opened[1]!.closed, true, "pagehide で現在の EventSource を閉じる");
+        } finally {
+          runtime.close();
+        }
       },
     );
   } finally {
@@ -289,7 +216,7 @@ test("#79 共有経路接続：専用通知のクライアントスクリプト�
   }
 });
 
-test("#79 権威接続：権威欠落・applying・停止済み発行者でフェイルクローズし DB へ保存しない", async () => {
+test("#79 権威接続：権威欠落・applying・停止済み発行者で一覧・候補ともにフェイルクローズし DB へ保存しない", async () => {
   const fixture = activityFixture("normal");
   const server = await startTaktDashServer({ overview: fixture.state, activity: fixture.activity });
   const dir = await mkdtemp(join(tmpdir(), "issue79-connect-failclosed-"));
@@ -314,12 +241,10 @@ test("#79 権威接続：権威欠落・applying・停止済み発行者でフ�
           [AUTHORITY_PATH_ENV]: authorityPath,
         },
         async () => {
-          const res = await getActivityDocument(new Request("http://localhost/activity?kind=inquiry&server=s1"));
-          assert.equal(res.headers.get("cache-control"), "private, no-store");
-          const parsed = parseDocument(await res.text(), "http://localhost/activity?kind=inquiry&server=s1");
-          assert.match(parsed.text, /閲覧範囲を確認できません/, `${label} で閲覧範囲未確認の案内を出す`);
-          assert.equal(parsed.rows, 0, `${label} でアクティビティ行を開示しない`);
-          assert.equal(parsed.candidateNames.length, 0, `${label} で候補名を開示しない`);
+          const listUrl = "http://localhost/activity?kind=inquiry&server=s1&sel=leaked-sel-ref";
+          await assertFailClosed(await getActivityDocument(new Request(listUrl)), listUrl, `${label}(一覧)`, "leaked-sel-ref");
+          const projectsUrl = "http://localhost/activity/projects?view=leaked-view-ref&kind=inquiry&server=s1";
+          await assertFailClosed(await getActivityProjects(new Request(projectsUrl)), projectsUrl, `${label}(候補)`, "leaked-view-ref");
           assert.equal(countStoredRecords(dbPath), 0, `${label} で専用 DB へ新規保存しない`);
         },
       );
