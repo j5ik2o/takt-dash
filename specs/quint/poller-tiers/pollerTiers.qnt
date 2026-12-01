@@ -19,6 +19,7 @@ module pollerTiers {
 
   // 1 目盛り = 1 秒（本番の数を縮めた値。README の「モデルの範囲」）。
   pure val CONFIG = 10       // intervalSeconds（遅い段の間隔）
+  pure val IDLE_CONFIG = 20  // idleIntervalSeconds（アイドル時の間隔）
   pure val FAST = 1          // 要求があるときの実効間隔（effective）
   pure val STALL_BASE = 3    // 詰まりの後の待ちの最初の値
   pure val TIMEOUT = 3       // 道具 1 回の時間切れ（READ_TIMEOUT_SECONDS）
@@ -64,19 +65,23 @@ module pollerTiers {
     taktNotifs: int,          // ゴールの通知の件数（追記だけ）
     taktTaskChanged: bool,    // 記録（keys）：最後に tasks を読んだ周期の後に、ゴールに属すタスクが変わった
     goalTaskVer: int,         // world：ゴールに属すタスクの版（taskChange で進む）
+    worldIdle: bool,          // world：稼働タスク・判断待ちがすべて 0 件のアイドル状態か
     // ---- 周期の始めに写した world ----
     sTasksVer: int, sTasksStat: int, sTasksSettled: bool,
     sGoalsVer: int, sGoalsStat: int, sGoalsSettled: bool,
     sOutsideVer: int, sWriteEffect: int, listedNotifs: int, seenTaskChange: bool, sGoalTaskVer: int,
+    sIdle: bool,
     // ---- view（採用した snapshot） ----
     shownTasks: int, shownGoals: int, shownOutside: int, shownWriteEffect: int, shownNotifs: int,
     shownGoalTaskVer: int,    // 見せているタスクが含むゴールに属すタスクの版
     goalsBasisVer: int,       // 見せているゴールを読んだ周期の始めの、ゴールに属すタスクの版
+    shownIdle: bool,          // 採用した snapshot がアイドル状態か
     readCount: int,           // 通知を読めたと記録した件数（NONE：記録なし）
     lastGoalsReadStart: int,  // ゴールを読んで採用した最後の周期の開始
     outsideUnshownSince: int, // 見せていない外の欄の変化のうち、いちばん早いものの時刻（NONE：無い）
     goalsChangedSinceRead: bool, // ゴールを読んで採用した後に goal.json が変わった
     // ---- keys（記録した鍵） ----
+    idleWait: bool,           // 次の待機で IDLE_CONFIG を使うか（poller の判断）
     recTasks: bool, recTasksStat: int, recTasksContent: int, recTasksSettled: bool,
     recGoals: bool, recGoalsStat: int, recGoalsSettled: bool,
     recGoalsContent: int,     // 記録した goal.json の中身（落ち着く前の記録は、次の周期に中身で比べる）
@@ -96,10 +101,11 @@ module pollerTiers {
   type Fired = {
     begin: int, finishFast: int, finishFull: int, finishStalled: int, discardByWrite: int,
     demandOn: int, demandOff: int, write: int, notify: int, goalWrite: int, tasksWrite: int,
-    sameContentRewrite: int, sameGrainRewrite: int, sameGrainGoalWrite: int, outsideChange: int, taskChange: int, tick: int,
+    sameContentRewrite: int, sameGrainRewrite: int, sameGrainGoalWrite: int, outsideChange: int, taskChange: int, idleChange: int, tick: int,
     fastCycles: int, statSkip: int, contentSkip: int, goalsUpgrade: int, taskUpgrade: int,
     fullByDeadline: int, fullByWrite: int, notifSkipped: int, notifReadFailed: int, notifReread: int,
     waitedAfterStall: int, cappedWait: int, recordDropped: int, outsideShown: int,
+    idleWaits: int, idleWakeByDemand: int,
   }
 
   var s: State
@@ -109,7 +115,9 @@ module pollerTiers {
   pure def min2(a: int, b: int): int = if (a < b) a else b
   pure def pow2(n: int): int = 2 ^ n
 
-  pure def eff(st: State): int = if (st.demand) FAST else CONFIG
+  pure def baseInterval(st: State): int = if (st.idleWait) IDLE_CONFIG else CONFIG
+
+  pure def eff(st: State): int = if (st.demand) FAST else baseInterval(st)
 
   // poller が使う詰まりの後の待ち：連続 n 回目の後は min(intervalSeconds, STALL_BASE × 2^(n-1))。
   pure def stallWait(n: int): int =
@@ -118,11 +126,10 @@ module pollerTiers {
     else STALL_BASE * pow2(n - 1)
 
   // poller が次の周期を始める時刻：max(前の開始 + 実効間隔, 前の終わり + 待ち)。要求が無いときは、待ちを
-  // 前の開始 + intervalSeconds で頭打ちにする（今の本番より遅く始めない。所要が intervalSeconds より長い
-  // 周期の後は、今と同じくすぐ始める）。
+  // 前の開始 + baseInterval で頭打ちにする（アイドル時は IDLE_CONFIG、通常は CONFIG。所要が長い周期の後はすぐ始める）。
   pure def pollerDue(st: State): int = {
     val stalled = st.lastEnd + stallWait(st.stallCount)
-    val capped = if (not(st.demand) and on("noStartCap")) min2(stalled, st.lastStart + CONFIG) else stalled
+    val capped = if (not(st.demand) and on("noStartCap")) min2(stalled, st.lastStart + baseInterval(st)) else stalled
     max2(st.lastStart + eff(st), capped)
   }
 
@@ -137,10 +144,11 @@ module pollerTiers {
   val emptyFired: Fired = {
     begin: 0, finishFast: 0, finishFull: 0, finishStalled: 0, discardByWrite: 0,
     demandOn: 0, demandOff: 0, write: 0, notify: 0, goalWrite: 0, tasksWrite: 0,
-    sameContentRewrite: 0, sameGrainRewrite: 0, sameGrainGoalWrite: 0, outsideChange: 0, taskChange: 0, tick: 0,
+    sameContentRewrite: 0, sameGrainRewrite: 0, sameGrainGoalWrite: 0, outsideChange: 0, taskChange: 0, idleChange: 0, tick: 0,
     fastCycles: 0, statSkip: 0, contentSkip: 0, goalsUpgrade: 0, taskUpgrade: 0,
     fullByDeadline: 0, fullByWrite: 0, notifSkipped: 0, notifReadFailed: 0, notifReread: 0,
     waitedAfterStall: 0, cappedWait: 0, recordDropped: 0, outsideShown: 0,
+    idleWaits: 0, idleWakeByDemand: 0,
   }
 
   action init = all {
@@ -150,11 +158,13 @@ module pollerTiers {
       lastFullStart: NONE, fullWriteSeq: 0, writeSeq: 0, startWriteSeq: 0,
       tasksVer: 0, tasksStat: 0, tasksWriteAt: -CONFIG, goalsVer: 0, goalsStat: 0, goalsWriteAt: -CONFIG,
       outsideVer: 0, writeEffect: 0, lastWriteAt: NONE, taktNotifs: 0, taktTaskChanged: false, goalTaskVer: 0,
+      worldIdle: false,
       sTasksVer: 0, sTasksStat: 0, sTasksSettled: true, sGoalsVer: 0, sGoalsStat: 0, sGoalsSettled: true,
-      sOutsideVer: 0, sWriteEffect: 0, listedNotifs: 0, seenTaskChange: false, sGoalTaskVer: 0,
+      sOutsideVer: 0, sWriteEffect: 0, listedNotifs: 0, seenTaskChange: false, sGoalTaskVer: 0, sIdle: false,
       shownTasks: NONE, shownGoals: NONE, shownOutside: NONE, shownWriteEffect: NONE, shownNotifs: 0, readCount: NONE,
-      shownGoalTaskVer: 0, goalsBasisVer: 0,
+      shownGoalTaskVer: 0, goalsBasisVer: 0, shownIdle: false,
       lastGoalsReadStart: NONE, outsideUnshownSince: NONE, goalsChangedSinceRead: false,
+      idleWait: false,
       recTasks: false, recTasksStat: 0, recTasksContent: 0, recTasksSettled: false,
       recGoals: false, recGoalsStat: 0, recGoalsSettled: false, recGoalsContent: 0,
       staleTasksAdopted: false, staleGoalsAdopted: false, mixedAdopted: false, missedNotifs: false,
@@ -200,6 +210,7 @@ module pollerTiers {
         sTasksVer: s.tasksVer, sTasksStat: s.tasksStat, sTasksSettled: settledAt(s.now, s.tasksWriteAt),
         sGoalsVer: s.goalsVer, sGoalsStat: s.goalsStat, sGoalsSettled: settledAt(s.now, s.goalsWriteAt),
         sOutsideVer: s.outsideVer, sWriteEffect: s.writeEffect, listedNotifs: s.taktNotifs, sGoalTaskVer: s.goalTaskVer,
+        sIdle: s.worldIdle,
         seenTaskChange: not(skip) and s.taktTaskChanged,
         taktTaskChanged: s.taktTaskChanged and skip,
         outsideOverdue: s.outsideOverdue
@@ -223,6 +234,8 @@ module pollerTiers {
                  and s.writeSeq != s.fullWriteSeq) 1 else 0),
         waitedAfterStall: fired.waitedAfterStall + (if (s.lastStalled and s.now > s.lastStart + eff(s)) 1 else 0),
         cappedWait: fired.cappedWait + (if (stallWait(s.stallCount) == CONFIG) 1 else 0),
+        idleWaits: fired.idleWaits + (if (not(s.demand) and s.idleWait and s.now >= s.lastStart + IDLE_CONFIG) 1 else 0),
+        idleWakeByDemand: fired.idleWakeByDemand + (if (s.demand and s.idleWait and s.now < s.lastStart + IDLE_CONFIG) 1 else 0),
       },
     }
   }
@@ -281,6 +294,8 @@ module pollerTiers {
         shownWriteEffect: if (stale) s.shownWriteEffect else shownWrite,
         shownGoalTaskVer: if (stale) s.shownGoalTaskVer else shownGoalTask,
         goalsBasisVer: if (stale) s.goalsBasisVer else goalsBasis,
+        shownIdle: if (stale) s.shownIdle else s.sIdle,
+        idleWait: if (stale) false else (if (on("idleWhileBusy")) s.sIdle else true),
         lastGoalsReadStart: if (not(stale) and readsGoals) s.cycleStart else s.lastGoalsReadStart,
         goalsChangedSinceRead: if (not(stale) and readsGoals) not(goalsStable) else s.goalsChangedSinceRead,
         outsideUnshownSince:
@@ -333,6 +348,7 @@ module pollerTiers {
         lastEnd: s.now,
         lastStalled: true,
         stallCount: n,
+        idleWait: false,
         // 時間切れの周期も、読んだゴールに属すタスクの変化を記録に戻す（変異 stallDropsTaskChange は戻さない）。
         taktTaskChanged: s.taktTaskChanged or (s.seenTaskChange and on("stallDropsTaskChange")),
         seenTaskChange: false,
@@ -415,10 +431,18 @@ module pollerTiers {
     fired' = { ...fired, taskChange: fired.taskChange + 1 },
   }
 
+  // takt で稼働タスク・判断待ちの有無が切り替わる（すべて 0 件ならアイドル、1 件以上なら非アイドル）。
+  action idleChange: bool = all {
+    fired.idleChange < 2,
+    s' = { ...s, worldIdle: not(s.worldIdle) },
+    fired' = { ...fired, idleChange: fired.idleChange + 1 },
+  }
+
   // 時計を進める。待ちの間は poller の期限を越えない（sleep_until）。読み中はいくらでも進む（所要は任意）。
   action tick(d: int): bool = {
     val target = if (s.phase == Idle) min2(s.now + d, pollerDue(s)) else s.now + d
-    val bound = max2(max2(s.lastStart + eff(s), s.lastEnd + (if (s.demand and s.stallCount > 0) CONFIG else 0)),
+    val allowedEff = if (s.demand) FAST else if (s.shownIdle and s.stallCount == 0) IDLE_CONFIG else CONFIG
+    val bound = max2(max2(s.lastStart + allowedEff, s.lastEnd + (if (s.demand and s.stallCount > 0) CONFIG else 0)),
       s.demandChangedAt)
     val late = s.phase == Idle and target > bound
     all {
@@ -445,6 +469,7 @@ module pollerTiers {
       tasksWrite(changes, sameGrain),
       outsideChange,
       taskChange,
+      idleChange,
       tick(d),
     }
   }
@@ -503,6 +528,7 @@ module pollerTiers {
   val firedTasksWrite: bool = fired.tasksWrite > 0
   val firedOutsideChange: bool = fired.outsideChange > 0
   val firedTaskChange: bool = fired.taskChange > 0
+  val firedIdleChange: bool = fired.idleChange > 0
   val firedTick: bool = fired.tick > 0
   val witnessFastCycles: bool = fired.fastCycles >= 3
   val witnessStatSkip: bool = fired.statSkip > 0
@@ -522,6 +548,8 @@ module pollerTiers {
   val witnessCappedWait: bool = fired.cappedWait > 0
   val witnessRecordDropped: bool = fired.recordDropped > 0
   val witnessOutsideShown: bool = fired.outsideShown > 0
+  val witnessIdleWait: bool = fired.idleWaits > 0
+  val witnessIdleWakeByDemand: bool = fired.idleWakeByDemand > 0
 }
 
 module fixed { import pollerTiers(MUTANT = "none").* }
@@ -545,3 +573,4 @@ module stallDropsTaskChange { import pollerTiers(MUTANT = "stallDropsTaskChange"
 module staleDropsTaskChange { import pollerTiers(MUTANT = "staleDropsTaskChange").* }
 module noGoalsSettle { import pollerTiers(MUTANT = "noGoalsSettle").* }
 module goalsReupgrade { import pollerTiers(MUTANT = "goalsReupgrade").* }
+module idleWhileBusy { import pollerTiers(MUTANT = "idleWhileBusy").* }

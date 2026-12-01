@@ -62,6 +62,7 @@ impl Poller {
     let config = load_config(&self.config_path)?;
     self.refresh_demand.set_min_read(config.min_read_interval);
     self.config_interval = Duration::from_secs(config.interval_seconds);
+    self.idle_interval = Duration::from_secs(config.idle_interval_seconds);
     // 実効設定の差分は Store を触る前に「反映中」を確定する。フィンガープリントは
     // 秘密・接続先・cwd を含むためメモリ内だけで比べ、ディスクへは出さない。
     let authority_scope = ActivityAuthority::scope_for(&config);
@@ -471,6 +472,7 @@ impl Poller {
     }
     let timeouts = metrics.total_timeouts();
     report.tool_timeouts = timeouts;
+    self.idle_wait = self.should_idle_wait(&config, &report);
     if timeouts > 0 {
       self.stall_count = self.stall_count.saturating_add(1);
     } else {
@@ -505,6 +507,7 @@ impl Poller {
       goals_upgraded = counters.goals_upgraded,
       forced_tasks = counters.forced_tasks,
       local_mismatch = counters.local_mismatch,
+      idle_wait = self.idle_wait,
       tools = %metrics,
       "定期読み取りの1サイクルを終えました。"
     );
@@ -512,5 +515,30 @@ impl Poller {
       | Some(error) => Err(error),
       | None => Ok(report),
     }
+  }
+
+  /// 全プロジェクトの稼働タスク・判断待ち（未回答の質問/問い合わせ・登録提案・マージ待ちゴール）が
+  /// 0 件かつ障害・タイムアウト・未完了再試行が無いアイドル状態かを判定する。
+  fn should_idle_wait(&self, config: &Config, report: &CycleReport) -> bool {
+    if self.idle_interval <= self.config_interval {
+      return false;
+    }
+    if report.projects_failed > 0 || report.tool_timeouts > 0 || report.projects_read != config.projects.len() {
+      return false;
+    }
+    if !self.seed_pending.is_empty() || !self.unrecorded_lost.is_empty() || self.pending_start.is_some() {
+      return false;
+    }
+    config.projects.iter().all(|project| {
+      self.previous.get(&project.name).is_some_and(|snapshot| {
+        !snapshot
+          .tasks
+          .iter()
+          .any(|task| matches!(task.status, crate::model::TaskStatus::Pending | crate::model::TaskStatus::Running))
+          && !snapshot.inquiries.iter().any(|inquiry| !inquiry.answered)
+          && snapshot.proposals.is_empty()
+          && !snapshot.goals.iter().any(|goal| goal.status == GoalStatus::AwaitingMerge)
+      })
+    })
   }
 }
