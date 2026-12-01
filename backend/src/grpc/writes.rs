@@ -365,3 +365,7 @@ fn report_payload(report: Option<i32>) -> Result<serde_json::Value, Status> {
   };
   Ok(serde_json::json!({ "report": report }))
 }
+
+#[cfg(all(test, feature = "quint-mbt"))]
+#[path = "pending_check_mbt_tests.rs"]
+mod mbt_tests;
