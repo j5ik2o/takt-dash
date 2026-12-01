@@ -10,6 +10,7 @@
 | --- | --- |
 | `writeRetry.qnt` | 状態機械、不変条件、進行の条件 |
 | `writeRetry_test.qnt` | issue の筋書きを修正前と修正案でたどるテスト |
+| `mutants.sh` | 不変条件が恒真でないことと、到達条件・各 action の到達を流し直す道具。CI には載せず、仕様を直したときに手元で流す |
 
 `writeRetry.qnt` は遷移を 3 つの定数で切り替えます。
 
@@ -114,3 +115,11 @@ quint test writeRetry_test.qnt --main=writeRetry_test
 ```
 
 7 件すべて成功。`lostResponseRetryDuplicatesBeforeFixTest` は、#305 の修正前の遷移で書き込みが 2 回になることを固定します。`emptyReplyRetryDuplicatesBeforeFixTest` は #395 の修正前に本文の無い応答のあとで書き込みが 2 回になることを、`emptyReplyIsNotResentAfterFixTest` は修正案で結果不明として残り送り直さないことを固定します。
+
+### 変異検査（`mutants.sh`）
+
+```sh
+specs/quint/decision-write-retry/mutants.sh
+```
+
+原本（`fixed`）の `safety`・`noDuplicateAfterLostResponse` が違反なしで `writeRetry_test` の 7 件がすべて通ることを対照として確かめたうえで、行を 1 つずつ壊した 12 件の変異すべてが対応する不変条件（`noDuplicateWrite`、`noDuplicateAfterLostResponse`、`rejectedMeansNotWritten`、`okMeansWritten`）に違反すること、3 つの到達条件（`--witnesses`）がすべて到達すること、および `--mbt` の跡で各 action（`fixed` では `forget` を除く 8 つ、`fixedWithExpiry` では `forget` を含む 9 つすべて）が 1 回以上起きることを確かめます。
