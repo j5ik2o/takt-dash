@@ -62,6 +62,18 @@ impl Poller {
     let config = load_config(&self.config_path)?;
     self.refresh_demand.set_min_read(config.min_read_interval);
     self.config_interval = Duration::from_secs(config.interval_seconds);
+    // 実効設定の差分は Store を触る前に「反映中」を確定する。フィンガープリントは
+    // 秘密・接続先・cwd を含むためメモリ内だけで比べ、ディスクへは出さない。
+    let authority_scope = ActivityAuthority::scope_for(&config);
+    let effective_fingerprint = ActivityAuthority::fingerprint_for(&config);
+    let config_changed =
+      self.authority.as_mut().is_some_and(|authority| authority.effective_config_changed(effective_fingerprint));
+    if config_changed {
+      if let Some(authority) = self.authority.as_mut() {
+        // 変更の開始を確定できなければ、ストアを触らずにこの周期を失敗させる。
+        authority.begin_change().map_err(|source| crate::config::ConfigError::Authority { source })?;
+      }
+    }
     let before = match self.last_signature.take() {
       | Some(signature) => signature,
       | None => StoreSignature::capture(&self.store, now),
@@ -90,6 +102,16 @@ impl Poller {
     self.sync_clients(&config);
     self.sync_reads(&config);
     self.run_logs.retain(|name| config.projects.iter().any(|project| &project.name == name));
+    if config_changed {
+      // stdio の読み取りは、次にレーンを取得したときに `rebuilt` で再構築が分かる。
+      // 新世代を有効にする前に、その旧基準の破棄まで済ませる。
+      self.discard_rebuilt_stdio_baselines(&config);
+      if let Some(authority) = self.authority.as_mut() {
+        if let Err(error) = authority.confirm_change(&authority_scope, effective_fingerprint) {
+          tracing::warn!(error = %error, "アクティビティ権威の「有効」を書けませんでした。");
+        }
+      }
+    }
     let mut report = CycleReport {
       projects_read:   0,
       projects_failed: 0,
@@ -137,6 +159,11 @@ impl Poller {
       let prev = self.previous.get(&project.name).cloned();
       let host = config.host_for_project(project);
       let local = host.is_local();
+      // 再起動直後など、このプロセスに前回サイクルの基準が無い場合は、直近に
+      // 採用した store の snapshot を読みの縮退基準にする。検証済み bundle を
+      // 持つ run では、MCP の補完が縮退対象外の輸送エラーで失敗しても、前回の
+      // run を引けるため進行図と位置を落とさずに済む。
+      let read_baseline = prev.clone().or_else(|| self.store.snapshot_of(&project.name));
       let http_read =
         self.reads.get(&project.name).map(|read| (read.handle.clone(), read.cwd.clone(), read.server.endpoint.url()));
       // 段の決め方。鍵を使えるのは HTTP の読みで、最後の読みで写しが合っていた
@@ -203,7 +230,7 @@ impl Poller {
             workflows,
             budget,
           };
-          let result = main_set[0].read_snapshot_scoped(prev.as_ref(), &run_logs, branch_sets, opts).await;
+          let result = main_set[0].read_snapshot_scoped(read_baseline.as_ref(), &run_logs, branch_sets, opts).await;
           let mut metrics = ToolCallMetrics::default();
           for set in sets.iter_mut() {
             metrics.merge(set.take_metrics());
@@ -232,7 +259,7 @@ impl Poller {
               budget: Arc::new(AuxBudget::new()),
             };
             let mut branches: Vec<ReadToolSet> = Vec::new();
-            let result = tools.read_snapshot_scoped(prev.as_ref(), &run_logs, &mut branches, opts).await;
+            let result = tools.read_snapshot_scoped(read_baseline.as_ref(), &run_logs, &mut branches, opts).await;
             let metrics = tools.take_metrics();
             (read_at, result, metrics)
           });
@@ -270,6 +297,7 @@ impl Poller {
                 keys_usable: scoped_keys_usable,
                 tool_skipped,
                 workflows,
+                workflow_progress,
               } = scoped;
               #[cfg(test)]
               self.pause_read(rebuild_tests::ReadBoundary::BeforeApply).await;
@@ -354,6 +382,7 @@ impl Poller {
                   self.unrecorded_lost.remove(&project.name);
                   // 記録に成功したサイクルだけ、snapshot と差分基準を進めます。
                   self.store.record_success(&project.name, snapshot.clone(), read_at);
+                  self.record_workflow_progress(project, &snapshot, &workflow_progress);
                   self.previous.insert(project.name.clone(), snapshot);
                   if actual_scope == ReadScope::Full {
                     adopted_sequences.insert(project.name.clone(), write_sequence);

@@ -146,13 +146,25 @@ export function Sidebar({
             const current = isCurrentPath(currentPath, page.href);
             return (
               <li key={page.href}>
-                <Link
-                  href={page.href}
-                  className={current ? "on" : undefined}
-                  aria-current={current ? "page" : undefined}
-                >
-                  {page.label}
-                </Link>
+                {page.href === "/activity" ? (
+                  // アクティビティ一覧は文書応答のため、通常の画面遷移（文書の GET）で
+                  // 開く。Link の事前取得やクライアント遷移にしない（issue #79）。
+                  <a
+                    href={page.href}
+                    className={current ? "on" : undefined}
+                    aria-current={current ? "page" : undefined}
+                  >
+                    {page.label}
+                  </a>
+                ) : (
+                  <Link
+                    href={page.href}
+                    className={current ? "on" : undefined}
+                    aria-current={current ? "page" : undefined}
+                  >
+                    {page.label}
+                  </Link>
+                )}
                 {page.href === "/decisions" && pendingCount > 0 ? <span className="badge">{pendingCount}件</span> : null}
               </li>
             );

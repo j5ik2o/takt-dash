@@ -25,6 +25,7 @@ use crate::{
     TaskDetail, TaskEntry, TaskStatus, TerminalReads,
   },
   run_progress::{read_run, retain_runs, RunLogHandle, RunReadFailure},
+  workflow_progress::WorkflowProgressData,
 };
 
 mod goal;
@@ -126,12 +127,14 @@ impl From<CallError> for ToolError {
 /// 外へは [`ReadToolSet`] と [`WriteToolSet`] だけを公開し、読み取り専用の接続からは
 /// 書き込みの道具を、書き込み専用の接続からは読み取りの道具を呼べない形にします。
 struct ToolSetCore<'a> {
-  client:    &'a mut dyn ToolCaller,
-  cwd:       PathBuf,
-  metrics:   ToolCallMetrics,
-  workflows: HashMap<String, Option<Vec<String>>>,
+  client:            &'a mut dyn ToolCaller,
+  cwd:               PathBuf,
+  metrics:           ToolCallMetrics,
+  workflows:         HashMap<String, Option<Vec<String>>>,
+  /// この読みで run ごとに得た進行図の材料（issue #280）。Poller が状態ストアへ移します。
+  workflow_progress: BTreeMap<RunSlug, WorkflowProgressData>,
   /// 補助の読みの予算の入れ物。段つき読みの間だけ予算が入ります。
-  shared:    std::sync::Arc<super::client::AuxBudgetSlot>,
+  shared:            std::sync::Arc<super::client::AuxBudgetSlot>,
 }
 
 /// ページ形式の一覧を全件集めるための上限。無限追従を避けます。
@@ -140,6 +143,18 @@ const MAX_PAGES: usize = 100;
 /// 仕様の有無を omissions で判定せず、既知の記法を順に読みます。
 const SPECIFICATION_NOTATIONS: [&str; 3] = ["gherkin", "quint", "alloy"];
 
+/// 検証済み bundle の定義順から、旧クライアント向けの現在位置と総数を埋める。
+fn apply_bundle_step_progress(run: &mut RunEntry, bundle: &crate::run_log::VerifiedBundle) {
+  let Some(current) = run.current_step.as_deref().filter(|current| !current.is_empty()) else {
+    return;
+  };
+  let Some(index) = bundle.nodes.iter().position(|node| node.name == current) else {
+    return;
+  };
+  run.current_step_number = i32::try_from(index + 1).ok();
+  run.total_steps = i32::try_from(bundle.nodes.len()).ok();
+}
+
 impl<'a> ToolSetCore<'a> {
   pub fn new(client: &'a mut dyn ToolCaller, cwd: PathBuf) -> Self {
     ToolSetCore {
@@ -147,6 +162,7 @@ impl<'a> ToolSetCore<'a> {
       cwd,
       metrics: ToolCallMetrics::default(),
       workflows: HashMap::new(),
+      workflow_progress: BTreeMap::new(),
       shared: std::sync::Arc::new(super::client::AuxBudgetSlot::new()),
     }
   }
@@ -199,6 +215,8 @@ impl<'a> ToolSetCore<'a> {
         resolve_awaiting_merge_at(goal, awaiting_merge_at.get(&goal.goal_id).copied(), &tasks, prev, tasks_read_at);
     }
     let runs = self.get_running_runs(&tasks, prev, runs).await?;
+    // 段つきでない読みは進行図の材料を返さない。次の段つき読みへ持ち越さない。
+    self.workflow_progress.clear();
     let known = prev.map(|snapshot| snapshot.proposals.as_slice()).unwrap_or_default();
     let proposals = match self.list_goal_registration_proposals(known).await {
       | Ok(entries) => entries,
@@ -443,16 +461,31 @@ impl<'a> ToolSetCore<'a> {
   ) -> Result<Vec<RunEntry>, ToolError> {
     let mut runs = Vec::new();
     let mut running = Vec::new();
+    self.workflow_progress.clear();
     for task in tasks.iter().filter(|task| task.status == TaskStatus::Running) {
       let Some(run_slug) = task.run_slug.clone() else {
         continue;
       };
       running.push(run_slug.clone());
-      let (mut run, workflow) = match read_run(handle, run_slug.clone()).await {
-        | Ok(view) => (view.run_entry(&run_slug, task), view.workflow),
+      let (mut run, workflow, progress_data) = match read_run(handle, run_slug.clone()).await {
+        | Ok(view) => {
+          let progress_data = view.workflow_bundle.clone().map(|bundle| WorkflowProgressData {
+            bundle,
+            evidence: view.workflow_evidence.clone(),
+            current_step: view.current_step.clone(),
+          });
+          let workflow = view.workflow.clone();
+          let mut run = view.run_entry(&run_slug, task);
+          // 検証済み bundle からも従来の位置と総数を埋め、MCP の補完が失敗しても
+          // 旧クライアント向けの値を落とさない（issue #280）。
+          if let Some(data) = &progress_data {
+            apply_bundle_step_progress(&mut run, &data.bundle);
+          }
+          (run, workflow, progress_data)
+        },
         | Err(failure @ (RunReadFailure::NotListed | RunReadFailure::Unreadable(_))) => {
           match self.read_remote_run(&run_slug).await {
-            | Ok(remote) => (remote.run_entry(task), remote.workflow),
+            | Ok(remote) => (remote.run_entry(task), remote.workflow, None),
             | Err(error) if matches!(error, ToolError::Parse(_)) || degrades_to_previous(&error) => {
               tracing::warn!(run_slug = %run_slug.as_str(), local = failure.class(), error = error.class(), "run を保存場所からも takt_get_run からも読めませんでした。前回の値を使います。");
               runs.extend(previous_run(prev, &run_slug));
@@ -472,7 +505,34 @@ impl<'a> ToolSetCore<'a> {
         | None => Ok(()),
       };
       match enriched {
-        | Ok(()) => runs.push(run),
+        | Ok(()) => {
+          if let Some(data) = progress_data {
+            self.workflow_progress.insert(run_slug.clone(), data);
+          }
+          runs.push(run);
+        },
+        // 検証済み bundle があれば、MCP の定義を読めなくても bundle の定義順で
+        // 旧クライアント向けの位置と総数を維持する。進行図の材料も捨てない。
+        // 縮退対象外の輸送エラー（`ProcessExited` など）は、前回の同じ run が無く
+        // bundle だけでは run の状態を裏付けられない場合に伝播させる。前回の run が
+        // ある場合は、その値へ縮退して進行図を保つ。
+        | Err(error)
+          if progress_data.is_some() && (degrades_to_previous(&error) || previous_run(prev, &run_slug).is_some()) =>
+        {
+          tracing::warn!(run_slug = %run_slug.as_str(), error = error.class(), "run のステップ位置を MCP から補えませんでした。検証済み bundle の定義順を使います。");
+          // bundle の定義に現在ステップが無い（入れ子 step など）場合は位置・総数を
+          // 埋められないため、前回サイクルの値を落とさず引き継ぐ。
+          if run.current_step_number.is_none() || run.total_steps.is_none() {
+            if let Some(previous) = previous_run(prev, &run_slug) {
+              run.current_step_number = run.current_step_number.or(previous.current_step_number);
+              run.total_steps = run.total_steps.or(previous.total_steps);
+            }
+          }
+          if let Some(data) = progress_data {
+            self.workflow_progress.insert(run_slug.clone(), data);
+          }
+          runs.push(run);
+        },
         | Err(error) if degrades_to_previous(&error) => {
           tracing::warn!(run_slug = %run_slug.as_str(), error = error.class(), "run のステップ位置を補えませんでした。前回の値を使います。");
           runs.extend(previous_run(prev, &run_slug));

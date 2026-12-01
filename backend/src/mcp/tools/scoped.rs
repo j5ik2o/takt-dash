@@ -30,10 +30,11 @@ use super::{
   ToolError, ToolSetCore,
 };
 use crate::{
-  domain::GoalId,
+  domain::{GoalId, RunSlug},
   mcp::client::{AuxBudget, AuxBudgetSlot},
   model::{GoalEntry, InquiryEntry, ProjectSnapshot, TaskEntry, TaskStatus, TerminalReads},
   run_progress::RunLogHandle,
+  workflow_progress::WorkflowProgressData,
 };
 
 /// 段つき読みの終わりに、補助の読みの予算を必ず外すための番人。
@@ -81,27 +82,29 @@ pub struct ScopedOptions {
 /// 段つき読みの結果。実際に読んだ種類と、周期の行へ出す数えを含みます。
 #[derive(Debug)]
 pub struct ScopedRead {
-  pub snapshot:        ProjectSnapshot,
+  pub snapshot:                 ProjectSnapshot,
   /// 実際に読んだ種類。速い段から上げた周期は `Full`。
-  pub read:            ReadScope,
+  pub read:                     ReadScope,
   /// 速い段から全部読みに上げたか。
-  pub upgraded:        bool,
+  pub upgraded:                 bool,
   /// そのうち goal.json の鍵で上げたか。
-  pub goals_upgraded:  bool,
+  pub goals_upgraded:           bool,
   /// `takt_list_tasks` を省いたか（読み直した周期は含まない）。
-  pub tasks_skipped:   bool,
+  pub tasks_skipped:            bool,
   /// 省いたうち、stat は違ったが中身が同じだったか。
-  pub content_skipped: bool,
+  pub content_skipped:          bool,
   /// 省いた周期で補助の読みが時間切れになり、`takt_list_tasks` を読み直したか。
-  pub forced_tasks:    bool,
+  pub forced_tasks:             bool,
   /// ローカルの写しと takt の答えが合わなかったか。
-  pub local_mismatch:  bool,
+  pub local_mismatch:           bool,
   /// 鍵を使えるか（ローカルの写しが読めて、合っている）。
-  pub keys_usable:     bool,
+  pub keys_usable:              bool,
   /// 予算で省いた補助の読みの数。
-  pub tool_skipped:    usize,
+  pub tool_skipped:             usize,
   /// この読みで使った workflow の覚え。次の速い段へ渡すために返す。
-  pub workflows:       HashMap<String, Option<Vec<String>>>,
+  pub workflows:                HashMap<String, Option<Vec<String>>>,
+  /// この読みで run ごとに得た進行図の材料（issue #280）。
+  pub(crate) workflow_progress: BTreeMap<RunSlug, WorkflowProgressData>,
 }
 
 /// ゴールに属すタスクが増えた・消えた・変わった、または前回のゴールの一覧に
@@ -612,6 +615,7 @@ impl<'a> ToolSetCore<'a> {
       keys_usable,
       tool_skipped: opts.budget.skipped(),
       workflows: std::mem::take(&mut self.workflows),
+      workflow_progress: std::mem::take(&mut self.workflow_progress),
     })
   }
 }

@@ -331,6 +331,7 @@ fn assemble_runs(
         total_steps:               run.total_steps,
         current_iteration:         run.current_iteration,
         public_projection_version: PUBLIC_PROJECTION_VERSION,
+        workflow_progress:         store.workflow_progress(&view.server_id, &view.name, &run.run_slug),
       });
     }
   }

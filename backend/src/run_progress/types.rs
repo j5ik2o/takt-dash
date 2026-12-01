@@ -491,6 +491,10 @@ pub struct RunLogView {
   pub task_text: Option<String>,
   /// この読み取りでディスクから読んだ本体ログのバイト数。
   pub body_log_bytes_read: u64,
+  /// 保存場所で整合性を検証した bundle（issue #280）。検証できなければ `None`。
+  pub(crate) workflow_bundle: Option<crate::run_log::VerifiedBundle>,
+  /// 同じ `workflow_start` 世代で照合した実行記録（issue #280）。
+  pub(crate) workflow_evidence: crate::workflow_progress::WorkflowEvidence,
   pub(super) completions: Vec<StepCompletion>,
   pub(super) latest_log_update: Option<DateTime<Utc>>,
   pub(super) reports: Vec<ReportEntry>,

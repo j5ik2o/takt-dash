@@ -41,11 +41,13 @@ use serde_json::Value;
 
 use crate::{domain::RunSlug, run_files::local};
 
+mod bundle;
 mod content;
 mod projection;
 mod pump;
 mod session;
 
+pub(crate) use bundle::{read_verified_bundle, VerifiedBundle};
 pub use content::{
   read_instruction_content, read_instructions, read_report, ContentRead, Instruction, InstructionState,
   InstructionsRead, RunContent,

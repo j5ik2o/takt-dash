@@ -20,8 +20,9 @@ use tokio::{sync::broadcast, time::Instant};
 pub use crate::mcp::ReadScope;
 use crate::{
   activity::ActivityStore,
+  authority::ActivityAuthority,
   config::{load_config, Config, HttpMcpServer, McpServer, Project, DEFAULT_INTERVAL_SECONDS},
-  domain::{GoalId, PullRequestNumber, PullRequestState, ServerHost},
+  domain::{GoalId, PullRequestNumber, PullRequestState, RunSlug, ServerHost},
   events::{backend_started, detect, detect_with_terminations},
   mcp::{
     client_config, tools::read_keys, AuxBudget, HttpReadHandle, McpClientRegistry, ReadToolSet, ScopedOptions,
@@ -47,6 +48,8 @@ pub struct Poller {
   activity:            Arc<ActivityStore>,
   store:               Arc<StateStore>,
   registry:            McpClientRegistry,
+  /// アクティビティ閲覧範囲の権威発行者。テストでは持たない場合がある。
+  authority:           Option<ActivityAuthority>,
   reads:               BTreeMap<String, ProjectRead>,
   previous:            BTreeMap<String, ProjectSnapshot>,
   /// 前の周期に解決したプロジェクトの所属。所属が切り替わった周期に、旧世代の
@@ -207,6 +210,7 @@ impl Poller {
       activity,
       store,
       registry,
+      authority: None,
       reads: BTreeMap::new(),
       previous: BTreeMap::new(),
       hosts: BTreeMap::new(),
@@ -289,6 +293,13 @@ impl Poller {
     self
   }
 
+  /// アクティビティ閲覧範囲の権威発行者を渡す。起動時に確定したフィンガープリントを
+  /// 引き継ぎ、無変更の周期では世代を進めない。
+  pub fn with_authority(mut self, authority: ActivityAuthority) -> Self {
+    self.authority = Some(authority);
+    self
+  }
+
   /// PR の状態確認に使う gh の実行ファイルを差し替える（テスト用）。
   ///
   /// 本番は PATH 上の `gh` を使います。テストは偽の gh を指して、各状態と各失敗を
@@ -305,6 +316,29 @@ impl Poller {
   pub fn with_refresh_demand(mut self, demand: RefreshDemand) -> Self {
     self.refresh_demand = demand;
     self
+  }
+
+  /// 採用した snapshot の run ごとに、読み取りで得た検証済み bundle と観測履歴から
+  /// 進行図を作り、状態ストアへ置く（issue #280）。保存場所は読み直しません。
+  /// 実行中でなくなった run の項目は残さず、長く動く backend でも増え続けません。
+  fn record_workflow_progress(
+    &self,
+    project: &Project,
+    snapshot: &ProjectSnapshot,
+    data: &BTreeMap<RunSlug, crate::workflow_progress::WorkflowProgressData>,
+  ) {
+    let mut running = Vec::with_capacity(snapshot.runs.len());
+    for run in &snapshot.runs {
+      let Ok(run_slug) = RunSlug::try_from(run.run_slug.as_str()) else {
+        continue;
+      };
+      let progress = data.get(&run_slug).and_then(|data| {
+        crate::workflow_progress::build_workflow_progress_from(&project.server, &project.name, run_slug.as_str(), data)
+      });
+      self.store.record_workflow_progress(&project.server, &project.name, run_slug.as_str(), progress);
+      running.push(run_slug);
+    }
+    self.store.retain_workflow_progress(&project.server, &project.name, &running);
   }
 
   /// 1 プロジェクトの読み取り失敗を、設定順でストア・前回値・出来事へ反映する。
@@ -600,6 +634,23 @@ impl Poller {
     self.reads = next;
     for project in rebuilt.into_iter().chain(dropped) {
       self.reset_project_baseline(&project);
+    }
+  }
+
+  /// stdio の読み取り先で、設定の置き換えにより `rebuilt` が立ったプロジェクトの
+  /// 旧基準を破棄する。レーンの取得自体は取り消さず、次の周期の読み取りで再利用する。
+  fn discard_rebuilt_stdio_baselines(&mut self, config: &Config) {
+    for project in &config.projects {
+      if !matches!(config.servers.get(&project.server), Some(McpServer::Stdio(_))) {
+        continue;
+      }
+      let rebuilt = self
+        .registry
+        .take_for_read(&project.server, &project.name, &project.write_server)
+        .is_some_and(|read| read.rebuilt);
+      if rebuilt {
+        self.reset_project_baseline(&project.name);
+      }
     }
   }
 

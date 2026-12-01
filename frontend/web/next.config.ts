@@ -11,6 +11,15 @@ const buildInfo = readGitBuildInfo((args) =>
 const nextConfig: NextConfig = {
   // gRPC はネイティブ実装をサーバー側だけで動かす。サーバーのバンドルからは外す。
   serverExternalPackages: ["@grpc/grpc-js"],
+  // アクティビティ一覧の GET だけは文書応答の Route Handler へ回す。他の画面と
+  // ページ自体（app/activity/page.tsx）は App Router のままにする（issue #79）。
+  async rewrites() {
+    return {
+      beforeFiles: [{ source: "/activity", destination: "/activity-document" }],
+      afterFiles: [],
+      fallback: [],
+    };
+  },
   env: {
     TAKTDASH_FRONTEND_COMMIT: buildInfo.commit,
     TAKTDASH_FRONTEND_BRANCH: buildInfo.branch,

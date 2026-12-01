@@ -137,7 +137,7 @@ pub async fn run_until_stopped(poller: &mut Poller, mut stop: watch::Receiver<bo
         poller.config_interval
       },
       | Err(error) => {
-        tracing::warn!(error = %error, "定期読み取りの1サイクルで設定を読み込めませんでした。");
+        tracing::warn!(error = %error, "定期読み取りの1サイクルを完了できませんでした。");
         Duration::from_secs(DEFAULT_INTERVAL_SECONDS)
       },
     };

@@ -65,6 +65,8 @@ pub enum ConfigError {
   Parse { path: String, source: serde_json::Error },
   #[error("設定の内容が不正です: {0}")]
   Invalid(String),
+  #[error("アクティビティ権威の「反映中」を記録できませんでした: {source}")]
+  Authority { source: std::io::Error },
 }
 
 /// 検証済みの接続設定。相対パスは読み込み時に絶対パスへ解決済みです。

@@ -169,6 +169,12 @@ impl TaktDashServiceImpl {
           "run 詳細のために本体ログを読みました。"
         );
         let last_log_at = fill_from_run_log(&mut response, &view, stored_task.as_ref());
+        response.workflow_progress = crate::workflow_progress::build_workflow_progress(
+          target.resolved.server_id.as_str(),
+          &target.view.name,
+          run_slug.as_str(),
+          &view,
+        );
         response.log_silent = self.store.is_log_silent_at(last_log_at, self.now());
       },
       // 掃除済みの worktree など、run の保存場所が残っていない run はエラーにせず、状態ストアの値と

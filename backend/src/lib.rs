@@ -9,6 +9,7 @@
 extern crate self as takt_dash_backend;
 
 pub mod activity;
+pub mod authority;
 pub mod build_info;
 pub mod config;
 pub mod conversation;
@@ -26,6 +27,7 @@ pub mod run_log_handles;
 pub mod run_progress;
 pub mod store;
 pub mod termination;
+pub(crate) mod workflow_progress;
 
 pub mod takt_dash {
   pub mod v1 {
