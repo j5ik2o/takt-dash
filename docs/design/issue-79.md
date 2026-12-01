@@ -300,3 +300,67 @@ DB 自体を読めない場合は一時障害として表示し、失効や候�
 #80 A1 の run ログの取得と #280 のワークフローの主経路・枝の分類は、一覧の独立試験に含めない。run 詳細に接続する段階では、詳細とログの双方が元の serverId・project・runSlug の組を扱い、一方でも照合できなければ別の run の内容を返さないことを試す。A1 の完了だけではこの条件を満たさない。
 
 先行段の表示は、取得結果・取得時刻・URL の選択値が決まれば一意に決まる。日付の集約や要約などの純粋な表示変換には Quint は不要である。保存期間を持つ候補参照・選択集合の発行、失効、復元は状態を持つため、この判断の範囲から外す。後続でページングとライブ追記を併用するなら、カーソル、フィルターの世代、表示済み ID、接続状態をモデル化する。旧条件への遅延応答を捨てること、同時刻の追記・再接続・再試行を挟んでも欠落や二重表示が起きないことを確認してから統合する。
+
+## #491 合流後の残接続設計（設定世代・閲覧範囲と共有通知経路）
+
+[PR #491](https://github.com/j5ik2o/takt-dash/pull/491)（`685b6d2048e039aed8d7c2ad9effedd072fd88dd`）で `#80` A1 の公開射影（`toPublicState`・`degradeUnguaranteedState`）と記録窓が `main` へ合流したため、[issue #79](https://github.com/j5ik2o/takt-dash/issues/79) の検証済み成果（`2407164`）に残っていた 2 系統の未接続箇所を、最新 `main` のコード構造に合わせて以下の契約へ確定する。
+
+### 1. 正式な設定世代・ダッシュボード識別による閲覧範囲の接続
+
+現行の `activity-document/route.ts` と `activity/projects/route.ts` は `resolveBackendAddress(process.env)` をそのまま `activity-views.ts` の `scope` に渡しているため、別ダッシュボード識別・設定世代の更新・閲覧範囲の変更・発行者の途中停止を区別できない。契約 `ctx_03202f966101` に従い、同一ホスト上の権威記録を唯一の真実源とする。
+
+#### 権威ファイルと環境変数
+
+- 配置の既定は `taktdash.sqlite`・`activity-views.sqlite` と同じ `data/` 配下の `data/activity-authority.json`（ロックファイルは `data/activity-authority.lock`）とし、環境変数 `TAKTDASH_ACTIVITY_AUTHORITY_PATH` でパスを差し替えられる。配備固定のダッシュボード識別子は `TAKTDASH_DASHBOARD_ID`（未設定時は設定ファイル基準の固定識別子）から決める。
+- 権威ファイルの JSON 形式（版 1）：
+  ```json
+  {
+    "version": 1,
+    "dashboardId": "<配備固定の非空文字列>",
+    "publisherId": "<起動ごとの一意な値>",
+    "publisherPid": 12345,
+    "generation": 1,
+    "status": "active",
+    "scope": "<実効閲覧範囲の正規化ダイジェストまたは識別子>"
+  }
+  ```
+  - `version` は `1` 固定、`dashboardId`・`publisherId`・`scope` は非空文字列、`publisherPid` と `generation` は 1 以上の安全な整数とする。
+  - `status` は `"applying"` または `"active"` とする。接続設定・方式・`cwd` などの機微・内部経路は権威ファイルへ出力せず、Rust 側で実効値の差分を検出したときに `generation` を単調増加（再利用しない）させる。A → B → A でも `1 → 2 → 3` と別番号になる。
+  - BFF は `publisherPid` の生存を同一ホストで確認する（`ESRCH` は停止済みとして拒否、`EPERM` は他ユーザー実行中の生存とみなす）。
+
+#### Rust 発行者の更新順序
+
+- [起動処理](../../backend/src/main.rs) と [定期読み取りの周期](../../backend/src/poller_cycle.rs) が排他ロック（`activity-authority.lock`）の下で権威ファイルを書き換える。
+  1. 起動時は `StateStore::new`・gRPC 待ち受け・poller 開始より前に `status: "applying"` と新しい `publisherId`・`publisherPid` を永続化する。初期設定の適用と基準破棄が終わった時点で `status: "active"` と `generation`・`scope` を一括確定する。
+  2. 稼働中の周期でサーバー・プロジェクト・接続方式・接続先・`cwd` の実効設定が変わった場合は、`StateStore` の更新前に `status: "applying"` を永続化し、`set_servers`・`set_projects`・`sync_clients`・`sync_reads`・旧基準の破棄を終えた時点で `generation + 1` と `status: "active"` を一括確定する。実効設定が変わらなければ世代を維持する。
+
+#### BFF の照合・複合スコープ鍵・フェイルクローズ
+
+- [一覧文書ルート](../../frontend/web/app/activity-document/route.ts) と [候補画面ルート](../../frontend/web/app/activity/projects/route.ts) は、要求開始時および応答の確定・引渡し前に権威ファイルを検証する。
+- [専用 DB ストア](../../frontend/web/src/state/activity-views.ts) の `scope` には `resolveBackendAddress` ではなく、検証済み権威から組み立てた区切り衝突しない複合鍵 `JSON.stringify([1, dashboardId, generation, scope])` を用いる。候補表・選択集合・概要控え・活動控えの 4 種すべてにこの複合鍵を適用する。
+  - これにより、同じバックエンドアドレスと同一の `activity-views.sqlite` を共有していても、別ダッシュボード ID・別世代（A → B → A 含む）・別閲覧範囲の参照や控えは一切解決されず、未知参照と同一の公開応答（HTTP ステータス・本文・`Cache-Control: private, no-store`）で拒否される。
+  - 世代切替後の障害時にも、旧世代の `activity-copy`・`overview-copy` は開示されない。
+- 権威ファイルが欠落・読取不能・JSON 不正・版不一致・`status !== "active"`・`publisherPid` 停止済みのいずれかである場合はフェイルクローズとし、以下をすべて満たす：
+  - `Cache-Control: private, no-store` の HTML で「閲覧範囲を確認できません」と明示条件（`kind`・`server`・`project`・`pid` のみ。不明な参照値や他区画の情報は再掲しない）を保った再試行リンクだけを返す。
+  - アクティビティ行・候補正式名・全体集計・控え（`activity-copy`・`overview-copy`）を一切開示しない（0 行・0 候補）。
+  - `activity-views.sqlite` への新規保存（参照発行・控え更新）を一切行わない。
+
+### 2. 通常 `/api/state` と専用通知 `/api/activity/changes/v1` の共有経路接続
+
+[PR #491](https://github.com/j5ik2o/takt-dash/pull/491) 合流後の [通常状態 SSE](../../frontend/web/app/api/state/route.ts) は `toPublicState` による A1 公開射影と `createScreenStreams()` による画面単位の接続登録簿を備える一方、[アクティビティ専用通知](../../frontend/web/app/api/activity/changes/v1/route.ts) は `ticket` を解釈せず登録簿も共有していない。両経路を以下の形で実結合する。
+
+- **共有の画面接続登録簿**：`createScreenStreams()` のプロセス単一インスタンスを共通モジュール（`frontend/web/src/server/shared-screen-streams.ts`）へ抽出し、`/api/state` と `/api/activity/changes/v1` の双方から同じ登録簿を参照する。
+- **専用通知ルートでの `ticket` 受理と排除**：`/api/activity/changes/v1` は [チケット解析](../../frontend/web/src/state/stream-ticket.ts)（`parseStreamTicket`）で `screen`（32 桁 16 進）・`attempt`（正整数）を読み、`relayStateStream` へ `admit` と `ticket` を渡す。
+  - 同一 `screen` で `/api/state`（`attempt=1`）→ `/api/activity/changes/v1`（`attempt=2`）またはその逆へ切り替えたとき、古い経路のストリームと上流 `WatchState` を即座に閉じて解放する。
+  - 同一 `screen` で既に大きい `attempt` がどちらかの経路で開いている間に古い `attempt` がもう一方の経路へ届いた場合は、HTTP 204（`Cache-Control: no-cache, no-transform`）を返し、`WatchState` を開かない。
+- **A1 公開境界の維持**：
+  - `/api/activity/changes/v1` は `WatchState` から未保証 run や問い合わせ本文を含む `DashboardState` を受けても JSON 化せず、固定フレーム `data: {"v":1,"type":"activity-changed"}\n\n` だけを書き出す。
+  - `/api/activity/changes/v1` から `/api/state` へ戻った際も、`/api/state` 側の `toPublicState` と [通常用クライアント受信](../../frontend/web/src/components/state-stream.ts) の `degradeUnguaranteedState` により未保証 run の縮退を保つ。
+- **専用通知クライアントのチケット付与と離脱解放**：
+  - [一覧文書ルート](../../frontend/web/app/activity-document/route.ts) の通知スクリプトは、LAN の `http://` でも動作する `crypto.getRandomValues` で 32 桁 16 進の `screen` を生成し、接続・再接続ごとに増える `attempt` を `/api/activity/changes/v1?screen=<screen>&attempt=<attempt>` へ付与する。
+  - `pagehide` で `EventSource` のハンドラーを外して閉じ、再試行の宛先は `/api/activity/changes/v1` に限定する（`/api/state` へフォールバックしない）。
+
+### 3. 固定赤テストの配置
+
+上記の 2 系統の未接続契約は [接続固定赤テスト](../../frontend/web/test/release/issue-79-a1-connect.spec.ts) に固定する。既存の公開 49 件・通知 6 件・単体・対象 E2E は緑を保ったまま、本ファイルのみが実装前の赤（表明失敗）を示す状態で実装担当へ引き渡す。また、既存の `frontend/web/test/release/issue-79-activity-references.spec.mjs`（`用途違いと範囲外を拒否し、未知参照と公開応答が同じになる`）も、権威ファイル接続と試験アダプターの `dashboard`・`setScope` 配線完了により緑へ転じる。
+
