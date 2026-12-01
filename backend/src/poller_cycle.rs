@@ -250,6 +250,7 @@ impl Poller {
                 keys_usable: scoped_keys_usable,
                 tool_skipped,
                 workflows,
+                workflow_progress,
               } = scoped;
               #[cfg(test)]
               self.pause_read(rebuild_tests::ReadBoundary::BeforeApply).await;
@@ -334,7 +335,7 @@ impl Poller {
                   self.unrecorded_lost.remove(&project.name);
                   // 記録に成功したサイクルだけ、snapshot と差分基準を進めます。
                   self.store.record_success(&project.name, snapshot.clone(), read_at);
-                  self.refresh_workflow_progress(project, &snapshot).await;
+                  self.record_workflow_progress(project, &snapshot, &workflow_progress);
                   self.previous.insert(project.name.clone(), snapshot);
                   if actual_scope == ReadScope::Full {
                     adopted_sequences.insert(project.name.clone(), write_sequence);

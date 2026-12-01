@@ -22,10 +22,7 @@ use crate::{
   domain::RunSlug,
   model::{ReportEntry, RunStatus},
   run_log::{InitialRead, MetaRead, RunLocation, RunLogReader, SessionActivity},
-  workflow_progress::{
-    outcome_from_status, PendingTransition, WorkflowEvidence, WorkflowStepEvidence, WorkflowStepResult,
-    WorkflowTransitionObservation,
-  },
+  workflow_progress::{outcome_from_status, WorkflowEvidence, WorkflowStepEvidence, WorkflowStepResult},
 };
 
 /// 開始・完了の履歴。一定件数ごとの塊に分けて持ちます。集計の複製（離脱に
@@ -110,8 +107,6 @@ pub(super) struct RunProgress {
   ingest_session_first: bool,
   /// 同じ `workflow_start` 世代で照合した実行記録（issue #280）。
   workflow_evidence:    WorkflowEvidence,
-  /// `step_complete` の直後に現れる次の `step_start` を遷移として結ぶための保留。
-  workflow_pending:     Option<PendingTransition>,
   /// 観測した `workflow_start` の回数。2 回以上なら履歴を完全とは扱いません。
   workflow_generations: u32,
 }
@@ -136,7 +131,6 @@ impl RunProgress {
       input_batches: 0,
       ingest_session_first: false,
       workflow_evidence: WorkflowEvidence::default(),
-      workflow_pending: None,
       workflow_generations: 0,
     }
   }
@@ -222,7 +216,6 @@ impl RunProgress {
       self.starts.clear();
       self.clear_log_lines();
       self.workflow_evidence.clear_generation();
-      self.workflow_pending = None;
       if had_positions {
         self.workflow_evidence.mark_incomplete();
       }
@@ -276,7 +269,6 @@ impl RunProgress {
       self.starts.clear();
       self.clear_log_lines();
       self.workflow_evidence.clear_generation();
-      self.workflow_pending = None;
       if had_positions {
         self.workflow_evidence.mark_incomplete();
       }
@@ -537,7 +529,6 @@ impl RunProgress {
         self.workflow_generations = self.workflow_generations.saturating_add(1);
         self.workflow_evidence.clear_generation();
         self.workflow_evidence.generation = Some(fresh_epoch().to_string());
-        self.workflow_pending = None;
         if self.workflow_generations > 1 {
           self.workflow_evidence.mark_incomplete();
         }
@@ -557,7 +548,9 @@ impl RunProgress {
     }
   }
 
-  /// 最上位の `step_start` を、同じ世代の開始回数と遷移の到着として記録する。
+  /// 最上位の `step_start` を、同じ世代の step 開始回数として記録する。実行番号は
+  /// run 全体の反復（iteration）ではなく、その step の開始回数を使う。step_complete と
+  /// 続く step_start の前後だけでは通過を証明できないため、ここでは遷移を作らない。
   fn ingest_workflow_start(&mut self, start: &StepStart) {
     if !start.top_level || start.stack_depth.is_some_and(|depth| depth > 1) {
       return;
@@ -567,62 +560,30 @@ impl RunProgress {
     };
     let count = self.workflow_evidence.counts.entry(step.to_owned()).or_default();
     *count = count.saturating_add(1);
-    let execution = start.iteration.and_then(|iteration| u32::try_from(iteration).ok()).filter(|value| *value > 0);
-    if let Some(execution) = execution {
-      self
-        .workflow_evidence
-        .steps
-        .insert(step.to_owned(), WorkflowStepEvidence { latest_execution: execution, result: None });
-    }
-    let Some(pending) = self.workflow_pending.take() else {
-      return;
-    };
-    if pending.workflow.is_some() && start.workflow.is_some() && pending.workflow != start.workflow {
-      return;
-    }
-    let Some(execution) = execution else {
-      return;
-    };
-    self.workflow_evidence.observations.push(WorkflowTransitionObservation {
-      from:           pending.step,
-      rule_index:     pending.rule_index,
-      from_execution: pending.iteration,
-      to:             step.to_owned(),
-      to_execution:   execution,
-    });
+    let execution = *count;
+    self
+      .workflow_evidence
+      .steps
+      .insert(step.to_owned(), WorkflowStepEvidence { latest_execution: execution, result: None });
   }
 
-  /// 最上位の `step_complete` を、結果と次の到着の保留として記録する。
+  /// 最上位の `step_complete` を、その step の直近の実行結果として記録する。
   fn ingest_workflow_complete(&mut self, record: &Value, completion: &StepCompletion) {
-    self.workflow_pending = None;
     if !record_top_level(record) {
       return;
     }
     let Some(step) = (!completion.step.is_empty()).then_some(completion.step.as_str()) else {
       return;
     };
-    let execution = u32::try_from(completion.iteration).ok().filter(|value| *value > 0);
-    if let (Some(execution), Some(outcome)) = (execution, outcome_from_status(&completion.status)) {
-      self.workflow_evidence.steps.insert(step.to_owned(), WorkflowStepEvidence {
-        latest_execution: execution,
-        result:           Some(WorkflowStepResult { execution, outcome }),
-      });
-    }
-    let rule_index = record.get("matchedRuleIndex").and_then(Value::as_u64).and_then(|value| u32::try_from(value).ok());
-    let Some(rule_index) = rule_index else {
+    let Some(execution) = self.workflow_evidence.counts.get(step).copied().filter(|count| *count > 0) else {
       return;
     };
-    let Some(execution) = execution else {
+    let Some(outcome) = outcome_from_status(&completion.status) else {
       return;
     };
-    if completion.status != "done" {
-      return;
-    }
-    self.workflow_pending = Some(PendingTransition {
-      step: step.to_owned(),
-      iteration: execution,
-      rule_index,
-      workflow: record.get("workflow").and_then(Value::as_str).map(str::to_owned),
+    self.workflow_evidence.steps.insert(step.to_owned(), WorkflowStepEvidence {
+      latest_execution: execution,
+      result:           Some(WorkflowStepResult { execution, outcome }),
     });
   }
 

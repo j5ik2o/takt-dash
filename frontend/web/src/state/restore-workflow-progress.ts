@@ -19,6 +19,33 @@ const recordOf = (value: unknown): Record<string, unknown> =>
 
 const asNumber = (value: unknown): number => (typeof value === "number" ? value : Number(value ?? 0));
 
+// ts-proto の toJSON は enum を名称文字列で出す。SSE の復元で NaN にしないよう、
+// 名称と数値の両方を受け、未知は UNRECOGNIZED(-1) にそろえる。
+const STEP_OUTCOMES: Readonly<Record<string, number>> = {
+  WORKFLOW_STEP_OUTCOME_UNSPECIFIED: 0,
+  WORKFLOW_STEP_OUTCOME_COMPLETED: 1,
+  WORKFLOW_STEP_OUTCOME_FAILED: 2,
+  WORKFLOW_STEP_OUTCOME_ABORTED: 3,
+  UNRECOGNIZED: -1,
+};
+
+const TRANSITION_RESULT_KINDS: Readonly<Record<string, number>> = {
+  WORKFLOW_TRANSITION_RESULT_KIND_UNSPECIFIED: 0,
+  WORKFLOW_TRANSITION_RESULT_KIND_TRAVERSED: 1,
+  WORKFLOW_TRANSITION_RESULT_KIND_GATE_FAILED: 2,
+  UNRECOGNIZED: -1,
+};
+
+const enumNumber = (value: unknown, names: Readonly<Record<string, number>>): number => {
+  if (typeof value === "number") {
+    return value;
+  }
+  if (typeof value === "string" && Object.hasOwn(names, value)) {
+    return names[value]!;
+  }
+  return -1;
+};
+
 const optionalObject = (raw: unknown): Record<string, unknown> | undefined =>
   raw === undefined || raw === null ? undefined : recordOf(raw);
 
@@ -38,7 +65,7 @@ const toStepResult = (raw: unknown): WorkflowStepResult | undefined => {
   }
   return {
     execution: asNumber(value.execution),
-    outcome: asNumber(value.outcome) as WorkflowStepOutcome,
+    outcome: enumNumber(value.outcome, STEP_OUTCOMES) as WorkflowStepOutcome,
   };
 };
 
@@ -67,7 +94,7 @@ const toObservation = (raw: unknown): WorkflowTransitionObservation => {
       result === undefined
         ? undefined
         : {
-            kind: asNumber(result.kind) as WorkflowTransitionResultKind,
+            kind: enumNumber(result.kind, TRANSITION_RESULT_KINDS) as WorkflowTransitionResultKind,
             stepId: String(result.stepId ?? ""),
             execution: asNumber(result.execution),
           },

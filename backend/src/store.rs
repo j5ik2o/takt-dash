@@ -220,6 +220,15 @@ impl StateStore {
       .cloned()
   }
 
+  /// 実行中でなくなった run の進行図を捨てる。`running` に無い run の項目だけを消し、
+  /// 実行中の run の進行図は保ちます。
+  pub fn retain_workflow_progress(&self, server_id: &str, project: &str, running: &[RunSlug]) {
+    let mut inner = self.inner.lock().expect("状態ストアのロックが壊れています");
+    inner.workflow_progress.retain(|(server, name, run), _| {
+      server != server_id || name != project || running.iter().any(|running| running.as_str() == run)
+    });
+  }
+
   /// 稼働中に再読み込みした設定の閾値を反映する。次の投影から新しい閾値に従う。
   pub fn set_thresholds(&self, thresholds: Thresholds) {
     let mut inner = self.inner.lock().expect("状態ストアのロックが壊れています");

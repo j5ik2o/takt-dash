@@ -6,7 +6,7 @@
 //! 先頭の欠落、ファイルの置き換え、世代の切り替え、観測の上限超過では
 //! `history.complete = false` とし、未確認の辺を回数・線種とも未指定へ縮退させます。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 use prost::Message as _;
 
@@ -50,26 +50,30 @@ pub(crate) struct WorkflowTransitionObservation {
 /// 同じ `workflow_start` 世代で照合した実行記録。
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub(crate) struct WorkflowEvidence {
-  pub(crate) generation:   Option<String>,
-  pub(crate) incomplete:   bool,
-  pub(crate) counts:       BTreeMap<String, u32>,
-  pub(crate) steps:        BTreeMap<String, WorkflowStepEvidence>,
-  pub(crate) observations: Vec<WorkflowTransitionObservation>,
+  pub(crate) generation:         Option<String>,
+  pub(crate) incomplete:         bool,
+  /// 供給側が同じ実行の規則・出発点・到着点を実際の遷移と照合できたか。
+  /// 本体ログの前後の記録だけでは真にしない。
+  pub(crate) transitions_proven: bool,
+  pub(crate) counts:             BTreeMap<String, u32>,
+  pub(crate) steps:              BTreeMap<String, WorkflowStepEvidence>,
+  pub(crate) observations:       Vec<WorkflowTransitionObservation>,
 }
 
-/// 完了の直後に現れた次の step_start を、確定した遷移として結ぶための保留。
+/// 1 run の進行図の材料。Poller は読み取りのついでにこれを受け取り、run の所有者を
+/// 付けて公開メッセージにします。一覧のたびに保存場所を読み直しません。
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub(crate) struct PendingTransition {
-  pub(crate) step:       String,
-  pub(crate) iteration:  u32,
-  pub(crate) rule_index: u32,
-  pub(crate) workflow:   Option<String>,
+pub(crate) struct WorkflowProgressData {
+  pub(crate) bundle:       VerifiedBundle,
+  pub(crate) evidence:     WorkflowEvidence,
+  pub(crate) current_step: Option<String>,
 }
 
 impl WorkflowEvidence {
   /// 世代が切り替わったら、その世代の集計と観測だけを捨てる。世代を跨いだこと自体の
   /// 印は残し、履歴を完全とは扱わない。
   pub(crate) fn clear_generation(&mut self) {
+    self.transitions_proven = false;
     self.counts.clear();
     self.steps.clear();
     self.observations.clear();
@@ -85,10 +89,10 @@ impl WorkflowEvidence {
 /// 公開済み bundle の step 名と同じ場合だけ使う。
 fn current_step(
   bundle: &VerifiedBundle,
-  view: &RunLogView,
+  name: Option<&str>,
   counts: &BTreeMap<String, u32>,
 ) -> Option<WorkflowCurrentStep> {
-  let name = view.current_step.as_deref()?;
+  let name = name?;
   if !bundle.nodes.iter().any(|node| node.name == name) {
     return None;
   }
@@ -96,15 +100,35 @@ fn current_step(
   Some(WorkflowCurrentStep { step_id: name.to_owned(), execution })
 }
 
-/// 検証済み bundle と実行記録から、概要と詳細が共有する公開メッセージを作る。
+/// 検証済み bundle と実行記録から公開メッセージを作る。Poller の読み取り結果からは
+/// [`build_workflow_progress_from`] を使い、保存場所を読み直しません。
 pub(crate) fn build_workflow_progress(
   server_id: &str,
   project: &str,
   run_slug: &str,
   view: &RunLogView,
 ) -> Option<WorkflowProgressPayload> {
-  let bundle = view.workflow_bundle.as_ref()?;
-  let evidence = &view.workflow_evidence;
+  let data = WorkflowProgressData {
+    bundle:       view.workflow_bundle.clone()?,
+    evidence:     view.workflow_evidence.clone(),
+    current_step: view.current_step.clone(),
+  };
+  build_workflow_progress_from(server_id, project, run_slug, &data)
+}
+
+/// 読み取り済みの進行図の材料から公開メッセージを作る。
+pub(crate) fn build_workflow_progress_from(
+  server_id: &str,
+  project: &str,
+  run_slug: &str,
+  data: &WorkflowProgressData,
+) -> Option<WorkflowProgressPayload> {
+  let bundle = &data.bundle;
+  let evidence = &data.evidence;
+  // 公開してよい step 名は、保存場所で検証した bundle の定義にあるものだけです。
+  // ログ由来の未確認の step 名を counts・steps・observations のどこにも載せません。
+  let allowed: BTreeSet<&str> = bundle.nodes.iter().map(|node| node.name.as_str()).collect();
+  let mut unverified_step = false;
 
   let nodes = bundle
     .nodes
@@ -129,6 +153,10 @@ pub(crate) fn build_workflow_progress(
   let mut observation_bytes = 0usize;
   let mut truncated = false;
   for observation in &evidence.observations {
+    if !allowed.contains(observation.from.as_str()) || !allowed.contains(observation.to.as_str()) {
+      unverified_step = true;
+      continue;
+    }
     let estimate = observation.from.len()
       + observation.to.len()
       + observation.rule_index.to_string().len()
@@ -157,11 +185,17 @@ pub(crate) fn build_workflow_progress(
     });
   }
 
-  let history_complete = !evidence.incomplete && !truncated && evidence.generation.is_some();
-  let counts_complete = !evidence.incomplete && evidence.generation.is_some();
   let steps = evidence
     .steps
     .iter()
+    .filter(|(step_id, _)| {
+      if allowed.contains(step_id.as_str()) {
+        true
+      } else {
+        unverified_step = true;
+        false
+      }
+    })
     .map(|(step_id, step)| {
       (step_id.clone(), v1::WorkflowStepEvidence {
         latest_execution: step.latest_execution,
@@ -172,6 +206,25 @@ pub(crate) fn build_workflow_progress(
       })
     })
     .collect();
+  let by_step_id: HashMap<String, u32> = evidence
+    .counts
+    .iter()
+    .filter(|(step_id, _)| {
+      if allowed.contains(step_id.as_str()) {
+        true
+      } else {
+        unverified_step = true;
+        false
+      }
+    })
+    .map(|(step_id, count)| (step_id.clone(), *count))
+    .collect();
+  let history_complete = !evidence.incomplete
+    && !truncated
+    && evidence.generation.is_some()
+    && !unverified_step
+    && evidence.transitions_proven;
+  let counts_complete = !evidence.incomplete && evidence.generation.is_some() && !unverified_step;
 
   let snapshot = v1::WorkflowRuntimeSnapshot {
     server_id: server_id.to_owned(),
@@ -180,12 +233,9 @@ pub(crate) fn build_workflow_progress(
     manifest_digest: Some(bundle.manifest_digest.clone()),
     execution_generation: evidence.generation.clone(),
     call_path: Some(v1::WorkflowCallPath { segments: Vec::new() }),
-    current: current_step(bundle, view, &evidence.counts),
+    current: current_step(bundle, data.current_step.as_deref(), &evidence.counts),
     stop_step_id: None,
-    counts: Some(v1::WorkflowStepCounts {
-      complete:   counts_complete,
-      by_step_id: evidence.counts.iter().map(|(step, count)| (step.clone(), *count)).collect(),
-    }),
+    counts: Some(v1::WorkflowStepCounts { complete: counts_complete, by_step_id }),
     remote_current_count: None,
     steps,
     history: Some(v1::WorkflowTransitionHistory { complete: history_complete, observations }),

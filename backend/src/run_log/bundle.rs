@@ -83,8 +83,10 @@ pub(crate) fn read_verified_bundle(run_dir: &Path) -> Option<VerifiedBundle> {
   let (nodes, single_level, complete) = parse_definition(&definition)?;
   let start_id =
     definition.get("initialStep").and_then(Value::as_str).filter(|value| !value.is_empty()).map(str::to_owned);
+  // manifest のダイジェストは、キー順に依存しない canonical JSON の SHA-256 です。
+  let canonical_manifest = serde_json::to_vec(&manifest).ok()?;
   Some(VerifiedBundle {
-    manifest_digest: sha256_hex(&manifest_bytes),
+    manifest_digest: sha256_hex(&canonical_manifest),
     format_version: u32::try_from(format_version).unwrap_or(0),
     root_definition_id: node_id,
     start_id,

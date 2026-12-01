@@ -7,6 +7,7 @@
 import type {
   RunStatus,
   WorkflowProgressPayload,
+  WorkflowStepEvidence,
   WorkflowTransitionObservation,
 } from "../proto/taktdash";
 import { RUN_STATUS } from "./proto-values";
@@ -16,7 +17,7 @@ import {
   type TransitionObservation,
   type WorkflowBundleInput,
 } from "./workflow-card-input";
-import { classifyWorkflow, projectCard, type CardProjection, type CardRunStatus } from "./workflow-progress";
+import { classifyWorkflow, projectCard, type CardProjection, type CardRunStatus, type CardStepEvidence } from "./workflow-progress";
 
 export type WorkflowProgressSource = Readonly<{
   serverId: string;
@@ -64,8 +65,39 @@ const cardRunStatus = (status: number): CardRunStatus => {
   }
 };
 
-const toObservation = (observation: WorkflowTransitionObservation): TransitionObservation => ({
-  from: observation.from,
+const cardOutcome = (outcome: number): "completed" | "failed" | "aborted" | undefined => {
+  switch (outcome) {
+    case 1:
+      return "completed";
+    case 2:
+      return "failed";
+    case 3:
+      return "aborted";
+    default:
+      return undefined;
+  }
+};
+
+const toCardSteps = (
+  steps: Readonly<Record<string, WorkflowStepEvidence>> | undefined,
+): Readonly<Record<string, CardStepEvidence>> =>
+  Object.fromEntries(
+    Object.entries(steps ?? {}).map(([stepId, evidence]) => {
+      const outcome = evidence.result === undefined ? undefined : cardOutcome(evidence.result.outcome);
+      return [
+        stepId,
+        {
+          latestExecution: evidence.latestExecution,
+          result:
+            evidence.result === undefined || outcome === undefined
+              ? undefined
+              : { execution: evidence.result.execution, outcome },
+        },
+      ] as const;
+    }),
+  );
+
+const toObservation = (observation: WorkflowTransitionObservation): TransitionObservation => ({  from: observation.from,
   ruleIndex: observation.ruleIndex,
   fromExecution: observation.fromExecution,
   result:
@@ -95,8 +127,13 @@ export function projectWorkflowProgress(source: WorkflowProgressSource): CardPro
     return undefined;
   }
   const run = { serverId: source.serverId, projectId: source.project, runId: source.runSlug };
+  const bundleOwner = {
+    serverId: verified.serverId,
+    projectId: verified.project,
+    runId: verified.runSlug,
+  };
   const bundle: WorkflowBundleInput = {
-    owner: run,
+    owner: bundleOwner,
     manifestDigest: verified.manifestDigest,
     manifestVerified: verified.manifestVerified,
     definitionsVerified: verified.definitionsVerified,
@@ -124,7 +161,7 @@ export function projectWorkflowProgress(source: WorkflowProgressSource): CardPro
     snapshot === undefined
       ? undefined
       : {
-          run,
+          run: { serverId: snapshot.serverId, projectId: snapshot.project, runId: snapshot.runSlug },
           manifestDigest: snapshot.manifestDigest,
           executionGeneration: snapshot.executionGeneration,
           callPath: snapshot.callPath?.segments,
@@ -132,7 +169,10 @@ export function projectWorkflowProgress(source: WorkflowProgressSource): CardPro
             snapshot.current === undefined
               ? undefined
               : { stepId: snapshot.current.stepId, execution: snapshot.current.execution },
+          stopStepId: snapshot.stopStepId,
+          counts: snapshot.counts,
           remoteCurrentCount: snapshot.remoteCurrentCount,
+          steps: toCardSteps(snapshot.steps),
           history:
             snapshot.history === undefined
               ? undefined
@@ -151,7 +191,12 @@ export function projectWorkflowProgress(source: WorkflowProgressSource): CardPro
     },
     bundle,
     runtimeBinding:
-      binding === undefined ? undefined : { run, manifestDigest: binding.manifestDigest },
+      binding === undefined
+        ? undefined
+        : {
+            run: { serverId: binding.serverId, projectId: binding.project, runId: binding.runSlug },
+            manifestDigest: binding.manifestDigest,
+          },
     records,
   });
   if (supply.graph === null) {

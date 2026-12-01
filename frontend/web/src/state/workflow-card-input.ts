@@ -81,7 +81,10 @@ export type RuntimeRecordsInput = Readonly<{
   executionGeneration?: string;
   callPath?: readonly string[];
   current?: CardSnapshotInput["current"];
+  stopStepId?: CardSnapshotInput["stopStepId"];
+  counts?: CardSnapshotInput["counts"];
   remoteCurrentCount?: CardSnapshotInput["remoteCurrentCount"];
+  steps?: CardSnapshotInput["steps"];
   history?: Readonly<{
     complete: boolean;
     observations: readonly TransitionObservation[];
@@ -113,6 +116,47 @@ const runIdOf = (run: RunIdentity): string =>
 
 const isTopLevel = (callPath: readonly string[] | undefined): boolean =>
   callPath !== undefined && callPath.length === 0;
+
+function buildSnapshot(
+  records: RuntimeRecordsInput,
+  recordsAdopted: boolean,
+  graph: WorkflowGraph | null,
+  bundle: WorkflowBundleInput | undefined,
+): CardSnapshotInput {
+  const base: {
+    runId?: string;
+    callPath?: readonly string[];
+    definitionId?: string;
+    version?: string;
+    current?: CardSnapshotInput["current"];
+    stopStepId?: CardSnapshotInput["stopStepId"];
+    counts?: CardSnapshotInput["counts"];
+    remoteCurrentCount?: CardSnapshotInput["remoteCurrentCount"];
+    steps?: CardSnapshotInput["steps"];
+    transitions?: CardSnapshotInput["transitions"];
+    arrivalTransition?: CardSnapshotInput["arrivalTransition"];
+  } = {
+    runId: runIdOf(records.run),
+    callPath: records.callPath,
+    current: records.current,
+    stopStepId: records.stopStepId,
+    counts: records.counts,
+    remoteCurrentCount: records.remoteCurrentCount,
+    steps: records.steps,
+  };
+  if (recordsAdopted && graph !== null && bundle !== undefined) {
+    base.definitionId = bundle.rootDefinitionId;
+    base.version = bundle.manifestDigest;
+    if (records.history !== undefined) {
+      const derived = deriveTransitions(graph, records);
+      base.transitions = derived.transitions;
+      if (derived.arrivalTransition !== undefined) {
+        base.arrivalTransition = derived.arrivalTransition;
+      }
+    }
+  }
+  return base;
+}
 
 export function prepareWorkflowCardInput(input: WorkflowCardSupplyInput): WorkflowCardSupply {
   const { card, bundle, runtimeBinding, records } = input;
@@ -155,36 +199,8 @@ export function prepareWorkflowCardInput(input: WorkflowCardSupplyInput): Workfl
     iteration: card.iteration,
   };
 
-  let snapshot: CardSnapshotInput | undefined;
-  if (records !== undefined) {
-    const base: {
-      runId?: string;
-      callPath?: readonly string[];
-      definitionId?: string;
-      version?: string;
-      current?: CardSnapshotInput["current"];
-      remoteCurrentCount?: CardSnapshotInput["remoteCurrentCount"];
-      transitions?: CardSnapshotInput["transitions"];
-      arrivalTransition?: CardSnapshotInput["arrivalTransition"];
-    } = {
-      runId: runIdOf(records.run),
-      callPath: records.callPath,
-      current: records.current,
-      remoteCurrentCount: records.remoteCurrentCount,
-    };
-    if (recordsAdopted && graph !== null && bundle !== undefined) {
-      base.definitionId = bundle.rootDefinitionId;
-      base.version = bundle.manifestDigest;
-      if (records.history !== undefined) {
-        const derived = deriveTransitions(graph, records);
-        base.transitions = derived.transitions;
-        if (derived.arrivalTransition !== undefined) {
-          base.arrivalTransition = derived.arrivalTransition;
-        }
-      }
-    }
-    snapshot = base;
-  }
+  const snapshot =
+    records === undefined ? undefined : buildSnapshot(records, recordsAdopted, graph, bundle);
 
   const supply: {
     fetchedDefinition?: FetchedWorkflowDefinition;
