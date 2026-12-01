@@ -16,11 +16,35 @@ use std::{
   },
 };
 
+use serde_json::Value;
+
 /// ファイルを読むときの1回の読み取りの大きさ（issue #80 A1）。
 pub(super) const READ_CHUNK_BYTES: usize = 64 * 1024;
 /// 同時に組み立てる1行の上限（issue #80 A1）。超えた行は本文を読み捨て、
 /// 改行を見た時点で欠落として数えます。
 pub(super) const LINE_MAX_BYTES: usize = 1024 * 1024;
+
+/// 解釈済みの記録1件の大きさの見積もり。値そのものに加えて、オブジェクトの
+/// 項目表と文字列の中身の分まで数えます。項目表は BTreeMap で、葉ノード1件
+/// （11項目まで）が約640バイトを確保します。文字列の中身や項目表を数えなかった
+/// 見積もりは、短い行の記録で実際のヒープの5分の1ほどしかありませんでした。
+pub(super) fn record_work_estimate(record: &Value) -> u64 {
+  std::mem::size_of::<Value>() as u64 + value_heap_estimate(record)
+}
+
+fn value_heap_estimate(value: &Value) -> u64 {
+  match value {
+    | Value::String(text) => text.len() as u64,
+    | Value::Array(items) => {
+      items.len() as u64 * std::mem::size_of::<Value>() as u64 + items.iter().map(value_heap_estimate).sum::<u64>()
+    },
+    | Value::Object(map) => {
+      let nodes = (map.len() as u64).div_ceil(11);
+      nodes * 640 + map.iter().map(|(key, item)| key.len() as u64 + value_heap_estimate(item)).sum::<u64>()
+    },
+    | _ => 0,
+  }
+}
 
 /// ファイルの読み位置。消費が確定した位置と、改行待ちの状態だけを持ち越します。
 #[derive(Debug, Clone, Default)]

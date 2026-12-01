@@ -51,7 +51,7 @@ pub use content::{
   InstructionsRead, RunContent,
 };
 pub(crate) use projection::{mask_text, project_known_fields, public_kind, public_text, public_tool_name, sanitize};
-use pump::{Cursor, LinePump, PumpedLine, LINE_MAX_BYTES, READ_CHUNK_BYTES};
+use pump::{record_work_estimate, Cursor, LinePump, PumpedLine, LINE_MAX_BYTES, READ_CHUNK_BYTES};
 pub use session::{SessionRecord, SessionRecordBatch};
 
 const META_FILE: &str = "meta.json";
@@ -86,28 +86,6 @@ const WORKING_MAX_BYTES: u64 = 2 * 1024 * 1024;
 /// 作業領域の見積もりがこの値に達したら読みを止めます。上限との差は、止める
 /// までに渡す最後の1行の分と、見積もりと実際のヒープの差の分です。
 const WORKING_TRIP_BYTES: u64 = WORKING_MAX_BYTES - 384 * 1024;
-
-/// 解釈済みの記録1件の大きさの見積もり。値そのものに加えて、オブジェクトの
-/// 項目表と文字列の中身の分まで数えます。項目表は BTreeMap で、葉ノード1件
-/// （11項目まで）が約640バイトを確保します。文字列の中身や項目表を数えなかった
-/// 見積もりは、短い行の記録で実際のヒープの5分の1ほどしかありませんでした。
-fn record_work_estimate(record: &Value) -> u64 {
-  std::mem::size_of::<Value>() as u64 + value_heap_estimate(record)
-}
-
-fn value_heap_estimate(value: &Value) -> u64 {
-  match value {
-    | Value::String(text) => text.len() as u64,
-    | Value::Array(items) => {
-      items.len() as u64 * std::mem::size_of::<Value>() as u64 + items.iter().map(value_heap_estimate).sum::<u64>()
-    },
-    | Value::Object(map) => {
-      let nodes = (map.len() as u64).div_ceil(11);
-      nodes * 640 + map.iter().map(|(key, item)| key.len() as u64 + value_heap_estimate(item)).sum::<u64>()
-    },
-    | _ => 0,
-  }
-}
 
 /// 読み位置をまだ持たない本体ログを、どこから読み始めるか。
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -596,7 +574,7 @@ impl RunLogReader {
       // 予算は境界の確認読み（範囲の直前の1バイト）も含めて数えます。範囲
       // そのものを最後まで読めるよう、予算は範囲に確認読みの1バイトを
       // 足した大きさにします。
-      self.input_budget = limit + 1;
+      self.input_budget = limit.saturating_add(1);
     }
     // バッチの中では1頁だけを処理します。バッチの外の集計読み（旧詳細・
     // 要約）では、候補の到達を1頁で打ち切らず、巡回の周回が終わるまで頁を
