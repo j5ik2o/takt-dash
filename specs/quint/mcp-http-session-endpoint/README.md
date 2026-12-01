@@ -10,6 +10,7 @@ backend のレジストリが常駐 HTTP サーバーごとに持つセッショ
 | --- | --- |
 | `sessionEndpoint.qnt` | 状態機械、不変条件、進行の条件 |
 | `sessionEndpoint_test.qnt` | issue の筋書きを修正前と修正案でたどるテストと、到達条件が意図した筋書きだけを数えることのテスト（10 件） |
+| `mutants.sh` | 不変条件が恒真でないこと（9 つの変異）と、4 つの到達条件・5 つの action に届くことを確かめるスクリプト |
 
 `sessionEndpoint.qnt` は遷移を 1 つの定数で切り替えます。
 
@@ -91,3 +92,19 @@ quint test sessionEndpoint_test.qnt --main=sessionEndpoint_test
 ```
 
 10 件すべて成功。`newConfigRequestBeforeReflectionIsEphemeralTest` は、修正案の代わりに払うもの（反映より先に新しい設定で解決した要求は、次の反映までその要求だけのセッションを使う）を固定します。
+
+### 変異検査と到達確認
+
+```sh
+specs/quint/mcp-http-session-endpoint/mutants.sh   # リポジトリの根から。約 30 秒
+```
+
+既定は `--max-steps=25 --max-samples=50000 --seed=0x364`、action 到達確認の跡は 1,000 本です（`STEPS`・`SAMPLES`・`SEED`・`TRACES` で変えられます）。
+
+- **原本の対照**：`fixed` は `safety` に違反せず、4 つの到達条件すべてに届き、筋書きテスト 10 件がすべて通ること。修正前の `current` は `slotMatchesReflected` に違反すること。
+- **不変条件の非恒真性（9 変異）**：`sessionEndpoint.qnt` の 1 行だけを壊した版を `fixed` で流し、4 つの不変条件すべてで `[violation]`（exit 非 0）が出ることを確かめます。
+  - `slotMatchesReflected`：`MATCH_ENDPOINT` 照合を外す / `reflect` で接続先が変わった `slot` を手放さない
+  - `noOrphanSession`：`finish`・`reflect`・`acquire`（`slot` 置き換え）の各箇所で `closeUnowned` を呼ばない（3 変異）
+  - `requestUsesItsEndpoint`：`sharesSlot` で接続先一致を見ない / ephemeral セッションを `reflected` の接続先で作る
+  - `slotSessionIsLive`：`closeUnowned` で `slot` を所有者に含めない / `acquire` の `slot` 登録で更新前の `slot`・`requests` を `closeUnowned` へ渡す
+- **各 action の到達確認**：`fixed` の `--mbt` 出力（1,000 本・25 手）で `editConfig`・`reflect`・`resolve`・`acquire`・`finish` の 5 つすべてが 1 回以上起きることを確かめます。
