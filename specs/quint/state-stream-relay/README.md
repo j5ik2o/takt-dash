@@ -10,6 +10,7 @@
 | --- | --- |
 | `stateStreamRelay.qnt` | 画面 2 つ・接続 5 本の状態機械、11 の安全不変条件（`safety`）、7 つの到達条件（witnesses） |
 | `stateStreamRelay_test.qnt` | issue #385 の筋書きを 6 構成でたどる 19 件のテスト |
+| `mutants.sh` | 11 の不変条件が恒真でないこと、7 つの到達条件・12 の action に届くことを流し直す道具。CI には載せず、仕様を直したときに手元で流す |
 
 遷移は 5 つの定数で切り替えます。
 
@@ -93,6 +94,29 @@ quint run stateStreamRelay.qnt --main=fixed --invariant=safety --max-steps=40 --
 ```
 
 20,000 サンプルで反例なし。到達条件はすべて到達しました（`witnessSuperseded` 1,464 件、`witnessRejected` 921 件、`witnessSkipped` 19 件、`witnessTcpTimeout` 2,109 件、`witnessAbortThenCancel` 3,292 件、`witnessAbandonedHalfOpenSuperseded` 303 件、`witnessLiveDelivers` 6 件）。`witnessSkipped` と `witnessLiveDelivers` は薄いため、`conflateKeepsLatestTest` と `flowingDeliversEveryVersionTest` で決まった手順でも通します。
+
+### 変異検査と到達確認（`mutants.sh`）
+
+```sh
+specs/quint/state-stream-relay/mutants.sh   # リポジトリの根から実行
+```
+
+既定は `--max-steps=40 --max-samples=20000 --seed=0x385`（`deliveredInOrder` の変異のみ `--max-samples=100000`）、action 到達確認の跡は 5,000 本です（`STEPS`・`SAMPLES`・`SEED`・`TRACES` で変えられます）。
+
+- **原本の対照**：`fixed` は `safety` に違反せず、7 つの到達条件すべてに届き、筋書きテスト 19 件がすべて通ること。修正前の `current` は `safety` に違反すること。
+- **不変条件の非恒真性（11 変異）**：`stateStreamRelay.qnt` の 1 行だけを壊した版を `fixed` で流し、変異ごとに指定された不変条件を `--invariant` で検証してすべて `[violation]`（exit 非 0）を返すことを確かめます。
+  - `noDoubleRelease`：`nextCancels` で `canFinish` を見ずに閉じ済みの接続も再度 `release` する（M01）
+  - `atMostOneOpenPerScreen`：`arrive` で既存接続を閉じずに新しい接続を開く（M02）
+  - `closedOnNextArrival`：`arrive` で `registry` は付け替えるが旧接続を `release` せず残す（M03）
+  - `staleNeverOpensBesideNewer`：`arrive` で `isStale` の古い接続を断らずに新しい接続と並べて開く（M04）
+  - `staleArrivalRejected`：`isStale` の判定を外し遅れて届いた古い接続を断らない（M05）
+  - `liveNotClosedByRelay`：`abortArrives` で `abandoned` を見ずに稼働中の接続を閉じる（M06）
+  - `registryPointsToOpen`：`finishWith` で接続を閉じても `registry` から登録を外さない（M07）
+  - `backendTaskOnlyWhileOpen`：`release` で接続を閉じても `backendTask` を止めない（M08）
+  - `queueBounded`：`offer` で列が埋まっていても間引かず列へ積み続ける（M09）
+  - `deliveredInOrder`：`offer` で列へ直接入れるときに古い `pending` を捨てない（M10）
+  - `latestNeverDropped`：`offer` で列が埋まっているときに新しい版を `pending` に保持せず捨てる（M11）
+- **各 action の到達確認**：`fixed` の `--mbt` 出力（5,000 本・40 手）で `connect`・`closeTab`・`breakPath`・`dropRequest`・`arrive`・`abortArrives`・`backendEnds`・`tcpTimeout`・`nextCancels`・`backendEmits`・`nextReads`・`relayPulls` の 12 すべてが 1 回以上起きることを確かめます。
 
 ## 仕様を直すとき
 
