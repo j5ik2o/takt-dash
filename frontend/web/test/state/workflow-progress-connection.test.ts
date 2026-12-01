@@ -191,11 +191,22 @@ test("proto/BFF/復元: Run の workflowProgress は field 20 で往復し、空
   const encoded = Run.encode(withTopLevel).finish();
   assert.ok(wireFieldNumbers(encoded).includes(20), "Run.workflow_progress は field 20 で符号化する");
 
-  const roundTripped = Run.toJSON(Run.decode(encoded)) as Record<string, unknown>;
-  const restored = restoreDashboardState({
-    ...((state as unknown) as Record<string, unknown>),
-    runs: [roundTripped],
-  });
+  const decoded = Run.decode(encoded);
+  const decodedProgress = (decoded as unknown as Record<string, unknown>).workflowProgress as
+    | Record<string, unknown>
+    | undefined;
+  assert.ok(decodedProgress !== undefined, "decode 後に Run.workflowProgress を保持する");
+  assert.deepEqual((decodedProgress.targetCallPath as Record<string, unknown> | undefined)?.segments, []);
+  const decodedSnap = decodedProgress.runtimeSnapshot as Record<string, unknown> | undefined;
+  assert.deepEqual((decodedSnap?.callPath as Record<string, unknown> | undefined)?.segments, []);
+
+  // ts-proto 2.20.0 の toJSON は空 repeated を省略するため、生 JSON では空オブジェクト {} の有無で区別する。
+  const roundTripped = Run.toJSON(decoded) as Record<string, unknown>;
+  const jsonProgress = roundTripped.workflowProgress as Record<string, unknown> | undefined;
+  assert.deepEqual(jsonProgress?.targetCallPath, {}, "生 JSON では最上位 callPath を空オブジェクトで保持する");
+  assert.deepEqual((jsonProgress?.runtimeSnapshot as Record<string, unknown> | undefined)?.callPath, {});
+
+  const restored = restoreDashboardState({ ...((state as unknown) as Record<string, unknown>), runs: [roundTripped] });
   const restoredProgress = (restored.runs[0] as unknown as Record<string, unknown>).workflowProgress as
     | Record<string, unknown>
     | undefined;
@@ -210,20 +221,16 @@ test("proto/BFF/復元: Run の workflowProgress は field 20 で往復し、空
     workflowProgress: createVerifiedPayload({ omitTargetCallPath: true, omitSnapshotCallPath: true }),
   });
   const missingJson = Run.toJSON(Run.decode(Run.encode(withoutCallPath).finish())) as Record<string, unknown>;
-  const missingRestored = restoreDashboardState({
-    ...((state as unknown) as Record<string, unknown>),
-    runs: [missingJson],
-  });
+  const missingJsonProgress = missingJson.workflowProgress as Record<string, unknown> | undefined;
+  assert.equal(missingJsonProgress?.targetCallPath, undefined, "生 JSON でも欠落した targetCallPath は undefined");
+  assert.equal((missingJsonProgress?.runtimeSnapshot as Record<string, unknown> | undefined)?.callPath, undefined);
+  const missingRestored = restoreDashboardState({ ...((state as unknown) as Record<string, unknown>), runs: [missingJson] });
   const missingProgress = (missingRestored.runs[0] as unknown as Record<string, unknown>).workflowProgress as
     | Record<string, unknown>
     | undefined;
   assert.ok(missingProgress !== undefined, "callPath 欠落でも payload 自体は保持する");
   assert.equal(missingProgress.targetCallPath, undefined, "欠落した targetCallPath を空列にしない");
-  assert.equal(
-    (missingProgress.runtimeSnapshot as Record<string, unknown> | undefined)?.callPath,
-    undefined,
-    "欠落した snapshot.callPath を空列にしない",
-  );
+  assert.equal((missingProgress.runtimeSnapshot as Record<string, unknown> | undefined)?.callPath, undefined);
 });
 
 test("proto: GetRunDetailResponse の workflowProgress は field 33 で往復し、空の callPath と欠落を区別する", () => {
@@ -235,10 +242,48 @@ test("proto: GetRunDetailResponse の workflowProgress は field 33 で往復し
   });
   const encoded = GetRunDetailResponse.encode(withTopLevel).finish();
   assert.ok(wireFieldNumbers(encoded).includes(33), "GetRunDetailResponse.workflow_progress は field 33 で符号化する");
-  const json = GetRunDetailResponse.toJSON(GetRunDetailResponse.decode(encoded)) as Record<string, unknown>;
-  const progress = json.workflowProgress as Record<string, unknown> | undefined;
-  assert.ok(progress !== undefined, "GetRunDetailResponse.workflowProgress を往復保持する");
-  assert.deepEqual((progress.targetCallPath as Record<string, unknown> | undefined)?.segments, []);
+
+  const decoded = GetRunDetailResponse.decode(encoded);
+  const decodedProgress = (decoded as unknown as Record<string, unknown>).workflowProgress as
+    | Record<string, unknown>
+    | undefined;
+  assert.ok(decodedProgress !== undefined, "decode 後に GetRunDetailResponse.workflowProgress を保持する");
+  assert.deepEqual((decodedProgress.targetCallPath as Record<string, unknown> | undefined)?.segments, []);
+  assert.deepEqual(
+    ((decodedProgress.runtimeSnapshot as Record<string, unknown> | undefined)?.callPath as Record<string, unknown> | undefined)
+      ?.segments,
+    [],
+  );
+
+  // ts-proto 2.20.0 の toJSON は空 repeated を省略するため、生 JSON では {} の有無を検証し、fromJSON で segments=[] を復元する。
+  const json = GetRunDetailResponse.toJSON(decoded) as Record<string, unknown>;
+  const jsonProgress = json.workflowProgress as Record<string, unknown> | undefined;
+  assert.deepEqual(jsonProgress?.targetCallPath, {}, "生 JSON では最上位 callPath を空オブジェクトで保持する");
+  assert.deepEqual((jsonProgress?.runtimeSnapshot as Record<string, unknown> | undefined)?.callPath, {});
+  const rehydrated = GetRunDetailResponse.fromJSON(json) as unknown as Record<string, unknown>;
+  const rehydratedProgress = rehydrated.workflowProgress as Record<string, unknown> | undefined;
+  assert.deepEqual((rehydratedProgress?.targetCallPath as Record<string, unknown> | undefined)?.segments, []);
+  assert.deepEqual(
+    ((rehydratedProgress?.runtimeSnapshot as Record<string, unknown> | undefined)?.callPath as Record<string, unknown> | undefined)
+      ?.segments,
+    [],
+  );
+
+  const withoutCallPath = GetRunDetailResponse.fromJSON({
+    ...baseDetail,
+    publicProjectionVersion: 1,
+    workflowProgress: createVerifiedPayload({ omitTargetCallPath: true, omitSnapshotCallPath: true }),
+  });
+  const missingDecoded = GetRunDetailResponse.decode(GetRunDetailResponse.encode(withoutCallPath).finish());
+  const missingJson = GetRunDetailResponse.toJSON(missingDecoded) as Record<string, unknown>;
+  const missingJsonProgress = missingJson.workflowProgress as Record<string, unknown> | undefined;
+  assert.ok(missingJsonProgress !== undefined, "callPath 欠落でも payload 自体は保持する");
+  assert.equal(missingJsonProgress.targetCallPath, undefined, "生 JSON で欠落した targetCallPath を空オブジェクトにしない");
+  assert.equal((missingJsonProgress.runtimeSnapshot as Record<string, unknown> | undefined)?.callPath, undefined);
+  const missingRehydrated = (GetRunDetailResponse.fromJSON(missingJson) as unknown as Record<string, unknown>)
+    .workflowProgress as Record<string, unknown> | undefined;
+  assert.equal(missingRehydrated?.targetCallPath, undefined, "fromJSON 後も欠落した targetCallPath を空列にしない");
+  assert.equal((missingRehydrated?.runtimeSnapshot as Record<string, unknown> | undefined)?.callPath, undefined);
 });
 
 test("A1 公開射影: 未保証応答（publicProjectionVersion !== 1）の workflowProgress は BFF と復元で除去する", () => {
@@ -279,10 +324,23 @@ test("A1 公開射影: 未保証応答（publicProjectionVersion !== 1）の wor
   );
 });
 
-test("概要画面: 検証済み workflowProgress を持つ run は進行図と既存詳細リンクを描画する", () => {
+test("概要画面: 検証済み workflowProgress は進行図と単一の詳細リンクを描画し、未添付・未保証では区画と線を出さない", () => {
   const state = createDashboardState();
+  const baseRun = state.runs[0]!;
+  for (const [label, run] of [
+    ["未添付の旧応答", { ...baseRun, publicProjectionVersion: 1 }],
+    ["未保証応答", { ...baseRun, publicProjectionVersion: 0, workflowProgress: createVerifiedPayload() } as unknown as Run],
+  ] as const) {
+    const html = renderToStaticMarkup(
+      createElement(OverviewContent, { view: buildOverviewView({ ...state, runs: [run] }, NOW, true), disconnected: false }),
+    );
+    assert.doesNotMatch(html, /data-workflow-edge=/, `${label}では接続線を描画しない`);
+    assert.doesNotMatch(html, /4 段階中/, `${label}では段階を描画しない`);
+    assert.doesNotMatch(html, /<ol\b/, `${label}では区画リストを描画しない`);
+  }
+
   const verifiedRun = {
-    ...state.runs[0]!,
+    ...baseRun,
     publicProjectionVersion: 1,
     workflowProgress: createVerifiedPayload(),
   } as unknown as Run;
@@ -292,12 +350,24 @@ test("概要画面: 検証済み workflowProgress を持つ run は進行図と�
   assert.match(html, /fix_machine_gate_fmt/, "現在実行中の正式 step 名を表示する");
   assert.match(html, /<ol\b/, "主経路の区画リストを描画する");
   assert.match(html, /data-workflow-edge=/, "主経路の接続線を描画する");
-  assert.match(html, /href="\/runs\/run-aaa"/, "既存の詳細リンクを保つ");
+  assert.equal((html.match(/href="\/runs\/run-aaa"/g) ?? []).length, 1, "td.run-project の既存詳細リンクと重複させない");
+  assert.equal((html.match(/run の詳細を見る/g) ?? []).length, 1, "詳細リンク文言を重複させない");
 });
 
-test("run 詳細画面: 検証済み workflowProgress を持つ詳細は概要と同じ進行図を描画する", () => {
+test("run 詳細画面: 検証済み workflowProgress はリンクなしで進行図を描画し、未添付・未保証では区画と線を出さない", () => {
+  const baseDetail = createRunDetailResponse("run-aaa");
+  for (const [label, detail] of [
+    ["未添付の旧詳細", { ...baseDetail, publicProjectionVersion: 1 }],
+    ["未保証詳細", { ...baseDetail, publicProjectionVersion: 0, workflowProgress: createVerifiedPayload() } as unknown as GetRunDetailResponse],
+  ] as const) {
+    const html = renderToStaticMarkup(createElement(RunDetailContent, { detail, now: NOW }));
+    assert.doesNotMatch(html, /ワークフローの進行/, `${label}では進行図セクションを描画しない`);
+    assert.doesNotMatch(html, /data-workflow-edge=/, `${label}では接続線を描画しない`);
+    assert.doesNotMatch(html, /4 段階中/, `${label}では段階を描画しない`);
+  }
+
   const verifiedDetail = {
-    ...createRunDetailResponse("run-aaa"),
+    ...baseDetail,
     publicProjectionVersion: 1,
     workflowProgress: createVerifiedPayload(),
   } as unknown as GetRunDetailResponse;
@@ -307,4 +377,6 @@ test("run 詳細画面: 検証済み workflowProgress を持つ詳細は概要�
   assert.match(html, /fix_machine_gate_fmt/, "現在実行中の正式 step 名を表示する");
   assert.match(html, /<ol\b/, "主経路の区画リストを描画する");
   assert.match(html, /data-workflow-edge=/, "主経路の接続線を描画する");
+  assert.doesNotMatch(html, /run の詳細を見る/, "run 詳細画面では自分自身への詳細リンクを出さない");
+  assert.doesNotMatch(html, /href="\/runs\/run-aaa"/, "run 詳細画面では自己リンクを重複させない");
 });

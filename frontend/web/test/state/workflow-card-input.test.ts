@@ -34,10 +34,12 @@ type Observation = Readonly<{
   ruleIndex: number;
   fromExecution: number;
   result?: Readonly<{ kind: "traversed" | "gate-failed"; stepId: string; execution: number }>;
+  scope?: Readonly<{ executionGeneration?: string; callPath?: readonly string[] }>;
 }>;
 type RuntimeRecords = Readonly<{
   run: Run;
   manifestDigest?: string;
+  executionGeneration?: string;
   callPath?: readonly string[];
   current?: CardSnapshotInput["current"];
   remoteCurrentCount?: CardSnapshotInput["remoteCurrentCount"];
@@ -337,17 +339,22 @@ test("サーバー・プロジェクト・runを単純な区切り文字で衝�
   assert.notEqual(runIds[0], runIds[1]);
 });
 
+const historyGeneration = "gen-1";
+const topScope = { executionGeneration: historyGeneration, callPath: [] as const };
 const forward: Observation = {
   from: "A", ruleIndex: 0, fromExecution: 1,
   result: { kind: "traversed", stepId: "B", execution: 1 },
+  scope: topScope,
 };
 const back: Observation = {
   from: "B", ruleIndex: 1, fromExecution: 1,
   result: { kind: "traversed", stepId: "A", execution: 2 },
+  scope: topScope,
 };
 const gateFailure: Observation = {
   from: "A", ruleIndex: 0, fromExecution: 2,
   result: { kind: "gate-failed", stepId: "A", execution: 3 },
+  scope: topScope,
 };
 const forwardPassage = { from: "A", to: "B", ruleIndex: 0, count: 1 };
 const backPassage = { from: "B", to: "A", ruleIndex: 1, count: 1 };
@@ -359,7 +366,12 @@ function supplyHistory(
 ) {
   return supply({
     ...matched,
-    records: { ...sameRunRecords, current, history: { complete, observations } },
+    records: {
+      ...sameRunRecords,
+      executionGeneration: historyGeneration,
+      current,
+      history: { complete, observations },
+    },
   });
 }
 
@@ -398,7 +410,7 @@ test("ゲート失敗の再実行は辺を加算せず、過去の戻りを今�
 });
 
 test("規則番号だけの候補や保存済み規則と異なる到着先を通過としない", () => {
-  const chosenOnly = { from: "A", ruleIndex: 0, fromExecution: 2 };
+  const chosenOnly: Observation = { from: "A", ruleIndex: 0, fromExecution: 2, scope: topScope };
   const wrongDestination: Observation = {
     ...chosenOnly,
     result: { kind: "traversed", stepId: "A", execution: 3 },
