@@ -82,6 +82,13 @@ export const CONVERSATION_SPEAKER = {
   DIRECTOR: 4,
 } as const;
 
+export const PULL_REQUEST_STATE = {
+  UNSPECIFIED: 0,
+  OPEN: 1,
+  CLOSED: 2,
+  MERGED: 3,
+} as const;
+
 // proto の JSON 表現（DashboardState.toJSON）は列挙型を名称文字列で出す。受信側で
 // 数値へ戻すため、生成コードの *FromJSON と同じ対応を名称→数値で持つ。生成コードと
 // 一致することは test/state/proto-values.test.ts で検査する。
@@ -144,6 +151,13 @@ const ENUM_NAME_TO_NUMBER: Record<string, Record<string, number>> = {
     CONNECTION_STATE_CONNECTED: 1,
     CONNECTION_STATE_DELAYED: 2,
     CONNECTION_STATE_UNRESPONSIVE: 3,
+    UNRECOGNIZED: -1,
+  },
+  PullRequestState: {
+    PULL_REQUEST_STATE_UNSPECIFIED: 0,
+    PULL_REQUEST_STATE_OPEN: 1,
+    PULL_REQUEST_STATE_CLOSED: 2,
+    PULL_REQUEST_STATE_MERGED: 3,
     UNRECOGNIZED: -1,
   },
 };

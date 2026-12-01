@@ -711,7 +711,10 @@ fn recorded_closed_pull_request_suppresses_the_pending_decision() {
   store.record_pull_request(
     "takt-dash",
     GoalId::try_from("g1").expect("有効なゴール ID"),
-    Some(PullRequestState::Closed),
+    Some(takt_dash_backend::store::ConfirmedPullRequest {
+      number: takt_dash_backend::domain::PullRequestNumber::try_from(5).expect("有効な PR 番号"),
+      state:  PullRequestState::Closed,
+    }),
   );
 
   let decisions = store.pending_decisions(now(), PendingDecisionFilter::AwaitingMerge);

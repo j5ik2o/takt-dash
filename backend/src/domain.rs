@@ -346,6 +346,19 @@ impl PullRequestState {
       | PullRequestState::Merged => "MERGED",
     }
   }
+
+  /// takt-mcp の `pullRequest.state` 応答から状態を取り出す。
+  ///
+  /// 現行 takt-mcp が返す小文字（`open` / `closed` / `merged`）と正準大文字を受け付け、
+  /// 空・混在表記・未知の字面はすべて `None`（未確認・フェイルクローズ）にします。
+  pub fn from_mcp_str(value: &str) -> Option<Self> {
+    match value {
+      | "open" | "OPEN" => Some(PullRequestState::Open),
+      | "closed" | "CLOSED" => Some(PullRequestState::Closed),
+      | "merged" | "MERGED" => Some(PullRequestState::Merged),
+      | _ => None,
+    }
+  }
 }
 
 impl TryFrom<&str> for PullRequestState {
@@ -663,5 +676,20 @@ mod tests {
     assert!(PullRequestState::try_from("CLOSED").expect("有効です").is_closed());
     assert!(PullRequestState::try_from("MERGED").expect("有効です").is_closed());
     assert!(!PullRequestState::try_from("OPEN").expect("有効です").is_closed());
+  }
+
+  #[test]
+  fn pull_request_state_from_mcp_str_accepts_known_and_fails_closed_on_unknown() {
+    assert_eq!(PullRequestState::from_mcp_str("open"), Some(PullRequestState::Open));
+    assert_eq!(PullRequestState::from_mcp_str("closed"), Some(PullRequestState::Closed));
+    assert_eq!(PullRequestState::from_mcp_str("merged"), Some(PullRequestState::Merged));
+    assert_eq!(PullRequestState::from_mcp_str("OPEN"), Some(PullRequestState::Open));
+    assert_eq!(PullRequestState::from_mcp_str("CLOSED"), Some(PullRequestState::Closed));
+    assert_eq!(PullRequestState::from_mcp_str("MERGED"), Some(PullRequestState::Merged));
+    assert_eq!(PullRequestState::from_mcp_str(""), None);
+    assert_eq!(PullRequestState::from_mcp_str("Open"), None);
+    assert_eq!(PullRequestState::from_mcp_str("draft"), None);
+    assert_eq!(PullRequestState::from_mcp_str("unknown"), None);
+    assert_eq!(PullRequestState::from_mcp_str(" open "), None);
   }
 }

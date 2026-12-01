@@ -191,7 +191,7 @@ test("マージ確認は開いた後に PR が変わっても、開いた時点�
   const dialogTarget = openDecisionDialog(merge(), "merge");
   const changed: PendingDecision = {
     ...merge(),
-    pullRequest: { number: 419, url: "https://example.test/pr/419" },
+    pullRequest: { number: 419, url: "https://example.test/pr/419", state: 0 },
   };
 
   const html = renderActions(changed, "merge", false, dialogTarget);
@@ -417,7 +417,7 @@ test("マージ確認の遷移は開いた時点の PR を保持し、PR が変�
   // SSE 更新で PR 419 に変わった後は、開いた時点の 418 で送信せず stale の結果を返す。
   const changed: PendingDecision = {
     ...merge(),
-    pullRequest: { number: 419, url: "https://example.test/pr/419" },
+    pullRequest: { number: 419, url: "https://example.test/pr/419", state: 0 },
   };
   const stale = confirmTransition(changed, "merge", opened);
   assert.equal(stale.kind, "result");
@@ -749,7 +749,7 @@ test("マージの確認ダイアログは開いた後に PR が変わっても�
   const dialogTarget = openDecisionDialog(merge(), "merge");
   const changed: PendingDecision = {
     ...merge(),
-    pullRequest: { number: 419, url: "https://example.test/pr/419" },
+    pullRequest: { number: 419, url: "https://example.test/pr/419", state: 0 },
   };
   const html = renderActions(changed, "merge", false, dialogTarget);
   const link = new JSDOM(html).window.document.querySelector('[role="dialog"] a');
@@ -770,7 +770,7 @@ test("プルリクエストを開ける URL が無いマージ待ちは、マー
     " https://example.test/pr/418",
   ];
   for (const url of unopenable) {
-    const decision: PendingDecision = { ...merge(), pullRequest: { number: 418, url } };
+    const decision: PendingDecision = { ...merge(), pullRequest: { number: 418, url, state: 0 } };
     const html = renderActions(decision, null);
     assert.doesNotMatch(html, /<button/, `URL が ${JSON.stringify(url)} のとき操作ボタンを出さない`);
     assert.match(html, /プルリクエストの URL が無いため、マージできません。/);
