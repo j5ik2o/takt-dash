@@ -26,9 +26,9 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 
 use super::{
-  contained_dir, public_tool_name, record_work_estimate, sanitize, Cursor, LinePump, PumpedLine, RunLogReader,
-  SessionActivity, SessionFileState, LINE_MAX_BYTES, LOGS_DIRECTORY, PHASE1_DIRECTORY, READ_CHUNK_BYTES,
-  SESSION_LOG_SIDECAR_SUFFIXES, TOOL_USE_MARKER, WORKING_TRIP_BYTES,
+  contained_dir, projection::record_kind, public_kind, public_tool_name, record_work_estimate, sanitize, Cursor,
+  LinePump, PumpedLine, RunLogReader, SessionActivity, SessionFileState, LINE_MAX_BYTES, LOGS_DIRECTORY,
+  PHASE1_DIRECTORY, READ_CHUNK_BYTES, SESSION_LOG_SIDECAR_SUFFIXES, TOOL_USE_MARKER, WORKING_TRIP_BYTES,
 };
 
 /// 付随・セッションの入口から読んだ公開記録1件（issue #80 A1）。
@@ -57,6 +57,21 @@ const PHASE1_FILES_PER_BATCH: usize = 3;
 const ACTIVITY_TAIL_BYTES: u64 = 64 * 1024;
 /// 活動で1ファイルから1バッチに読む行の上限（issue #80 A1）。
 const ACTIVITY_LINES_PER_FILE: usize = 50;
+
+/// phase1-execution の記録を、v1 の窓へ採番してよい形か。正常な `provider_event`
+/// （`event` がオブジェクト）と、`kind` を持たない古い形でも公開分類を確定できる
+/// 種類だけを受け付けます。`content_chunk` や、`event` が文字列・配列・null の
+/// 行は、位置だけを進めて採番しません。
+fn accepted_session_record(record: &Value) -> bool {
+  match record.get("kind").and_then(Value::as_str) {
+    | Some("provider_event") => record.get("event").is_some_and(Value::is_object),
+    | Some(_) => false,
+    | None => {
+      record.get("event").is_none_or(Value::is_object)
+        && record_kind(record).is_some_and(|kind| public_kind(kind) != "unknown")
+    },
+  }
+}
 
 /// phase1-execution のファイル名からステップの鍵を作る。実物の名前は右から
 /// 「ステップ名-整数-UUID.jsonl」に分解でき、ハイフン入りのステップ名も右から
@@ -133,34 +148,49 @@ impl RunLogReader {
           step_names.rotate_left(position + 1);
         }
       }
+      // まず未導入のファイルを、頁の全体から探して優先します。頁は列挙の
+      // 途中の一部でも、未導入のファイルを取りこぼさず、1ステップにつき
+      // 1ファイルだけを選びます。更新時刻の新しい順に選ぶのは初回と同じです。
       for step in &step_names {
         if picked.len() >= PHASE1_FILES_PER_BATCH {
           break;
         }
-        let mut candidates: Vec<&(PathBuf, String, Option<std::time::SystemTime>)> =
-          files.iter().filter(|(_, candidate_step, _)| candidate_step == step).collect();
-        candidates.sort_by(|a, b| {
-          let a_new = !self.phase1_introduced.contains(&a.0);
-          let b_new = !self.phase1_introduced.contains(&b.0);
-          b_new.cmp(&a_new).then_with(|| b.2.cmp(&a.2)).then_with(|| a.0.cmp(&b.0))
-        });
-        // 未導入のファイルがあればそれを優先します。導入済みのファイルだけが
-        // 残るステップでは、前回選んだファイルの次から巡回します。更新時刻の
-        // 新しいファイルが常に勝つと、古いファイルの追記が二度と読まれなく
-        // なります。
-        let picked_index = if candidates.iter().any(|candidate| !self.phase1_introduced.contains(&candidate.0)) {
-          0
-        } else {
-          match self.phase1_last_file.get(step) {
+        let mut fresh: Vec<&(PathBuf, String, Option<std::time::SystemTime>)> = files
+          .iter()
+          .filter(|(path, candidate_step, _)| candidate_step == step && !self.phase1_introduced.contains(path))
+          .collect();
+        fresh.sort_by(|a, b| b.2.cmp(&a.2).then_with(|| a.0.cmp(&b.0)));
+        if let Some((path, _, _)) = fresh.first() {
+          picked.push((*path).clone());
+        }
+      }
+      // 未導入が3件に満たない分は、導入済みのファイルを安定した名前順で
+      // 巡回します。更新時刻の新しいファイルが常に勝つと、古いファイルの
+      // 追記が二度と読まれません。前回選んだファイルの次から再開します。
+      if picked.len() < PHASE1_FILES_PER_BATCH {
+        for step in &step_names {
+          if picked.len() >= PHASE1_FILES_PER_BATCH {
+            break;
+          }
+          if picked.iter().any(|path| phase1_step_key(path) == *step) {
+            continue;
+          }
+          let mut candidates: Vec<&(PathBuf, String, Option<std::time::SystemTime>)> =
+            files.iter().filter(|(_, candidate_step, _)| candidate_step == step).collect();
+          candidates.sort_by(|a, b| a.0.cmp(&b.0));
+          if candidates.is_empty() {
+            continue;
+          }
+          let picked_index = match self.phase1_last_file.get(step) {
             | Some(last) => candidates
               .iter()
               .position(|candidate| &candidate.0 == last)
               .map_or(0, |index| (index + 1) % candidates.len()),
             | None => 0,
+          };
+          if let Some((path, _, _)) = candidates.get(picked_index) {
+            picked.push((*path).clone());
           }
-        };
-        if let Some((path, _, _)) = candidates.get(picked_index) {
-          picked.push((*path).clone());
         }
       }
     }
@@ -444,10 +474,9 @@ impl RunLogReader {
           }
           // phase1 の記録は、正常な provider_event だけを窓へ入れます。対象で
           // ない行は読み位置だけを進め、採番も欠落の数えも行いません。
-          if source == "session"
-            && !(record.get("kind").and_then(Value::as_str) == Some("provider_event")
-              && record.get("event").is_some_and(Value::is_object))
-          {
+          // `kind` を持たない古い形の出来事は、公開分類を確定できる種類だけを
+          // 受け付け、縮約や内容の行を水増ししません。
+          if source == "session" && !accepted_session_record(&record) {
             return;
           }
           records.push(SessionRecord { record, source, filename: filename.clone() });
