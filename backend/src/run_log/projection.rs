@@ -182,7 +182,7 @@ fn known_field_type_ok(key: &str, item: &Value) -> bool {
     | "started_at" | "ended_at" => item.is_string(),
     | "iteration" | "index" | "attempt" | "exit_code" | "duration_ms" | "phase" => item.is_i64() || item.is_u64(),
     | "parallel" | "isError" | "success" | "usage_missing" => item.is_boolean(),
-    | "usage" => item.is_object(),
+    | "event" | "usage" => item.is_object(),
     | "argv" => item.is_array(),
     | _ => true,
   }
@@ -249,12 +249,16 @@ fn looks_generated_key(key: &str) -> bool {
   false
 }
 
-/// 記録の種類。`type`、包んだ出来事の `event.type`、`event_type`、`kind` の順に見ます。
-fn record_kind(record: &Value) -> Option<&str> {
+/// 記録の種類。`type`、包んだ出来事の `event.type`/`event.event_type`/`event.kind`、
+/// `event_type`、`kind` の順に見ます。包みと入れ子で種類の綴りが違っても、同じ
+/// 固定分類へ寄せます（issue #80 A1）。
+pub(crate) fn record_kind(record: &Value) -> Option<&str> {
   record
     .get("type")
     .and_then(Value::as_str)
     .or_else(|| record.get("event").and_then(|event| event.get("type")).and_then(Value::as_str))
+    .or_else(|| record.get("event").and_then(|event| event.get("event_type")).and_then(Value::as_str))
+    .or_else(|| record.get("event").and_then(|event| event.get("kind")).and_then(Value::as_str))
     .or_else(|| record.get("event_type").and_then(Value::as_str))
     .or_else(|| record.get("kind").and_then(Value::as_str))
 }

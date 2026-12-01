@@ -182,6 +182,8 @@ impl PublicRecord {
       .get("type")
       .and_then(Value::as_str)
       .or_else(|| record.get("event").and_then(|event| event.get("type")).and_then(Value::as_str))
+      .or_else(|| record.get("event").and_then(|event| event.get("event_type")).and_then(Value::as_str))
+      .or_else(|| record.get("event").and_then(|event| event.get("kind")).and_then(Value::as_str))
       .or_else(|| record.get("event_type").and_then(Value::as_str))
       .or_else(|| record.get("kind").and_then(Value::as_str))
       .or_else(|| {
