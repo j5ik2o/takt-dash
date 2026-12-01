@@ -4,6 +4,7 @@
 
 - `mergeWaitStart.qnt`: モデル。`current` が修正前、`fixed` が修正後の規則です。違いは定数 `FIXED` だけで、不変条件は同じです。
 - `mergeWaitStart_test.qnt`: 筋書きを固定したテスト。
+- `mutants.sh`: 5 つの不変条件が恒真でないこと（7 変異）と、到達条件・9 個の有効 action に届くことを確かめるスクリプト。
 
 ## モデルの範囲
 
@@ -51,3 +52,58 @@ quint test mergeWaitStart_test.qnt --main fixedTest     # 6 passing
 ## 残る取りこぼし
 
 `evidenceLost` は、修正後も届く状態です。待ちの開始以後の時刻（仕上げタスクの `completedAt`、それを起点に確定した前回の起点）が backend に何も残っていない読み取りで、起点は通知の時刻（仕上げタスクより前）に戻ります。仕上げタスクが一覧から外れた（`takt_cleanup_tasks` など）あとに backend が再起動したときなどに起きます。`completedAt` の無い完了が、読み取りのあいだに前の待ちの起点を持ったまま起きたときも同じです（いまの takt は終わりの状態で `completedAt` を必ず入れます）。どちらも、stale の表示が早まる向きの誤りで、修正前と同じ値です。
+
+## 壊した版と action 到達（`mutants.sh`）
+
+```sh
+specs/quint/merge-wait-start/mutants.sh   # リポジトリの根から。約 20 秒
+```
+
+既定は `--max-steps=30 --max-samples=50000 --seed=90`、action 到達確認の跡は 1,000 本です（`STEPS`・`SAMPLES`・`SEED`・`TRACES` で変えられます）。
+
+- **原本の対照**：`fixed` は `safety` に違反せず `waitedAfterFinishTask`（1,764 / 50,000）・`evidenceLost`（4,596 / 50,000）の両方に届くこと、筋書きテスト（`currentTest` 1 件・`fixedTest` 6 件）がすべて通ること、修正前の `current` は `notBeforeWait`・`noStartWhileFinishing` の両方に違反することを確認します。
+- **壊した版（7 変異）**：`mergeWaitStart.qnt` の `fixedRule` を 1 行だけ壊した版を `fixed` で流し、5 つの不変条件すべてで狙った不変条件が `[violation]`（exit 非 0）を返すことを確認します。
+
+| ID | 壊した箇所 | 狙う不変条件 | 再現 seed（`SEED=90` 時） |
+| --- | --- | --- | --- |
+| M01 | `completedAt(task)` を起点の候補に入れない | `notBeforeWait` | `0xaf2` |
+| M02 | `DoneNoTime` かつ `prevStart == NoStart` で観測時刻を候補に入れない | `notBeforeWait` | `0xd11` |
+| M03 | 仕上げタスク実行中（`pending`/`running`）に `NoStart` ではなく `notif` を返す | `noStartWhileFinishing` | `0x5a` |
+| M04 | 読み取りのたびに起点を現在時刻 `At(clock)` で上書きする | `noReset` | `0x9e2` |
+| M05 | `DoneNoTime` のとき `prevStart == NoStart` を見ずに毎回観測時刻を候補に入れる | `noReset` | `0x4433` |
+| M06 | 前回の起点 `prevStart` を候補に入れない | `neverMovesBack` | `0x17a8` |
+| M07 | `DoneNoTime` かつ `prevStart == NoStart` で未来時刻 `At(clock + 1)` を候補に入れる | `notInFuture` | `0xd11` |
+
+- **action 到達確認（`--mbt --out-itf`）**：`fixed` の跡 1,000 本（各 30 手、`SEED=90`）で、9 個の有効 action すべてが 1 回以上起きることを確認します。
+
+| action | 回数（1,000 本・30 手） |
+| --- | --- |
+| `tick` | 5,526 |
+| `enterAwaitingMerge` | 2,606 |
+| `enqueueMergeTask` | 1,831 |
+| `startMergeTask` | 1,593 |
+| `finishMergeTask` | 1,375 |
+| `cleanupTasks` | 722 |
+| `reopen` | 1,819 |
+| `restart` | 7,186 |
+| `read` | 7,342 |
+
+## 本番対応表
+
+| モデルの要素 | 本番コードの対応先 |
+| --- | --- |
+| `fixedRule` | `backend/src/mcp/tools/goal.rs` の `resolve_awaiting_merge_at` |
+| `isActive(task)` | `backend/src/model.rs` の `TaskEntry::is_active_merge_task_of`（`Pending` / `Running`） |
+| `humanWait` | `backend/src/store.rs` の `is_human_merge_wait` |
+| `read`（`prevStart` 更新） | `backend/src/mcp/tools/mod.rs`・`backend/src/mcp/tools/scoped.rs` の snapshot 組み立てから呼ばれる `resolve_awaiting_merge_at` |
+| `notif` | `takt` の `awaiting_merge` 通知（`recordedAt`） |
+| `completedAt(task)` / `DoneNoTime` | `TaskEntry.completed_at`（`Some` / `None`） |
+| `restart` | backend 再起動による前回 `ProjectSnapshot`（`prev`）の消失 |
+
+## 検査規模と限界
+
+- **検査規模**：`MAX_TIME = 6`、1 ゴール・仕上げタスク 1 件の有限モデルを、ランダムシミュレーション（`--max-steps=30 --max-samples=50000`）で探索しています。全状態網羅（モデル検査器による完全探索）ではないため、30 手超や極端に稀な経路での反例がないことの数学的証明ではありません。
+- **モデル化の限界**：
+  - 仕様と Rust コードは機械的には結合していません（`backend/src/mcp/tools/goal.rs` の性質テストと `backend/tests/mcp_client_test.rs` が実装側の回帰を担います）。
+  - 同一ゴールに複数の仕上げタスクが同時に履歴として並ぶケース（本番では `merge_tasks` 全件の `completed_at` の最大値を取る）、通知読み取り失敗時に前回起点を引き継ぐ経路、時計の逆行やサブ秒精度の差はモデルに含めていません。
+  - `evidenceLost` が示す通り、仕上げタスクが一覧から消えたあとに backend が再起動したケースなど、待ち開始以後の時刻手がかりがすべて失われた読み取りは仕様上も通知時刻へフォールバックします。
