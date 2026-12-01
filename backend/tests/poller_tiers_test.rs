@@ -1167,7 +1167,7 @@ async fn assert_finish_needs_current_pr(k: u64, gh_state: &str, new_pr: bool) {
   fixture.cycle(&mut poller, 0).await;
   let goal = &fixture.snapshot().goals[0].goal_id;
   assert_eq!(
-    fixture.store.termination("project", goal).unwrap().pull_request,
+    fixture.store.termination("project", goal).unwrap().pull_request.map(|pr| pr.state),
     Some(takt_dash_backend::domain::PullRequestState::Closed)
   );
   assert_eq!(count(&timeline(&manager), "takt_finish_goal"), 0);
@@ -1293,7 +1293,7 @@ async fn review_488_discarded_cycle_preserves_pr_state_and_probe_time() {
   let mut poller = fixture.poller(false).with_gh_program(fake_gh(&fixture, "OPEN"));
   fixture.cycle(&mut poller, 0).await;
   let goal = fixture.snapshot().goals[0].goal_id.clone();
-  let pr = || fixture.store.termination("project", &goal).unwrap().pull_request;
+  let pr = || fixture.store.termination("project", &goal).unwrap().pull_request.map(|pr| pr.state);
   assert_eq!(pr(), Some(PullRequestState::Open));
   let db = rusqlite::Connection::open(&fixture.db).unwrap();
   db.execute_batch("CREATE TRIGGER reject_events BEFORE INSERT ON events BEGIN SELECT RAISE(ABORT,'test'); END;")
@@ -1556,7 +1556,7 @@ async fn closed_pr_is_visible_only_after_the_cycle_is_adopted() {
   let mut poller = fixture.poller(false).with_gh_program(gh.clone());
   fixture.cycle(&mut poller, 0).await;
   let goal = fixture.snapshot().goals.iter().find(|g| g.goal_id.as_str() == "g1").unwrap().goal_id.clone();
-  let pr = || fixture.store.termination("project", &goal).unwrap().pull_request;
+  let pr = || fixture.store.termination("project", &goal).unwrap().pull_request.map(|pr| pr.state);
   assert_eq!(pr(), Some(PullRequestState::Open));
   let pending = || {
     fixture

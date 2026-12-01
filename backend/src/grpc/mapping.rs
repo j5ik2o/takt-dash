@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 
 use crate::{
   conversation::ConversationSpeaker,
+  domain::PullRequestState,
   model::{self, ExecutionStatus, GoalStatus, InquiryKind, PendingDecisionType, RunStatus, TaskStatus},
   run_progress::PublicStepLog,
   takt_dash::v1,
@@ -28,6 +29,16 @@ pub fn goal_status(status: GoalStatus) -> v1::GoalStatus {
     | GoalStatus::Created => v1::GoalStatus::Created,
     | GoalStatus::AwaitingMerge => v1::GoalStatus::AwaitingMerge,
     | GoalStatus::Completed => v1::GoalStatus::Completed,
+  }
+}
+
+/// プルリクエストの状態を proto の列挙値へ変換する。未確認は `UNSPECIFIED` です。
+pub fn pull_request_state(state: Option<PullRequestState>) -> v1::PullRequestState {
+  match state {
+    | Some(PullRequestState::Open) => v1::PullRequestState::Open,
+    | Some(PullRequestState::Closed) => v1::PullRequestState::Closed,
+    | Some(PullRequestState::Merged) => v1::PullRequestState::Merged,
+    | None => v1::PullRequestState::Unspecified,
   }
 }
 

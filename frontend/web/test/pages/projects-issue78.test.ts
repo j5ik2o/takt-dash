@@ -445,7 +445,7 @@ test("プルリクエストの URL があるゴールだけリンクを出す", 
   const withPr = goal({
     goalId: "goal-pr",
     name: "PR のある目的です。",
-    pullRequest: { number: 418, url: "https://example.test/pr/418" },
+    pullRequest: { number: 418, url: "https://example.test/pr/418", state: 0 },
   });
   const withoutPr = goal({
     goalId: "goal-no-pr",
@@ -455,7 +455,7 @@ test("プルリクエストの URL があるゴールだけリンクを出す", 
   const emptyUrl = goal({
     goalId: "goal-empty-pr",
     name: "URL の空の目的です。",
-    pullRequest: { number: 0, url: "" },
+    pullRequest: { number: 0, url: "", state: 0 },
   });
   const card = cardFor(renderProjects([withPr, withoutPr, emptyUrl]));
 

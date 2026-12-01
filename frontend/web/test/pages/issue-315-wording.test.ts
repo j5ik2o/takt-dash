@@ -153,8 +153,8 @@ test("D4: マージの成功の文は、backend がしたこと（マージの�
 test("D4: マージできない項目の理由の文も「マージできません」にそろえる", () => {
   const cases: Array<[PendingDecision, string]> = [
     [{ ...merge(), goalId: undefined }, "ゴール ID が無いため、マージできません。"],
-    [{ ...merge(), pullRequest: { number: 0, url: "https://example.test/pr/418" } }, "プルリクエストの番号が無いため、マージできません。"],
-    [{ ...merge(), pullRequest: { number: 418, url: "" } }, "プルリクエストの URL が無いため、マージできません。"],
+    [{ ...merge(), pullRequest: { number: 0, url: "https://example.test/pr/418", state: 0 } }, "プルリクエストの番号が無いため、マージできません。"],
+    [{ ...merge(), pullRequest: { number: 418, url: "", state: 0 } }, "プルリクエストの URL が無いため、マージできません。"],
   ];
   for (const [decision, reason] of cases) {
     const html = renderActions(decision, null);

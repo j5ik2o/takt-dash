@@ -598,6 +598,56 @@ export function refreshRateToJSON(object: RefreshRate): string {
   }
 }
 
+/** プルリクエストの状態を表す。 */
+export enum PullRequestState {
+  /** PULL_REQUEST_STATE_UNSPECIFIED - 未確認・欠損・未知の値（旧 backend 互換） */
+  PULL_REQUEST_STATE_UNSPECIFIED = 0,
+  /** PULL_REQUEST_STATE_OPEN - オープン（OPEN） */
+  PULL_REQUEST_STATE_OPEN = 1,
+  /** PULL_REQUEST_STATE_CLOSED - クローズ（CLOSED） */
+  PULL_REQUEST_STATE_CLOSED = 2,
+  /** PULL_REQUEST_STATE_MERGED - マージ済み（MERGED） */
+  PULL_REQUEST_STATE_MERGED = 3,
+  UNRECOGNIZED = -1,
+}
+
+export function pullRequestStateFromJSON(object: any): PullRequestState {
+  switch (object) {
+    case 0:
+    case "PULL_REQUEST_STATE_UNSPECIFIED":
+      return PullRequestState.PULL_REQUEST_STATE_UNSPECIFIED;
+    case 1:
+    case "PULL_REQUEST_STATE_OPEN":
+      return PullRequestState.PULL_REQUEST_STATE_OPEN;
+    case 2:
+    case "PULL_REQUEST_STATE_CLOSED":
+      return PullRequestState.PULL_REQUEST_STATE_CLOSED;
+    case 3:
+    case "PULL_REQUEST_STATE_MERGED":
+      return PullRequestState.PULL_REQUEST_STATE_MERGED;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return PullRequestState.UNRECOGNIZED;
+  }
+}
+
+export function pullRequestStateToJSON(object: PullRequestState): string {
+  switch (object) {
+    case PullRequestState.PULL_REQUEST_STATE_UNSPECIFIED:
+      return "PULL_REQUEST_STATE_UNSPECIFIED";
+    case PullRequestState.PULL_REQUEST_STATE_OPEN:
+      return "PULL_REQUEST_STATE_OPEN";
+    case PullRequestState.PULL_REQUEST_STATE_CLOSED:
+      return "PULL_REQUEST_STATE_CLOSED";
+    case PullRequestState.PULL_REQUEST_STATE_MERGED:
+      return "PULL_REQUEST_STATE_MERGED";
+    case PullRequestState.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
 /** step の実行結果。 */
 export enum WorkflowStepOutcome {
   WORKFLOW_STEP_OUTCOME_UNSPECIFIED = 0,
@@ -797,6 +847,8 @@ export interface PullRequest {
   number: number;
   /** URL */
   url: string;
+  /** 確認できた状態（未確認・欠損・未知の値は UNSPECIFIED） */
+  state: PullRequestState;
 }
 
 /** ゴールを表す。 */
@@ -2457,7 +2509,7 @@ export const TaskStatusCounts: MessageFns<TaskStatusCounts> = {
 };
 
 function createBasePullRequest(): PullRequest {
-  return { number: 0, url: "" };
+  return { number: 0, url: "", state: 0 };
 }
 
 export const PullRequest: MessageFns<PullRequest> = {
@@ -2467,6 +2519,9 @@ export const PullRequest: MessageFns<PullRequest> = {
     }
     if (message.url !== "") {
       writer.uint32(18).string(message.url);
+    }
+    if (message.state !== 0) {
+      writer.uint32(24).int32(message.state);
     }
     return writer;
   },
@@ -2500,6 +2555,14 @@ export const PullRequest: MessageFns<PullRequest> = {
             message.url = reader.string();
             continue;
           }
+          case 3: {
+            if (tag !== 24) {
+              break;
+            }
+
+            message.state = reader.int32() as any;
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -2516,6 +2579,7 @@ export const PullRequest: MessageFns<PullRequest> = {
     return {
       number: isSet(object.number) ? globalThis.Number(object.number) : 0,
       url: isSet(object.url) ? globalThis.String(object.url) : "",
+      state: isSet(object.state) ? pullRequestStateFromJSON(object.state) : 0,
     };
   },
 
@@ -2527,6 +2591,9 @@ export const PullRequest: MessageFns<PullRequest> = {
     if (message.url !== "") {
       obj.url = message.url;
     }
+    if (message.state !== 0) {
+      obj.state = pullRequestStateToJSON(message.state);
+    }
     return obj;
   },
 
@@ -2537,6 +2604,7 @@ export const PullRequest: MessageFns<PullRequest> = {
     const message = createBasePullRequest();
     message.number = object.number ?? 0;
     message.url = object.url ?? "";
+    message.state = object.state ?? 0;
     return message;
   },
 };
