@@ -163,7 +163,7 @@ impl RunProgress {
     let current_iteration = meta.current_iteration.map(|value| meta_i32(value, "currentIteration")).transpose()?;
     let phase = meta.phase.map(|value| meta_i32(value, "phase")).transpose()?;
 
-    let body_log_bytes_read = self.ingest_body_log(&run_dir);
+    let body_log_bytes_read = self.ingest_body_log_for_view(&run_dir);
     let (current_step_started_at, current_step_execution_count) =
       self.current_step_start(meta.current_step.as_deref(), meta.current_iteration, meta.workflow.as_deref());
     Ok(RunLogView {
@@ -191,6 +191,34 @@ impl RunProgress {
         .collect(),
       log_tail: self.log_tail.iter().cloned().collect(),
     })
+  }
+
+  /// 旧詳細・要約の読み。本体ログだけを取り込み、v1 の付随・セッションは
+  /// 読みません（issue #80 A1 の N02）。旧詳細には v1 の記録の消費者が無く、
+  /// 付随のバイトを読んでも応答に使わないためです。本体の初回の末尾1 MiB と
+  /// 複数頁の巡回、旧 v0 の活動は従来どおりです。
+  fn ingest_body_log_for_view(&mut self, run_dir: &Path) -> u64 {
+    let tail = matches!(self.initial_read, InitialRead::Tail(_));
+    let had_positions = self.reader.has_body_log_positions();
+    let body_log = self.read_body_log_with_restart(run_dir, tail, had_positions);
+    if tail && body_log.restarted {
+      self.active = false;
+      self.completions.clear();
+      self.starts.clear();
+      self.clear_log_lines();
+    }
+    if body_log.skipped_head {
+      self.active = true;
+      self.v1_omitted = true;
+    }
+    for (record, filename) in body_log.records.iter().zip(body_log.record_files.iter()) {
+      self.ingest(record);
+      self.push_v1_record(record, filename, PublicSource::Body);
+    }
+    if body_log.skipped_after_start > 0 {
+      self.v1_omitted = true;
+    }
+    body_log.bytes_read
   }
 
   /// 本体ログの追記分を集計へ取り込み、読んだバイト数を返す。
