@@ -12,6 +12,7 @@ backend の停止が、停止の合図から launchd が SIGKILL する前に終
 | --- | --- |
 | `shutdownDeadline.qnt` | 状態機械、不変条件、進行の条件 |
 | `shutdownDeadline_test.qnt` | issue の筋書きを修正前・途中の版・修正案でたどるテスト（11 件） |
+| `mutants.sh` | 原本の対照・修正前と途中の 6 モジュール・1 行変異 11 件・`--witnesses` 8 件・`--mbt` による全 7 action 到達確認 |
 
 `shutdownDeadline.qnt` は遷移を 5 つの定数で切り替えます。
 
@@ -139,3 +140,21 @@ quint test shutdownDeadline_test.qnt --main=shutdownDeadline_test
 ```
 
 11 件すべて成功。
+
+### 変異検査と到達確認
+
+```sh
+specs/quint/backend-shutdown-deadline/mutants.sh   # リポジトリの根から。約 27 秒
+```
+
+既定は `--max-steps=60 --max-samples=50000 --seed=0x364`、action 到達確認の跡は 1,000 本です（`STEPS`・`SAMPLES`・`SEED`・`TRACES` で変えられます）。いずれも `quint run` による乱数シミュレーションであり、Apalache 等による全状態探索ではないため、探索していない初期状態や手順の組合せが残る限界があります。
+
+- **原本の対照**：`fixed` は `safety` に違反せず 8 つの到達条件すべてに届き、筋書きテスト 11 件がすべて通ること。修正前・途中の 6 モジュール（`current`・`deadlineOnly`・`parallelOnly`・`withoutCycleCancel`・`immediateCancel`・`withoutTaskAbort`）が狙った不変条件に違反すること。
+- **不変条件の非恒真性（11 変異）**：`shutdownDeadline.qnt` の 1 行だけを壊した版を `fixed` で流し、全 6 つの不変条件について狙った不変条件で `[violation]`（exit 非 0）が出ることを確かめます。
+  - `stopBeforeExitTimeout`：M01 `tick` の上限判定（`overDeadline`）を無効化する
+  - `closesWithinDeadline`：M02 `tick` の上限判定で閉じる段の上限（`SHUTDOWN_DEADLINE`）を見ない
+  - `respondingSessionsClosed`：M03 `startClosing` で並列開始せず 1 件ずつ順に閉じる / M04 `cancelCycle` で周期の読み取りタスクの鍵を解放しない / M05 `tick` で `Draining` のまま `CYCLE_GRACE` を過ぎても進められる（3 変異）
+  - `idleChildrenKilled`：M06 `startClosing` で並列開始せず 1 件ずつ順に閉じる / M07 `cancelCycle` で周期の読み取りタスクの鍵を解放しない（2 変異）
+  - `abandonOnlyAtDeadline`：M08 `tick` で閉じる段の上限より 1 秒早く打ち切って見捨てる / M09 `tickItem` で応答しない HTTP の個別打ち切りを `GaveUp` ではなく `Abandoned` にする（2 変異）
+  - `shortCyclesComplete`：M10 `cancelCycle` で `CYCLE_GRACE` を待たず即座に周期を打ち切る / M11 `cancelCycle` の境界条件を `cycleElapsed <= cycleLength` に緩める（2 変異）
+- **各 action の到達確認**：`--mbt` 出力（1,000 本・60 手・seed `0x364`）で、`fixed` の 7 個の action すべてが 1 回以上起きることを確かめます（実測：`signal=1000`、`cycleEnds=60`、`cancelCycle=916`、`complete=3401`、`operationEnds=936`、`tick=11175`、`finishStop=953`）。
