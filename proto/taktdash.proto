@@ -204,10 +204,19 @@ message TaskStatusCounts {
   int32 pr_failed = 6;
 }
 
+// プルリクエストの状態を表す。
+enum PullRequestState {
+  PULL_REQUEST_STATE_UNSPECIFIED = 0;  // 未確認・欠損・未知の値（旧 backend 互換）
+  PULL_REQUEST_STATE_OPEN = 1;         // オープン（OPEN）
+  PULL_REQUEST_STATE_CLOSED = 2;       // クローズ（CLOSED）
+  PULL_REQUEST_STATE_MERGED = 3;       // マージ済み（MERGED）
+}
+
 // プルリクエストを表す。
 message PullRequest {
-  int64 number = 1;  // 番号
-  string url = 2;    // URL
+  int64 number = 1;            // 番号
+  string url = 2;              // URL
+  PullRequestState state = 3;  // 確認できた状態（未確認・欠損・未知の値は UNSPECIFIED）
 }
 
 // ゴールを表す。

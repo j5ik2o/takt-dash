@@ -784,7 +784,11 @@ fn pending_state() -> v1::DashboardState {
         created_at:      Some(timestamp(1_700_000_000)),
         body:            "マージ待ちのゴール".to_owned(),
         options:         Vec::new(),
-        pull_request:    Some(v1::PullRequest { number: 12, url: "https://example.test/pr/12".to_owned() }),
+        pull_request:    Some(v1::PullRequest {
+          number: 12,
+          url:    "https://example.test/pr/12".to_owned(),
+          state:  0,
+        }),
         stale:           false,
         inquiry_id:      String::new(),
         revision:        None,
@@ -978,7 +982,7 @@ fn decisions_rejects_non_positive_pull_request_number_from_backend() {
     .iter_mut()
     .find(|decision| decision.r#type == v1::PendingDecisionType::AwaitingMerge as i32)
     .expect("判断待ちの状態にはマージ待ちが必要です");
-  merge.pull_request = Some(v1::PullRequest { number: 0, url: "https://example.test/pr/0".to_owned() });
+  merge.pull_request = Some(v1::PullRequest { number: 0, url: "https://example.test/pr/0".to_owned(), state: 0 });
   let server = rt.block_on(start_dummy_server(DummyConfig { pending: Some(state), ..DummyConfig::default() }));
 
   let (code, stdout, stderr) = run_against(&server, &["decisions", "--server", "mac-mini", "--project", "takt-dash"]);

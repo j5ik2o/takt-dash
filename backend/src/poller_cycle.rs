@@ -123,7 +123,7 @@ impl Poller {
     let mut counters = CycleCounters::default();
     // この周期に gh で確かめた PR の状態（プロジェクト・ゴールごと、PR 番号つき）。
     // 終了依頼はこの周期の確認だけで出し、前回の記録だけでは出しません。
-    let mut verified_pr: BTreeMap<String, BTreeMap<GoalId, (PullRequestNumber, PullRequestState)>> = BTreeMap::new();
+    let mut verified_pr: BTreeMap<String, BTreeMap<GoalId, super::gh::VerifiedPullRequest>> = BTreeMap::new();
     let key_settle = self.key_settle;
     let file_key_fn = self.file_key_fn;
     let tasks_skip_flag = self.tasks_skip;
@@ -351,21 +351,16 @@ impl Poller {
               // 巻き戻し先を取っておきます（採用した周期だけが観測を進めます）。
               let probe_backup = (actual_scope == ReadScope::Full)
                 .then(|| (self.gh_last_probe.clone(), self.store.terminations(&project.name)));
-              if actual_scope == ReadScope::Full && local {
+              if actual_scope == ReadScope::Full {
                 let verified = verified_pr.entry(project.name.clone()).or_default();
-                self.refresh_pull_request_states(project, &snapshot, prev.as_ref(), verified).await;
+                self.refresh_pull_request_states(project, local, &snapshot, prev.as_ref(), verified).await;
               }
               // 周期の中の PR の状態は周期の手元に持ち、共有のストアへは採用のときに
-              // 1 回で書きます。出来事の検出には、この周期に確かめた状態を重ねた
-              // 手元の記録を使います（採用前の周期の途中では、前の snapshot のまま
+              // 1 回で書きます。出来事の検出には、この周期に確かめた状態（PR 番号付き）を
+              // 重ねた手元の記録を使います（採用前の周期の途中では、前の snapshot のまま
               // 見えます）。
-              let mut terminations = self.store.terminations(&project.name);
-              if let Some(verified) = verified_pr.get(&project.name) {
-                for (goal_id, (_, state)) in verified {
-                  terminations.get_or_insert_with(BTreeMap::new).entry(goal_id.clone()).or_default().pull_request =
-                    Some(*state);
-                }
-              }
+              let terminations =
+                super::gh::overlay_terminations(self.store.terminations(&project.name), verified_pr.get(&project.name));
               let mut events = detect_with_terminations(
                 &project.server,
                 &project.name,
@@ -413,8 +408,12 @@ impl Poller {
                   // 採用が決まったので、この周期に確かめた PR の状態を共有のストアへ
                   // 1 回で書きます。
                   if let Some(verified) = verified_pr.get(&project.name) {
-                    for (goal_id, (_, state)) in verified {
-                      self.store.record_pull_request(&project.name, goal_id.clone(), Some(*state));
+                    for (goal_id, entry) in verified {
+                      self.store.record_pull_request(
+                        &project.name,
+                        goal_id.clone(),
+                        Some(crate::store::ConfirmedPullRequest { number: entry.number, state: entry.state }),
+                      );
                     }
                   }
                   // 記録済みの接続の出来事への照会がまだ成功していないプロジェクトは、

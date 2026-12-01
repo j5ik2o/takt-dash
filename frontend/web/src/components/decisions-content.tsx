@@ -24,6 +24,7 @@ import {
 import { decisionAnchorId } from "../state/anchors";
 import { readCoverage } from "../state/read-coverage";
 import { formatClock, formatDateTime, formatDuration } from "../state/format";
+import { pullRequestStateLabel } from "../state/pull-request";
 import type { BackendUnavailableSituation } from "../grpc/client";
 import { BackendUnavailableNotice } from "./backend-unavailable-notice";
 import { DecisionActions } from "./decision-actions";
@@ -43,7 +44,9 @@ type DecisionsContentProps = {
 // 対象がプルリクエストなら、中身を確かめられるよう、新しいタブで開くリンクにする（issue #304）。
 const targetLabel = (decision: PendingDecision): ReactElement | string | undefined => {
   if (decision.pullRequest !== undefined) {
-    const label = `プルリクエスト #${decision.pullRequest.number}`;
+    const stateLabel = pullRequestStateLabel(decision.pullRequest.state);
+    const suffix = stateLabel !== undefined ? `（${stateLabel}）` : "";
+    const label = `プルリクエスト #${decision.pullRequest.number}${suffix}`;
     const url = pullRequestLinkUrl(decision.pullRequest.url);
     return url === undefined ? (
       label

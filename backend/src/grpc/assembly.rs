@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 use super::{
   mapping::{
     activity_kind, connection_state, conversation_speaker, execution_status, goal_status, inquiry_kind,
-    optional_timestamp, pending_decision_type, task_status, timestamp,
+    optional_timestamp, pending_decision_type, pull_request_state, task_status, timestamp,
   },
   v1::{
     self, ActivityEvent, DashboardState, GetConversationResponse, PendingDecision, Project, Run, Server,
@@ -22,9 +22,9 @@ use super::{
 use crate::{
   activity::ActivityStore,
   conversation::ConversationPage,
-  domain::{PullRequestNumber, RegistrationRevision, TaskCount},
+  domain::{PullRequestNumber, PullRequestState, RegistrationRevision, TaskCount},
   model::{self, TaskEntry},
-  store::StateStore,
+  store::{resolve_pull_request_state, StateStore},
 };
 
 /// サーバーの接続状態と読めた時刻を、そのサーバーのプロジェクト群から組み立てる。
@@ -81,9 +81,10 @@ fn assemble_projects(views: &[model::ProjectView], activity: &ActivityStore, now
 }
 
 /// ゴールの一覧を、タスクの件数と仕上げタスクの最後の状態つきで組み立てる。
-pub(super) fn assemble_goals(views: &[model::ProjectView]) -> Vec<v1::Goal> {
+pub(super) fn assemble_goals(store: &StateStore, views: &[model::ProjectView]) -> Vec<v1::Goal> {
   let mut goals = Vec::new();
   for view in views {
+    let terminations = store.terminations(&view.name);
     let merge_tasks: Vec<&TaskEntry> = view.tasks.iter().filter(|task| task.merge_task).collect();
     for goal in &view.goals {
       let goal_tasks: Vec<&TaskEntry> =
@@ -93,6 +94,8 @@ pub(super) fn assemble_goals(views: &[model::ProjectView]) -> Vec<v1::Goal> {
         .rev()
         .find(|task| task.goal_id.as_ref() == Some(&goal.goal_id))
         .map(|task| task_status(task.status) as i32);
+      let resolved_pr_state =
+        resolve_pull_request_state(goal, terminations.as_ref().and_then(|records| records.get(&goal.goal_id)));
       goals.push(v1::Goal {
         goal_id: goal.goal_id.as_str().to_owned(),
         server_id: view.server_id.clone(),
@@ -106,6 +109,7 @@ pub(super) fn assemble_goals(views: &[model::ProjectView]) -> Vec<v1::Goal> {
         pull_request: pull_request(
           goal.pull_request_number.map(PullRequestNumber::get),
           goal.pull_request_url.as_deref(),
+          resolved_pr_state,
         ),
         awaiting_merge_at: optional_timestamp(goal.awaiting_merge_at),
         merge_task_last,
@@ -133,9 +137,11 @@ fn task_status_counts(tasks: &[&TaskEntry]) -> TaskStatusCounts {
   }
 }
 
-fn pull_request(number: Option<i64>, url: Option<&str>) -> Option<v1::PullRequest> {
+fn pull_request(number: Option<i64>, url: Option<&str>, state: Option<PullRequestState>) -> Option<v1::PullRequest> {
   match (number, url) {
-    | (Some(number), Some(url)) => Some(v1::PullRequest { number, url: url.to_owned() }),
+    | (Some(number), Some(url)) => {
+      Some(v1::PullRequest { number, url: url.to_owned(), state: pull_request_state(state) as i32 })
+    },
     | _ => None,
   }
 }
@@ -159,6 +165,7 @@ fn assemble_pending_decisions(store: &StateStore, now: DateTime<Utc>) -> Vec<Pen
       pull_request:    pull_request(
         decision.pull_request_number.map(PullRequestNumber::get),
         decision.pull_request_url.as_deref(),
+        decision.pull_request_state,
       ),
       stale:           decision.stale,
       inquiry_id:      decision
@@ -232,7 +239,7 @@ pub(super) fn assemble_state_for(
     read_at: optional_timestamp(views.iter().filter_map(|view| view.last_read_at).max()),
     servers: assemble_servers(&servers, &views),
     projects: assemble_projects(&views, activity, now),
-    goals: assemble_goals(&views),
+    goals: assemble_goals(store, &views),
     runs: assemble_runs(&views, store, now),
     pending_decisions: assemble_pending_decisions(store, now),
     thresholds: Some(v1::AnomalyThresholds {

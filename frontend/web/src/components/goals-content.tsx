@@ -8,6 +8,7 @@ import {
 import { goalStateSentence } from "../state/goal-badge";
 import { readCoverage } from "../state/read-coverage";
 import { goalDisplayName, goalListHeading } from "../state/goal-summary";
+import { pullRequestStateLabel } from "../state/pull-request";
 import { TASK_STATUS } from "../state/proto-values";
 import type { BackendUnavailableSituation } from "../grpc/client";
 import { BackendUnavailableNotice } from "./backend-unavailable-notice";
@@ -108,12 +109,16 @@ export function GoalsContent({ state, snapshotLoaded, project, disconnected, una
                     </div>
                   </>
                 ) : null}
-                {goal.pullRequest !== undefined ? (
-                  <p>
-                    プルリクエスト{" "}
-                    <a href={goal.pullRequest.url}>#{goal.pullRequest.number}</a>
-                  </p>
-                ) : null}
+                {goal.pullRequest !== undefined ? (() => {
+                  const stateLabel = pullRequestStateLabel(goal.pullRequest.state);
+                  return (
+                    <p>
+                      プルリクエスト{" "}
+                      <a href={goal.pullRequest.url}>#{goal.pullRequest.number}</a>
+                      {stateLabel !== undefined ? `（${stateLabel}）` : null}
+                    </p>
+                  );
+                })() : null}
               </li>
             );
           })}
