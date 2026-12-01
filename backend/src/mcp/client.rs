@@ -32,6 +32,10 @@ pub enum TransportError {
   NotSent(String),
   #[error("takt-mcp から {0} 秒以内に応答がありませんでした")]
   Timeout(u64),
+  /// 要求を送る前の確立が期限切れになった。takt-mcp は要求を受け取っておらず、失敗の
+  /// 理由は期限切れです。送ったあとの時間切れ（結果が不明）とは区別します。
+  #[error("takt-mcp へ要求を送る前の確立が {0} 秒以内に終わりませんでした")]
+  NotSentTimeout(u64),
   #[error("takt-mcp の再起動を抑制しています。あと {0} 秒ほど待ってから再試行します")]
   Backoff(u64),
   #[error("takt-mcp の応答が JSON として不正です: {0}")]
@@ -44,6 +48,25 @@ pub enum TransportError {
   Rpc { code: i64, message: String },
   #[error("takt-mcp の子プロセスが終了しました")]
   ProcessExited,
+}
+
+impl TransportError {
+  /// 診断へ出してよい固定の分類名。応答の本文や輸送の理由は含めません。
+  pub fn class(&self) -> &'static str {
+    match self {
+      | TransportError::Spawn(_) => "transport_spawn",
+      | TransportError::Io(_) => "transport_io",
+      | TransportError::NotSent(_) => "transport_not_sent",
+      | TransportError::Timeout(_) => "transport_timeout",
+      | TransportError::NotSentTimeout(_) => "transport_not_sent_timeout",
+      | TransportError::Backoff(_) => "transport_backoff",
+      | TransportError::InvalidJson(_) => "transport_invalid_json",
+      | TransportError::Http(_) => "transport_http",
+      | TransportError::Protocol(_) => "transport_protocol",
+      | TransportError::Rpc { .. } => "transport_rpc",
+      | TransportError::ProcessExited => "transport_process_exited",
+    }
+  }
 }
 
 /// tools/call の結果のうち、道具自体が isError を返した失敗。子プロセスは生存しているため
@@ -369,7 +392,7 @@ impl McpClient {
           self.consecutive_spawn_failures = self.consecutive_spawn_failures.saturating_add(1);
           self.next_spawn_at = Some(Instant::now() + spawn_backoff(self.consecutive_spawn_failures));
         }
-        tracing::warn!(lane = %self.lane, error = %error, "takt-mcp の子プロセスを起動できませんでした。");
+        tracing::warn!(lane = %self.lane, error = error.class(), "takt-mcp の子プロセスを起動できませんでした。");
         Err(error)
       },
     }
@@ -429,7 +452,7 @@ impl McpClient {
         Ok(result)
       },
       | Err(error) => {
-        tracing::warn!(lane = %self.lane, error = %error, "takt-mcp との通信に失敗したため、子プロセスを破棄します。");
+        tracing::warn!(lane = %self.lane, error = error.class(), "takt-mcp との通信に失敗したため、子プロセスを破棄します。");
         Err(error)
       },
     }

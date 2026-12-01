@@ -32,6 +32,19 @@ export const instructionStateLabel = (state: string): string => INSTRUCTION_STAT
 // run 詳細は状態ストアと run の保存場所から backend が組み立てた範囲だけを表示する。
 // ログは末尾（logTail）から示し、開いている間は LiveRunLog が追記分を足す。JSONL の生ログは表示しない。レポートと指示書は一覧だけを
 // 描画し、本文は利用者が項目を開いたときに RunContentToggle が取得する。
+const CurrentStepValue = ({ detail }: { detail: GetRunDetailResponse }): ReactElement => (
+  <>
+    {detail.currentStep ? (
+      <span className="mono">{detail.currentStep}</span>
+    ) : detail.currentStepStartedAt || detail.currentIteration !== undefined ? (
+      <span className="mono">不明</span>
+    ) : (
+      "なし"
+    )}
+    {detail.currentIteration !== undefined ? `（反復 ${detail.currentIteration} 回目）` : ""}
+  </>
+);
+
 export function RunDetailContent({ detail, now, serverName }: RunDetailContentProps): ReactElement {
   const back = detail.goalId
     ? { text: "ゴール詳細に戻る", href: `/goals/${encodeURIComponent(detail.goalId)}` }
@@ -74,8 +87,7 @@ export function RunDetailContent({ detail, now, serverName }: RunDetailContentPr
           <div className="f">
             <div className="k">今のステップ</div>
             <div className="v">
-              {detail.currentStep !== undefined ? <span className="mono">{detail.currentStep}</span> : "なし"}
-              {detail.currentIteration !== undefined ? `（反復 ${detail.currentIteration} 回目）` : ""}
+              <CurrentStepValue detail={detail} />
             </div>
           </div>
           <div className="f">
@@ -116,7 +128,7 @@ export function RunDetailContent({ detail, now, serverName }: RunDetailContentPr
           {detail.stepLogs.map((step, index) => (
             <li key={`${step.stepName}-${index}`}>
               <div className="step-head">
-                <b>{step.stepName}</b>
+                <b>{step.stepName !== "" ? step.stepName : `ステップ ${index + 1}`}</b>
                 <span>{step.persona}</span>
                 <span>{stepStatusLabel(step.status)}</span>
                 <span>反復 {step.iteration} 回目</span>
@@ -148,12 +160,25 @@ export function RunDetailContent({ detail, now, serverName }: RunDetailContentPr
           <p className="note">レポートはまだありません。</p>
         ) : (
           <ul className="reports">
-            {detail.reports.map((report) => (
-              <li key={report.filename}>
-                <p className="rname">
-                  {report.filename}（{report.sizeBytes} バイト）
-                </p>
-                <RunContentToggle runSlug={detail.runSlug} target={{ kind: "report", filename: report.filename }} />
+            {detail.reports.map((report, index) => (
+              // 開閉状態は公開名で保ちます。先頭に別のレポートが増えても、既存の
+              // 項目の識別子がずれないように、位置ではなく公開名をキーにします。
+              // 公開名が無い（取得できない）項目は開閉状態を持たないため、位置で
+              // 区別します。
+              <li key={report.filename === "" ? `unfetchable-${index}` : report.filename}>
+                {report.filename === "" ? (
+                  <>
+                    <p className="rname">レポート（{report.sizeBytes} バイト）</p>
+                    <p className="note">一覧を確認できないため取得できません。</p>
+                  </>
+                ) : (
+                  <>
+                    <p className="rname">
+                      {report.filename}（{report.sizeBytes} バイト）
+                    </p>
+                    <RunContentToggle runSlug={detail.runSlug} target={{ kind: "report", filename: report.filename }} />
+                  </>
+                )}
               </li>
             ))}
           </ul>

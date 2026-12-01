@@ -61,8 +61,8 @@ fn task(started_at: Option<&str>) -> TaskEntry {
   }
 }
 
-fn step_names(logs: &mut ProjectRunLogs, slug: &str) -> Vec<String> {
-  logs.read(&run_slug(slug)).expect("run を読めます").step_logs().into_iter().map(|log| log.step_name).collect()
+fn completion_times(logs: &mut ProjectRunLogs, slug: &str) -> Vec<chrono::DateTime<chrono::Utc>> {
+  log_times(&logs.read(&run_slug(slug)).expect("run を読めます"))
 }
 
 #[test]
@@ -76,7 +76,7 @@ fn records_before_the_first_workflow_start_are_not_counted() {
     step_complete_record("plan", "architect", 1, "2026-11-13T09:02:00Z"),
   ]);
 
-  assert_eq!(step_names(&mut project.logs(), "r1"), vec!["plan".to_owned()]);
+  assert_eq!(completion_times(&mut project.logs(), "r1"), vec![time("2026-11-13T09:02:00Z")]);
 }
 
 #[test]
@@ -89,14 +89,18 @@ fn a_later_workflow_start_resets_the_steps_on_the_same_aggregate() {
     step_complete_record("plan", "architect", 1, "2026-11-13T09:02:00Z"),
   ]);
   let mut logs = project.logs();
-  assert_eq!(step_names(&mut logs, "r1"), vec!["plan".to_owned()]);
+  assert_eq!(completion_times(&mut logs, "r1"), vec![time("2026-11-13T09:02:00Z")]);
 
   fixture.append_records("r1", &[
     workflow_start_record(WORKFLOW),
     step_complete_record("review", "reviewer", 1, "2026-11-13T09:10:00Z"),
   ]);
 
-  assert_eq!(step_names(&mut logs, "r1"), vec!["review".to_owned()], "後の workflow_start で集計を初期化します");
+  assert_eq!(
+    completion_times(&mut logs, "r1"),
+    vec![time("2026-11-13T09:10:00Z")],
+    "後の workflow_start で集計を初期化します"
+  );
 }
 
 #[test]
@@ -112,7 +116,7 @@ fn a_replaced_body_log_is_read_again_and_replaces_the_steps() {
     step_complete_record("implement", "coder", 1, "2026-11-13T09:05:00Z"),
   ]);
   let mut logs = project.logs();
-  assert_eq!(step_names(&mut logs, "r1").len(), 2);
+  assert_eq!(completion_times(&mut logs, "r1").len(), 2);
 
   let body_log = fixture.body_log("r1");
   let replacement = body_log.with_extension("next");
@@ -127,7 +131,7 @@ fn a_replaced_body_log_is_read_again_and_replaces_the_steps() {
   .expect("置き換えのファイルを書けます");
   std::fs::rename(&replacement, &body_log).expect("本体ログを置き換えられます");
 
-  assert_eq!(step_names(&mut logs, "r1"), vec!["again".to_owned()]);
+  assert_eq!(completion_times(&mut logs, "r1"), vec![time("2026-11-13T09:30:00Z")]);
 }
 
 #[test]
@@ -253,16 +257,16 @@ fn retain_drops_the_aggregate_of_runs_that_are_no_longer_kept() {
     ]);
   }
   let mut logs = project.logs();
-  step_names(&mut logs, "kept");
-  step_names(&mut logs, "dropped");
+  completion_times(&mut logs, "kept");
+  completion_times(&mut logs, "dropped");
 
   logs.retain(&[run_slug("kept")]);
   for slug in ["kept", "dropped"] {
-    fixture.overwrite_body_log_in_place(slug, "\"plan\"", "\"PLAN\"");
+    fixture.overwrite_body_log_in_place(slug, "09:02:00Z", "09:03:00Z");
   }
 
-  assert_eq!(step_names(&mut logs, "kept"), vec!["plan".to_owned()]);
-  assert_eq!(step_names(&mut logs, "dropped"), vec!["PLAN".to_owned()]);
+  assert_eq!(completion_times(&mut logs, "kept"), vec![time("2026-11-13T09:02:00Z")]);
+  assert_eq!(completion_times(&mut logs, "dropped"), vec![time("2026-11-13T09:03:00Z")]);
 }
 
 #[test]
@@ -280,13 +284,17 @@ fn the_least_recently_read_aggregate_is_dropped_beyond_the_limit() {
   }
   let mut logs = project.logs();
   for slug in &slug_refs {
-    step_names(&mut logs, slug);
+    completion_times(&mut logs, slug);
   }
-  fixture.overwrite_body_log_in_place("r0", "\"plan\"", "\"PLAN\"");
-  fixture.overwrite_body_log_in_place("r32", "\"plan\"", "\"PLAN\"");
+  fixture.overwrite_body_log_in_place("r0", "09:02:00Z", "09:03:00Z");
+  fixture.overwrite_body_log_in_place("r32", "09:02:00Z", "09:03:00Z");
 
-  assert_eq!(step_names(&mut logs, "r32"), vec!["plan".to_owned()], "最近読んだ run の集計は残ります");
-  assert_eq!(step_names(&mut logs, "r0"), vec!["PLAN".to_owned()], "33 件目を読んだときに最も古い r0 を捨てます");
+  assert_eq!(completion_times(&mut logs, "r32"), vec![time("2026-11-13T09:02:00Z")], "最近読んだ run の集計は残ります");
+  assert_eq!(
+    completion_times(&mut logs, "r0"),
+    vec![time("2026-11-13T09:03:00Z")],
+    "33 件目を読んだときに最も古い r0 を捨てます"
+  );
 }
 
 /// 計画が決めた、run 詳細の初回に読む本体ログの末尾の上限（1 MiB）。
@@ -313,8 +321,15 @@ fn read_with(handles: &mut RunLogHandles<String>, project: &Project) -> takt_das
   logs.read(&run_slug("r1")).expect("run を読めます")
 }
 
-fn names(view: &takt_dash_backend::run_progress::RunLogView) -> Vec<String> {
-  view.step_logs().into_iter().map(|log| log.step_name).collect()
+fn log_times(view: &takt_dash_backend::run_progress::RunLogView) -> Vec<chrono::DateTime<chrono::Utc>> {
+  view
+    .step_logs()
+    .into_iter()
+    .map(|log| {
+      assert!(log.step_name().is_empty() && log.status().is_empty());
+      log.timestamp()
+    })
+    .collect()
 }
 
 #[test]
@@ -331,7 +346,7 @@ fn a_tail_handle_reads_at_most_the_tail_bytes_of_a_large_body_log_on_the_first_r
 
   assert!(view.body_log_bytes_read <= TAIL_BYTES, "初回に読んだのは末尾の上限以内です: {}", view.body_log_bytes_read);
   assert!(view.body_log_bytes_read > 0, "末尾の範囲は読みます");
-  assert_eq!(names(&view), vec!["tail-marker".to_owned()]);
+  assert_eq!(log_times(&view), vec![time("2026-11-13T09:30:00Z")]);
 }
 
 #[test]
@@ -348,7 +363,7 @@ fn a_tail_handle_reads_only_the_appended_bytes_on_the_next_read() {
   let view = read_with(&mut handles, &project);
 
   assert_eq!(view.body_log_bytes_read, appended_bytes, "2回目に読むのは追記した1行だけです");
-  assert_eq!(names(&view), vec!["tail-marker".to_owned(), "appended".to_owned()]);
+  assert_eq!(log_times(&view), vec![time("2026-11-13T09:30:00Z"), time("2026-11-13T09:40:00Z")]);
 }
 
 #[test]
@@ -362,12 +377,15 @@ fn the_default_handle_still_reads_the_body_log_from_the_beginning() {
   let view = read_with(&mut handles, &project);
 
   assert_eq!(view.body_log_bytes_read, size, "既定の取っ手は本体ログの全体を読みます");
-  assert_eq!(names(&view), vec!["head-marker".to_owned(), "tail-marker".to_owned()]);
+  assert_eq!(log_times(&view), vec![time("2026-11-13T09:01:00Z"), time("2026-11-13T09:30:00Z")]);
 }
 
-fn tail_names_after(handles: &mut RunLogHandles<String>, project: &Project) -> (Vec<String>, String) {
+fn tail_times_after(
+  handles: &mut RunLogHandles<String>,
+  project: &Project,
+) -> (Vec<chrono::DateTime<chrono::Utc>>, String) {
   let view = read_with(handles, project);
-  (names(&view), view.log_tail())
+  (log_times(&view), view.log_tail())
 }
 
 #[test]
@@ -377,8 +395,8 @@ fn a_tail_handle_drops_the_old_steps_when_the_body_log_is_replaced_without_a_wor
   let project = Project::new();
   let fixture = large_run(&project);
   let mut handles = RunLogHandles::with_initial_read(InitialRead::Tail(TAIL_BYTES));
-  let (before, _) = tail_names_after(&mut handles, &project);
-  assert_eq!(before, vec!["tail-marker".to_owned()]);
+  let (before, _) = tail_times_after(&mut handles, &project);
+  assert_eq!(before, vec![time("2026-11-13T09:30:00Z")]);
   let body_log = fixture.body_log("r1");
   let replacement = body_log.with_extension("next");
   std::fs::rename(&body_log, &replacement).expect("本体ログを退避できます");
@@ -386,11 +404,11 @@ fn a_tail_handle_drops_the_old_steps_when_the_body_log_is_replaced_without_a_wor
   fixture.append_records("r1", &[step_complete_record("after-replace", "coder", 2, "2026-11-13T10:00:00Z")]);
   std::fs::remove_file(&replacement).expect("退避した本体ログを消せます");
 
-  let (after, log_tail) = tail_names_after(&mut handles, &project);
+  let (after, log_tail) = tail_times_after(&mut handles, &project);
 
-  assert_eq!(after, vec!["after-replace".to_owned()], "置き換え後の記録だけを集計します");
+  assert_eq!(after, vec![time("2026-11-13T10:00:00Z")], "置き換え後の記録だけを集計します");
   assert!(
-    !log_tail.lines().any(|line| line.split(' ').any(|part| part == "tail-marker")),
+    !log_tail.lines().any(|line| line == "2026-11-13T09:30:00Z step_complete"),
     "ログ末尾に置き換え前の記録を残しません: {log_tail:?}"
   );
 }
@@ -402,7 +420,7 @@ fn a_tail_handle_drops_the_old_steps_when_the_body_log_shrinks() {
   let project = Project::new();
   let fixture = large_run(&project);
   let mut handles = RunLogHandles::with_initial_read(InitialRead::Tail(TAIL_BYTES));
-  tail_names_after(&mut handles, &project);
+  tail_times_after(&mut handles, &project);
   let body_log = fixture.body_log("r1");
   let inode_before = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&body_log).expect("大きさを読めます"));
   std::fs::OpenOptions::new().write(true).truncate(true).open(&body_log).expect("本体ログを空にできます");
@@ -411,11 +429,11 @@ fn a_tail_handle_drops_the_old_steps_when_the_body_log_shrinks() {
   let inode_after = std::os::unix::fs::MetadataExt::ino(&std::fs::metadata(&body_log).expect("大きさを読めます"));
   assert_eq!(inode_before, inode_after, "同じファイルを縮めた状態です");
 
-  let (after, log_tail) = tail_names_after(&mut handles, &project);
+  let (after, log_tail) = tail_times_after(&mut handles, &project);
 
-  assert_eq!(after, vec!["after-shrink".to_owned()], "縮めた後の記録だけを集計します");
+  assert_eq!(after, vec![time("2026-11-13T10:00:00Z")], "縮めた後の記録だけを集計します");
   assert!(
-    !log_tail.lines().any(|line| line.split(' ').any(|part| part == "tail-marker")),
+    !log_tail.lines().any(|line| line == "2026-11-13T09:30:00Z step_complete"),
     "ログ末尾に縮める前の記録を残しません: {log_tail:?}"
   );
 }
@@ -439,17 +457,17 @@ fn a_tail_handle_keeps_the_steps_when_a_new_body_log_file_appears() {
   let project = Project::new();
   let fixture = small_run(&project);
   let mut handles = RunLogHandles::with_initial_read(InitialRead::Tail(TAIL_BYTES));
-  let (before, _) = tail_names_after(&mut handles, &project);
-  assert_eq!(before, vec!["plan".to_owned()]);
+  let (before, _) = tail_times_after(&mut handles, &project);
+  assert_eq!(before, vec![time("2026-11-13T09:02:00Z")]);
   std::fs::write(fixture.run_dir("r1").join("logs").join("usage-events.jsonl"), format!("{}\n", filler_record(0, 16)))
     .expect("新しい本体ログを書けます");
 
   let view = read_with(&mut handles, &project);
   let fresh = read_with(&mut RunLogHandles::with_initial_read(InitialRead::Tail(TAIL_BYTES)), &project);
 
-  assert_eq!(names(&view), vec!["plan".to_owned()], "新しいファイルが現れても既読の step を残します");
+  assert_eq!(log_times(&view), vec![time("2026-11-13T09:02:00Z")], "新しいファイルが現れても既読の step を残します");
   assert!(
-    view.log_tail().lines().any(|line| line.split(' ').any(|part| part == "plan")),
+    view.log_tail().lines().any(|line| line == "2026-11-13T09:02:00Z step_complete"),
     "ログ末尾に session.jsonl の行を残します: {:?}",
     view.log_tail()
   );

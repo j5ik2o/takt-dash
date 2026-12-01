@@ -138,6 +138,38 @@ test("GetRunContent が NOT_FOUND のとき Route Handler は 404 を返す", as
   }
 });
 
+for (const [classification, code, expected] of [
+  ["upstream-slow", grpc.status.DEADLINE_EXCEEDED, 504],
+  ["upstream-failed", grpc.status.UNAVAILABLE, 503],
+] as const) {
+  test(`本文取得の ${classification} は HTTP ${expected} と固定の要約を返す`, async () => {
+    const metadata = new grpc.Metadata();
+    metadata.set("x-takt-dash-failure", classification);
+    const error = { code, details: "sample diagnostic A", metadata };
+    const server = await startTaktDashServer({ runContent: error });
+    try {
+      await withServerEnv(server.address, async () => {
+        const read = async () => {
+          const request = new NextRequest("http://localhost/api/runs/run-aaa/content?instruction=1");
+          const response = await getRunContent(request, runContext("run-aaa"));
+          assert.equal(response.status, expected);
+          const body = await response.json();
+          assert.deepEqual(Object.keys(body), ["error"]);
+          assert.equal(typeof body.error, "string");
+          assert.match(body.error, /\S/);
+          assert.ok(!body.error.includes(error.details));
+          return body.error;
+        };
+        const first = await read();
+        error.details = "different sample diagnostic";
+        assert.equal(await read(), first);
+      });
+    } finally {
+      await server.shutdown();
+    }
+  });
+}
+
 test("backend に接続できないとき Route Handler は 503 を返す", async () => {
   const closedAddress = await reserveClosedAddress();
   await withServerEnv(closedAddress, async () => {

@@ -17,13 +17,21 @@ const hasResponseMetadata = (error: grpc.ServiceError): boolean => {
   return Object.keys(metadata.getMap()).length > 0;
 };
 
-const toBackendUnavailable = (error: grpc.ServiceError): BackendUnavailableError =>
-  new BackendUnavailableError(
+const toBackendUnavailable = (error: grpc.ServiceError): BackendUnavailableError => {
+  // backend が付けた失敗の分類（issue #80 A1）だけを取り出す。元の文面は取り込まない。
+  const classified = error.metadata?.get("x-takt-dash-failure")?.[0];
+  // 分類のメタデータが無い期限切れは、この BFF 自身の deadline に達したもの（共有の
+  // セッション再確立を待つ後続の要求など）であり、上流の遅れとは断定しない。
+  // 分類は、backend が明示したものだけを使う（issue #80 A1）。
+  const failureClass = typeof classified === "string" ? classified : undefined;
+  return new BackendUnavailableError(
     error,
     hasResponseMetadata(error) ? "server" : "transport",
     typeof error.details === "string" ? error.details : "",
     error.code === grpc.status.DEADLINE_EXCEEDED ? "no-response" : "unreachable",
+    failureClass,
   );
+};
 
 export const unary = <Request, Response>(
   invoke: (
@@ -34,16 +42,31 @@ export const unary = <Request, Response>(
   ) => unknown,
   request: Request,
   options: grpc.CallOptions,
+  signal?: AbortSignal,
 ): Promise<Response> =>
   new Promise<Response>((resolve, reject) => {
-    invoke(request, new grpc.Metadata(), options, (error, response) => {
+    if (signal?.aborted === true) {
+      reject(new Error("要求が取り消されました。"));
+      return;
+    }
+    const call = invoke(request, new grpc.Metadata(), options, (error, response) => {
+      signal?.removeEventListener("abort", onAbort);
       if (error) {
         reject(isConnectionFailure(error) ? toBackendUnavailable(error) : error);
         return;
       }
       markBackendResponded();
       resolve(response);
-    });
+    }) as { cancel?: () => void } | undefined;
+    // 呼び出し側の中断（ブラウザーの切断など）を backend の呼び出しへ転送する。
+    const onAbort = () => {
+      try {
+        call?.cancel?.();
+      } catch {
+        // 取り消し自体の失敗は、応答側の結果で判断する。
+      }
+    };
+    signal?.addEventListener("abort", onAbort, { once: true });
   });
 
 export const timedUnary = async <Response>(

@@ -427,6 +427,16 @@ impl Drop for HttpMockServer {
   }
 }
 
+/// 旧 BFF と gRPC の両方で受け取れる A1 の公開別名の形式。
+pub fn is_reserved_report_alias(name: &str) -> bool {
+  let hex32 = |part: &str| part.len() == 32 && part.bytes().all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b));
+  name
+    .strip_prefix("td-report-")
+    .and_then(|s| s.strip_suffix(".md"))
+    .and_then(|s| s.split_once('-'))
+    .is_some_and(|(boot, item)| hex32(boot) && hex32(item))
+}
+
 /// takt がプロジェクトの `.takt` へ書く run の保存形式（`tasks.yaml` の対応表、`meta.json`、
 /// 本体ログ、`reports/`）を一時ディレクトリへ作る。
 ///

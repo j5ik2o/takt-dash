@@ -210,7 +210,7 @@ impl Scenario {
 /// step の集計のうち、付随の JSONL の有無で変わってはならないもの。
 #[derive(Debug, PartialEq)]
 struct Aggregate {
-  step_logs:                    Vec<takt_dash_backend::model::StepLogEntry>,
+  step_logs:                    Vec<takt_dash_backend::run_progress::PublicStepLog>,
   log_tail:                     String,
   body_log_bytes_read:          u64,
   current_step_started_at:      Option<chrono::DateTime<chrono::Utc>>,
@@ -303,8 +303,8 @@ fn read_body_log_is_the_same_with_and_without_sidecar_jsonl() {
 fn step_aggregation_is_the_same_with_and_without_sidecar_jsonl() {
   let expected = aggregates_over_two_reads(None);
   assert_eq!(
-    expected.1.step_logs.iter().map(|log| log.step_name.as_str()).collect::<Vec<_>>(),
-    ["plan", "implement"],
+    expected.1.step_logs.iter().map(|log| log.timestamp()).collect::<Vec<_>>(),
+    [time("2026-11-29T01:20:00Z"), time("2026-11-29T01:30:00Z")],
     "対照の run は本体ログの step だけを数えます"
   );
 
@@ -313,10 +313,10 @@ fn step_aggregation_is_the_same_with_and_without_sidecar_jsonl() {
     let actual = aggregates_over_two_reads(Some(sidecar));
     if actual != expected {
       leaked.push(format!(
-        "{}: step {:?}（対照 {:?}）、実行回数 {:?}（対照 {:?}）、読んだバイト {} / {}（対照 {} / {}）",
+        "{}: 完了時刻 {:?}（対照 {:?}）、実行回数 {:?}（対照 {:?}）、読んだバイト {} / {}（対照 {} / {}）",
         sidecar.suffix,
-        actual.1.step_logs.iter().map(|log| log.step_name.as_str()).collect::<Vec<_>>(),
-        expected.1.step_logs.iter().map(|log| log.step_name.as_str()).collect::<Vec<_>>(),
+        actual.1.step_logs.iter().map(|log| log.timestamp()).collect::<Vec<_>>(),
+        expected.1.step_logs.iter().map(|log| log.timestamp()).collect::<Vec<_>>(),
         actual.1.current_step_execution_count,
         expected.1.current_step_execution_count,
         actual.0.body_log_bytes_read,
@@ -354,10 +354,7 @@ fn a_sidecar_jsonl_appearing_later_does_not_reset_the_log_updates() {
   let expected = updates_after_append(None);
   assert_eq!(
     expected,
-    (false, vec![
-      "2026-11-29T01:21:00Z step_start implement".to_owned(),
-      "2026-11-29T01:30:00Z step_complete implement".to_owned()
-    ]),
+    (false, vec!["2026-11-29T01:21:00Z step_start".to_owned(), "2026-11-29T01:30:00Z step_complete".to_owned()]),
     "対照の run は追記した2行だけを続きとして返します"
   );
 

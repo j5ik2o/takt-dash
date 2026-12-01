@@ -5,12 +5,15 @@
 // ここでは page に slug 付き params を渡して本番経路を通し、描画と 404 到達を観測する。
 import test from "node:test";
 import assert from "node:assert/strict";
+import { Children, isValidElement, type ReactNode } from "react";
 import { renderToStaticMarkup } from "react-dom/server";
 import * as grpc from "@grpc/grpc-js";
 import { createRunDetailResponse } from "../support/fixtures.ts";
-import { startTaktDashServer } from "../support/grpc-server.ts";
+import { startTaktDashServer, type ServerBehavior } from "../support/grpc-server.ts";
+import { GetRunDetailResponse } from "../../src/proto/taktdash.ts";
 import { closeBackendClient } from "../../src/grpc/client.ts";
 import RunDetailPage from "../../app/runs/[slug]/page.tsx";
+import { RunDetailContent } from "../../src/components/run-detail-content.tsx";
 import { RunDetailLoader } from "../../src/components/run-detail-loader.tsx";
 
 const NOT_FOUND_DIGEST = "NEXT_HTTP_ERROR_FALLBACK;404";
@@ -41,6 +44,61 @@ const renderViaPage = async (slug: string): Promise<string> => {
   const loaderElement = await RunDetailLoader({ params: Promise.resolve({ slug }) });
   return renderToStaticMarkup(loaderElement);
 };
+
+test("A1 run 詳細は上流とローカルの期限切れを別の固定通知で表示する", async () => {
+  const metadata = new grpc.Metadata();
+  metadata.set("x-takt-dash-failure", "upstream-slow");
+  const details = "fixture transport detail";
+  const behavior: ServerBehavior = { runDetail: { code: grpc.status.DEADLINE_EXCEEDED, details } };
+  const server = await startTaktDashServer(behavior);
+  try {
+    await withServerEnv(server.address, async () => {
+      const local = await renderViaPage("local-timeout-fixture");
+      assert.ok(local.includes("backend が応答しません。"), "ローカル期限の通知");
+      behavior.runDetail = { code: grpc.status.DEADLINE_EXCEEDED, details, metadata };
+      const remote = await renderViaPage("remote-timeout-fixture");
+      assert.ok(!local.includes(details) && !remote.includes(details), "素の診断を画面に写さない");
+      assert.ok(remote.includes("takt-mcp からの取得に時間がかかっています"), "上流期限の固定通知");
+      assert.ok(!remote.includes("backend が応答しません。"), "上流期限をローカル期限として表示しない");
+    });
+  } finally {
+    await server.shutdown();
+  }
+});
+
+for (const version of [undefined, 2147483647]) {
+  test(`A1 保証版が${version === undefined ? "欠落" : "未知"}の旧詳細控えに元のレポート名を残さない`, async () => {
+    const slug = version === undefined ? "unversioned-report" : "unknown-version-report";
+    const mark = ["Unverified", "ReportName", "578"].join("");
+    const label = ["Unverified", "TaskLabel", "578"].join("");
+    const calls: string[] = [];
+    const fixture = GetRunDetailResponse.toJSON(createRunDetailResponse(slug)) as Record<string, unknown>;
+    const behavior: ServerBehavior = {
+      runDetail: GetRunDetailResponse.fromJSON({
+        ...fixture,
+        taskName: label,
+        reports: [{ filename: `review-${mark}.md`, sizeBytes: 41 }],
+        publicProjectionVersion: version,
+      }),
+      calls,
+    };
+    const server = await startTaktDashServer(behavior);
+    try {
+      await withServerEnv(server.address, async () => {
+        const initial = await renderViaPage(slug);
+        behavior.runDetail = { code: grpc.status.UNAVAILABLE, details: "fixture disconnected" };
+        const fallback = await renderViaPage(slug);
+        assert.ok(fallback.includes('role="alert"'), "失敗後の表示を通る");
+        assert.ok(!calls.includes("GetRunContent"), "自動取得では本文を開かない");
+        const exposures = [initial.includes(mark), fallback.includes(mark)];
+        assert.deepEqual(exposures, [false, false], "初回と切断後に表示した元名の有無");
+        assert.deepEqual([initial.includes(label), fallback.includes(label)], [false, false], "未保証のタスク名");
+      });
+    } finally {
+      await server.shutdown();
+    }
+  });
+}
 
 test("run 詳細ページは slug 付き params で本番経路を通り、メタデータ・ステップ・ログ末尾・レポート・指示書・今のステップを描画する", async () => {
   const server = await startTaktDashServer({ runDetail: createRunDetailResponse("run-aaa") });
@@ -174,4 +232,29 @@ test("runSlug が応答と一致しないときも本番経路で notFound()（4
   } finally {
     await server.shutdown();
   }
+});
+
+test("先頭に別のレポートが増えても既存の本文開閉項目の識別子を保つ", () => {
+  const detail = createRunDetailResponse("run-aaa");
+  const now = new Date("2026-11-13T09:30:00Z");
+
+  function reportKeys(tree: ReactNode): string[] | undefined {
+    for (const node of Children.toArray(tree)) {
+      if (!isValidElement<{ children?: ReactNode; className?: string }>(node)) continue;
+      if (node.type === "ul" && node.props.className === "reports") {
+        return Children.toArray(node.props.children).filter(isValidElement).map((item) => String(item.key));
+      }
+      const nested = reportKeys(node.props.children);
+      if (nested !== undefined) return nested;
+    }
+    return undefined;
+  }
+
+  const before = reportKeys(RunDetailContent({ detail, now }));
+  const reports = [{ ...detail.reports[0], filename: "plan.md" }, ...detail.reports];
+  const after = reportKeys(RunDetailContent({ detail: { ...detail, reports }, now }));
+  assert.equal(before?.length, 1);
+  assert.equal(after?.length, 2);
+  assert.equal(new Set(after).size, 2);
+  assert.equal(after?.[1], before?.[0], "同じ公開名の本文開閉状態を維持できる");
 });

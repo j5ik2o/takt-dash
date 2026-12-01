@@ -7,11 +7,14 @@
 //! 本文は、レポートは takt_get_run の report 指定、指示書は instructions 指定（instructionId）
 //! で返し、それでも読めなければ従来のステータスで返す。
 
+#[path = "fixtures/a1_report_aliases.rs"]
+mod a1_report_aliases;
 mod common;
 mod grpc_harness;
 
 use std::path::Path;
 
+use a1_report_aliases::{detail, listed_name};
 use common::*;
 use grpc_harness::{client, start_server, GrpcHarness};
 use serde_json::json;
@@ -69,14 +72,31 @@ async fn request_content(
   result.map(tonic::Response::into_inner)
 }
 
+/// 公開一覧と本文取得を同じサービスに送り、本文の取得が呼んだ MCP 操作だけを返す。
+async fn request_listed_report(harness: &GrpcHarness, size: usize) -> (GetRunContentResponse, Vec<serde_json::Value>) {
+  let server = start_server(harness).await;
+  let mut c = client(server.address).await;
+  let list = detail(&mut c, "run-1").await;
+  let listing_calls = takt_get_run_calls(harness);
+  assert!(listing_calls.iter().all(|call| call["view"] != "report"), "一覧取得でレポート本文を読まない");
+  let before = listing_calls.len();
+  let response = c
+    .get_run_content(report_request("run-1", listed_name(&list, size)))
+    .await
+    .unwrap_or_else(|_| panic!("公開一覧から選んだ本文を取得できます"))
+    .into_inner();
+  let calls = takt_get_run_calls(harness).split_off(before);
+  server.stop().await;
+  (response, calls)
+}
+
 #[tokio::test]
 async fn get_run_content_returns_only_the_requested_nested_report() {
   let (harness, fixture) = seeded_harness();
   fixture.write_report("run-1", "plan.md", "計画の本文");
   fixture.write_report("run-1", "sub/review.md", "レビュー本文");
 
-  let content =
-    request_content(&harness, report_request("run-1", "sub/review.md")).await.expect("入れ子のレポートを取得できます");
+  let (content, _) = request_listed_report(&harness, "レビュー本文".len()).await;
 
   assert_eq!(content.run_slug, "run-1");
   assert_eq!(content.content, "レビュー本文", "指定したレポートの本文だけを返します");
@@ -124,7 +144,38 @@ async fn get_run_content_does_not_read_outside_the_reports_directory() {
       ),
     }
   }
+  let list = client
+    .get_run_detail(takt_dash_backend::takt_dash::v1::GetRunDetailRequest { run_slug: "run-1".into() })
+    .await
+    .unwrap()
+    .into_inner();
+  assert_eq!(list.reports.iter().map(|report| report.filename.as_str()).collect::<Vec<_>>(), ["plan.md"]);
   server.stop().await;
+}
+
+#[tokio::test]
+async fn get_run_content_rechecks_a_listed_nested_report_after_replacement() {
+  let (harness, files) = seeded_harness();
+  let relative = "private/review.md";
+  let inside = "inside the listed report";
+  files.write_report("run-1", relative, inside);
+  let outside = harness.project_dir().join("outside.md");
+  std::fs::write(&outside, "outside fixture").unwrap();
+  let server = start_server(&harness).await;
+  let mut c = client(server.address).await;
+  let list = detail(&mut c, "run-1").await;
+  let name = listed_name(&list, inside.len());
+  let req = report_request("run-1", name);
+  assert!(c.get_run_content(req.clone()).await.is_ok_and(|reply| reply.into_inner().content == inside));
+  let original = files.run_dir("run-1").join("reports").join(relative);
+  std::fs::remove_file(&original).unwrap();
+  std::os::unix::fs::symlink(outside, original).unwrap();
+  let result = c.get_run_content(req).await;
+  server.stop().await;
+  assert!(
+    result.is_err_and(|status| matches!(status.code(), tonic::Code::InvalidArgument | tonic::Code::NotFound)),
+    "公開済みの名前を解決した後も reports の外への読取を拒否する"
+  );
 }
 
 #[tokio::test]
@@ -145,7 +196,7 @@ async fn get_run_content_truncates_a_report_larger_than_the_limit() {
   let large = "a".repeat(CONTENT_LIMIT_BYTES + 10);
   fixture.write_report("run-1", "large.md", &large);
 
-  let content = request_content(&harness, report_request("run-1", "large.md")).await.expect("大きなレポートも返します");
+  let (content, _) = request_listed_report(&harness, large.len()).await;
 
   assert!(content.truncated, "上限を超えた本文は truncated です");
   assert!(content.content.len() <= CONTENT_LIMIT_BYTES, "本文は上限以内です: {}", content.content.len());
@@ -225,21 +276,27 @@ async fn get_run_content_neither_starts_nor_calls_takt_mcp() {
   let server = start_server(&harness).await;
   let mut client = client(server.address).await;
 
-  client.get_run_content(report_request("run-1", "plan.md")).await.expect("レポートを取得できます");
+  let list = detail(&mut client, "run-1").await;
+  let name = listed_name(&list, "計画の本文".len());
+  client.get_run_content(report_request("run-1", name)).await.expect("レポートを取得できます");
   client.get_run_content(instruction_request("run-1", 1)).await.expect("指示書を取得できます");
   server.stop().await;
 
   let processes = harness.recorded_processes();
   let calls = harness.recorded_calls();
-  assert!(processes.is_empty(), "GetRunContent は takt-mcp を起動しません: {processes:?}");
+  assert!(processes.is_empty(), "GetRunContent は takt-mcp を起動しません");
   assert!(calls.is_empty(), "GetRunContent は takt-mcp の道具を呼びません: {calls:?}");
 }
 
 /// 状態ストアに run-1 だけを持ち、ローカルに run の保存場所を作らない土台。`state` は mock
 /// の状態です。
 fn remote_harness(state: serde_json::Value) -> GrpcHarness {
-  let harness =
-    GrpcHarness::builder().single_project(project("takt-dash", project_dir()), server_meta(), state).build();
+  seed_remote_run(
+    GrpcHarness::builder().single_project(project("takt-dash", project_dir()), server_meta(), state).build(),
+  )
+}
+
+fn seed_remote_run(harness: GrpcHarness) -> GrpcHarness {
   let snapshot = ProjectSnapshot {
     goals: vec![goal("g1", GoalStatus::Created, ExecutionStatus::Active)],
     tasks: vec![],
@@ -272,10 +329,9 @@ fn takt_get_run_calls(harness: &GrpcHarness) -> Vec<serde_json::Value> {
 }
 
 /// takt_get_run の report 指定でレポート本文を読んだことを確かめる。
-fn assert_read_through_takt_get_run(harness: &GrpcHarness, filename: &str) {
-  let calls = takt_get_run_calls(harness);
+fn assert_read_through_takt_get_run(calls: &[serde_json::Value], filename: &str) {
   assert!(!calls.is_empty(), "ローカルで読めない run のレポートは takt_get_run で読みます: {calls:?}");
-  for call in &calls {
+  for call in calls {
     assert_eq!(call["runSlug"], json!("run-1"));
     assert_eq!(call["view"], json!("report"), "本文は view report で読みます: {call:?}");
     assert_eq!(call["report"], json!(filename), "対象のレポートを指定します: {call:?}");
@@ -289,15 +345,13 @@ async fn get_run_content_reads_a_report_of_a_run_without_a_local_task_table_from
   // Unavailable で落ちる。
   let harness = remote_harness(remote_report_state("remote-plan.md", "リモートの計画本文"));
 
-  let content = request_content(&harness, report_request("run-1", "remote-plan.md"))
-    .await
-    .expect("ローカルで読めない run のレポートも取得できます");
+  let (content, calls) = request_listed_report(&harness, "リモートの計画本文".len()).await;
 
   assert_eq!(content.run_slug, "run-1");
   assert_eq!(content.content, "リモートの計画本文", "本文は takt_get_run の値です");
   assert_eq!(content.size_bytes, "リモートの計画本文".len() as i64);
   assert!(!content.truncated);
-  assert_read_through_takt_get_run(&harness, "remote-plan.md");
+  assert_read_through_takt_get_run(&calls, "remote-plan.md");
 }
 
 #[tokio::test]
@@ -308,13 +362,11 @@ async fn get_run_content_reads_a_report_of_a_run_missing_from_the_task_table_fro
   let fixture = RunFixture::new(harness.project_dir());
   fixture.write_tasks(&[RunTaskLine { run_slug: Some("other-run"), source_run_slug: None }]);
 
-  let content = request_content(&harness, report_request("run-1", "remote-plan.md"))
-    .await
-    .expect("対応表に無い run のレポートも取得できます");
+  let (content, calls) = request_listed_report(&harness, "リモートの計画本文".len()).await;
 
   assert_eq!(content.content, "リモートの計画本文", "本文は takt_get_run の値です");
   assert!(!content.truncated);
-  assert_read_through_takt_get_run(&harness, "remote-plan.md");
+  assert_read_through_takt_get_run(&calls, "remote-plan.md");
 }
 
 #[tokio::test]
@@ -325,38 +377,133 @@ async fn get_run_content_reads_a_remote_report_larger_than_one_page_in_full() {
   let large = "あ".repeat(3000);
   let harness = remote_harness(remote_report_state("large.md", &large));
 
-  let content =
-    request_content(&harness, report_request("run-1", "large.md")).await.expect("大きなリモートのレポートも返します");
+  let (content, calls) = request_listed_report(&harness, large.len()).await;
 
   assert_eq!(content.content.len(), large.len(), "本文の全体を返します");
   assert!(content.content == large, "本文をページの境界で壊さずにつなぎます");
   assert_eq!(content.size_bytes, large.len() as i64, "size_bytes はレポート全体の大きさです");
   assert!(!content.truncated, "全体を返した本文は truncated ではありません");
-  let calls = takt_get_run_calls(&harness);
   assert!(calls.len() >= 3, "4096 バイトを超える本文はページをたどって読みます: {calls:?}");
-  assert_read_through_takt_get_run(&harness, "large.md");
+  assert_read_through_takt_get_run(&calls, "large.md");
 }
 
 #[tokio::test]
-async fn get_run_content_keeps_unavailable_when_neither_the_task_table_nor_takt_get_run_can_be_read() {
-  // ローカルの tasks.yaml を読めず、takt_get_run も失敗する run のレポートは、従来どおり
-  // Unavailable です。
-  let mut state = remote_report_state("remote-plan.md", "リモートの計画本文");
-  state["isError"] = json!(["takt_get_run"]);
-  let harness = remote_harness(state);
+async fn get_run_content_returns_fixed_not_found_without_calling_upstream_for_an_unlisted_name() {
+  // 上流には実在する合成レポートでも、一覧で公開されていない元名からは解決しない。
+  let harness = remote_harness(remote_report_state("remote-plan.md", "リモートの計画本文"));
+  let status = request_content(&harness, report_request("run-1", "remote-plan.md")).await.expect_err("未登録名");
 
-  let status = request_content(&harness, report_request("run-1", "remote-plan.md"))
-    .await
-    .expect_err("どちらでも読めない run のレポートは返しません");
-
-  assert_eq!(status.code(), tonic::Code::Unavailable, "読めない run は Unavailable です: {status:?}");
-  assert!(!takt_get_run_calls(&harness).is_empty(), "ローカルで読めない run は takt_get_run を試します");
+  assert_eq!(status.code(), tonic::Code::NotFound);
+  assert_eq!(status.message(), "レポートが見つかりません。");
+  assert!(harness.recorded_calls().is_empty(), "未登録名を上流で探さない");
 }
 
 #[tokio::test]
-async fn get_run_content_keeps_not_found_when_the_run_is_neither_listed_nor_readable_from_takt_get_run() {
-  // ローカルの tasks.yaml に載っておらず、takt_get_run でも読めない run のレポートは Not Found
-  // です。
+async fn get_run_content_classifies_transport_failure_for_a_listed_remote_report() {
+  let filename = "remote-plan.md";
+  let body = "リモートの計画本文";
+  let mut state = remote_report_state(filename, body);
+  let harness = remote_harness(state.clone());
+  let server = start_server(&harness).await;
+  let mut c = client(server.address).await;
+  let list = detail(&mut c, "run-1").await;
+  let published = listed_name(&list, body.len());
+  assert!(is_reserved_report_alias(published));
+  let before = takt_get_run_calls(&harness).len();
+
+  state["transportErrors"] = json!(["takt_get_run"]);
+  harness.rewrite_state(state);
+  let status = c.get_run_content(report_request("run-1", published)).await.expect_err("一覧取得後の上流切断");
+  server.stop().await;
+
+  let calls = takt_get_run_calls(&harness);
+  assert_read_through_takt_get_run(&calls[before..], filename);
+  let kind = status.metadata().get("x-takt-dash-failure").and_then(|value| value.to_str().ok());
+  let fixed_summary = status.message() == "takt-mcp から取得できませんでした。";
+  assert_eq!(
+    (status.code(), kind, fixed_summary),
+    (tonic::Code::Unavailable, Some("upstream-failed"), true),
+    "一覧から選んだ遠隔レポートの輸送失敗は固定の上流分類と要約を返す"
+  );
+}
+
+// The run is known to the dashboard but absent from the local task table.
+// Publish and read the remote report before changing only the upstream reply.
+async fn listed_http_report_failure(setting: &str, reply: serde_json::Value) -> tonic::Status {
+  let filename = "remote-plan.md";
+  let body = "sample report";
+  let mut state = remote_report_state(filename, body);
+  let harness = seed_remote_run(
+    GrpcHarness::builder()
+      .single_project(project("takt-dash", project_dir()), server_meta(), state.clone())
+      .http_read()
+      .build(),
+  );
+  RunFixture::new(harness.project_dir())
+    .write_tasks(&[RunTaskLine { run_slug: Some("other-run"), source_run_slug: None }]);
+  let server = start_server(&harness).await;
+  let mut c = client(server.address).await;
+  let list = detail(&mut c, "run-1").await;
+  let name = listed_name(&list, body.len());
+  assert!(is_reserved_report_alias(name));
+  let request = report_request("run-1", name);
+  assert_eq!(c.get_run_content(request.clone()).await.unwrap().into_inner().content, body);
+  let before = harness.http_recorded_calls().len();
+  state[setting] = json!({ "takt_get_run": reply });
+  harness.rewrite_state(state);
+  let status = c.get_run_content(request).await.expect_err("上流が本文を返せない");
+  server.stop().await;
+  assert!(harness.http_recorded_calls()[before..].iter().any(|call| call["name"] == "takt_get_run"
+    && call["arguments"]["view"] == "report"
+    && call["arguments"]["report"] == filename));
+  status
+}
+
+fn assert_content_failure(status: tonic::Status, code: tonic::Code, class: &str, summary: &str) {
+  let kind = status.metadata().get("x-takt-dash-failure").and_then(|value| value.to_str().ok());
+  assert_eq!((status.code(), kind, status.message() == summary), (code, Some(class), true));
+}
+
+#[tokio::test]
+async fn explicit_http_504_on_listed_content_is_upstream_slow() {
+  let status = listed_http_report_failure("httpStatus", json!(504)).await;
+  assert_content_failure(
+    status,
+    tonic::Code::DeadlineExceeded,
+    "upstream-slow",
+    "takt-mcp からの取得に時間がかかっています。",
+  );
+}
+
+async fn assert_unlisted_run_upstream_failure(setting: &str, reply: serde_json::Value) {
+  let status = listed_http_report_failure(setting, reply).await;
+  assert_content_failure(status, tonic::Code::Unavailable, "upstream-failed", "takt-mcp から取得できませんでした。");
+}
+
+#[tokio::test]
+async fn malformed_report_for_a_locally_unlisted_run_is_upstream_failed() {
+  let result = json!({"content": [{"type": "text", "text": json!({"runSlug": "run-1", "report": []}).to_string()}]});
+  assert_unlisted_run_upstream_failure("rpcReplies", json!({ "result": result })).await;
+}
+
+#[tokio::test]
+async fn tool_error_for_a_locally_unlisted_run_is_upstream_failed() {
+  assert_unlisted_run_upstream_failure("toolErrors", json!("synthetic read failure")).await;
+}
+
+#[tokio::test]
+async fn legacy_report_absence_text_after_listing_is_upstream_failed() {
+  assert_unlisted_run_upstream_failure("toolErrors", json!("Run read failed: Selected report does not exist")).await;
+}
+
+#[tokio::test]
+async fn rpc_error_for_a_locally_unlisted_run_is_upstream_failed() {
+  let error = json!({"code": -32603, "message": "synthetic internal error"});
+  assert_unlisted_run_upstream_failure("rpcReplies", json!({ "error": error })).await;
+}
+
+#[tokio::test]
+async fn an_unpublished_report_name_is_not_found_even_when_the_local_task_table_omits_the_run() {
   let mut state = remote_report_state("remote-plan.md", "リモートの計画本文");
   state["isError"] = json!(["takt_get_run"]);
   let harness = remote_harness(state);
@@ -365,9 +512,11 @@ async fn get_run_content_keeps_not_found_when_the_run_is_neither_listed_nor_read
 
   let status = request_content(&harness, report_request("run-1", "remote-plan.md"))
     .await
-    .expect_err("対応表に無く takt_get_run でも読めない run のレポートは返しません");
+    .expect_err("未登録の元名を直接指定しても本文を返さない");
 
-  assert_eq!(status.code(), tonic::Code::NotFound, "対応表に無い run は Not Found です: {status:?}");
+  assert_eq!(status.code(), tonic::Code::NotFound);
+  assert_eq!(status.message(), "レポートが見つかりません。");
+  assert!(harness.recorded_calls().is_empty(), "未登録名は上流への問い合わせ前に不在が確定する");
 }
 
 /// takt_get_run が run-1 の指示書として返す mock の状態。指示書は本文（content）まで含む。
@@ -456,13 +605,13 @@ async fn get_run_content_reads_a_remote_instruction_larger_than_one_page_in_full
 }
 
 #[tokio::test]
-async fn get_run_content_keeps_not_found_for_an_instruction_of_a_run_neither_listed_nor_readable() {
+async fn legacy_instruction_absence_text_for_a_locally_unlisted_run_is_upstream_failed() {
   // ローカルの tasks.yaml に載っておらず、takt_get_run でも読めない run の指示書は Not Found
   // です。
   let mut state = remote_instruction_state(json!([
     { "instructionId": 1, "issuedAt": "2026-11-13T08:50:00Z", "state": "pending", "content": "リモートの指示本文" },
   ]));
-  state["isError"] = json!(["takt_get_run"]);
+  state["toolErrors"] = json!({ "takt_get_run": "Run read failed: Selected instruction does not exist" });
   let harness = remote_harness(state);
   let fixture = RunFixture::new(harness.project_dir());
   fixture.write_tasks(&[RunTaskLine { run_slug: Some("other-run"), source_run_slug: None }]);
@@ -471,7 +620,8 @@ async fn get_run_content_keeps_not_found_for_an_instruction_of_a_run_neither_lis
     .await
     .expect_err("対応表に無く takt_get_run でも読めない run の指示書は返しません");
 
-  assert_eq!(status.code(), tonic::Code::NotFound, "対応表に無い run は Not Found です: {status:?}");
+  assert_read_instruction_through_takt_get_run(&harness, 1);
+  assert_content_failure(status, tonic::Code::Unavailable, "upstream-failed", "takt-mcp から取得できませんでした。");
 }
 
 #[tokio::test]

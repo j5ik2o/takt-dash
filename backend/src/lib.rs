@@ -21,6 +21,7 @@ pub mod poller;
 pub mod pull_request;
 pub mod refresh;
 pub mod run_log;
+pub mod run_log_handles;
 pub mod run_progress;
 pub mod store;
 pub mod termination;

@@ -10,7 +10,7 @@ import {
   ConnectionState,
   DashboardState,
   RunStatus,
-  type Run,
+  Run,
   type Server,
 } from "../../src/proto/taktdash.ts";
 import { NOW, createThresholds } from "../support/fixtures.ts";
@@ -27,7 +27,7 @@ const server = (serverId: string, kind: string): Server => ({
   writeOnly: false,
 });
 
-const run = (serverId: string): Run => ({
+const run = (serverId: string): Run => Run.create({
   runSlug: `run-${serverId}`,
   sessionId: `session-${serverId}`,
   serverId,

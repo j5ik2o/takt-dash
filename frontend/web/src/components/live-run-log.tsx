@@ -3,6 +3,7 @@
 import { useEffect, useRef, useState, type ReactElement } from "react";
 import { formatClock } from "../state/format";
 import {
+  degradeUnguaranteedUpdates,
   initialRunLogView,
   restoreRunUpdates,
   runUpdatesUrl,
@@ -21,13 +22,23 @@ type LiveRunLogProps = {
 const requestUpdates = async (
   runSlug: string,
   cursor: RunLogCursor | undefined,
+  recordVersion: number,
   signal: AbortSignal,
 ): Promise<RunUpdates> => {
-  const response = await fetch(runUpdatesUrl(runSlug, cursor), { cache: "no-store", signal });
+  // 新しい画面は記録の窓（v1）を要求する。旧 backend は版を返さないため v0 として扱う。
+  // 未知の版への探りと v0 で確定した後は 0 を要求する（runLogRequestVersion）。
+  const base = runUpdatesUrl(runSlug, cursor);
+  const url = `${base}${base.includes("?") ? "&" : "?"}record_version=${recordVersion}`;
+  const response = await fetch(url, { cache: "no-store", signal });
   if (!response.ok) {
     throw new Error(`ログの追記分を取得できませんでした（${response.status}）。`);
   }
-  return restoreRunUpdates(await response.json());
+  const json: unknown = await response.json();
+  const updates = restoreRunUpdates(json);
+  // 応答に公開射影の保証版 1 が無ければ、旧 BFF の応答として最小表示へ縮退させる。
+  const guaranteed =
+    typeof json === "object" && json !== null && (json as { publicProjectionVersion?: unknown }).publicProjectionVersion === 1;
+  return guaranteed ? updates : degradeUnguaranteedUpdates(updates);
 };
 
 const activityText = (activity: RunSessionActivityView | undefined): string => {
@@ -56,7 +67,7 @@ export function LiveRunLog({ runSlug, logTail, logsRemoved }: LiveRunLogProps): 
       signal: controller.signal,
       intervalMs: 1_000,
       initialView: viewRef.current,
-      fetchUpdates: (cursor) => requestUpdates(runSlug, cursor, controller.signal),
+      fetchUpdates: (cursor, recordVersion) => requestUpdates(runSlug, cursor, recordVersion, controller.signal),
       onView: (next) => {
         viewRef.current = next;
         setView(next);
@@ -84,11 +95,25 @@ export function LiveRunLog({ runSlug, logTail, logsRemoved }: LiveRunLogProps): 
           ログの追記分を取得できません。前回取得したログを表示しています。
         </p>
       ) : null}
+      {view.tailUnconfirmed ? (
+        <p className="banner warn" role="alert">
+          末尾未確認です。最後に確認できた記録を表示しています。
+        </p>
+      ) : null}
+      {view.unsupportedVersion ? (
+        <p className="banner warn" role="alert">
+          この記録の版には対応していません。最後に確認できた記録を表示しています。
+        </p>
+      ) : null}
+      {view.historyOmitted ? <p className="note">これより古い記録は省略しています。</p> : null}
       <ol className="log-tail" aria-label="ログの行">
         {view.lines.map((line, index) => (
           <li key={line.sequence ?? `initial-${index}`}>{line.text}</li>
         ))}
       </ol>
+      {view.lastSuccessAt ? (
+        <p className="note">最後に取得できたのは {formatClock(view.lastSuccessAt)} です。</p>
+      ) : null}
       <p className="note">{activityText(view.activity)}</p>
     </>
   );

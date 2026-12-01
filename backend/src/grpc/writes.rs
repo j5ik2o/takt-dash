@@ -10,7 +10,6 @@ use std::future::Future;
 use tonic::Status;
 
 use super::{
-  answer_payload,
   failure::{log_detail, with_takt_reason},
   lanes::WriteLane,
   write_failure,
@@ -27,8 +26,8 @@ use crate::{
   store::StateStore,
   takt_dash::v1::{
     AnswerInquiryRequest, AnswerInquiryResponse, ApproveGoalMergeRequest, ApproveGoalMergeResponse,
-    ApproveGoalRegistrationRequest, ApproveGoalRegistrationResponse, RejectGoalRegistrationRequest,
-    RejectGoalRegistrationResponse,
+    ApproveGoalRegistrationRequest, ApproveGoalRegistrationResponse, OperationAnswerReport,
+    RejectGoalRegistrationRequest, RejectGoalRegistrationResponse,
   },
 };
 
@@ -315,4 +314,54 @@ pub(super) fn registration_write_failure(error: ToolError) -> WriteFailure {
 /// 文言です（takt-custom features/mcp/goalRegistrationProposalOperations）。
 fn is_stale_registration(message: &str) -> bool {
   message.contains("stale_summary") || message.contains("does not own the pending registration proposal")
+}
+
+/// 回答の入力から takt の `answer` オブジェクトを組み立てる。
+///
+/// 質問は `text`、作業の依頼は `report` を使います。判断待ちの種別が分かる場合は種別と回答の
+/// 種類を照合し、取り違え・同時指定は入力の誤りとして拒否します。種別が分からない場合は、
+/// どちらか一方だけが指定されていればそれを使います。どちらも無い回答は拒否します。
+fn answer_payload(
+  kind: Option<model::InquiryKind>,
+  text: Option<String>,
+  report: Option<i32>,
+) -> Result<serde_json::Value, Status> {
+  match kind {
+    | Some(model::InquiryKind::Question) => {
+      if report.is_some() {
+        return Err(Status::invalid_argument("質問への回答には text を使い、report は使えません。"));
+      }
+      let text = text.ok_or_else(|| Status::invalid_argument("質問への回答には text が必要です。"))?;
+      Ok(serde_json::json!({ "text": text }))
+    },
+    | Some(model::InquiryKind::OperationRequest) => {
+      if text.is_some() {
+        return Err(Status::invalid_argument("作業の依頼への回答には report を使い、text は使えません。"));
+      }
+      report_payload(report)
+    },
+    | None => match (text, report) {
+      | (Some(_), Some(_)) => {
+        Err(Status::invalid_argument("回答には text か report のどちらか一方だけを指定してください。"))
+      },
+      | (Some(text), None) => Ok(serde_json::json!({ "text": text })),
+      | (None, Some(_)) => report_payload(report),
+      | (None, None) => Err(Status::invalid_argument("回答には text か report のどちらかが必要です。")),
+    },
+  }
+}
+
+/// operation_request への回答 `report` を takt の `answer` オブジェクトへ変換する。
+fn report_payload(report: Option<i32>) -> Result<serde_json::Value, Status> {
+  let report = report.ok_or_else(|| Status::invalid_argument("作業の依頼への回答には report が必要です。"))?;
+  let report =
+    OperationAnswerReport::try_from(report).map_err(|_| Status::invalid_argument("report が未知の値です。"))?;
+  let report = match report {
+    | OperationAnswerReport::Completed => "completed",
+    | OperationAnswerReport::Unable => "unable",
+    | OperationAnswerReport::Unspecified => {
+      return Err(Status::invalid_argument("report が指定されていません。"));
+    },
+  };
+  Ok(serde_json::json!({ "report": report }))
 }

@@ -11,6 +11,10 @@ export const BACKEND_UNAVAILABLE_MESSAGE =
 export const BACKEND_NO_RESPONSE_MESSAGE =
   "backend が応答しません。読み取りが遅れている可能性があります。";
 
+// backend が上流（takt-mcp）の遅れと明示した期限切れの文面。ローカルの期限
+// 切れとは分ける（issue #80 A1）。
+export const BACKEND_UPSTREAM_SLOW_MESSAGE = "takt-mcp からの取得に時間がかかっています。";
+
 // 一度応答を受けた後の接続不可で、切断が短時間のうちはこの文面にする。
 // 設定は正しいはずなので、設定の確認は促さない。
 export const BACKEND_UNREACHABLE_MESSAGE = "backend に接続できません。";
@@ -29,6 +33,11 @@ export const BACKEND_UNREACHABLE_LONG_MESSAGE =
  * 接続できない状態が長く続く場合は起動の確認を促す。
  */
 export function backendUnavailableMessage(situation: BackendUnavailableSituation): string {
+  // backend が明示した既知の分類を優先する。印なし・未知の分類は従来の
+  // ローカル側の文面に落とす（issue #80 A1）。
+  if (situation.failureClass === "upstream-slow") {
+    return BACKEND_UPSTREAM_SLOW_MESSAGE;
+  }
   if (situation.failure === "no-response") {
     return BACKEND_NO_RESPONSE_MESSAGE;
   }

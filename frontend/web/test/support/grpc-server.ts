@@ -30,7 +30,7 @@ import {
   type WatchStateRequest,
 } from "../../src/proto/taktdash.ts";
 
-export type ServerError = { code: grpc.status; details: string };
+export type ServerError = { code: grpc.status; details: string; metadata?: grpc.Metadata };
 
 // 書き込み系 RPC の呼び出しを、メソッド名と送られたリクエストで記録する。
 export type WriteMethod =

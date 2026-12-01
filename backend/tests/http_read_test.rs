@@ -454,6 +454,56 @@ async fn a_session_whose_initialize_body_cannot_be_read_is_closed() {
 }
 
 #[tokio::test]
+async fn initialize_504_closes_the_session_named_in_the_response_header() {
+  let directory = tempfile::tempdir().unwrap();
+  let state = write_state(directory.path(), json!({}));
+  let server = HttpMockServer::start(&state, Some("timeout-initialize-with-id"));
+  let mut handle = HttpReadHandle::new(server.connection(), std::time::Duration::from_secs(10));
+  assert!(matches!(handle.connect().await, Err(TransportError::NotSentTimeout(_))));
+  assert_eq!(handle.session_count(), 0);
+  assert_eq!(server.created_session_count(), 1);
+  assert_eq!(server.live_session_count(), 0, "initialize returned a disposable session ID with the 504");
+}
+
+#[tokio::test]
+async fn tools_call_504_with_session_id_header_keeps_shared_session_alive() {
+  let directory = tempfile::tempdir().unwrap();
+  let state = write_state(
+    directory.path(),
+    json!({
+      "runs": {
+        "r1": {
+          "runSlug": "r1",
+          "status": "running",
+          "startedAt": "2026-11-13T09:00:00Z",
+          "stepLogs": []
+        }
+      }
+    }),
+  );
+  let server = HttpMockServer::start(&state, Some("timeout-call-once-with-id"));
+  let cwd = project_dir(directory.path());
+  let slug = takt_dash_backend::domain::RunSlug::try_from("r1").unwrap();
+  let session = HttpSession::new(server.connection());
+  let mut first = HttpReadHandle::with_session(session.clone(), std::time::Duration::from_secs(10));
+  let mut second = HttpReadHandle::with_session(session, std::time::Duration::from_secs(10));
+  first.connect().await.expect("shared session establishes");
+  assert_eq!(server.created_session_count(), 1);
+  assert_eq!(server.live_session_count(), 1);
+
+  let error =
+    first.read_remote_run_page(&cwd, &slug, 0, 50).await.expect_err("504 on tools/call returns a timeout error");
+  assert!(matches!(error, ToolError::Transport(TransportError::Timeout(_))));
+  assert_eq!(server.live_session_count(), 1, "504 on an established tools/call must not DELETE the shared session");
+  assert_eq!(first.session_count(), 1);
+
+  let page = second.read_remote_run_page(&cwd, &slug, 0, 50).await.expect("peer reuses the live shared session");
+  assert_eq!(page["runSlug"], "r1");
+  assert_eq!(server.created_session_count(), 1, "peer call reuses the established session without recreating it");
+  assert_eq!(server.live_session_count(), 1);
+}
+
+#[tokio::test]
 async fn closing_waits_for_an_establishment_in_flight_and_closes_its_session() {
   // backend の停止時に確立の途中だったセッションも、確立が終わるのを待ってから閉じる。
   // 待たずに閉じると、あとから保存されたセッションがサーバーに残る。
@@ -860,4 +910,31 @@ async fn initial_session_establishment_rechecks_auxiliary_budget_before_send() {
   assert!(server.session_events().iter().any(|event| event.starts_with("reuse ")));
   assert!(server.recorded_calls().is_empty(), "an exhausted auxiliary reached the server");
   assert!(matches!(result, Err(CallError::Transport(TransportError::NotSent(_)))));
+}
+
+#[tokio::test]
+async fn bare_session_404_does_not_replay_a_write_but_allows_the_next_write_to_reconnect() {
+  let directory = tempfile::tempdir().unwrap();
+  let state = write_state(directory.path(), json!({ "httpStatus": { "takt_answer_goal_question": 404 } }));
+  let server = HttpMockServer::start(&state, None);
+  let cwd = project_dir(directory.path());
+  let mut writer = HttpReadHandle::new_for_write(server.connection(), std::time::Duration::from_secs(10));
+  let (goal_id, question_id) = answer_ids();
+  let calls = || server.recorded_calls().iter().filter(|call| call["name"] == "takt_answer_goal_question").count();
+
+  let result = takt_dash_backend::mcp::WriteToolSet::new(&mut writer, cwd.clone())
+    .answer_goal_question(&goal_id, &question_id, json!({ "text": "fixture first operation" }))
+    .await;
+  assert!(matches!(result, Err(ToolError::Transport(_))));
+  assert_eq!(calls(), 1, "one attempt for the failed write");
+  assert_eq!(server.created_session_count(), 1, "the failed operation does not reconnect");
+
+  // The server is healthy for the next independently requested write.
+  std::fs::write(&state, "{}").unwrap();
+  takt_dash_backend::mcp::WriteToolSet::new(&mut writer, cwd)
+    .answer_goal_question(&goal_id, &question_id, json!({ "text": "fixture next operation" }))
+    .await
+    .unwrap();
+  assert_eq!(calls(), 2, "one attempt for each of the two operations");
+  assert_eq!(server.created_session_count(), 2, "the next operation establishes a fresh session");
 }

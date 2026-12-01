@@ -115,8 +115,15 @@ fn proto_timestamp(time: DateTime<Utc>) -> prost_types::Timestamp {
   prost_types::Timestamp { seconds: time.timestamp(), nanos: time.timestamp_subsec_nanos() as i32 }
 }
 
-fn step_log_names(detail: &GetRunDetailResponse) -> Vec<String> {
-  detail.step_logs.iter().map(|log| log.step_name.clone()).collect()
+fn completion_times(detail: &GetRunDetailResponse) -> Vec<prost_types::Timestamp> {
+  detail
+    .step_logs
+    .iter()
+    .map(|log| {
+      assert!(log.step_name.is_empty() && log.status.is_empty());
+      log.timestamp.expect("公開した完了時刻")
+    })
+    .collect()
 }
 
 #[tokio::test]
@@ -137,15 +144,19 @@ async fn get_run_detail_assembles_the_response_from_the_store_and_the_run_files(
 
   // 保存場所から読む値。
   assert_eq!(detail.status, RunStatus::Running as i32, "status は meta.json の値です");
-  assert_eq!(detail.current_step.as_deref(), Some("implement"));
+  assert_eq!(detail.current_step, None);
   assert_eq!(detail.current_iteration, Some(3));
   assert_eq!(detail.phase, Some(1));
   assert_eq!(detail.started_at, Some(timestamp("2026-11-13T09:00:00Z")), "開始時刻は meta.json の startTime です");
   assert_eq!(detail.current_step_started_at, Some(timestamp("2026-11-13T09:05:00Z")));
   assert_eq!(detail.last_log_at, Some(timestamp("2026-11-13T09:05:00Z")));
-  assert_eq!(step_log_names(&detail), vec!["plan".to_owned()], "step_logs は本体ログの step_complete です");
+  assert_eq!(
+    completion_times(&detail),
+    vec![timestamp("2026-11-13T09:01:00Z")],
+    "step_logs は本体ログの step_complete です"
+  );
   assert_eq!(detail.step_logs[0].persona, "architect");
-  assert_eq!(detail.step_logs[0].status, "done");
+  assert!(detail.step_logs[0].status.is_empty());
   assert_eq!(detail.step_logs[0].iteration, 1);
   assert_eq!(detail.step_logs[0].timestamp, Some(timestamp("2026-11-13T09:01:00Z")));
   assert_eq!(detail.step_logs[0].content, "", "ステップの本文は持ちません");
@@ -153,11 +164,11 @@ async fn get_run_detail_assembles_the_response_from_the_store_and_the_run_files(
   assert_eq!(detail.task_text, "タスクの本文です。", "タスク本文は meta.json の task です");
   assert!(!detail.logs_removed, "ログが残っている run は logs_removed を立てません");
 
-  // ログ末尾は本体ログの末尾の記録を「時刻 種類 ステップ」の行にしたものです。
+  // ログ末尾は本体ログの末尾の記録を「時刻 種類」の行にしたものです。
   let tail_lines: Vec<&str> = detail.log_tail.lines().collect();
   assert_eq!(
     tail_lines[tail_lines.len().saturating_sub(2)..].to_vec(),
-    vec!["2026-11-13T09:01:00Z step_complete plan", "2026-11-13T09:05:00Z step_start implement"],
+    vec!["2026-11-13T09:01:00Z step_complete", "2026-11-13T09:05:00Z step_start"],
     "ログ末尾の最後の2行は本体ログの最後の2件です: {:?}",
     detail.log_tail
   );
@@ -231,17 +242,17 @@ async fn get_run_detail_reads_only_the_tail_of_a_large_body_log() {
   let detail = request_detail(&harness, "run-1").await.expect("大きな本体ログの run 詳細を取得できます");
 
   assert_eq!(
-    step_log_names(&detail),
-    vec!["tail-marker".to_owned()],
+    completion_times(&detail),
+    vec![timestamp("2026-11-13T09:30:00Z")],
     "末尾の範囲の step_complete だけを集計し、先頭付近の head-marker は読みません"
   );
   assert!(
-    detail.log_tail.lines().any(|line| line == "2026-11-13T09:30:00Z step_complete tail-marker"),
+    detail.log_tail.lines().any(|line| line == "2026-11-13T09:30:00Z step_complete"),
     "ログ末尾に tail-marker の行があります: {:?}",
     detail.log_tail
   );
   assert!(
-    !detail.log_tail.lines().any(|line| line.split(' ').any(|part| part == "head-marker")),
+    !detail.log_tail.lines().any(|line| line == "2026-11-13T09:01:00Z step_complete"),
     "ログ末尾に先頭付近の head-marker の行はありません: {:?}",
     detail.log_tail
   );
@@ -300,8 +311,13 @@ async fn get_run_detail_reads_a_run_in_its_worktree() {
   let detail = request_detail(&harness, "run-1").await.expect("worktree の run 詳細を取得できます");
 
   assert!(!detail.logs_removed);
-  assert_eq!(detail.current_step.as_deref(), Some("review"), "状態は worktree 側の meta.json の値です");
-  assert_eq!(step_log_names(&detail), vec!["worktree-step".to_owned()], "ステップは worktree 側の本体ログです");
+  assert_eq!(detail.current_step, None);
+  assert_eq!(detail.current_iteration, Some(2), "状態は worktree 側の meta.json の値です");
+  assert_eq!(
+    completion_times(&detail),
+    vec![timestamp("2026-11-13T09:01:00Z")],
+    "ステップは worktree 側の本体ログです"
+  );
   assert_no_takt_mcp_activity(&harness, 0, 0);
 }
 
@@ -349,7 +365,11 @@ async fn get_run_detail_reads_a_resumed_run_from_its_source_run_slug() {
 
   assert_eq!(detail.run_slug, "run-source");
   assert!(!detail.logs_removed);
-  assert_eq!(step_log_names(&detail), vec!["resumed-step".to_owned()], "worktree 側の run-source の本体ログです");
+  assert_eq!(
+    completion_times(&detail),
+    vec![timestamp("2026-11-13T09:10:00Z")],
+    "worktree 側の run-source の本体ログです"
+  );
   assert_eq!(detail.goal_id, "g-resume", "ゴールは source_run_slug が一致するタスクから取ります");
   assert_eq!(detail.task_name, "resume-task", "タスク名は source_run_slug が一致するタスクから取ります");
   assert_no_takt_mcp_activity(&harness, 0, 0);
@@ -394,7 +414,7 @@ async fn second_run_detail_on_the_same_server_adds_only_the_appended_step_comple
     .await
     .expect("1回目の run 詳細を取得できます")
     .into_inner();
-  assert_eq!(step_log_names(&first), vec!["plan".to_owned()]);
+  assert_eq!(completion_times(&first), vec![timestamp("2026-11-13T09:01:00Z")]);
 
   fixture.append_records("run-1", &[step_complete_record("implement", "coder", 3, "2026-11-13T09:20:00Z")]);
   let second = client
@@ -405,8 +425,8 @@ async fn second_run_detail_on_the_same_server_adds_only_the_appended_step_comple
   server.stop().await;
 
   assert_eq!(
-    step_log_names(&second),
-    vec!["plan".to_owned(), "implement".to_owned()],
+    completion_times(&second),
+    vec![timestamp("2026-11-13T09:01:00Z"), timestamp("2026-11-13T09:20:00Z")],
     "追記した step_complete だけが加わり、既読の step を重複させません"
   );
 }
@@ -424,7 +444,7 @@ async fn second_run_detail_on_the_same_server_does_not_read_the_already_read_par
     .get_run_detail(GetRunDetailRequest { run_slug: "run-1".to_owned() })
     .await
     .expect("1回目の run 詳細を取得できます");
-  fixture.overwrite_body_log_in_place("run-1", "\"plan\"", "\"PLAN\"");
+  fixture.overwrite_body_log_in_place("run-1", "09:01:00Z", "09:02:00Z");
   let second = client
     .get_run_detail(GetRunDetailRequest { run_slug: "run-1".to_owned() })
     .await
@@ -432,7 +452,7 @@ async fn second_run_detail_on_the_same_server_does_not_read_the_already_read_par
     .into_inner();
   server.stop().await;
 
-  assert_eq!(step_log_names(&second), vec!["plan".to_owned()], "既読範囲は読み直しません");
+  assert_eq!(completion_times(&second), vec![timestamp("2026-11-13T09:01:00Z")], "既読範囲は読み直しません");
 }
 
 #[tokio::test]
@@ -459,7 +479,7 @@ async fn run_detail_on_the_same_server_reads_the_new_cwd_after_the_project_cwd_c
     .await
     .expect("旧 cwd の run 詳細を取得できます")
     .into_inner();
-  assert_eq!(step_log_names(&first), vec!["plan".to_owned()]);
+  assert_eq!(completion_times(&first), vec![timestamp("2026-11-13T09:01:00Z")]);
 
   let new_cwd_text = new_cwd.display().to_string();
   harness.rewrite_projects(|projects, _| {
@@ -472,8 +492,13 @@ async fn run_detail_on_the_same_server_reads_the_new_cwd_after_the_project_cwd_c
     .into_inner();
   server.stop().await;
 
-  assert_eq!(step_log_names(&second), vec!["review".to_owned()], "書き換え後の cwd の本体ログを読みます");
-  assert_eq!(second.current_step.as_deref(), Some("review"), "状態も新しい cwd の meta.json から読みます");
+  assert_eq!(
+    completion_times(&second),
+    vec![timestamp("2026-11-13T10:05:00Z")],
+    "書き換え後の cwd の本体ログを読みます"
+  );
+  assert_eq!(second.current_step, None);
+  assert_eq!(second.current_iteration, Some(1), "状態も新しい cwd の meta.json から読みます");
 }
 
 #[tokio::test]
@@ -514,18 +539,26 @@ async fn get_run_detail_returns_not_found_for_an_unknown_run_slug() {
 }
 
 #[tokio::test]
-async fn get_run_detail_returns_not_found_for_a_run_missing_from_the_task_table() {
-  // 状態ストアにはあるが、tasks.yaml の対応表に載っておらず、takt_get_run でも読めない run は
-  // Not Found です。
+async fn legacy_run_not_found_text_for_a_locally_unlisted_run_is_upstream_failed() {
+  // 旧 TAKT は run 不在でも meta の読み取り失敗でもこの文面を返す。
   let mut state = mcp_state();
-  state["isError"] = json!(["takt_get_run"]);
+  state["toolErrors"] = json!({ "takt_get_run": "Run read failed: Run not found: run-1" });
   let harness = seeded_harness(state);
   let fixture = RunFixture::new(harness.project_dir());
   fixture.write_tasks(&[RunTaskLine { run_slug: Some("other-run"), source_run_slug: None }]);
 
   let status = request_detail(&harness, "run-1").await.expect_err("対応表に無い run は詳細を返しません");
 
-  assert_eq!(status.code(), tonic::Code::NotFound, "対応表に無い run は Not Found です: {status:?}");
+  assert!(harness
+    .recorded_calls()
+    .iter()
+    .any(|call| call.name == "takt_get_run" && call.arguments["runSlug"] == "run-1"));
+  assert_eq!(status.code(), tonic::Code::Unavailable);
+  assert_eq!(
+    status.metadata().get("x-takt-dash-failure").and_then(|value| value.to_str().ok()),
+    Some("upstream-failed")
+  );
+  assert_eq!(status.message(), "takt-mcp から取得できませんでした。");
 }
 
 /// takt_get_run が run-1 をリモートのサーバーの値で返す mock の状態。ローカルの保存場所の値と
@@ -561,20 +594,24 @@ fn remote_run_state() -> Value {
 fn assert_detail_from_takt_get_run(detail: &GetRunDetailResponse, harness: &GrpcHarness) {
   assert_eq!(detail.status, RunStatus::Running as i32);
   assert_eq!(detail.workflow, "remote-workflow", "workflow は takt_get_run の値です");
-  assert_eq!(detail.current_step.as_deref(), Some("remote-implement"));
+  assert_eq!(detail.current_step, None);
   assert_eq!(detail.current_iteration, Some(4));
   assert_eq!(detail.phase, Some(2));
   assert_eq!(detail.started_at, Some(timestamp("2026-11-13T09:00:00Z")));
   assert_eq!(detail.current_step_started_at, Some(timestamp("2026-11-13T09:20:00Z")));
   assert_eq!(detail.current_step_execution_count, Some(2));
-  assert_eq!(step_log_names(detail), vec!["remote-plan".to_owned()], "step_logs は takt_get_run の stepLogs です");
-  let reports: Vec<(&str, i64)> =
-    detail.reports.iter().map(|report| (report.filename.as_str(), report.size_bytes)).collect();
-  assert_eq!(reports, vec![("remote-plan.md", 12)]);
+  assert_eq!(
+    completion_times(detail),
+    vec![timestamp("2026-11-13T09:10:00Z")],
+    "step_logs は takt_get_run の stepLogs です"
+  );
+  assert_eq!(detail.reports.len(), 1);
+  assert_eq!(detail.reports[0].size_bytes, 12);
+  assert!(is_reserved_report_alias(&detail.reports[0].filename), "遠隔レポートは予約別名で公開します");
   assert_eq!(detail.summary, "実装の run", "summary は従来どおり状態ストアの run の値です");
   assert_eq!(detail.task_text, "リモートのタスク本文", "task_text は takt_get_run の view task の値です");
   assert_eq!(
-    detail.log_tail, "2026-11-13T09:10:00Z step_complete remote-plan",
+    detail.log_tail, "2026-11-13T09:10:00Z step_complete",
     "log_tail は takt_get_run の stepLogs から組み立てた末尾です"
   );
   let instructions: Vec<(i32, &str)> =
@@ -830,7 +867,7 @@ async fn get_run_detail_last_log_at_ignores_a_step_complete_without_timestamp() 
     Some(timestamp("2026-11-13T09:40:00Z")),
     "timestamp の無い step_complete は最新時刻の候補にしません"
   );
-  assert_eq!(step_log_names(&detail), vec!["plan".to_owned(), "implement".to_owned()]);
+  assert_eq!(completion_times(&detail), vec![timestamp("2026-11-13T09:40:00Z"), timestamp("1970-01-01T00:00:00Z")]);
 }
 
 #[tokio::test]
@@ -1043,4 +1080,43 @@ async fn get_run_detail_fills_goal_id_from_a_listed_task_that_only_has_a_source_
   assert_eq!(detail.goal_id, "g1", "takt_list_tasks の完了タスクからゴールを補います");
   assert_eq!(detail.task_name, "implement", "タスク名を補います");
   assert_eq!(detail.status, RunStatus::Completed as i32);
+}
+
+#[tokio::test]
+async fn benign_local_task_body_is_not_cut_at_the_summary_limit() {
+  let harness = seeded_harness(mcp_state());
+  let fixture = running_run_files(&harness);
+  let body = format!("{}\nFinal fixture instruction.", "ordinary instructions. ".repeat(32));
+  let mut meta = running_meta("implement", 3, WORKFLOW, "2026-11-13T09:00:00Z");
+  meta["task"] = json!(body);
+  fixture.write_meta("run-1", &meta);
+  let detail = request_detail(&harness, "run-1").await.unwrap();
+  assert!(detail.task_text == body, "the complete non-sensitive local task body is retained");
+}
+
+#[tokio::test]
+async fn benign_remote_task_body_is_not_cut_at_the_summary_limit() {
+  let mut state = remote_run_state();
+  let body = format!("{}\nFinal fixture instruction.", "ordinary instructions. ".repeat(32));
+  state["runs"]["run-1"]["taskText"] = json!(body);
+  let harness = seeded_harness(state);
+  let detail = request_detail(&harness, "run-1").await.unwrap();
+  assert!(detail.task_text == body, "the complete non-sensitive remote task body is retained");
+}
+
+#[test]
+fn task_summary_projects_placeholder_values_before_truncation() {
+  use takt_dash_backend::{domain::RunSlug, model::TaskStatus, run_progress::ProjectRunLogs};
+  let harness = seeded_harness(mcp_state());
+  let fixture = running_run_files(&harness);
+  let prefix = "a".repeat(62);
+  let text = format!("{prefix} https://{user}@example.invalid/resource", user = "fixture-user".repeat(5));
+  let mut meta = running_meta("implement", 3, WORKFLOW, "2026-11-13T09:00:00Z");
+  meta["task"] = json!(text);
+  fixture.write_meta("run-1", &meta);
+  let mut logs = ProjectRunLogs::new(harness.project_dir().into());
+  let slug = RunSlug::try_from("run-1").unwrap();
+  let entry = logs.read(&slug).unwrap().run_entry(&slug, &common::task("fixture", TaskStatus::Running));
+  assert!(entry.summary.starts_with(&prefix));
+  assert!(!entry.summary.contains("fixture"), "the summary does not contain any of the placeholder user name");
 }

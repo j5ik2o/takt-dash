@@ -16,7 +16,7 @@ use serde_json::{json, Value};
 use takt_dash_backend::{
   domain::GoalId,
   model::{ExecutionStatus, GoalStatus, ProjectSnapshot},
-  takt_dash::v1::{GetRunDetailRequest, RunStatus},
+  takt_dash::v1::{takt_dash_service_server::TaktDashService, GetRunDetailRequest, RunStatus},
 };
 
 fn project_dir() -> &'static std::path::Path {
@@ -150,21 +150,75 @@ async fn a_run_detail_cancelled_during_a_tool_call_keeps_the_child() {
 
 #[tokio::test]
 async fn get_run_detail_returns_deadline_exceeded_when_the_budget_runs_out() {
-  // issue #59：backend の総上限で DEADLINE_EXCEEDED を返す。Web の deadline は付けない。
+  // issue #59 の総上限を保ち、#80 A1 の遠隔段の期限分類で返す。Web の期限は付けない。
   let mut state = remote_run_state();
   state["delays"] = json!({ "takt_get_run": 1500 });
   let harness = seeded_harness(state);
   let server = start_server_with_run_detail_budget(&harness, Duration::from_millis(500)).await;
   let mut client = client(server.address).await;
 
+  let (logs, _guard) = capture_logs();
   let started = Instant::now();
   let status = client.get_run_detail(request_with_deadline(None)).await.expect_err("総上限を超えた要求は失敗します");
   let elapsed = started.elapsed();
   server.stop().await;
 
-  assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "総上限の超過は DEADLINE_EXCEEDED です: {status:?}");
-  assert!(status.message().contains("run-1"), "説明に run を書きます: {}", status.message());
+  let failure = status.metadata().get("x-takt-dash-failure").and_then(|value| value.to_str().ok());
+  assert_eq!(status.code(), tonic::Code::DeadlineExceeded, "遠隔段の総上限は DEADLINE_EXCEEDED");
+  assert_eq!(
+    (
+      failure == Some("upstream-slow"),
+      status.message() == "takt-mcp からの取得に時間がかかっています。",
+      status.details().is_empty(),
+      !logs.contents().contains("run-1"),
+    ),
+    (true, true, true, true),
+    "遠隔期限の上流分類・固定文面・空details・診断の識別子除外"
+  );
   assert!(elapsed < Duration::from_millis(1500), "総上限で返り、遅い呼び出しを待ちません: {elapsed:?}");
+}
+
+#[test]
+fn get_run_detail_local_budget_exhaustion_has_no_upstream_class_or_run_identifier() {
+  tokio::runtime::Builder::new_current_thread().enable_all().max_blocking_threads(1).build().unwrap().block_on(async {
+    let harness = seeded_harness(remote_run_state());
+    let (_stop, shutdown) = tokio::sync::watch::channel(false);
+    let service = grpc_harness::service_with_clock(&harness, std::sync::Arc::new(chrono::Utc::now), shutdown)
+      .with_run_detail_budget(Duration::from_secs(1));
+    let (started, ready) = tokio::sync::oneshot::channel();
+    let (release, held) = std::sync::mpsc::channel::<()>();
+    let worker = tokio::task::spawn_blocking(move || {
+      let _ = started.send(());
+      let _ = held.recv();
+    });
+    ready.await.unwrap();
+
+    // ローカル読取のworkerを待機させ、上流へ切り替わる前にbackendの期限を進める。
+    let (logs, _guard) = capture_logs();
+    tokio::time::pause();
+    let mut pending = service.get_run_detail(request_with_deadline(None));
+    tokio::select! { biased;
+      _ = &mut pending => panic!("ローカル読取の待機中に詳細が返った"),
+      _ = std::future::ready(()) => {}
+    }
+    tokio::time::advance(Duration::from_secs(2)).await;
+    let status = pending.await.expect_err("ローカル段でbackend期限に達する");
+    drop(release);
+    worker.await.unwrap();
+
+    assert_eq!(status.code(), tonic::Code::DeadlineExceeded);
+    assert!(harness.recorded_calls().is_empty(), "期限後に遠隔取得を始めない");
+    assert_eq!(
+      (
+        status.metadata().get("x-takt-dash-failure").is_none(),
+        status.message() == "詳細の取得に時間がかかっています。",
+        status.details().is_empty(),
+        !logs.contents().contains("run-1"),
+      ),
+      (true, true, true, true),
+      "ローカル期限の上流分類なし・固定文面・空details・診断の識別子除外"
+    );
+  });
 }
 
 #[tokio::test]

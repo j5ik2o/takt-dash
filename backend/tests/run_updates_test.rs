@@ -10,6 +10,15 @@
 mod common;
 mod grpc_harness;
 
+#[path = "fixtures/a1_regression.rs"]
+mod a1_regression;
+#[path = "fixtures/a1_remote_tail.rs"]
+mod a1_remote_tail;
+#[path = "fixtures/a1_updates_wire.rs"]
+mod a1_updates_wire;
+#[path = "fixtures/a1_window_capacity.rs"]
+mod a1_window_capacity;
+
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -106,11 +115,9 @@ fn proto_timestamp(time: DateTime<Utc>) -> prost_types::Timestamp {
 }
 
 fn request(run_slug: &str, cursor: Option<(i64, i64)>) -> GetRunUpdatesRequest {
-  GetRunUpdatesRequest {
-    run_slug:       run_slug.to_owned(),
-    epoch:          cursor.map(|(epoch, _)| epoch),
-    after_sequence: cursor.map(|(_, sequence)| sequence),
-  }
+  let mut request = GetRunUpdatesRequest { run_slug: run_slug.to_owned(), ..Default::default() };
+  (request.epoch, request.after_sequence) = cursor.unzip();
+  request
 }
 
 async fn updates(
@@ -160,8 +167,8 @@ async fn first_request_without_a_cursor_resets_with_the_same_lines_as_the_run_de
   );
   assert_eq!(texts(&first), vec![
     "workflow_start".to_owned(),
-    "2026-11-13T09:01:00Z step_complete plan".to_owned(),
-    "2026-11-13T09:05:00Z step_start implement".to_owned(),
+    "2026-11-13T09:01:00Z step_complete".to_owned(),
+    "2026-11-13T09:05:00Z step_start".to_owned(),
   ]);
   let sequences: Vec<i64> = first.lines.iter().map(|line| line.sequence).collect();
   assert!(sequences.windows(2).all(|pair| pair[0] < pair[1]), "行の通し番号は増えていきます: {sequences:?}");
@@ -183,7 +190,7 @@ async fn request_after_the_last_sequence_returns_only_the_appended_record() {
 
   assert!(!second.reset, "続きを示せる要求は差分です");
   assert_eq!(second.epoch, cursor.0, "世代は変わりません");
-  assert_eq!(texts(&second), vec!["2026-11-13T09:20:00Z step_complete implement".to_owned()]);
+  assert_eq!(texts(&second), vec!["2026-11-13T09:20:00Z step_complete".to_owned()]);
   assert!(second.lines[0].sequence > cursor.1, "追記した行の番号は前回の最後より大きい値です");
 }
 
@@ -227,7 +234,7 @@ async fn record_read_first_by_get_run_detail_is_still_returned_to_the_next_updat
   server.stop().await;
 
   assert!(!second.reset);
-  assert_eq!(texts(&second), vec!["2026-11-13T09:20:00Z step_complete implement".to_owned()]);
+  assert_eq!(texts(&second), vec!["2026-11-13T09:20:00Z step_complete".to_owned()]);
 }
 
 #[tokio::test]
@@ -245,7 +252,7 @@ async fn two_viewers_with_different_cursors_each_receive_the_lines_after_their_o
   let from_b = updates(&mut client, "run-1", Some(tab_b)).await;
   server.stop().await;
 
-  assert_eq!(texts(&from_a), vec!["2026-11-13T09:20:00Z step_complete implement".to_owned()]);
+  assert_eq!(texts(&from_a), vec!["2026-11-13T09:20:00Z step_complete".to_owned()]);
   assert_eq!(texts(&from_b), texts(&from_a), "先に受け取ったタブがあっても、別のタブにも同じ行が返ります");
 }
 
@@ -303,7 +310,7 @@ async fn a_workflow_start_appended_after_the_cursor_resets_with_the_new_lines_on
 
   assert!(restarted.reset, "workflow_start の後は全体を置き換える指示を返します");
   assert_ne!(restarted.epoch, cursor.0, "行を初期化したら世代を変えます");
-  assert_eq!(texts(&restarted), vec!["workflow_start".to_owned(), "2026-11-13T10:00:00Z step_start review".to_owned()]);
+  assert_eq!(texts(&restarted), vec!["workflow_start".to_owned(), "2026-11-13T10:00:00Z step_start".to_owned()]);
 }
 
 #[tokio::test]
@@ -312,7 +319,9 @@ async fn reset_returns_at_most_the_run_detail_log_tail_count_of_lines() {
   let harness = seeded_harness();
   let fixture = running_run_files(&harness);
   let records: Vec<Value> = (0..30)
-    .map(|index| step_complete_record(&format!("step-{index:02}"), "coder", 1, "2026-11-13T09:10:00Z"))
+    .map(|index| {
+      step_complete_record(&format!("step-{index:02}"), "coder", 1, &format!("2026-11-13T09:10:{index:02}Z"))
+    })
     .collect();
   fixture.append_records("run-1", &records);
   let server = start_server(&harness).await;
@@ -329,7 +338,7 @@ async fn reset_returns_at_most_the_run_detail_log_tail_count_of_lines() {
   assert!(first.reset);
   assert_eq!(first.lines.len(), 20, "reset の行は20行です");
   assert_eq!(texts(&first), detail.log_tail.lines().map(str::to_owned).collect::<Vec<_>>());
-  assert_eq!(texts(&first).last().map(String::as_str), Some("2026-11-13T09:10:00Z step_complete step-29"));
+  assert_eq!(texts(&first).last().map(String::as_str), Some("2026-11-13T09:10:29Z step_complete"));
 }
 
 #[tokio::test]
@@ -461,10 +470,8 @@ async fn get_run_updates_rejects_an_invalid_run_slug_and_an_invalid_cursor() {
   running_run_files(&harness);
   let server = start_server(&harness).await;
   let mut client = client(server.address).await;
-  let epoch_only =
-    GetRunUpdatesRequest { run_slug: "run-1".to_owned(), epoch: Some(1), after_sequence: None };
-  let sequence_only =
-    GetRunUpdatesRequest { run_slug: "run-1".to_owned(), epoch: None, after_sequence: Some(0) };
+  let epoch_only = GetRunUpdatesRequest { epoch: Some(1), ..request("run-1", None) };
+  let sequence_only = GetRunUpdatesRequest { after_sequence: Some(0), ..request("run-1", None) };
 
   let mut statuses = Vec::new();
   for invalid in [
@@ -558,8 +565,8 @@ async fn get_run_updates_reads_a_run_without_a_local_task_table_from_takt_get_ru
     first.epoch
   );
   assert_eq!(texts(&first), vec![
-    "2026-11-13T09:10:00Z step_complete remote-plan".to_owned(),
-    "2026-11-13T09:30:00Z step_complete remote-implement".to_owned(),
+    "2026-11-13T09:10:00Z step_complete".to_owned(),
+    "2026-11-13T09:30:00Z step_complete".to_owned(),
   ]);
   assert_eq!(
     texts(&first),

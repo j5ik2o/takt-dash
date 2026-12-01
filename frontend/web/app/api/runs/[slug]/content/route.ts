@@ -1,5 +1,10 @@
 import type { NextRequest } from "next/server";
-import { getBackendClient, RunContentNotFoundError, type RunContentTarget } from "../../../../../src/grpc/client";
+import {
+  BackendUnavailableError,
+  getBackendClient,
+  RunContentNotFoundError,
+  type RunContentTarget,
+} from "../../../../../src/grpc/client";
 import { GetRunContentResponse } from "../../../../../src/proto/taktdash";
 import {
   DomainPrimitiveError,
@@ -63,6 +68,11 @@ export async function GET(request: NextRequest, context: RunContentRouteContext)
   } catch (error) {
     if (error instanceof RunContentNotFoundError) {
       return errorResponse("本文が見つかりません。", 404);
+    }
+    // backend が付けた固定分類で、確定不在は 404、遠隔の失敗は 503、遅延は 504 に
+    // 分けます（issue #80 A1）。分類が無い backend 不通は従来どおり 503 です。
+    if (error instanceof BackendUnavailableError && error.failureClass === "upstream-slow") {
+      return errorResponse("本文の取得に時間がかかっています。", 504);
     }
     return toBackendUnavailableResponse(error);
   }

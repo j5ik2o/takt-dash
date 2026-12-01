@@ -39,6 +39,7 @@ let initializeHung = false;
 const delayedFirstCalls = new Set();
 // drop-connection-once で、最初の tools/call だけ応答を返さずに接続を切ったかどうか。
 let connectionDropped = false;
+let callTimedOutWithId = false;
 const statePath = option("--state");
 const callsPath = option("--calls");
 const sessionLogPath = option("--session-log");
@@ -501,6 +502,10 @@ const server = createServer((request, response) => {
       if (sessionLogPath !== undefined) {
         appendFileSync(sessionLogPath, `new ${sessionId}\n`);
       }
+      if (behavior === "timeout-initialize-with-id") {
+        response.writeHead(504, { "mcp-session-id": sessionId }).end();
+        return;
+      }
       if (behavior === "garble-initialize") {
         // セッションは採番して Mcp-Session-Id を返すが、本文が JSON として壊れている状態を再現する。
         response.writeHead(200, { "content-type": "application/json", "mcp-session-id": sessionId });
@@ -578,6 +583,14 @@ const server = createServer((request, response) => {
         request.socket.destroy();
         return;
       }
+      if (behavior === "timeout-call-once-with-id" && !callTimedOutWithId && sessionId !== undefined) {
+        callTimedOutWithId = true;
+        if (callsPath !== undefined) {
+          appendFileSync(callsPath, `${JSON.stringify({ name, arguments: args })}\n`);
+        }
+        response.writeHead(504, { "mcp-session-id": sessionId }).end();
+        return;
+      }
       if (behavior === "drop-session-on-call" || behavior === "drop-session-then-refuse-initialize") {
         // initialize は成功してセッションが採番されるが、tools/call の時点では
         // セッションが消えている状態を再現する。呼び出しの記録は残す。
@@ -600,6 +613,10 @@ const server = createServer((request, response) => {
       const state = all.byCwd?.[cwd] ?? all;
       if (state.httpStatus?.[name] !== undefined) {
         response.writeHead(state.httpStatus[name]).end();
+        return;
+      }
+      if (state.rpcReplies?.[name] !== undefined) {
+        jsonBody(response, 200, { jsonrpc: "2.0", id: message.id, ...state.rpcReplies[name] });
         return;
       }
       let delayMs = state.delayMs?.[name] ?? 0;

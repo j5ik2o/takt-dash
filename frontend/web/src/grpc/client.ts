@@ -28,7 +28,10 @@ import {
 import type { TimingSink } from "../telemetry/timing";
 import type { InstructionId, ReportFilename, RunSlug } from "../state/domain-primitives";
 import type { RunLogCursor } from "../state/run-log-stream";
+import { toPublicDetail, toPublicState, toPublicUpdates } from "./public-projection";
 import { expectFound, timedUnary, unary } from "./unary";
+
+export { toPublicDetail, toPublicState } from "./public-projection";
 
 export const BACKEND_ADDR_ENV = "TAKTDASH_BACKEND_ADDR";
 
@@ -102,8 +105,14 @@ export type BackendClient = {
   getActivity(timing?: TimingSink): Promise<GetActivityResponse>;
   getRunDetail(runSlug: string, timing?: TimingSink): Promise<GetRunDetailResponse>;
   getRunContent(runSlug: RunSlug, target: RunContentTarget): Promise<GetRunContentResponse>;
-  // 位置を省くと、backend は全体を置き換える行を返す。
-  getRunUpdates(runSlug: RunSlug, cursor: RunLogCursor | undefined): Promise<GetRunUpdatesResponse>;
+  // 位置を省くと、backend は全体を置き換える行を返す。recordVersion に 1 を渡すと記録の窓（v1）を要求する。
+  // signal を渡すと、その中断を backend の呼び出しへ転送する。
+  getRunUpdates(
+    runSlug: RunSlug,
+    cursor: RunLogCursor | undefined,
+    recordVersion?: number,
+    signal?: AbortSignal,
+  ): Promise<GetRunUpdatesResponse>;
   getConversation(request: GetConversationRequest, timing?: TimingSink): Promise<GetConversationResponse>;
   getGoalDetail(goalId: string, timing?: TimingSink): Promise<GetGoalDetailResponse>;
   getTaskDetail(project: string, taskName: string, goalId?: string, timing?: TimingSink): Promise<GetTaskDetailResponse>;
@@ -165,22 +174,27 @@ const expectRun = <Response extends { runSlug: string }>(
 
 function createReadOperations(client: TaktDashServiceClient, readOptions: CallOptionsFactory): ReadOperations {
   return {
-    getOverview: (timing) =>
-      timedUnary(timing, "GetOverview", () =>
-        unary<object, DashboardState>(
-          (request, metadata, callOptions, callback) => client.getOverview(request, metadata, callOptions, callback),
-          {},
-          readOptions(),
+    getOverview: async (timing) =>
+      toPublicState(
+        await timedUnary(timing, "GetOverview", () =>
+          unary<object, DashboardState>(
+            (request, metadata, callOptions, callback) =>
+              client.getOverview(request, metadata, callOptions, callback),
+            {},
+            readOptions(),
+          ),
         ),
       ),
-    getProjects: (timing) =>
-      timedUnary(timing, "GetProjects", () =>
+    getProjects: async (timing) => {
+      const response = await timedUnary(timing, "GetProjects", () =>
         unary<object, GetProjectsResponse>(
           (request, metadata, callOptions, callback) => client.getProjects(request, metadata, callOptions, callback),
           {},
           readOptions(),
         ),
-      ),
+      );
+      return response.state === undefined ? response : { ...response, state: toPublicState(response.state) };
+    },
     getPendingDecisions: async (timing) => {
       const response = await timedUnary(timing, "GetPendingDecisions", () =>
         unary<object, { state: DashboardState | undefined }>(
@@ -193,7 +207,7 @@ function createReadOperations(client: TaktDashServiceClient, readOptions: CallOp
       if (response.state === undefined) {
         throw new Error("GetPendingDecisions の応答に state がありません。");
       }
-      return response.state;
+      return toPublicState(response.state);
     },
     getActivity: (timing) =>
       timedUnary(timing, "GetActivity", () =>
@@ -227,8 +241,8 @@ function createRunOperations(
   runDetailOptions: CallOptionsFactory,
 ): RunOperations {
   return {
-    getRunDetail: (runSlug, timing) =>
-      expectRun(runSlug, () =>
+    getRunDetail: async (runSlug, timing) => {
+      const detail = await expectRun(runSlug, () =>
         timedUnary(timing, "GetRunDetail", () =>
           unary<{ runSlug: string }, GetRunDetailResponse>(
             (request, metadata, callOptions, callback) =>
@@ -237,7 +251,11 @@ function createRunOperations(
             runDetailOptions(),
           ),
         ),
-      ),
+      );
+      // 公開射影の保証が無い（旧 backend の）詳細は、自由文・名前・本文を写さない最小表示へ
+      // 縮退してから返す（issue #80 A1）。保証版 1 の詳細はそのまま返す。
+      return detail.publicProjectionVersion === 1 ? detail : toPublicDetail(detail);
+    },
     getRunContent: (runSlug, target) => {
       const request: GetRunContentRequest =
         "report" in target ? { runSlug, reportFilename: target.report } : { runSlug, instructionId: target.instruction };
@@ -253,17 +271,25 @@ function createRunOperations(
         (content) => content.runSlug === runSlug,
       );
     },
-    getRunUpdates: (runSlug, cursor) => {
-      const request: GetRunUpdatesRequest =
-        cursor === undefined ? { runSlug } : { runSlug, epoch: cursor.epoch, afterSequence: cursor.sequence };
-      return expectRun(runSlug, () =>
+    getRunUpdates: async (runSlug, cursor, recordVersion = 0, signal?: AbortSignal) => {
+      const request: GetRunUpdatesRequest = {
+        runSlug,
+        recordVersion,
+        ...(cursor === undefined ? {} : { epoch: cursor.epoch, afterSequence: cursor.sequence }),
+      };
+      const updates = await expectRun(runSlug, () =>
         unary<GetRunUpdatesRequest, GetRunUpdatesResponse>(
           (unaryRequest, metadata, callOptions, callback) =>
             client.getRunUpdates(unaryRequest, metadata, callOptions, callback),
           request,
-          readOptions(),
+          // 追記分も backend の総上限（45 秒）に合わせ、Web は 50 秒まで待つ（issue #80 A1）。
+          runDetailOptions(),
+          signal,
         ),
       );
+      // 公開射影の保証が無い（旧 backend の）追記分は、行の本文を写さない最小表示へ
+      // 縮退してから返す（issue #80 A1）。保証版 1 の追記分はそのまま返す。
+      return updates.publicProjectionVersion === 1 ? updates : toPublicUpdates(updates);
     },
   };
 }

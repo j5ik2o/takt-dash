@@ -32,7 +32,7 @@ test("run 詳細を開いたまま本体ログへ追記すると、再読み込�
   await expect(page.getByRole("heading", { name: GOAL_TEXT, level: 1 })).toBeVisible();
 
   const rows = page.getByRole("list", { name: "ログの行" }).getByRole("listitem");
-  await expect(rows.last()).toContainText("step_start implement");
+  await expect(rows.last()).toHaveText(/^\d{4}-\d{2}-\d{2}T\S+ step_start$/);
   const before = await rows.count();
   await page.evaluate(() => {
     (window as unknown as { __e2eSameDocument?: number }).__e2eSameDocument = 1;
@@ -44,7 +44,7 @@ test("run 詳細を開いたまま本体ログへ追記すると、再読み込�
   ]);
 
   await expect(rows).toHaveCount(before + 1, { timeout: 3_000 });
-  await expect(rows.last()).toHaveText(`${appendedAt} step_complete implement`);
+  await expect(rows.last()).toHaveText(`${appendedAt} step_complete`);
   const sameDocument = await page.evaluate(
     () => (window as unknown as { __e2eSameDocument?: number }).__e2eSameDocument,
   );
@@ -92,7 +92,7 @@ test("run 詳細で積んだ行は、画面の自動更新の後も保ったま�
 
   const appendedAt = new Date(base + 1_000).toISOString();
   await stack.appendRunLog([stepComplete("after-refresh", appendedAt)]);
-  await expect(rows.last()).toHaveText(`${appendedAt} step_complete after-refresh`, { timeout: 3_000 });
+  await expect(rows.last()).toHaveText(`${appendedAt} step_complete`, { timeout: 3_000 });
   await expect(rows).toHaveCount(28);
   const sameDocument = await page.evaluate(
     () => (window as unknown as { __e2eSameDocument?: number }).__e2eSameDocument,

@@ -158,6 +158,26 @@ impl ReadSource {
     }
   }
 
+  /// takt_get_run の要約をページ指定つきで1回だけ読む（issue #80 A1）。
+  pub(super) async fn read_remote_run_page(
+    &mut self,
+    cwd: &std::path::Path,
+    run_slug: &RunSlug,
+    offset: u64,
+    limit: u64,
+  ) -> Result<serde_json::Value, ToolError> {
+    match self {
+      | ReadSource::Http(handle) => handle.read_remote_run_page(cwd, run_slug, offset, limit).await,
+      | ReadSource::Stdio(handle) => {
+        let (cwd, run_slug) = (cwd.to_path_buf(), run_slug.clone());
+        detached(handle.clone(), move |mut client| async move {
+          ReadToolSet::new(&mut client, cwd).read_remote_run_page(&run_slug, offset, limit).await
+        })
+        .await
+      },
+    }
+  }
+
   /// 詳細用に、指示書の一覧とタスク本文まで takt_get_run から読む。
   pub(super) async fn read_remote_run_detail(
     &mut self,

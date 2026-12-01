@@ -252,6 +252,7 @@ message Run {
   optional int32 total_steps = 16;                   // workflow の全ステップ数（不明なら省略）
   optional int32 current_iteration = 17;             // 現在の反復回数（不明なら省略）
   optional string current_step_name = 18;            // 今のステップ名（current_step_number と同じ step 集合。不明なら省略）
+  uint32 public_projection_version = 19;             // 公開射影の保証版（issue #80 A1。1 が現行の保証）
 }
 
 // 判断待ちの項目を表す。
@@ -411,6 +412,7 @@ message GetRunDetailResponse {
   bool server_connected = 23;                   // 読み先の応答の有無
   google.protobuf.Timestamp server_last_read_at = 24;  // 読み先から最後に読めた時刻
   bool logs_removed = 25;                       // run の保存場所が残っていない（掃除済みの worktree など）
+  uint32 public_projection_version = 32;        // 公開射影の保証版（issue #80 A1。1 が現行の保証）
 }
 
 // run のレポートまたは指示書の本文の取得を要求する。
@@ -435,6 +437,23 @@ message GetRunUpdatesRequest {
   string run_slug = 1;                // runSlug
   optional int64 epoch = 2;           // 前回の応答の世代
   optional int64 after_sequence = 3;  // 前回までに受け取った最後の行の番号
+  uint32 record_version = 4;          // 記録の版（issue #80 A1。省略/0 は行、1 は RunLogRecord の窓）
+}
+
+// 公開射影を通したログの記録1件（issue #80 A1 の record_version 1）。
+// 本文は redacted_json だけに持ち、元の値や動的なキーは含めない。
+message RunLogRecord {
+  string source = 1;                            // 入口（body / session / remote）
+  string filename = 2;                          // 入口の中での相対名（検証済みの表示名）
+  string kind = 3;                              // 記録の種類
+  google.protobuf.Timestamp recorded_at = 4;    // 記録の時刻（無い記録は読み取り時に補う）
+  bool time_approximate = 5;                    // 時刻が推定（ファイルの更新時刻で補った）
+  string step = 6;                              // ステップの表示名（検証済み）
+  optional int32 iteration = 7;                 // 反復回数
+  int64 sequence = 8;                           // 窓の中の通し番号
+  string redacted_json = 9;                     // 公開射影済みの記録 JSON
+  bool truncated = 10;                          // 1件の上限で切り詰めた
+  int64 wire_size = 11;                         // この記録のエンコード済み大きさ（バイト）
 }
 
 // run 詳細のログの1行を表す。
@@ -458,6 +477,14 @@ message GetRunUpdatesResponse {
   repeated RunLogLine lines = 4;        // 返す行（古い順）
   RunSessionActivity activity = 5;      // セッションログからの活動の印
   bool logs_removed = 6;                // run の保存場所が残っていない
+  repeated RunLogRecord records = 7;    // record_version 1 の窓の記録（古い順。issue #80 A1）
+  uint32 record_version = 8;            // 応答の記録の版（0 は旧来の行だけ）
+  int64 oldest_sequence = 9;            // 窓の先頭の記録の番号
+  int64 next_sequence = 10;             // 窓の末尾の記録の番号（続きの位置）
+  bool history_omitted = 11;            // 窓より前に記録があり、途中を省いた
+  uint32 public_projection_version = 12;  // 公開射影の保証版（1 が現行の保証）
+  google.protobuf.Timestamp last_success_at = 13;  // 窓を最後に確認できた時刻
+  bool tail_unconfirmed = 14;           // 末尾を確認できておらず、確認済みの窓を保持している
 }
 
 // ゴール一覧の要求。

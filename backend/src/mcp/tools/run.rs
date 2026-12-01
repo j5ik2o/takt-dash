@@ -17,7 +17,7 @@ use super::{
 use crate::{
   domain::{InstructionId, ReportFilename, RunSlug},
   model::{ReportEntry, RunEntry, RunStatus, RunStepEntry, StepLogEntry, TaskEntry},
-  run_log::{Instruction, InstructionState, RunContent},
+  run_log::{mask_text, public_text, Instruction, InstructionState, RunContent},
   run_progress::task_summary,
 };
 
@@ -104,8 +104,8 @@ impl RemoteRun {
       .map(|log| {
         let timestamp = (log.timestamp != DateTime::<Utc>::UNIX_EPOCH)
           .then(|| log.timestamp.to_rfc3339_opts(SecondsFormat::AutoSi, true));
-        let step = (!log.step_name.is_empty()).then(|| log.step_name.clone());
-        [timestamp, Some("step_complete".to_owned()), step].into_iter().flatten().collect::<Vec<_>>().join(" ")
+        // 旧行にも未確認の step 名は出しません（承認設計101行）。
+        [timestamp, Some("step_complete".to_owned())].into_iter().flatten().collect::<Vec<_>>().join(" ")
       })
       .collect()
   }
@@ -130,8 +130,9 @@ pub(super) fn parse_remote_run(
   step_logs: Vec<StepLogEntry>,
 ) -> Result<RemoteRun, ToolError> {
   let run_slug = domain_value("run slug", RunSlug::try_from(string_field(value, "runSlug")?.as_str()))?;
-  let task_text = optional_string(value, "taskText").unwrap_or_default();
-  let summary = optional_string(value, "summary").unwrap_or_else(|| task_summary(&task_text));
+  // タスク本文は表示名の要約上限で切らず、伏せだけを掛けます。要約は別に作ります。
+  let task_text = mask_text(&optional_string(value, "taskText").unwrap_or_default());
+  let summary = public_text(&optional_string(value, "summary").unwrap_or_else(|| task_summary(&task_text)));
   let started_at = match parse_time(value.get("startedAt"))? {
     | Some(time) => Some(time),
     | None => parse_time(value.get("startTime"))?,
@@ -141,9 +142,11 @@ pub(super) fn parse_remote_run(
     session_id: optional_string(value, "sessionId").unwrap_or_default(),
     summary,
     task_text,
-    workflow: optional_string(value, "workflow").filter(|workflow| !workflow.is_empty()),
+    workflow: optional_string(value, "workflow")
+      .map(|workflow| public_text(&workflow))
+      .filter(|workflow| !workflow.is_empty()),
     status: parse_run_status(value.get("status"))?,
-    current_step: optional_string(value, "currentStep"),
+    current_step: optional_string(value, "currentStep").map(|step| public_text(&step)),
     current_iteration: optional_i32(value, "currentIteration"),
     phase: optional_i32(value, "phase"),
     started_at,
@@ -155,6 +158,17 @@ pub(super) fn parse_remote_run(
     instructions: Vec::new(),
     last_log_at: parse_time(value.get("lastLogAt"))?,
   })
+}
+
+/// 応答の対象 run が要求と一致するか確かめる。
+///
+/// 一致しない応答と、対象を判断できない応答は、値を公開せず解析エラーにします
+/// （issue #80 A1）。応答に含まれていた値は診断にも出しません。
+pub(super) fn ensure_response_run(value: &Value, expected: &RunSlug) -> Result<(), ToolError> {
+  match value.get("runSlug").and_then(Value::as_str) {
+    | Some(slug) if slug == expected.as_str() => Ok(()),
+    | _ => Err(ToolError::Parse("takt_get_run の応答の対象 run が要求と一致しません".to_owned())),
+  }
 }
 
 /// 任意の整数フィールドを読む。i32 に収まらない値は無いものとして扱います。
@@ -181,8 +195,8 @@ pub(super) fn step_entries(value: &Value) -> Vec<RunStepEntry> {
       logs
         .iter()
         .map(|log| RunStepEntry {
-          step_name:  optional_string(log, "step").unwrap_or_default(),
-          model:      optional_string(log, "model").unwrap_or_default(),
+          step_name:  public_text(&optional_string(log, "step").unwrap_or_default()),
+          model:      public_text(&optional_string(log, "model").unwrap_or_default()),
           started_at: parse_time(log.get("startedAt"))
             .ok()
             .flatten()
@@ -204,10 +218,11 @@ pub(super) fn step_log_entries(value: &Value) -> Vec<StepLogEntry> {
       logs
         .iter()
         .map(|log| StepLogEntry {
-          step_name: optional_string(log, "step").unwrap_or_default(),
-          persona:   optional_string(log, "persona").unwrap_or_default(),
-          status:    optional_string(log, "status").unwrap_or_default(),
-          content:   optional_string(log, "content").unwrap_or_default(),
+          step_name: public_text(&optional_string(log, "step").unwrap_or_default()),
+          persona:   public_text(&optional_string(log, "persona").unwrap_or_default()),
+          status:    public_text(&optional_string(log, "status").unwrap_or_default()),
+          // 遠隔のステップ本文は公開しません（固定の公開要約として空を返します）。
+          content:   String::new(),
           timestamp: parse_time(log.get("timestamp")).ok().flatten().unwrap_or(DateTime::<Utc>::UNIX_EPOCH),
           iteration: optional_i32(log, "iteration").unwrap_or_default(),
         })
@@ -278,7 +293,11 @@ impl ToolSetCore<'_> {
           }),
         )
         .await?;
+      ensure_response_run(&value, run_slug)?;
       let page = parse_report_page(&value)?;
+      if page.filename != filename.as_str() {
+        return Err(ToolError::Parse("takt_get_run の応答のレポートが要求と一致しません".to_owned()));
+      }
       content.push_str(&page.content);
       let next = match page.next_offset {
         | Some(next) if next <= offset || page.content.is_empty() => {
@@ -301,6 +320,8 @@ impl ToolSetCore<'_> {
 
 /// takt_get_run の view report が返す、レポート本文の1ページ。
 struct ReportPage {
+  /// 応答が対象とするレポートの名前。要求との照合に使います。
+  filename:    String,
   content:     String,
   /// レポート全体の大きさ（バイト）。
   total_bytes: u64,
@@ -308,7 +329,8 @@ struct ReportPage {
   next_offset: Option<u64>,
 }
 
-/// takt_get_run の view report の応答から `report.{content,totalBytes,nextOffset}` を読む。
+/// takt_get_run の view report の応答から `report.{filename,content,totalBytes,nextOffset}`
+/// を読む。
 ///
 /// `report` が無い、または各項目の型が違う場合は解析エラーにします。
 fn parse_report_page(value: &Value) -> Result<ReportPage, ToolError> {
@@ -316,6 +338,7 @@ fn parse_report_page(value: &Value) -> Result<ReportPage, ToolError> {
     .get("report")
     .filter(|report| report.is_object())
     .ok_or_else(|| ToolError::Parse("takt_get_run の応答に report がありません".to_owned()))?;
+  let filename = string_field(report, "filename")?;
   let content = string_field(report, "content")?;
   let total_bytes = report
     .get("totalBytes")
@@ -327,7 +350,7 @@ fn parse_report_page(value: &Value) -> Result<ReportPage, ToolError> {
       Some(next.as_u64().ok_or_else(|| ToolError::Parse("report の nextOffset が数値ではありません".to_owned()))?)
     },
   };
-  Ok(ReportPage { content, total_bytes, next_offset })
+  Ok(ReportPage { filename, content, total_bytes, next_offset })
 }
 
 /// 本文を `max_bytes` 以内の文字の境界で切り詰める。
@@ -367,6 +390,7 @@ impl ToolSetCore<'_> {
           }),
         )
         .await?;
+      ensure_response_run(&value, run_slug)?;
       instructions.extend(instruction_summaries(&value)?);
       match instructions_next_offset(&value)? {
         | Some(next) if next > offset => {
@@ -389,7 +413,8 @@ impl ToolSetCore<'_> {
   /// 要約の応答はタスク本文を含まない（taskOmission だけを返す）ため、詳細の読み取りは
   /// この view で本文を取り直します。応答は `{ task: {content, nextOffset} }` で、nextOffset を
   /// たどって連結します。nextOffset が進まない場合は解析エラーにし、追従がページ数の上限に
-  /// 達したら、そこまでの本文を返します。
+  /// 達したら、そこまでの本文を返します。返す本文は、要約の応答の taskText と同じ公開
+  /// 射影（置換）を通したものだけにします（issue #80 A1）。
   pub async fn read_remote_task_text(&mut self, run_slug: &RunSlug) -> Result<String, ToolError> {
     let mut content = String::new();
     let mut offset = 0_u64;
@@ -401,20 +426,21 @@ impl ToolSetCore<'_> {
           json!({ "runSlug": run_slug.as_str(), "view": "task", "offset": offset, "maxBytes": TASK_PAGE_MAX_BYTES }),
         )
         .await?;
+      ensure_response_run(&value, run_slug)?;
       let page = parse_task_page(&value)?;
       content.push_str(&page.content);
       match page.next_offset {
         | Some(next) if next > offset => {
           pages_taken += 1;
           if pages_taken >= super::MAX_PAGES {
-            return Ok(content);
+            return Ok(mask_text(&content));
           }
           offset = next;
         },
         | Some(_) => {
           return Err(ToolError::Parse("takt_get_run の task の nextOffset が進みません".to_owned()));
         },
-        | None => return Ok(content),
+        | None => return Ok(mask_text(&content)),
       }
     }
   }
@@ -457,7 +483,11 @@ impl ToolSetCore<'_> {
           }),
         )
         .await?;
+      ensure_response_run(&value, run_slug)?;
       let page = parse_instruction_page(&value)?;
+      if page.instruction_id != i64::from(instruction_id.get()) {
+        return Err(ToolError::Parse("takt_get_run の応答の指示書が要求と一致しません".to_owned()));
+      }
       content.push_str(&page.content);
       let next = match page.next_offset {
         | Some(next) if next <= offset || page.content.is_empty() => {
@@ -480,15 +510,17 @@ impl ToolSetCore<'_> {
 
 /// takt_get_run の view instructions（instructionId 指定）が返す、指示書本文の1ページ。
 struct InstructionPage {
-  content:     String,
+  /// 応答が対象とする指示書の ID。要求との照合に使います。
+  instruction_id: i64,
+  content:        String,
   /// 指示書全体の大きさ（バイト）。
-  total_bytes: u64,
+  total_bytes:    u64,
   /// 続きの読み位置。最後のページでは `None` です。
-  next_offset: Option<u64>,
+  next_offset:    Option<u64>,
 }
 
 /// takt_get_run の view instructions（instructionId 指定）の応答から
-/// `instruction.{content,totalBytes,nextOffset}` を読む。
+/// `instruction.{instructionId,content,totalBytes,nextOffset}` を読む。
 ///
 /// `instruction` が無い、または各項目の型が違う場合は解析エラーにします
 /// （view report と同じ規則）。
@@ -497,6 +529,10 @@ fn parse_instruction_page(value: &Value) -> Result<InstructionPage, ToolError> {
     .get("instruction")
     .filter(|instruction| instruction.is_object())
     .ok_or_else(|| ToolError::Parse("takt_get_run の応答に instruction がありません".to_owned()))?;
+  let instruction_id = instruction
+    .get("instructionId")
+    .and_then(Value::as_i64)
+    .ok_or_else(|| ToolError::Parse("instruction の instructionId が数値ではありません".to_owned()))?;
   let content = string_field(instruction, "content")?;
   let total_bytes = instruction
     .get("totalBytes")
@@ -508,7 +544,7 @@ fn parse_instruction_page(value: &Value) -> Result<InstructionPage, ToolError> {
       Some(next.as_u64().ok_or_else(|| ToolError::Parse("instruction の nextOffset が数値ではありません".to_owned()))?)
     },
   };
-  Ok(InstructionPage { content, total_bytes, next_offset })
+  Ok(InstructionPage { instruction_id, content, total_bytes, next_offset })
 }
 
 /// 応答の instructions 配列から、指示書の要約を出現順に取り出す。応答に配列が無ければ

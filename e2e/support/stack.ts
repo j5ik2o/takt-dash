@@ -30,11 +30,14 @@ export type ToolCall = {
 };
 
 export type Stack = {
+  backendAddress: string;
   webUrl: string;
   // ループバック以外のアドレス（LAN など）で同じ Web を開く URL。該当するインタフェースが無ければ undefined。
   lanWebUrl: string | undefined;
   projectDir: string;
   readCalls: () => Promise<ToolCall[]>;
+  // Inspect only this fixture's process output, without exposing log text in test failures.
+  diagnosticsContainAny: (markers: readonly string[]) => Promise<boolean>;
   updateState: (mutate: (state: Record<string, unknown>) => Record<string, unknown>) => Promise<void>;
   // 実行中の run（RUN_SLUG）の本体ログの末尾へ、レコードを1行ずつ追記する。
   // run のファイルを書く既定の状態（mockState を渡さない起動）でだけ使える。
@@ -301,6 +304,7 @@ const logTail = async (logPath: string): Promise<string> => {
 export type StackProject = {
   name: string;
   about: string;
+  subdirectory?: string;
 };
 
 // 開始するスタックの構成。プロジェクトを渡すとその件数・内容で起動し、
@@ -351,7 +355,9 @@ const buildConfig = (input: StackConfigInput): Record<string, unknown> => ({
   servers: {
     [SERVER_ID]: { name: input.serverName, kind: "mac-mini", concurrency: 1 },
   },
-  projects: input.projects.map((project) => ({ name: project.name, server: SERVER_ID, about: project.about, cwd: input.projectDir })),
+  projects: input.projects.map((project) => ({
+    name: project.name, server: SERVER_ID, about: project.about, cwd: path.join(input.projectDir, project.subdirectory ?? ""),
+  })),
   intervalSeconds: 1,
   // 応答なしの判定は本番の既定（3回・120秒）だと待ち時間がテストの上限に収まらないため、
   // 固定の fixture では短い値にして画面の遷移だけを観測する。
@@ -607,10 +613,15 @@ export async function startStack(options: StartStackOptions = {}): Promise<Stack
   };
 
   return {
+    backendAddress,
     webUrl,
     lanWebUrl,
     projectDir,
     readCalls,
+    diagnosticsContainAny: async (markers) => {
+      const logs = await Promise.all([backendLog, webLog].map((file) => readFile(file, "utf8")));
+      return logs.some((log) => markers.some((marker) => log.includes(marker)));
+    },
     updateState,
     appendRunLog,
     setMockDelay,

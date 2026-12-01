@@ -5,13 +5,29 @@
 //! エラーと JSON-RPC のエラーの本文）だけは、利用者が次の操作を決める材料なので、改行を空白に
 //! して上限で切った「takt の理由」として文面に続けます。gRPC の状態コードは種類ごとに固定です。
 
-use tonic::Status;
+use tonic::{metadata::MetadataMap, Status};
 
 use super::write_ledger::WriteFailure;
 use crate::{
   config::ConfigError,
   mcp::{excerpt, ToolError, TransportError},
 };
+
+/// 失敗の分類を gRPC のメタデータで伝えるキー（issue #80 A1）。
+pub(super) const FAILURE_METADATA_KEY: &str = "x-takt-dash-failure";
+/// 上流（takt-mcp）から取得できなかった失敗の分類。
+pub(super) const UPSTREAM_FAILED: &str = "upstream-failed";
+/// 上流（takt-mcp）からの取得に時間がかかっている失敗の分類。
+pub(super) const UPSTREAM_SLOW: &str = "upstream-slow";
+
+/// 分類名を付けたステータスを作る。文面は固定の文だけです。
+pub(super) fn classified_status(code: tonic::Code, message: &str, class: &str) -> Status {
+  let mut metadata = MetadataMap::new();
+  if let Ok(value) = class.parse() {
+    metadata.insert(FAILURE_METADATA_KEY, value);
+  }
+  Status::with_metadata(code, message, metadata)
+}
 
 /// 画面へ出す「takt の理由」の文字数の上限。
 pub(super) const TAKT_REASON_MAX_CHARS: usize = 200;
@@ -86,9 +102,11 @@ pub(super) fn tool_error_status(error: ToolError) -> Status {
     | ToolError::Transport(TransportError::Backoff(seconds)) => Status::unavailable(format!(
       "takt-mcp を起動し直すまで待っています。{seconds} 秒ほどおいてから、もう一度操作してください。"
     )),
-    | ToolError::Transport(TransportError::Timeout(seconds)) => Status::unavailable(format!(
-      "takt-mcp から {seconds} 秒以内に応答がありませんでした。しばらくおいてから、もう一度操作してください。"
-    )),
+    | ToolError::Transport(TransportError::Timeout(seconds) | TransportError::NotSentTimeout(seconds)) => {
+      Status::unavailable(format!(
+        "takt-mcp から {seconds} 秒以内に応答がありませんでした。しばらくおいてから、もう一度操作してください。"
+      ))
+    },
     | ToolError::Skipped => Status::unavailable(format!(
       "takt-mcp の読み取りを省いたため、結果がありません。しばらくおいてから、もう一度操作してください。{SEE_LOG}"
     )),
@@ -111,8 +129,9 @@ pub(super) fn tool_error_status(error: ToolError) -> Status {
 ///
 /// 接続の確立は道具を送る前に試みていますが、確立済みのセッションを使い回す HTTP 接続先では、
 /// 道具を送る段で初めて接続の失敗が分かることがあります。接続を張れなかった失敗と、消えた
-/// セッションを作り直せなかった失敗（[`TransportError::NotSent`]）は、道具が takt へ届いて
-/// いないので、書き込みは適用されていません。
+/// セッションを作り直せなかった失敗（[`TransportError::NotSent`]）と、送信前の確立が期限切れに
+/// なった失敗（[`TransportError::NotSentTimeout`]）は、道具が takt へ届いていないので、
+/// 書き込みは適用されていません。結果が不明な失敗へは変換しません。
 /// takt が拒否を返した失敗（isError の道具のエラー、JSON-RPC のエラー、HTTP
 /// のエラーステータス）も、 書き込みが適用されていないと分かります。応答を受け取れなかった失敗、
 /// 応答を読めなかった失敗、 isError ではないのに本文の無い応答（issue
@@ -156,7 +175,8 @@ pub(super) fn write_failure(error: ToolError) -> WriteFailure {
       | TransportError::Http(_)
       | TransportError::Spawn(_)
       | TransportError::Backoff(_)
-      | TransportError::NotSent(_),
+      | TransportError::NotSent(_)
+      | TransportError::NotSentTimeout(_),
     )) => WriteFailure::Failed(tool_error_status(error)),
   }
 }
