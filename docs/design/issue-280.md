@@ -163,3 +163,55 @@ TAKT 0.77.0 の `src/core/workflow/run/step-executions.ts` では、identity は
 | 同じ B・番号2でも、再開元の世代や別の呼出箇所の記録が混在 | 別範囲と照合できたものは対象から除く。世代・呼出箇所が判別できず対象の回数に影響し得る場合は、その回数と今回の由来を未判定にする。 |
 
 この対照は同じスナップショットを入力に使う供給関数と投影の独立試験として先行できる。履歴を前回の画面表示から累積する状態は持たない。
+
+## A1（#491）合流後の接続設計 ― 実 run 採取・proto/BFF・概要/詳細接続
+
+基点は [PR #491](https://github.com/j5ik2o/takt-dash/pull/491)（`#80` A1）合流後の `origin/main`（`685b6d2`）。A1 は `Run`（field 19）・`GetRunDetailResponse`（field 32）・`GetRunUpdatesResponse`（field 12）に `public_projection_version = 1` を導入し、未確認の step 名を `assemble_runs` と `fill_from_run_log` で `None` とし、`toPublicState`・`toPublicDetail`・`degradeUnguaranteedState` で未保証応答を最小表示へ縮退させる境界を確立した。[A1 設計](./issue-80.md)・[公開射影](../../frontend/web/src/grpc/public-projection.ts)・[状態復元](../../frontend/web/src/state/restore-state.ts)
+
+以降の接続実装はこの公開境界の上に載せる。純粋関数（`classifyWorkflow`・`projectCard`・`prepareWorkflowCardInput`）とカード部品（`WorkflowProgressCard`）の契約はそのまま引き継ぐ。
+
+### 実 run の証拠採取と scope 欠落防止
+
+| 採取項目 | A1 後の一次根拠（`685b6d2`） | 採用条件と縮退 |
+| --- | --- | --- |
+| 定義版（bundle と実行時対応） | `backend/src/run_log/mod.rs` の `RunLogReader::resolve` と `contained_path` が許可ルート内の `run_dir` を解決する。 | `contained_path` で `workflow-bundle/manifest.json` と参照先の定義オブジェクトを読み、canonical JSON の SHA-256 と定義オブジェクトの SHA-256 を検証する。run 開始時に採取した `(server_id, project, run_slug, manifest_digest)` と一致した場合だけ採用する。再開元 `source_run_slug` や初回ポーリングで見つけた bundle からの補完は行わない。`NotListed`・`Unreadable`（遠隔 `takt_get_run` 経路）や `Missing` では未確定とし縮退する。 |
+| 実行世代と到達観測 | `backend/src/run_progress/progress.rs` の `RunProgress` が `workflow_start` で世代を区切り、`BodyLogRead` が `skipped_head`・`restarted`・`skipped_after_start` を検出する。`GetRunDetail` は `InitialRead::Tail(1 MiB - 1)` を使う。 | 同一 `workflow_start` 世代内で先頭欠落・ファイル置換・破損行がなく、出発と到着の実行番号を一意に照合できた範囲だけを単一の `executionGeneration` として渡す。末尾読みによる先頭欠落や、TAKT 0.77.0 本体ログ単独で出発・到着の対応を証明できない区間は確定通過にせず `history.complete = false` とする。 |
+| `scope` 欠落防止 | `frontend/web/src/state/workflow-card-input.ts` の `scopeStatus` は現在 `observation.scope === undefined` を `"in"` と扱っている。 | 実 run 接続では `observation.scope` 自体が欠落した観測を `"in"` に昇格させず `"uncertain"` とする。対象と一致する `executionGeneration` と `callPath` の双方を持つ観測だけを確定通過・差し戻しの候補にし、欠落した観測は関係する辺を未確定（回数・線種とも未指定）にして `transitions.complete = false` とする。 |
+| 公開できる識別子（A1 整合） | A1 は未確認の step 名を公開しない（`docs/design/issue-80.md` 101 行）。 | 進行図に載せる step ID・表示名は、検証済み bundle の定義に属する step に限る。未検証のログ文字列、規則の `condition` 文、manifest 全文、ファイルパス、リソース本文は proto へ載せない。 |
+
+### 共有 proto / backend / BFF の受け渡し契約
+
+概要（`GetOverview`・`WatchState`）と run 詳細（`GetRunDetail`）は同じ公開メッセージ `WorkflowProgressPayload` を共有する。既存の `Run.current_step_number`（15）・`total_steps`（16）・`current_iteration`（17）・`current_step_name`（18）と `GetRunDetailResponse.current_step`（12）〜`current_step_execution_count`（15）の番号と意味は変更せず、旧クライアントと LAN/VPN 構成との互換性を保つ。
+
+- `Run` に `optional WorkflowProgressPayload workflow_progress = 20;` を追加する。
+- `GetRunDetailResponse` に `optional WorkflowProgressPayload workflow_progress = 33;` を追加する。
+- **空列と欠落の区別**: proto3 の裸の `repeated string` は空列 `[]` と未指定が wire 上で同一になるため使わない。`message WorkflowCallPath { repeated string segments = 1; }` を `optional WorkflowCallPath` として定義し、メッセージ存在＋空 `segments` を「既知の最上位 `[]`」、メッセージ欠落を「未指定 `undefined`」として encode/decode → `toJSON` → BFF SSE/JSON → `restoreDashboardState` / RSC の全経路で保持する。
+
+| メッセージ / フィールド | 役割と公開範囲 |
+| --- | --- |
+| `WorkflowProgressPayload.fetched_definition`（1） | AC1 で取得した定義（`initial_step`, `complete`, `single_level`, `steps[{name, kind, rules[{rule_index, next}]}]`）。これ単独では実行版を作らない。 |
+| `WorkflowProgressPayload.verified_bundle`（2） | 検証済み bundle の公開射影（`server_id`, `project`, `run_slug`, `manifest_digest`, `manifest_verified`, `definitions_verified`, `format_version`, `root_definition_id`, `start_id`, `single_level`, `complete`, `nodes`）。 |
+| `WorkflowProgressPayload.runtime_binding`（3） | 実行時の対応記録（`server_id`, `project`, `run_slug`, `manifest_digest`）。`verified_bundle` と 4 値が一致したときだけ実行版を採用する。 |
+| `WorkflowProgressPayload.target_call_path`（4） | カード／詳細が対象とする呼出箇所（`optional WorkflowCallPath`）。初回は最上位 `{ segments: [] }` を明示し、欠落時は未指定のまま保つ。 |
+| `WorkflowProgressPayload.runtime_snapshot`（5） | 実行記録のスナップショット（`server_id`, `project`, `run_slug`, `manifest_digest`, `execution_generation`, `optional WorkflowCallPath call_path`, `current`, `stop_step_id`, `counts`, `remote_current_count`, `steps`, `history`）。各観測は `optional WorkflowTransitionScope scope`（`execution_generation`, `optional WorkflowCallPath call_path`）を持つ。 |
+
+**A1 公開射影保証との結合。** `public_projection_version != 1` の応答では、`toPublicRun`（`frontend/web/src/grpc/public-projection.ts`）、`toPublicDetail`（同）、`degradeUnguaranteedState`（`frontend/web/src/state/restore-state.ts`）のすべてで `workflowProgress` を `undefined` へ落とす。BFF（`frontend/web/app/api/state/route.ts`）は `toPublicState` を通してから `DashboardState.toJSON` を送るため、未保証の進行図はブラウザへ配信されない。`RunDetailLoader` は既存どおり `publicProjectionVersion === 1` の詳細だけを控えに残す。
+
+### 概要カードと run 詳細画面への進行図接続
+
+wire から投影への変換は 1 か所にまとめ、概要と詳細で同じ判定（`prepareWorkflowCardInput` → `classifyWorkflow` → `projectCard`）を通す。`publicProjectionVersion !== 1` または `workflowProgress === undefined` では常に文字縮退を返す。
+
+- **概要画面（`frontend/web/src/components/overview-content.tsx`）**: `td.run-step` で、検証済みの投影に区画がある（`sections.length > 0`）ときは従来の 1 本バーに代えて進行図（説明文・枝要約・接続線 `data-workflow-edge`・区画 `<ol>`）を描画する。`td.run-project` にある既存の `run の詳細を見る` リンク（`/runs/{符号化したslug}`）と、ゴール・モデル・最終ログ経過・無音警告は維持する。旧応答・遠隔・未保証応答では区画・接続線・分母を出さず文字情報だけを表示する。
+- **run 詳細画面（`frontend/web/src/components/run-detail-content.tsx`）**: 要約セクション直下に「ワークフローの進行」セクション（`aria-labelledby="h-workflow-progress"`）を置き、概要と同一の投影結果（説明文・枝要約・接続線・区画一覧）を描画する。未保証詳細や進行データ未添付の旧詳細では区画・線を出さず最小表示に保つ。初回描画で `GetRunContent` などの追加 RPC は呼ばない。
+
+### A1 後の接続を固定する赤テスト（red）
+
+`frontend/web/test/state/workflow-progress-connection.test.ts` に以下の契約を固定する。接続の本番実装前はすべて表明失敗（red）となる。
+
+| 対象境界 | 固定する契約 |
+| --- | --- |
+| 実 run 採取・`scope` 欠落防止 | `TransitionObservation.scope` が欠落した観測は `"in"` にせず未確定とし、該当辺の回数・線種を未指定、`arrivalTransition` を `undefined`、`transitions.complete = false` とする。 |
+| proto / BFF / 復元・`callPath` | `Run`（field 20）と `GetRunDetailResponse`（field 33）の `workflowProgress` が encode/decode → `toJSON` → `restoreDashboardState` を往復し、`{ segments: [] }` と欠落 `undefined` を区別して保持する。 |
+| A1 公開射影境界 | `publicProjectionVersion: 0` の `Run` と `GetRunDetailResponse` は `toPublicState`・`degradeUnguaranteedState`・`toPublicDetail` で `workflowProgress` を除去する。 |
+| 概要画面（`OverviewContent`） | 検証済み `workflowProgress` を持つ `Run` で段階・区画 `<ol>`・接続線 `data-workflow-edge`・既存の `/runs/{slug}` リンクを描画し、未添付・未保証では区画と線を出さない。 |
+| run 詳細画面（`RunDetailContent`） | 検証済み `workflowProgress` を持つ `GetRunDetailResponse` で「ワークフローの進行」見出し・概要と一致する段階・区画 `<ol>`・接続線 `data-workflow-edge` を描画し、未添付・未保証では区画と線を出さない。 |
