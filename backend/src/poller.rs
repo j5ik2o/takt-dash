@@ -104,8 +104,8 @@ pub struct Poller {
   read_permits:        BTreeMap<String, (usize, Arc<tokio::sync::Semaphore>)>,
   /// 試験が差し替えた接続先ごとの許可。
   permit_overrides:    BTreeMap<String, Arc<tokio::sync::Semaphore>>,
-  /// ゴールごとに最後に `gh` で確かめた周期の開始時刻（確かめの間引き）。
-  gh_last_probe:       BTreeMap<(String, GoalId), Instant>,
+  /// ゴール・PR 番号ごとに最後に `gh` で確かめた周期の開始時刻（確かめの間引き）。
+  gh_last_probe:       BTreeMap<(String, GoalId, PullRequestNumber), Instant>,
   /// プロジェクトごとの workflow の覚え（速い段だけ周期をまたいで持ちます）。
   workflows_cache:     BTreeMap<String, WorkflowCache>,
   /// workflow の覚えを最後に読み直した周期の開始時刻（覚えの期限の起点）。
@@ -681,7 +681,7 @@ impl Poller {
     self.keys_usable.remove(project);
     self.workflows_cache.remove(project);
     self.workflows_cached_at.remove(project);
-    self.gh_last_probe.retain(|(name, _), _| name != project);
+    self.gh_last_probe.retain(|(name, _, _), _| name != project);
     self.previous.remove(project);
     self.run_logs.remove(project);
     self.notified.remove(project);

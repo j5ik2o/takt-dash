@@ -146,6 +146,7 @@ pub fn goal(id: &str, status: GoalStatus, execution: ExecutionStatus) -> GoalEnt
     integration_branch: format!("takt/{id}"),
     pull_request_number: None,
     pull_request_url: None,
+    pull_request_state: None,
     awaiting_merge_at: None,
     paused_reason: None,
   }
