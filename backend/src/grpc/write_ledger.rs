@@ -219,3 +219,7 @@ async fn wait(mut receiver: watch::Receiver<Option<Settled>>) -> Settled {
 #[cfg(test)]
 #[path = "write_ledger_tests.rs"]
 mod tests;
+
+#[cfg(all(test, feature = "quint-mbt"))]
+#[path = "write_ledger_mbt_tests.rs"]
+mod mbt_tests;

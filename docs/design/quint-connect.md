@@ -36,9 +36,9 @@
 | 配布・最新版 | crates.io：`quint-connect = "0.1.2"`（2026-05-25 公開）。`0.1.2` 以降の `main` 差分は PR #13（Bluespec タグ除去）のみで機能差なし。 |
 | Rust 要件 | `edition = "2024"`, `resolver = "3"`（Rust 1.85+ 必要）。`takt-dash` は `rust-toolchain.toml` が `channel = "stable"`（手元 `rustc 1.100.0`、CI `dtolnay/rust-toolchain@stable`）であり互換。`backend`（`edition = "2021"`, workspace `resolver = "2"`）から dev-dependency として問題なくビルド可能。 |
 | 依存クレート | `quint-connect-macros 0.1.2`, `anyhow 1.0`, `itf 0.4`, `serde 1.0`, `serde_json 1.0`, `tempfile 3.0`, `colored 3.0`, `rand 0.9`, `similar 2.7` |
-| `quint` CLI 呼び出し | `connect/src/trace/generator/utils.rs` が `Command::new("quint")` で `PATH` から解決（`QUINT_BIN` 等のカスタムパス指定は非対応）。`run.rs` は `quint run <spec> --seed <seed> --max-samples <n> --n-traces <n> --out-itf <tmpdir>/run_{seq}.itf.json --mbt --verbosity 0` を実行。`--backend` 未指定のため Quint 0.32.0 既定の Rust evaluator を使用。 |
+| `quint` CLI 呼び出し | `connect/src/trace/generator/utils.rs` が `Command::new("quint")` で `PATH` から解決（`QUINT_BIN` 等のカスタムパス指定は非対応）。`run.rs` は `quint run <spec> --seed <seed> --max-samples <n> --n-traces <n> --out-itf <tmpdir>/run_{seq}.itf.json --mbt --verbosity 0` に加え、`max_steps` 指定時は `--max-steps <k>`、`main` 指定時は `--main <mod>` を付与して実行する（`max_samples` が `--max-samples` と `--n-traces` の両方に使われる）。`--backend` 未指定のため Quint 0.32.0 既定の Rust evaluator を使用。 |
 | seed 固定・決定性 | `#[quint_run(..., seed = "0x...")]` でマクロ属性に固定可能。注意：`connect/src/runner/seed.rs` の `QUINT_SEED` は `option_env!("QUINT_SEED")`（**コンパイル時評価**）のため、実行時環境変数だけでは切り替わらない。CI の決定性は属性の `seed = "0x..."` 固定で担保する。 |
-| `takt-dash` Quint 0.32.0 互換 | 手元の `quint 0.32.0` + Rust evaluator `v0.6.0` で `specs/quint/decision-write-retry/writeRetry.qnt --main=fixed --mbt --out-itf=...` を実行し、全ステップで名前付き `mbt::actionTaken` と `mbt::nondetPicks` が出力されることを実機確認済み。 |
+| `takt-dash` Quint 0.32.0 互換 | 手元の `quint 0.32.0` + Rust evaluator `v0.6.0` で `specs/quint/decision-write-retry/writeRetry.qnt --main=fixed --max-steps=20 --max-samples=100 --n-traces=100 --mbt --out-itf=... --seed=0x305` を実機実行し、全ステップで名前付き `mbt::actionTaken` と `mbt::nondetPicks`（例：`{"id":{"tag":"Some","value":{"#bigint":"0"}},"k":{"tag":"Some","value":"k1"}}`）が出力されることを確認済み。なお、`writeRetry.qnt` のように有限手数で全試行が完了して終了するモデルでは、Quint 0.32.0 Rust evaluator が 2 本目以降のトレース先頭（`index: 0`）の `mbt::actionTaken` に `"step"` を残す挙動があるため、ドライバ側では初期状態（`attempts` 空）における `init` と `step` の双方を初期化として受ける。 |
 
 ### 3.2 `dearlordylord/quint-connect-ts`（TypeScript）
 
@@ -101,7 +101,7 @@
     2. `dtolnay/rust-toolchain@stable` + `arduino/setup-protoc@v3`（`backend` の `build.rs` に必要）
     3. `actions/setup-node@v4`（Node 22, `cache: npm`）
     4. ルート `npm ci` + `npm --prefix frontend/web ci`
-    5. `quint` ジョブと同一の Rust evaluator `v0.6.0` キャッシュ＋認証付き `gh release download`＋sha256 検証ステップ（重複を避けるなら composite action 化も検討可）
+    5. `quint` ジョブと共通化した composite action（`.github/actions/setup-quint-evaluator/action.yml`）で Rust evaluator `v0.6.0` のキャッシュ＋認証付き `gh release download`＋sha256 検証を実行（evaluator 更新時の同期漏れを防ぐ）
     6. `make quint-mbt` 実行
   - **必須チェック（`required-ci`）への組み込み**：パイロット PR で `quint-mbt` ジョブを追加し、数回の連続緑・実行時間・フレークなしを確認した次段階で `required-ci` の `needs` に追加する。
 
@@ -120,18 +120,21 @@
 - 実行条件：`#[quint_run(spec = "../specs/quint/decision-write-retry/writeRetry.qnt", main = "fixed", max_samples = 100, max_steps = 20, seed = "0x305")]`
 - テストハーネス構成：
   - `tokio::runtime::Builder::new_current_thread().build()` をドライバ内に保持し、各ステップで `rt.block_on(yield_until_idle())` により決定的に進行させる。
-  - 各試行 `id`（`0..=3`）ごとに、`WriteLedger::run` を実行する `JoinHandle<Result<Response<String>, Status>>` と、擬似 takt を制御するチャネル（適用通知・結果返却 `oneshot::Sender<Result<String, WriteFailure>>`）を管理する。
+  - **apply / ack 二相写像の規律**：`WriteLedger::run` は takt の「適用→応答」を単一の `write` future の解決に畳み込んでいるため、ドライバは「擬似 takt の ground-truth（`applied[k]` カウンタ・試行ごとの `wrote` フラグ）」と「`write` future の解決チャネル（`oneshot::Sender<Result<String, WriteFailure>>`）」の **2 つを分離して保持**する。`taktApply` は `write` future を解決せず ground-truth のカウンタと `wrote` のみを更新し、`taktAck` / `taktReject` / `taktEmptyReply` / `taktTimeout` が初めて `write` future を解決する。`taktTimeout` 後（`Orphaned`）に `taktApply` が起きた場合も、future は既に `Unknown` で解決済みのため ground-truth のカウンタと `wrote` のみを更新する。
+  - 各試行 `id`（`0..=3`）ごとに、`WriteLedger::run` を実行する `JoinHandle<Result<Response<String>, Status>>` と、擬似 takt の結果返却用 `oneshot::Sender<Result<String, WriteFailure>>` を管理する。
+- **選定 seed の網羅性実測（`seed = "0x305"`, `max_samples = 100`, `max_steps = 20`）**：
+  - `quint run --main=fixed --mbt` で生成された 100 トレースの `mbt::actionTaken` 実集計：`submit=400`, `receive=400`, `callerTimeout=254`, `taktApply=113`, `taktTimeout=77`, `taktEmptyReply=65`, `taktReject=52`, `taktAck=20`（`EXPIRY=false` のため `forget=0`、初期状態 `init=1` + `step=99`）。有効な全 8 action が複数回到達することを確認済み。
 
 | Quint action（`mbt::actionTaken`） | 引数（`mbt::nondetPicks`） | 実コード（`WriteLedger`）への写像 |
 | --- | --- | --- |
-| `init` | — | `WriteLedger::default()`、`applied` カウンタマップ、試行テーブルを初期化 |
+| `init` / 初期 `step` | — | `WriteLedger::default()`、`applied` カウンタマップ、試行テーブルを初期化（`attempts` が空の初期ステップのみ受理） |
 | `submit` | `id: int`, `k: str` | 試行 `id` を `Arrived` として待機キューに登録（まだ `WriteLedger::run` を呼ばない） |
 | `receive` | `id: int` | 試行 `id` に対し `WriteLedger::run("WriteDecision", Some(IdempotencyKey::try_from(k)), &req, prepare)` をタスク起動。`prepare` が呼ばれたか（`Fresh` → `Writing`）、待機に入ったか（`InFlight` → `Joined`）、即時返却されたか（`Replay` → `Finished` + `SawOk`/`SawUnknown`）を観測 |
-| `taktApply` | `id: int` | 擬似 takt 側で鍵 `k` の適用カウンタ `applied[k]` を +1 し、試行 `id` の `wrote = true` を記録（`Writing` なら `Unacked`、`Orphaned` なら `Finished`） |
-| `taktAck` | `id: int` | 試行 `id` の擬似 takt `oneshot` へ `Ok("ok".to_owned())` を送信し、ランタイムをアイドルまで進める（`WriteLedger` が `Settled::Succeeded` を記録し、`Joined` 待機タスクへ配信） |
-| `taktReject` | `id: int` | `Err(WriteFailure::Failed(Status::failed_precondition("rejected")))` を送信しアイドルまで進める（`WriteLedger` が台帳エントリを削除） |
-| `taktEmptyReply` | `id: int` | `Err(WriteFailure::Unknown(Status::internal("empty reply")))` を送信しアイドルまで進める（#395 の `ToolCallError { refused: false }` → `WriteFailure::Unknown` に対応） |
-| `taktTimeout` | `id: int` | `Err(WriteFailure::Unknown(Status::deadline_exceeded("takt timeout")))` を送信しアイドルまで進める（`WriteLedger` が `Settled::Unknown` を保持） |
+| `taktApply` | `id: int` | **`write` future は解決しない**。擬似 takt の ground-truth である `applied[k]` を +1 し、試行 `id` の `wrote = true` を記録（`Writing` なら `Unacked`、`Orphaned` なら `Finished`） |
+| `taktAck` | `id: int` | 試行 `id` の `write` future 用 `oneshot` へ `Ok("ok".to_owned())` を送信し、ランタイムをアイドルまで進める（`WriteLedger` が `Settled::Succeeded` を記録し、`Joined` 待機タスクへ配信） |
+| `taktReject` | `id: int` | `write` future へ `Err(WriteFailure::Failed(Status::failed_precondition("rejected")))` を送信しアイドルまで進める（`WriteLedger` が台帳エントリを削除） |
+| `taktEmptyReply` | `id: int` | `write` future へ `Err(WriteFailure::Unknown(Status::internal("empty reply")))` を送信しアイドルまで進める（#395 の `ToolCallError { refused: false }` → `WriteFailure::Unknown` に対応） |
+| `taktTimeout` | `id: int` | `write` future へ `Err(WriteFailure::Unknown(Status::deadline_exceeded("takt timeout")))` を送信しアイドルまで進める（`WriteLedger` が `Settled::Unknown` を保持。`Writing` なら `Orphaned`、`Unacked` なら `Finished`） |
 | `callerTimeout` | `id: int` | 呼び出しタスクの `JoinHandle::abort()` を実行（`WriteLedger::run` 内部の `tokio::spawn` された書き込みタスクは切り離されており継続する）。試行 `id` の利用者観測を `SawUnknown` と記録 |
 | `forget` | `k: str` | `fixed`（`EXPIRY = false`）では発火しない（`switch!` で `unreachable!` 扱い） |
 
@@ -141,7 +144,7 @@
 
 - `applied: BTreeMap<String, usize>`：擬似 takt が実際に適用した鍵ごとの回数（`<= 1` が `noDuplicateWrite` を直接担保）
 - `attempts: BTreeMap<i64, AttemptView>`：各試行の `key`, `phase`, `view`（`Ok` → `SawOk`, `Err(FailedPrecondition)` → `SawRejected`, `Err(DeadlineExceeded | Internal)` または `abort` → `SawUnknown`, 未決着 → `Waiting`）, `wrote`
-- `ledger: BTreeMap<String, LedgerState>`：公開 API を壊さず観測するため、ドライバ側で `WriteLedger` 内部状態（`#[cfg(test)]` 補助メソッド `inspect_state(&self, key: &str)` を `write_ledger.rs` 内のテスト専用に 10 行追加）または観測写像で `Absent` / `InFlight` / `Succeeded` / `Unknown` を投影し、モデルの `ledger` と毎ステップ照合する。
+- `ledger: BTreeMap<String, LedgerState>`：MBT テストを `write_ledger.rs` と同一モジュール（`#[cfg(all(test, feature = "quint-mbt"))] #[path = "write_ledger_mbt_tests.rs"] mod mbt_tests;`）に配置し、既存テスト `write_ledger_tests.rs` と同じく `ledger.entries` をモジュール内から直接観測して `Absent` / `InFlight` / `Succeeded` / `Unknown` へ投影する。これにより本番コードへの観測メソッド追加や feature 無効時の `dead_code` 警告（`clippy -D warnings`）を一切発生させない。
 
 ---
 
@@ -165,6 +168,8 @@ TypeScript 側には有力候補として `state-stream-watchdog`（`openStateSt
 - テストハーネス構成：
   - `FakeEventSource` の配列（インデックスが接続 ID `0, 1, 2, 3` に対応）と、`monoNow`・`wallNow` の 2 時計、`FakeScheduler`（`reconnect` 用と `watchdog` 用の 2 本）を保持する。
   - `onState` で最後に適用した接続 ID と `disconnected = false` を記録、`onError` で `disconnected = true` を記録する。
+- **選定 seed の網羅性実測（`seed = "0x383"`, `nTraces = 50`, `maxSteps = 40`）**：
+  - `quint run --main=fixed --mbt` で生成された 50 トレースの `mbt::actionTaken` 実集計：`init=50`, `deliverError=910`, `deliverMessage=825`, `tick=57`, `closeStream=50`, `watchdogFire=31`, `wakeFromSleep=30`, `receiveInvalidMessage=29`, `rewindWallClock=29`, `goHalfOpen=26`, `reconnectFire=13`。全 10 action + `init` が複数回到達することを確認済み。
 
 | Quint action（`mbt::actionTaken`） | 引数（`mbt::nondetPicks`） | 実コード（`openStateStream`）への写像 |
 | --- | --- | --- |
@@ -172,7 +177,7 @@ TypeScript 側には有力候補として `state-stream-watchdog`（`openStateSt
 | `tick` | — | `monoNow += 1; wallNow += 1`（タイマーは自動発火させず、`watchdogFire` / `reconnectFire` の action に委ねる） |
 | `goHalfOpen` | — | ハーネス側で現在の接続を `HalfOpen` 状態として記録（`onerror` を出さずに無音になる環境遷移） |
 | `deliverMessage` | `id: bigint` | `sources[Number(id)].onmessage?.({ data: validPayloadJson(Number(id)) })` を呼び出す（`closed` や古い接続では `detachSource` 済みまたは `isCurrent` ガードで無視されることを検証） |
-| `receiveInvalidMessage` | — | 現在の接続の `onmessage?.({ data: "{invalid json" })` を呼び出し、状態・切断フラグ・見張り期限が変わらないことを検証 |
+| `receiveInvalidMessage` | — | `try { sources[activeConn].onmessage?.({ data: "{invalid json" }); } catch { /* JSON.parse / DomainPrimitiveError を捕捉 */ }` として不正ペイロードを投入し、同期例外が送出されても状態・切断フラグ・見張り期限が変わらないことを検証 |
 | `deliverError` | `id: bigint` | `sources[Number(id)].onerror?.(new Event("error"))` を呼び出す |
 | `watchdogFire` | — | `watchdogScheduler` の現在有効な予約コールバックを実行（早期発火も含め、`judgeFreshness` による残り時間張り直しまたは切断が起きる） |
 | `wakeFromSleep` | `jump: bigint` | `wallNow += Number(jump)`（`monoNow` は進めない）の直後に `stream.checkStale()` を呼び出す |
