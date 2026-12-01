@@ -233,7 +233,7 @@ TypeScript 側には有力候補として `state-stream-watchdog`（`openStateSt
 | **高（次弾）** | `state-stream-relay` | TS | `frontend/web/src/server/state-relay.ts`, `screen-streams.ts` | **導入済み**（`frontend/web/mbt/state-stream-relay.mbt.test.ts`, `seed=0x386`, 1000 トレース、全 12 action 到達、`ReadableStream` の `pull` ゲート調停アダプタ付き） |
 | **高（次弾）** | `refresh-demand` | Rust | `backend/src/refresh.rs` | 純粋な登録簿状態機械で接続コストが低い |
 | **高（次弾）** | `poller-tiers` | Rust | `backend/src/poller.rs` / `poller_cycle.rs` | ティア判定ロジックの切り出し確認のうえ接続 |
-| **高（次弾）** | `decision-offline-actions` | TS | `frontend/web/src/state/decision-actions.ts`, `state-provider.tsx` | 純粋リデューサと確認ダイアログ状態へ接続 |
+| **高（次弾）** | `decision-offline-actions` | TS | `frontend/web/src/components/decision-actions.tsx`, `decision-actions-view.tsx`, `confirm-dialog.tsx`, `frontend/web/src/state/decision-actions.ts` | **導入済み**（`frontend/web/mbt/decision-offline-actions.mbt.test.ts`, `seed=0x450`, 100 トレース、全 9 有効 action + 全 3 種別到達） |
 | **中** | `decision-pending-check` | Rust | `backend/src/grpc/writes.rs` | ストア＋台帳の結合ドライバ |
 | **中** | `activity-failure-events` | Rust | `backend/src/events.rs`, `poller.rs` | イベント記録遷移へ接続 |
 | **中** | `poller-event-recording` | Rust | `backend/src/events.rs`, `poller.rs` | 同上 |
