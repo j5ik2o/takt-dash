@@ -432,7 +432,8 @@ a {
   flex-basis: 100%;
 }
 
-.server-line.host-load-high {
+.server-line.host-load-high,
+.host-load.host-load-high {
   padding: var(--space-8) var(--space-12);
   border-left: 4px solid var(--orange);
   border-radius: var(--radius-6);
