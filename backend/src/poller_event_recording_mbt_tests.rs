@@ -127,6 +127,8 @@ impl Default for PollerEventRecordingDriver {
     let thresholds = Thresholds {
       pending_decision_stale_minutes: StaleMinutes::try_from(240).expect("テストの閾値は有効です"),
       run_log_silent_minutes:         SilentMinutes::try_from(10).expect("テストの閾値は有効です"),
+      mergeable_pr_stale_minutes:     crate::domain::MergeablePrStaleMinutes::try_from(30)
+        .expect("テストの閾値は有効です"),
       connection_failure_count:       1,
       connection_delay_seconds:       1,
     };
