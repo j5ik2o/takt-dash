@@ -542,25 +542,27 @@ pub enum PendingDecisionFilter {
 /// 状態ストアが返す、1プロジェクト分の投影。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectView {
-  pub name:             ProjectName,
-  pub about:            String,
-  pub server_id:        ServerId,
+  pub name:              ProjectName,
+  pub about:             String,
+  pub server_id:         ServerId,
   /// 書き込み先のサーバー。サーバーが書き込み専用かどうかを組み立てで判定するために使う。
-  pub write_server_id:  ServerId,
+  pub write_server_id:   ServerId,
   /// 同時実行の上限（プロジェクトの .takt/config.yaml 由来）。
-  pub concurrency:      i32,
+  pub concurrency:       i32,
   /// 読み取り server が宣言したファイルの所属。
-  pub host:             crate::domain::ServerHost,
-  pub connected:        bool,
+  pub host:              crate::domain::ServerHost,
+  pub connected:         bool,
   /// 接続状態。まだ一度も読めていない場合は None。
-  pub connection_state: Option<ConnectionState>,
+  pub connection_state:  Option<ConnectionState>,
   /// 最後に読めた時刻。応答がない間も保持します。
-  pub last_read_at:     Option<DateTime<Utc>>,
-  pub goals:            Vec<GoalEntry>,
-  pub tasks:            Vec<TaskEntry>,
-  pub runs:             Vec<RunEntry>,
+  pub last_read_at:      Option<DateTime<Utc>>,
+  /// 永続化スナップショットから復元した未更新状態の保存時刻。最新読み取り成功後は None。
+  pub restored_saved_at: Option<DateTime<Utc>>,
+  pub goals:             Vec<GoalEntry>,
+  pub tasks:             Vec<TaskEntry>,
+  pub runs:              Vec<RunEntry>,
   /// 状態の元になった snapshot。プロジェクトがまだ一度も読めていない場合は None。
-  pub snapshot:         Option<ProjectSnapshot>,
+  pub snapshot:          Option<ProjectSnapshot>,
 }
 
 #[cfg(test)]

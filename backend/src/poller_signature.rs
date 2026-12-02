@@ -58,6 +58,9 @@ struct ProjectSignature {
   // 書き込み先は、サーバーの「書き込み専用」の印を決める。書き込み先だけが変わる
   // 設定変更でも画面の表示が変わるため、指紋に含める。
   write_server_id:         ServerId,
+  /// 永続化スナップショットの復元表示中か。スナップショット内容が同一でも「復元 → 最新」の
+  /// 切り替わりを `WatchState` へ即座に配信するため指紋に含める（issue #181）。
+  restored_from_cache:     bool,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -96,6 +99,7 @@ impl StoreSignature {
           confirmed_pull_requests,
           stale_mergeable_prs,
           write_server_id: view.write_server_id,
+          restored_from_cache: view.restored_saved_at.is_some(),
         }
       })
       .collect();

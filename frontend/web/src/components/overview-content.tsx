@@ -13,6 +13,7 @@ import { isHighHostLoad } from "../state/host-load";
 import { BackendUnavailableNotice } from "./backend-unavailable-notice";
 import { HostLoadSummary } from "./host-load-summary";
 import { OverviewAnomalyBanner } from "./overview-anomaly-banner";
+import { RestoredStateNotice } from "./restored-state-notice";
 import { StaleMergeablePrsSection } from "./stale-mergeable-prs-section";
 import { WorkflowProgressCard } from "./workflow-progress-card";
 
@@ -109,6 +110,7 @@ export function OverviewContent({
             </p>
           ) : null}
           {disconnected ? <p className="stale-note">{lastReadText}</p> : null}
+          <RestoredStateNotice summary={view.restoredCache} />
         </div>
         <OverviewAnomalyBanner view={view} />
       </header>

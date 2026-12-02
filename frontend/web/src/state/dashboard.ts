@@ -7,6 +7,7 @@ import type {
 import { projectKey, toRunView, type RunInput, type RunView } from "./run-view";
 import { goalSection } from "./goal-badge";
 import { isHighHostLoad } from "./host-load";
+import { summarizeRestoredCache, type RestoredCacheSummary } from "./restored-cache";
 import {
   buildStaleMergeablePrViews,
   LEGACY_DEFAULT_MERGEABLE_PR_STALE_MINUTES,
@@ -113,6 +114,7 @@ export type OverviewView = {
   hasAnomalies: boolean;
   pendingCounts: PendingCounts;
   pendingDecisions: PendingDecisionView[];
+  restoredCache: RestoredCacheSummary;
   staleMergeablePrs: StaleMergeablePrView[];
 };
 
@@ -325,6 +327,7 @@ export function buildOverviewView(state: OverviewStateInput, now: Date, snapshot
       staleMergeablePrs.length > 0,
     pendingCounts,
     pendingDecisions,
+    restoredCache: summarizeRestoredCache(state.projects),
     staleMergeablePrs,
   };
 }
