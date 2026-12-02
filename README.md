@@ -327,7 +327,7 @@ make done
 
 - エントリの追加には窓口の承認が必要です。TAKT の run（fix_aislop_gate など）は自分で追加・変更しません。
 - `reason` には、解消を追跡する issue の URL（`https://github.com/j5ik2o/takt-dash/issues/<番号>`）を書きます。
-- 各 finding の `maxLines` に、受け入れ時点の対象ファイルの実測行数を記録します。
+- 各エントリの `maxLines` に、受け入れ時点の対象ファイルごとの実測行数を `{"<file>": <行数>}` 形式で記録します（`findings` の各要素には `aislop-check` の契約に合わせ `engine`・`rule`・`file`・`message` のみを置きます）。
 - 解消 issue が閉じたら、そのエントリを削除します。
 
 `tools/repo-gate` の workflow-machine-gate 検査（`make test` の `repo_gate_test.py` からも実行）は、
