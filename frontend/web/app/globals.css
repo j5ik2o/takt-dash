@@ -1468,6 +1468,10 @@ ol.log-tail li {
   font-size: var(--font-size-14);
 }
 
+.stale-pr-callout li {
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+}
+
 .callout li:first-child {
   border-top: none;
 }
@@ -1478,7 +1482,8 @@ ol.log-tail li {
 }
 
 @container (max-width: 560px) {
-  .callout li {
+  .callout li,
+  .stale-pr-callout li {
     grid-template-columns: minmax(0, 1fr);
   }
 }

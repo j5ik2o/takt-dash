@@ -302,9 +302,10 @@ impl Poller {
   ///
   /// 書き込みゲート（`write_gate`）の外側で呼び出します。Remote / Unknown プロジェクトでは
   /// ローカル `gh` を一切起動しません（#281 / #498 / #135）。
-  pub(super) async fn probe_mergeable_prs(&mut self, config: &Config, now: DateTime<Utc>) {
-    if self.pr_readiness_backoff_until.is_some_and(|until| now < until) {
-      self.store.evict_expired_mergeable_prs(now);
+  pub(super) async fn probe_mergeable_prs(&mut self, config: &Config, observed_now: impl Fn() -> DateTime<Utc>) {
+    let check_now = observed_now();
+    if self.pr_readiness_backoff_until.is_some_and(|until| check_now < until) {
+      self.store.evict_expired_mergeable_prs(check_now);
       return;
     }
     self.pr_readiness_backoff_until = None;
@@ -326,18 +327,20 @@ impl Poller {
       self.pr_readiness_last_probe.insert(project.name.clone(), self.cycle_instant);
       match crate::mergeable_pr::probe_open_pull_requests_with(&self.gh_program, &project.cwd).await {
         | Ok(result) => {
-          self.store.record_mergeable_pr_probe_success(&project.name, &result.prs, now);
+          let observed_at = observed_now();
+          self.store.record_mergeable_pr_probe_success(&project.name, &result.prs, observed_at);
           if let Some(until) =
-            result.rate_limit.as_ref().and_then(|rl| crate::mergeable_pr::compute_backoff_until(rl, now))
+            result.rate_limit.as_ref().and_then(|rl| crate::mergeable_pr::compute_backoff_until(rl, observed_at))
           {
             self.pr_readiness_backoff_until = Some(until);
             break;
           }
         },
         | Err(failure) => {
+          let observed_at = observed_now();
           self.store.record_mergeable_pr_probe_failure(&project.name);
           if let Some(until) =
-            failure.rate_limit.as_ref().and_then(|rl| crate::mergeable_pr::compute_backoff_until(rl, now))
+            failure.rate_limit.as_ref().and_then(|rl| crate::mergeable_pr::compute_backoff_until(rl, observed_at))
           {
             self.pr_readiness_backoff_until = Some(until);
             break;

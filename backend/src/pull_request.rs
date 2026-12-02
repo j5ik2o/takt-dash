@@ -25,18 +25,18 @@ use crate::{
 };
 
 const OPEN_PRS_GRAPHQL_QUERY: &str = "\
-query($owner: String!, $repo: String!, $cursor: String) {\
-  rateLimit { cost remaining resetAt }\
-  repository(owner: $owner, name: $repo) {\
-    pullRequests(states: OPEN, first: 30, after: $cursor) {\
-      pageInfo { hasNextPage endCursor }\
-      nodes {\
-        number url title state isDraft mergeable mergeStateStatus headRefOid\
-        reviewThreads(first: 50) { pageInfo { hasNextPage } nodes { isResolved } }\
-        commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } }\
-      }\
-    }\
-  }\
+query($owner: String!, $repo: String!, $cursor: String) { \
+  rateLimit { cost remaining resetAt } \
+  repository(owner: $owner, name: $repo) { \
+    pullRequests(states: OPEN, first: 30, after: $cursor) { \
+      pageInfo { hasNextPage endCursor } \
+      nodes { \
+        number url title state isDraft mergeable mergeStateStatus headRefOid \
+        reviewThreads(first: 50) { pageInfo { hasNextPage } nodes { isResolved } } \
+        commits(last: 1) { nodes { commit { oid statusCheckRollup { state } } } } \
+      } \
+    } \
+  } \
 }";
 
 /// gh の呼び出しの期限。ネットワーク越しの応答に余裕を持たせます。
@@ -125,7 +125,17 @@ pub async fn probe_open_pull_requests_with_budget(
     let step_timeout = page_timeout.min(remaining);
     let mut command = Command::new(program);
     command
-      .args(["api", "graphql", "-F", "owner={owner}", "-F", "repo={repo}", "-f"])
+      .args([
+        "api",
+        "graphql",
+        "-H",
+        "Accept: application/vnd.github.merge-info-preview+json",
+        "-F",
+        "owner={owner}",
+        "-F",
+        "repo={repo}",
+        "-f",
+      ])
       .arg(format!("query={OPEN_PRS_GRAPHQL_QUERY}"))
       .current_dir(cwd)
       .env_remove("GH_REPO")
@@ -179,8 +189,19 @@ pub async fn probe_open_pull_requests_with_budget(
 
 #[cfg(test)]
 mod tests {
-  use super::{parse_state, PullRequestProbe};
+  use super::{parse_state, PullRequestProbe, OPEN_PRS_GRAPHQL_QUERY};
   use crate::domain::PullRequestState;
+
+  #[test]
+  fn graphql_query_separates_head_ref_oid_and_review_threads_with_whitespace() {
+    assert!(!OPEN_PRS_GRAPHQL_QUERY.contains("headRefOidreviewThreads"));
+    assert!(OPEN_PRS_GRAPHQL_QUERY.contains("headRefOid reviewThreads(first: 50)"));
+    let tokens: Vec<&str> = OPEN_PRS_GRAPHQL_QUERY.split_whitespace().collect();
+    assert!(tokens.contains(&"headRefOid"));
+    assert!(tokens.contains(&"mergeStateStatus"));
+    assert!(tokens.contains(&"reviewThreads(first:"));
+    assert!(tokens.contains(&"commits(last:"));
+  }
 
   #[test]
   fn parses_known_states() {
