@@ -2,7 +2,7 @@
 
 backend のレジストリが常駐 HTTP サーバーごとに持つセッションの置き場（slot）が、接続先（URL とトークン）を変えた直後に、旧設定で解決済みの要求によって旧接続先へ戻らないことを、Quint の仕様で確かめた記録です。セッションの寿命そのもの（共有、404 での作り直し、届いたかどうかの分け方）は `specs/quint/mcp-http-session/` が扱います。
 
-仕様とコードは機械的にはつながっていません。コードの挙動は `backend/src/mcp/registry.rs` のテスト（性質のテストを含む）が確かめます。
+仕様とコードは `backend/src/mcp/registry_mbt_tests.rs`（`quint-connect`、主テスト＋トークン単独変更テストの 2 本構成、設計：`docs/design/quint-connect-mcp-http-session-endpoint.md`）で機械的に接続されており、`make quint-mbt` および CI の `quint-mbt` ジョブで検証します。あわせて `backend/src/mcp/registry.rs` の単体・性質テストも挙動を確かめます。
 
 ## ファイル
 

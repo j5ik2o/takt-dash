@@ -197,9 +197,9 @@ mod mbt_tests;
 #[quint_run(
   spec = "../specs/quint/mcp-http-session-endpoint/sessionEndpoint.qnt",
   main = "fixed",
-  max_samples = 100,
+  max_samples = 200,
   max_steps = 25,
-  seed = "0x364"
+  seed = "0x365"
 )]
 fn mbt_registry_matches_mcp_http_session_endpoint_spec() -> impl Driver {
   SessionEndpointDriver::distinct_ports_and_tokens()
@@ -210,16 +210,16 @@ fn mbt_registry_matches_mcp_http_session_endpoint_spec() -> impl Driver {
 #[quint_run(
   spec = "../specs/quint/mcp-http-session-endpoint/sessionEndpoint.qnt",
   main = "fixed",
-  max_samples = 100,
+  max_samples = 200,
   max_steps = 25,
-  seed = "0x364"
+  seed = "0x365"
 )]
 fn mbt_registry_matches_mcp_http_session_endpoint_token_rotation_spec() -> impl Driver {
   SessionEndpointDriver::same_port_distinct_tokens()
 }
 ```
 
-- **パラメータ根拠**：`specs/quint/mcp-http-session-endpoint/README.md`（L74-L87）および `mutants.sh`（L21-L24, L133）で実績のある `max_steps = 25`, `seed = "0x364"` を基準とし、CI 実行時間（1 モデル数秒以内）とのバランスから `max_samples = 100` を初期値とする。
+- **パラメータ根拠**：初期値（`seed = "0x364"`, `max_samples = 100`）では初回 `reflect` 前の `slot` 置換経路を踏めず V3 / V6a-L274 が未到達だったため、実測で同経路へ 2 回到達し V1〜V6b 全 8 変異が失敗する **`seed = "0x365"`, `max_samples = 200`, `max_steps = 25`** を採用した（2 本合計の実行時間は約 2.6 秒）。
 - **到達性アサーション（action・witness・変異検出の 3 点）**：
   1. 実装時に `seed = "0x364"`・`max_samples = 100`・`max_steps = 25` で全 5 action（`editConfig`, `reflect`, `resolve`, `acquire`, `finish`）と、少なくとも 1 回以上の `DELETE` 送信（`oldSlotClosedOnReflect`・`staleRequestServed`・`slotShared`・`slotMovedToNewEndpoint` 相当）が到達することを実機ログで確認する。
   2. **§6 の変異 V1〜V6b の全件**について、実際に本番コードを 1 箇所ずつ壊した状態で上記テストが非 0 で失敗することを実測確認する（特に V2 は「初回 `reflect` 前の `acquire`」経路に依存するため、100 サンプルで未到達となる変異が 1 件でもあれば、`max_samples` の引き上げまたは全変異に到達する `seed` への変更を行って再確認する）。
