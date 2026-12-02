@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 
 use crate::{
   config::{ServerMeta, Thresholds},
-  domain::{GoalId, ServerHost},
+  domain::{GoalId, ProjectName, ServerHost, ServerId},
   host_load::HostLoadSummary,
   mergeable_pr::StaleMergeablePr,
   model::{ConnectionState, PendingDecisionFilter, PendingDecisionType, ProjectSnapshot, TerminalReads},
@@ -41,7 +41,7 @@ pub(crate) struct StoreSignature {
 // `PartialEq` だけを導出する。
 #[derive(Debug, PartialEq)]
 struct ProjectSignature {
-  name:                    String,
+  name:                    ProjectName,
   concurrency:             i32,
   host:                    crate::domain::ServerHost,
   connection_state:        Option<ConnectionState>,
@@ -57,14 +57,14 @@ struct ProjectSignature {
   stale_mergeable_prs:     Vec<StaleMergeablePr>,
   // 書き込み先は、サーバーの「書き込み専用」の印を決める。書き込み先だけが変わる
   // 設定変更でも画面の表示が変わるため、指紋に含める。
-  write_server_id:         String,
+  write_server_id:         ServerId,
 }
 
 #[derive(Debug, PartialEq, Eq)]
 struct PendingDecisionSignature {
   decision_type: PendingDecisionType,
-  project:       String,
-  goal_id:       Option<String>,
+  project:       ProjectName,
+  goal_id:       Option<GoalId>,
   stale:         bool,
 }
 
@@ -75,14 +75,14 @@ impl StoreSignature {
       .into_iter()
       .map(|view| {
         let silent_runs = view.runs.iter().map(|run| (run.run_slug.clone(), store.is_log_silent(run, now))).collect();
-        let workflow_progress = store.workflow_progress_by_run(&view.server_id, &view.name);
+        let workflow_progress = store.workflow_progress_by_run(view.server_id.as_str(), view.name.as_str());
         let confirmed_pull_requests = store
-          .terminations(&view.name)
+          .terminations(view.name.as_str())
           .map(|records| {
             records.into_iter().filter_map(|(goal_id, record)| record.pull_request.map(|pr| (goal_id, pr))).collect()
           })
           .unwrap_or_default();
-        let stale_mergeable_prs = store.stale_mergeable_prs_for_project(&view.name, now);
+        let stale_mergeable_prs = store.stale_mergeable_prs_for_project(view.name.as_str(), now);
         ProjectSignature {
           name: view.name,
           concurrency: view.concurrency,

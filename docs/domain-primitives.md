@@ -92,6 +92,12 @@ SQL からの復元では、`ServerCount.server_id`（`backend/src/activity.rs:3
 
 解析（`parse_task_detail`、`backend/src/mcp/tools/goal.rs`）は、一覧の解析（`parse_task`、`parse_goal`）と同じ流儀で `domain_value` を通して検証し、不正な値は `ToolError::Parse` にします。たとえば `prNumber` が 0 の応答は、詳細の読み取り全体が解析エラーになります。空文字の `goalId`・`runSlug`・`sourceRunSlug` は、一覧と同じく未所属（`None`）として扱います。`GoalDetail` と `GoalTaskEntry` の識別子は、検証済みの要求値（`GoalId`）と一覧の `TaskEntry` から組み立てるため、新しい検証は増えていません。proto の定義は変えず、gRPC の組み立て（`backend/src/grpc/mod.rs`、`backend/src/grpc/mapping.rs`）で値オブジェクトと proto の生の型を相互変換します。
 
+### 投影モデルの追随（issue #320）
+
+第2段で後続へ送っていた投影モデル（`PendingDecision`・`ProjectView`、`backend/src/model.rs`）の識別子も、既存の値オブジェクトへ置き換えました。`PendingDecision` は `server_id`（`ServerId`）・`project`（`ProjectName`）・`goal_id`（`Option<GoalId>`）を持ち、`ProjectView` は `name`（`ProjectName`）・`server_id`（`ServerId`）・`write_server_id`（`ServerId`）を持ちます。`poller_signature.rs` の `ProjectSignature`・`PendingDecisionSignature` も同じ型で保持します。
+
+状態ストア（`backend/src/store.rs`）の投影が値オブジェクトを返すようになったため、gRPC 層（`backend/src/grpc/writes.rs`・`backend/src/grpc/resolve.rs`・`backend/src/grpc/mod.rs`）で状態ストア由来の `goal_id`・`server_id`・`project` を `TryFrom` で再変換していた処理を除去しました。proto の定義と wire 表現は変えず、gRPC 境界（`backend/src/grpc/assembly.rs` 等）で値オブジェクトと proto の生の型を相互変換します。
+
 ### 値オブジェクトで検証しない意味制約
 
 参照先の存在・一意性・一致は外部状態を要するため、型では検証せず、既存の境界に残しています。
@@ -106,13 +112,11 @@ SQL からの復元では、`ServerCount.server_id`（`backend/src/activity.rs:3
 
 | 箇所 | 現在の型 | 後続に送る理由 |
 |------|----------|----------------|
-| `config::Project.name` / `.server`（`backend/src/config.rs:71-72`） | `String` | `backend/src/poller.rs:105-118,181-187` が `&project.server` / `&project.name` と `project.name.clone()` を BTreeMap のキーに使う |
-| `config::Config.servers` / `server_meta` のキー（`backend/src/config.rs:42-43`） | `String` | `backend/src/poller.rs:184` が `config.servers.get(&project.server)` を呼ぶ |
-| `model::ProjectView.name` / `.server_id`（`backend/src/model.rs:335,337`） | `String` | `backend/src/poller.rs:255` の `ProjectSignature` と `backend/src/store.rs:136-139` が生のまま比較・保持する |
-| `model::RunEntry.run_slug`（`backend/src/model.rs:192`） | `String` | `backend/src/poller.rs:254` が `is_log_silent` のシグネチャ（`RunEntry`）と `silent_runs` のキーに使う |
-| `model::PendingDecision.server_id` / `.project` / `.goal_id`（`backend/src/model.rs:299-301`） | `String` / `Option<String>` | `backend/src/poller.rs:263-264` の `PendingDecisionSignature` が生のまま比較・保持する |
-| `model::ActivityEvent.server_id` / `.project`（`backend/src/model.rs:288-289`） | `String` / `Option<String>` | `backend/src/events.rs:18` の `detect` が `backend/src/poller.rs:113,132` から生の `&str` を受ける |
-| 読み取り間隔 | `u64` | `backend/src/config.rs:45` を `backend/src/poller.rs:97` が生の `u64` として読む。別ゴール 819c7e2a が担当 |
+| `config::Project.name` / `.server`（`backend/src/config.rs:222-224`） | `String` | `backend/src/poller.rs`・`poller_cycle.rs`・`store.rs` が `&project.server` / `&project.name` と `project.name.clone()` を BTreeMap のキーに使う |
+| `config::Config.servers` / `server_meta` のキー（`backend/src/config.rs:80,83`） | `String` | `backend/src/poller.rs`・`poller_cycle.rs` が `config.servers.get(&project.server)` を呼ぶ |
+| `model::RunEntry.run_slug`（`backend/src/model.rs:398`） | `String` | `backend/src/poller_signature.rs:77` が `is_log_silent` のシグネチャ（`RunEntry`）と `silent_runs` のキーに使う |
+| `model::ActivityEvent.server_id` / `.project`（`backend/src/model.rs:477-478`） | `String` / `Option<String>` | `backend/src/events.rs` の `detect` が poller から生の `&str` を受ける |
+| 読み取り間隔 | `u64` | `backend/src/config.rs:85` を poller が生の `u64` として読む。別ゴール 819c7e2a が担当 |
 | proto の各フィールド | `string` / `int32` / `int64` | `proto/` は API の正で、frontend の生成物に影響するため後続段。破壊的変更の候補は後述 |
 
 ## frontend/web

@@ -12,7 +12,7 @@ use chrono::{DateTime, Utc};
 
 use crate::domain::{
   ConversationId, GoalId, InquiryId, ProjectName, PullRequestNumber, PullRequestState, RegistrationRevision, RunSlug,
-  TaskName,
+  ServerId, TaskName,
 };
 
 /// 切り詰めた文の末尾に付ける省略記号。
@@ -485,9 +485,9 @@ pub struct ActivityEvent {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PendingDecision {
   pub decision_type:       PendingDecisionType,
-  pub server_id:           String,
-  pub project:             String,
-  pub goal_id:             Option<String>,
+  pub server_id:           ServerId,
+  pub project:             ProjectName,
+  pub goal_id:             Option<GoalId>,
   pub inquiry_kind:        Option<InquiryKind>,
   pub created_at:          DateTime<Utc>,
   pub body:                PreviewText,
@@ -542,11 +542,11 @@ pub enum PendingDecisionFilter {
 /// 状態ストアが返す、1プロジェクト分の投影。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectView {
-  pub name:             String,
+  pub name:             ProjectName,
   pub about:            String,
-  pub server_id:        String,
+  pub server_id:        ServerId,
   /// 書き込み先のサーバー。サーバーが書き込み専用かどうかを組み立てで判定するために使う。
-  pub write_server_id:  String,
+  pub write_server_id:  ServerId,
   /// 同時実行の上限（プロジェクトの .takt/config.yaml 由来）。
   pub concurrency:      i32,
   /// 読み取り server が宣言したファイルの所属。
