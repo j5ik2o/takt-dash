@@ -2,10 +2,6 @@ name: Quint Verify
 
 on:
   pull_request:
-    paths:
-      - "**/*.qnt"
-      - "specs/quint/quint-verify.json"
-      - ".github/workflows/quint-verify.yml"
   schedule:
     - cron: "0 18 * * 0"
   workflow_dispatch:
@@ -18,30 +14,97 @@ permissions:
   contents: read
 
 jobs:
-  quint-verify-pr:
+  changes:
     if: github.event_name == 'pull_request'
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 5
+    outputs:
+      run: ${{ steps.detect.outputs.run }}
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           fetch-depth: 0
           persist-credentials: false
-      - uses: j5ik2o/ci/actions/quint-verify@266c5d85424b0d7e8f9b978adf0bc5144bcb950e
+      - name: Detect Quint verification inputs
+        id: detect
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$BASE_SHA" ]]; then
+            echo "::error::pull_request base SHA is empty."
+            exit 1
+          fi
+          tmpfile=$(mktemp)
+          trap 'rm -f "$tmpfile"' EXIT
+          git diff --no-renames --name-only -z "${BASE_SHA}...HEAD" > "$tmpfile"
+          run=false
+          while IFS= read -r -d '' path; do
+            case "$path" in
+              *.qnt|specs/quint/quint-verify.json|.github/workflows/quint-verify.yml)
+                run=true
+                break
+                ;;
+            esac
+          done < "$tmpfile"
+          echo "run=${run}" >> "$GITHUB_OUTPUT"
+
+  quint-verify-pr:
+    needs: [changes]
+    if: github.event_name == 'pull_request' && needs.changes.outputs.run == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: j5ik2o/ci/actions/quint-verify@e6ce08875c4739bdb65e8cb88fa7e376c135471a
         with:
           mode: pr
           manifest: specs/quint/quint-verify.json
           working-directory: "."
+
+  quint-verify-gate:
+    name: Quint Verify Gate
+    needs: [changes, quint-verify-pr]
+    if: github.event_name == 'pull_request' && always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Reject workflow cancellation
+        if: ${{ cancelled() }}
+        run: exit 1
+      - name: Verify Quint gate status
+        shell: bash
+        env:
+          CHANGES_RESULT: ${{ needs.changes.result }}
+          CHANGES_RUN: ${{ needs.changes.outputs.run }}
+          VERIFY_RESULT: ${{ needs.quint-verify-pr.result }}
+        run: |
+          printf 'changes=%s run=%s quint-verify-pr=%s\n' "$CHANGES_RESULT" "$CHANGES_RUN" "$VERIFY_RESULT"
+          if [[ "$CHANGES_RESULT" != "success" ]]; then
+            exit 1
+          fi
+          if [[ "$CHANGES_RUN" == "true" && "$VERIFY_RESULT" == "success" ]]; then
+            exit 0
+          fi
+          if [[ "$CHANGES_RUN" == "false" && "$VERIFY_RESULT" == "skipped" ]]; then
+            exit 0
+          fi
+          exit 1
 
   quint-verify-full:
     if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
     runs-on: ubuntu-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
         with:
           persist-credentials: false
-      - uses: j5ik2o/ci/actions/quint-verify@266c5d85424b0d7e8f9b978adf0bc5144bcb950e
+      - uses: j5ik2o/ci/actions/quint-verify@e6ce08875c4739bdb65e8cb88fa7e376c135471a
         with:
           mode: full
           manifest: specs/quint/quint-verify.json
