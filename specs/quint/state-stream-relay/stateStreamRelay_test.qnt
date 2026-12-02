@@ -2,12 +2,18 @@
 // issue #385 の筋書きを、修正前（current）・変異（noRejectStale、noConflate、noFinishOnce）・
 // 修正案（fixed）でたどる。接続の番号は開いた順に 0 から振られる。
 module stateStreamRelay_test {
-  import stateStreamRelay(SUPERSEDE = false, REJECT_STALE = false, CONFLATE = false, FINISH_ONCE = false, DROP_STALE_PENDING = false) as before from "./stateStreamRelay"
-  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = false, CONFLATE = true, FINISH_ONCE = true, DROP_STALE_PENDING = true) as noRejectStale from "./stateStreamRelay"
-  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = false, FINISH_ONCE = true, DROP_STALE_PENDING = true) as noConflate from "./stateStreamRelay"
-  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = true, FINISH_ONCE = false, DROP_STALE_PENDING = false) as noFinishOnce from "./stateStreamRelay"
-  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = true, FINISH_ONCE = true, DROP_STALE_PENDING = false) as keepStalePending from "./stateStreamRelay"
-  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = true, FINISH_ONCE = true, DROP_STALE_PENDING = true) as after from "./stateStreamRelay"
+  import stateStreamRelay(SUPERSEDE = false, REJECT_STALE = false, CONFLATE = false, FINISH_ONCE = false, DROP_STALE_PENDING = false,
+    SCREENS = Set(0, 1), MAX_CONNS = 5, MAX_EMITS = 3) as before from "./stateStreamRelay"
+  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = false, CONFLATE = true, FINISH_ONCE = true, DROP_STALE_PENDING = true,
+    SCREENS = Set(0, 1), MAX_CONNS = 5, MAX_EMITS = 3) as noRejectStale from "./stateStreamRelay"
+  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = false, FINISH_ONCE = true, DROP_STALE_PENDING = true,
+    SCREENS = Set(0, 1), MAX_CONNS = 5, MAX_EMITS = 3) as noConflate from "./stateStreamRelay"
+  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = true, FINISH_ONCE = false, DROP_STALE_PENDING = false,
+    SCREENS = Set(0, 1), MAX_CONNS = 5, MAX_EMITS = 3) as noFinishOnce from "./stateStreamRelay"
+  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = true, FINISH_ONCE = true, DROP_STALE_PENDING = false,
+    SCREENS = Set(0, 1), MAX_CONNS = 5, MAX_EMITS = 3) as keepStalePending from "./stateStreamRelay"
+  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = true, FINISH_ONCE = true, DROP_STALE_PENDING = true,
+    SCREENS = Set(0, 1), MAX_CONNS = 5, MAX_EMITS = 3) as after from "./stateStreamRelay"
 
   // 修正前: 経路が切れて画面が開き直すと、古い接続がサーバーに開いたまま残り、backend の購読も 2 本になる。
   run halfOpenReconnectLeavesTwoBeforeFixTest =
