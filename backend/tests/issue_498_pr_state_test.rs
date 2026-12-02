@@ -247,7 +247,7 @@ async fn remote_host_corrects_display_and_exposes_proto_state_without_gh_or_auto
 
   // 2. 表示補正：CLOSED は判断待ちから除外され、OPEN と未知値（draft → None）は残る
   let decisions = store.pending_decisions(Utc::now(), PendingDecisionFilter::AwaitingMerge);
-  let decision_ids: Vec<&str> = decisions.iter().filter_map(|d| d.goal_id.as_deref()).collect();
+  let decision_ids: Vec<&str> = decisions.iter().filter_map(|d| d.goal_id.as_ref().map(GoalId::as_str)).collect();
   assert_eq!(decision_ids, vec!["g-open", "g-unknown"]);
 
   // 3. gRPC（GetOverview / GetGoals）に PullRequest.state が一貫して載る
