@@ -68,22 +68,15 @@ def _skip_char_literal(text, index):
     if index + 1 >= length:
         return None
     if text[index + 1] == "\\":
-        cursor = index + 2
-        while cursor < length and text[cursor] not in ("'", "\n"):
-            cursor += 1
-        if cursor < length and text[cursor] == "'":
-            return cursor + 1
+        if index + 2 >= length:
+            return None
+        end, _ = _consume_escape(text, index + 1)
+        if end < length and text[end] == "'":
+            return end + 1
         return None
     if index + 2 < length and text[index + 2] == "'" and text[index + 1] != "\n":
         return index + 3
     return None
-
-
-def _token_before(text, index):
-    start = index
-    while start > 0 and _is_ascii_word(text[start - 1]):
-        start -= 1
-    return text[start:index]
 
 
 def _token_after(text, index):
@@ -123,30 +116,39 @@ def _next_boundary_char(text, cursor):
     return text[cursor], False
 
 
+def _is_line_continuation(text, index):
+    length = len(text)
+    if index >= length or text[index] != "\\" or index + 1 >= length:
+        return False
+    nxt = text[index + 1]
+    return nxt == "\n" or (nxt == "\r" and index + 2 < length and text[index + 2] == "\n")
+
+
 def _scan_string_literal(text, start, rel_path, findings):
     """通常・バイト・C 文字列リテラルを走査し、トークン連結する行継続を収集する。"""
     length = len(text)
     index = start
     prev_literal_char = None
-    prev_was_escape = False
+    prev_token = ""
     while index < length:
         char = text[index]
         if char == '"':
             return index + 1
         if char != "\\":
             prev_literal_char = char
-            prev_was_escape = False
+            prev_token = (prev_token + char) if _is_ascii_word(char) else ""
             index += 1
             continue
-        # バックスラッシュの次を確認する
         if index + 1 >= length:
             return length
-        nxt = text[index + 1]
-        if nxt == "\n" or (nxt == "\r" and index + 2 < length and text[index + 2] == "\n"):
+        if _is_line_continuation(text, index):
             line_no = text.count("\n", 0, index) + 1
-            cursor = index + (3 if nxt == "\r" else 2)
+            cursor = index + (3 if text[index + 1] == "\r" else 2)
             while cursor < length and text[cursor] in (" ", "\t", "\n", "\r"):
                 cursor += 1
+            if _is_line_continuation(text, cursor):
+                index = cursor
+                continue
             next_char, next_was_escape = _next_boundary_char(text, cursor)
             if (
                 prev_literal_char is not None
@@ -154,7 +156,7 @@ def _scan_string_literal(text, start, rel_path, findings):
                 and next_char is not None
                 and _is_ascii_word(next_char)
             ):
-                before = prev_literal_char if prev_was_escape else _token_before(text, index)
+                before = prev_token or prev_literal_char
                 after = next_char if next_was_escape else _token_after(text, cursor)
                 findings.append(
                     f"{rel_path}:{line_no}: Rust 文字列の行継続 `\\` が "
@@ -163,10 +165,13 @@ def _scan_string_literal(text, start, rel_path, findings):
                 )
             index = cursor
             prev_literal_char = None
-            prev_was_escape = False
+            prev_token = ""
             continue
         index, prev_literal_char = _consume_escape(text, index)
-        prev_was_escape = True
+        if prev_literal_char is not None and _is_ascii_word(prev_literal_char):
+            prev_token += prev_literal_char
+        else:
+            prev_token = ""
     return length
 
 

@@ -2,7 +2,9 @@
 import re
 import shlex
 
+from gate_aislop import AISLOP_FAILURE_NOTE, invokes_aislop_check_script, invokes_aislop_test
 from gate_common import GATE_TARGETS, GateError, gate_make_target, read_text
+from gate_shell import shell_tokens, simple_commands
 
 
 def parse_makefile(path):
@@ -124,6 +126,44 @@ def is_install_guard(recipe):
     return has_check and bool(install_commands(recipe))
 
 
+def _clippy_commands(recipe):
+    """clippy レシピからシェルコメントを除いた cargo clippy 単純コマンド列を返す。"""
+    matched = []
+    for line in recipe:
+        try:
+            tokens = shell_tokens(line)
+        except ValueError:
+            continue
+        for command in simple_commands(tokens):
+            if len(command) >= 2 and command[0] == "cargo" and command[1] == "clippy":
+                matched.append(command)
+    return matched
+
+
+def _has_deny_warnings(command):
+    return any(
+        command[index : index + 3] == ["--", "-D", "warnings"]
+        for index in range(len(command) - 2)
+    )
+
+
+def _check_clippy_recipe(recipe):
+    commands = _clippy_commands(recipe)
+    if not any("--all-targets" in command for command in commands):
+        raise GateError("clippy に cargo clippy --all-targets（--workspace）の実行がありません")
+    if not any("--all-targets" in command and "--all-features" in command for command in commands):
+        raise GateError(
+            "clippy に --all-features がありません。"
+            "Makefile の clippy ターゲットに --all-features を付けて、"
+            "quint-mbt 等の feature-gated テストも make done でコンパイル検査してください"
+        )
+    if not any(
+        "--all-targets" in command and "--all-features" in command and _has_deny_warnings(command)
+        for command in commands
+    ):
+        raise GateError("clippy に -- -D warnings がありません。警告が残っても成功してしまいます")
+
+
 def check_machine_gate_declarations(root):
     makefile = root / "Makefile"
     targets = parse_makefile(makefile)
@@ -134,19 +174,9 @@ def check_machine_gate_declarations(root):
         raise GateError(f"Makefile の done が実行しない検査があります: {missing}")
 
     cargo_runs = commands_for(gate, "cargo")
-    clippy_line = " ".join(targets.get("clippy", []))
     if not any("+nightly" in tokens and "fmt" in tokens for tokens in cargo_runs):
         raise GateError("fmt に cargo +nightly fmt の実行がありません")
-    if "clippy" not in clippy_line or "--all-targets" not in clippy_line:
-        raise GateError("clippy に cargo clippy --all-targets（--workspace）の実行がありません")
-    if "--all-features" not in clippy_line:
-        raise GateError(
-            "clippy に --all-features がありません。"
-            "Makefile の clippy ターゲットに --all-features を付けて、"
-            "quint-mbt 等の feature-gated テストも make done でコンパイル検査してください"
-        )
-    if "-- -D warnings" not in clippy_line:
-        raise GateError("clippy に -- -D warnings がありません。警告が残っても成功してしまいます")
+    _check_clippy_recipe(targets.get("clippy", []))
     if not any("test" in tokens and "--workspace" in tokens for tokens in cargo_runs):
         raise GateError("test に cargo test --workspace の実行がありません")
 
@@ -157,10 +187,11 @@ def check_machine_gate_declarations(root):
         raise GateError("typecheck に npm の typecheck script の実行がありません")
     if not any("run" in tokens and "lint" in tokens for tokens in npm_runs):
         raise GateError("lint に npm の lint script の実行がありません")
-    if not any("run" in tokens and "test:aislop" in tokens for tokens in npm_runs):
-        raise GateError("done に npm run test:aislop の実行がありません")
-    if not any("run" in tokens and "check:aislop" in tokens for tokens in npm_runs):
-        raise GateError("done に npm run check:aislop の実行がありません")
+    gate_lines = [line for recipe in gate.values() for line in recipe]
+    if not any(invokes_aislop_test(line) for line in gate_lines):
+        raise GateError(f"done に npm run test:aislop の実行がありません（{AISLOP_FAILURE_NOTE}）")
+    if not any(invokes_aislop_check_script(line) for line in gate_lines):
+        raise GateError(f"done に npm run check:aislop の実行がありません（{AISLOP_FAILURE_NOTE}）")
 
     if not is_install_guard(targets["done"]):
         raise GateError(

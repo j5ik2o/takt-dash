@@ -809,6 +809,44 @@ def test_clippy_must_compile_all_features() -> None:
         assert_failure(sandbox, "clippy が --all-features を付けない", "machine-gate", "--all-features")
 
 
+def test_clippy_ignores_shell_comment_flags() -> None:
+    """シェルコメント内の --all-features を実引数と誤認しない。"""
+    with Sandbox() as sandbox:
+        repository(
+            sandbox,
+            makefile=MAKEFILE.replace(
+                "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+                "cargo clippy --workspace --all-targets -- -D warnings # --all-features",
+            ),
+        )
+        stub_external_tools(sandbox)
+        assert_failure(
+            sandbox,
+            "コメント内の --all-features を実引数と誤認しない",
+            "machine-gate",
+            "--all-features",
+        )
+
+
+def test_done_must_not_swallow_aislop_failures() -> None:
+    """npm run test:aislop / check:aislop の失敗を || などで握りつぶすレシピを拒否する。"""
+    cases = {
+        "test:aislop の失敗を || true で潰す": (
+            MAKEFILE.replace("\tnpm run test:aislop\n", "\tnpm run test:aislop || true\n"),
+            "npm run test:aislop",
+        ),
+        "check:aislop の失敗を || true で潰す": (
+            MAKEFILE.replace("\tnpm run check:aislop\n", "\tnpm run check:aislop || true\n"),
+            "npm run check:aislop",
+        ),
+    }
+    for label, (makefile, snippet) in cases.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, makefile=makefile)
+            stub_external_tools(sandbox)
+            assert_failure(sandbox, label, "machine-gate", snippet)
+
+
 def test_done_must_install_node_dependencies_when_missing() -> None:
     makefile = """\
 .PHONY: fmt clippy test typecheck lint proto-check aislop done
@@ -2220,6 +2258,35 @@ def test_ci_must_call_aislop_test() -> None:
             assert_failure(sandbox, label, "ci-runs-make-done", snippet)
 
 
+def test_ci_ignores_statically_false_if_steps() -> None:
+    """if: false など静的に偽の条件が付いたステップを aislop 自己テストの起動とみなさない。"""
+    aislop_test_run = "      - run: npm run test:aislop\n"
+    cases = {
+        "if: false": CI.replace(
+            aislop_test_run,
+            "      - run: npm run test:aislop\n        if: false\n",
+        ),
+        "if: ${{ false }}": CI.replace(
+            aislop_test_run,
+            "      - run: npm run test:aislop\n        if: ${{ false }}\n",
+        ),
+        "if: 0": CI.replace(
+            aislop_test_run,
+            "      - run: npm run test:aislop\n        if: 0\n",
+        ),
+    }
+    for label, ci in cases.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, ci=ci)
+            stub_external_tools(sandbox)
+            assert_failure(
+                sandbox,
+                f"静的に偽の {label} を起動とみなさない",
+                "ci-runs-make-done",
+                "npm run test:aislop",
+            )
+
+
 def test_ci_checkout_order_is_per_job() -> None:
     """チェックアウト順はジョブ単位で判定する。
 
@@ -2782,6 +2849,65 @@ def test_rust_string_continuation_handles_hex_and_unicode_escapes() -> None:
             stub_external_tools(sandbox)
             sandbox.write("backend/src/escapes_bad.rs", source)
             assert_failure(sandbox, label, "rust-string-continuation", snippet)
+
+
+def test_rust_string_continuation_handles_consecutive_empty_continuations() -> None:
+    """文字を出力しない行継続が 2 回以上連続しても、直前のトークンと次行のトークンの連結を検出する。"""
+    sources = {
+        "空の行継続が 2 回連続する": (
+            'const Q: &str = "head\\\n'
+            "\\\n"
+            '  review";\n'
+        ),
+        "空の行継続が 3 回連続する": (
+            'const Q: &str = "head\\\n'
+            "\\\n"
+            "\\\n"
+            '  review";\n'
+        ),
+    }
+    for label, source in sources.items():
+        with Sandbox() as sandbox:
+            repository(sandbox)
+            stub_external_tools(sandbox)
+            sandbox.write("backend/src/consecutive.rs", source)
+            assert_failure(
+                sandbox,
+                label,
+                "rust-string-continuation",
+                "headreview",
+            )
+
+
+def test_rust_string_continuation_skips_escaped_quote_char_literal() -> None:
+    """`'\\''` のようにエスケープされた引用符の文字リテラルを読み飛ばし、後続の文字列の行継続を検出する。"""
+    with Sandbox() as sandbox:
+        repository(sandbox)
+        stub_external_tools(sandbox)
+        sandbox.write(
+            "backend/src/macro_char.rs",
+            "macro_rules! pick { ($e:expr) => {} }\n"
+            "pick!('\\'' '\"' \"head\\\n"
+            '  review");\n',
+        )
+        assert_failure(
+            sandbox,
+            "エスケープ済み引用符の文字リテラルの後でも連結を検出する",
+            "rust-string-continuation",
+            "headreview",
+        )
+
+    with Sandbox() as sandbox:
+        repository(sandbox)
+        stub_external_tools(sandbox)
+        sandbox.write(
+            "backend/src/macro_char_safe.rs",
+            "macro_rules! pick { ($e:expr) => {} }\n"
+            "pick!('\\'' '\"' \"head \\\n"
+            '  review");\n'
+            "fn life<'a>(x: &'a str) -> &'a str { x }\n",
+        )
+        assert_success(sandbox, "文字リテラルと lifetime は誤検出しない")
 
 
 def test_aislop_check_accepts_leading_newlines() -> None:
@@ -3418,6 +3544,11 @@ def main() -> int:
         test_rust_string_continuation_rejects_glued_tokens,
         test_rust_string_continuation_allows_safe_patterns,
         test_rust_string_continuation_handles_hex_and_unicode_escapes,
+        test_rust_string_continuation_handles_consecutive_empty_continuations,
+        test_rust_string_continuation_skips_escaped_quote_char_literal,
+        test_clippy_ignores_shell_comment_flags,
+        test_done_must_not_swallow_aislop_failures,
+        test_ci_ignores_statically_false_if_steps,
     ]
     failures = 0
     for test in tests:

@@ -19,6 +19,21 @@ def _allows_failure(step):
     )
 
 
+def _is_statically_false_if(step):
+    if "if" not in step:
+        return False
+    cond = step.get("if")
+    if cond is False or cond is None or cond == 0:
+        return True
+    if not isinstance(cond, str):
+        return False
+    expr = cond.strip()
+    match = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", expr)
+    if match:
+        expr = match.group(1).strip()
+    return expr.lower() in ("false", "'false'", '"false"', "0", "''", '""', "null", "!true")
+
+
 def _scan_workflow(workflow):
     ordered_runs = []
     has_stable = False
@@ -38,7 +53,7 @@ def _scan_workflow(workflow):
         job_calls_aislop_test = False
         job_aislop_test_ordered = False
         for step in job.get("steps") or []:
-            if not isinstance(step, dict):
+            if not isinstance(step, dict) or _is_statically_false_if(step):
                 continue
             uses = str(step.get("uses") or "")
             if uses.startswith("actions/checkout"):

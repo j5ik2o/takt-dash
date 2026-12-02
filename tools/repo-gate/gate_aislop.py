@@ -8,6 +8,10 @@ AISLOP_TEST_INVOCATIONS = (
     ["npm", "run", "test:aislop"],
     ["node", "scripts/aislop-check-bootstrap.mjs", "test"],
 )
+AISLOP_CHECK_SCRIPT_INVOCATIONS = (
+    ["npm", "run", "check:aislop"],
+    AISLOP_CHECK_INVOCATION,
+)
 AISLOP_FAILURE_NOTE = (
     "|| true・; true・パイプ・後続のコマンドなどでチェックの失敗を潰す記述は、"
     "実行とみなしません"
@@ -49,6 +53,11 @@ def invokes_aislop_check(command):
 def invokes_aislop_test(command):
     """コマンド文字列が aislop 自己テストを起動し、その失敗を呼び出し元へ返すかを判定する。"""
     return _invokes_command(command, AISLOP_TEST_INVOCATIONS)
+
+
+def invokes_aislop_check_script(command):
+    """Makefile 等で npm run check:aislop または bootstrap check が失敗を返して起動されるかを判定する。"""
+    return _invokes_command(command, AISLOP_CHECK_SCRIPT_INVOCATIONS)
 
 
 def starts_command_list_item(preceding):
