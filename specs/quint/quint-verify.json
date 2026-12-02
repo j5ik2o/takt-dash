@@ -1,0 +1,76 @@
+{
+  "specs": [
+    {
+      "spec": "specs/quint/activity-failure-events/activityFailureEvents.qnt",
+      "main": "fixed",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 60,
+      "full_max_steps": 10,
+      "full_timeout_sec": 90
+    },
+    {
+      "spec": "specs/quint/decision-offline-actions/offlineActions.qnt",
+      "main": "fixed",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 60,
+      "full_max_steps": 10,
+      "full_timeout_sec": 90
+    },
+    {
+      "spec": "specs/quint/decision-pending-check/pendingCheck.qnt",
+      "main": "fixed",
+      "invariant": "writesMatchPendingList and appliedRevisionIsCurrent",
+      "max_steps": 5,
+      "timeout_sec": 60,
+      "full_max_steps": 10,
+      "full_timeout_sec": 90
+    },
+    {
+      "spec": "specs/quint/mcp-http-session-endpoint/sessionEndpoint.qnt",
+      "main": "fixed",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 60,
+      "full_max_steps": 10,
+      "full_timeout_sec": 90
+    },
+    {
+      "spec": "specs/quint/merge-wait-start/mergeWaitStart.qnt",
+      "main": "fixed",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 60,
+      "full_max_steps": 10,
+      "full_timeout_sec": 90
+    },
+    {
+      "spec": "specs/quint/poller-event-recording/pollerEventRecording.qnt",
+      "main": "fixed",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 60,
+      "full_max_steps": 10,
+      "full_timeout_sec": 90
+    },
+    {
+      "spec": "specs/quint/review-thread-ack/reviewThreadAck.qnt",
+      "main": "fixed",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 60,
+      "full_max_steps": 5,
+      "full_timeout_sec": 90
+    },
+    {
+      "spec": "specs/quint/state-stream-watchdog/stateStreamWatchdog.qnt",
+      "main": "fixed",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 60,
+      "full_max_steps": 8,
+      "full_timeout_sec": 120
+    }
+  ]
+}
