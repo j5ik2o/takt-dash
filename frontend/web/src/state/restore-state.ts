@@ -48,6 +48,7 @@ import {
   type ValidatedAnomalyThresholds,
 } from "./domain-primitives";
 import { enumFromWire, enumFromWireOrUnrecognizedName } from "./proto-values";
+import { toHostLoad } from "./host-load";
 import { pullRequestStateFromWire } from "./pull-request";
 import { arrayOf, toDate } from "./restore-detail";
 import { toWorkflowProgress } from "./restore-workflow-progress";
@@ -195,6 +196,7 @@ const toServer = (raw: unknown): DashboardServer => {
     connected: value.connected === true,
     lastReadAt: toDate(value.lastReadAt),
     writeOnly: value.writeOnly === true,
+    hostLoad: toHostLoad(value.hostLoad),
   };
 };
 

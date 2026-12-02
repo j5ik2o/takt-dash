@@ -16,6 +16,7 @@ pub mod conversation;
 pub mod domain;
 pub mod events;
 pub mod grpc;
+pub mod host_load;
 pub mod mcp;
 pub mod model;
 pub mod poller;

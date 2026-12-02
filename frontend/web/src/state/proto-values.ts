@@ -89,6 +89,18 @@ export const PULL_REQUEST_STATE = {
   MERGED: 3,
 } as const;
 
+export const HOST_LOAD_STATUS = {
+  UNSPECIFIED: 0,
+  OK: 1,
+  UNAVAILABLE: 2,
+} as const;
+
+export const HOST_LOAD_LEVEL = {
+  UNSPECIFIED: 0,
+  NORMAL: 1,
+  HIGH: 2,
+} as const;
+
 // proto の JSON 表現（DashboardState.toJSON）は列挙型を名称文字列で出す。受信側で
 // 数値へ戻すため、生成コードの *FromJSON と同じ対応を名称→数値で持つ。生成コードと
 // 一致することは test/state/proto-values.test.ts で検査する。
@@ -158,6 +170,18 @@ const ENUM_NAME_TO_NUMBER: Record<string, Record<string, number>> = {
     PULL_REQUEST_STATE_OPEN: 1,
     PULL_REQUEST_STATE_CLOSED: 2,
     PULL_REQUEST_STATE_MERGED: 3,
+    UNRECOGNIZED: -1,
+  },
+  HostLoadStatus: {
+    HOST_LOAD_STATUS_UNSPECIFIED: 0,
+    HOST_LOAD_STATUS_OK: 1,
+    HOST_LOAD_STATUS_UNAVAILABLE: 2,
+    UNRECOGNIZED: -1,
+  },
+  HostLoadLevel: {
+    HOST_LOAD_LEVEL_UNSPECIFIED: 0,
+    HOST_LOAD_LEVEL_NORMAL: 1,
+    HOST_LOAD_LEVEL_HIGH: 2,
     UNRECOGNIZED: -1,
   },
 };
