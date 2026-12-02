@@ -37,6 +37,10 @@ module refreshDemand {
   const RECOMPUTE: bool
   const POLLER_REWAKE: bool
   const SHARED_ATTEMPTS: bool
+  const RATES: Set[int]
+  const MIN_READS: Set[int]
+  const TICKS: Set[int]
+  const MAX_CONNS: int
 
   type Phase = Unused | Requested | Assembling | Live | Closed
   type CloseReason = NotClosed | ClientGone | Superseded | Rejected | Expired
@@ -76,9 +80,6 @@ module refreshDemand {
 
   pure val NONE: int = -1
   pure val SCREENS: Set[int] = Set(0, 1)
-  pure val RATES: Set[int] = Set(1, 2, 5, 10)
-  // config の minReadIntervalMs の候補（秒）。範囲は選択肢の最小〜最大。
-  pure val MIN_READS: Set[int] = Set(1, 3, 10)
   pure val MAX_RATE: int = 10
   // config の intervalSeconds（画面がないときの読み取り間隔）の候補。2 は下限（3・10）より短い設定。
   pure val CONFIG_INTERVALS: Set[int] = Set(2, 30)
@@ -88,8 +89,6 @@ module refreshDemand {
   pure val TTL_MIN: int = 15
   // 画面の無音の見張り（STATE_STREAM_STALE_TIMEOUT_MS = 40 秒）。
   pure val STALE_TIMEOUT: int = 40
-  pure val TICKS: Set[int] = Set(1, 4, 15)
-  pure val MAX_CONNS: int = 6
   pure val MAX_TIME: int = 200
   pure val CONN_IDS: Set[int] = 0.to(MAX_CONNS - 1)
 
@@ -597,82 +596,102 @@ module refreshDemand {
 module fixed {
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = true).*
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6).*
+}
+
+// quint verify 用の小状態空間インスタンス（2 画面を保ちつつ候補集合と接続上限を縮小）。
+module fixedVerify {
+  import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
+    RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 10), MIN_READS = Set(1, 10), TICKS = Set(1, 15), MAX_CONNS = 3).*
 }
 
 // 接続の受け付けで登録し、初期の組み立て中に寿命が切れうる変異。
 module acquireEarly {
   import refreshDemand(ACQUIRE_AFTER_INITIAL = false, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = true).*
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6).*
 }
 
 // 遅れて届いた古い試行を登録してしまう変異。
 module noRejectStale {
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = false, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = true).*
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6).*
 }
 
 // 置き換えた古い接続の送信タスクを閉じない変異。
 module keepSuperseded {
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = false, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = true).*
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6).*
 }
 
 // 古い guard の解放が、置き換え後の新しい要求を消す変異。
 module noOwnerCheck {
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = false,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = true).*
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6).*
 }
 
 // 接続が終わっても guard を落とさない変異（guard を送信タスクへ移し忘れる）。
 module leakOnClose {
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = false, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = true).*
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6).*
 }
 
 // 寿命の期限を時計が素通りできる変異（期限を周期の掃除でしか見ない）。
 module lazyExpiry {
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = false, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = true).*
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6).*
 }
 
 // 寿命切れで登録を外すだけで、送信タスクを閉じない変異（読みの指摘 ③）。
 module expiryKeepsTask {
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = false, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = true).*
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6).*
 }
 
 // 定期の組み立ての後に寿命の期限を確かめず、期限を過ぎた要求で送り、touch で延ばし直す変異（2 回目の読みの指摘 5）。
 module noPostAssemblyCheck {
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = false, RECOMPUTE = true,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = true).*
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6).*
 }
 
 // 適用間隔を接続の開始で固定する変異（minReadIntervalMs の変更が開いている接続に効かない）。
 module fixedAtStart {
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = false,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = true).*
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6).*
 }
 
 // poller が前回の読み取りで決めた待ちのまま、要求の増加で起きない変異。
 module noRewake {
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
-    POLLER_REWAKE = false, SHARED_ATTEMPTS = true).*
+    POLLER_REWAKE = false, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6).*
 }
 
 // openStateStream を呼ぶたびに試行番号を 1 から数え直す変異（今の createAttemptUrls、読みの指摘 ⑲）。
 module resetAttempts {
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = false).*
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = false,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6).*
 }
