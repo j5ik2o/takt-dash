@@ -10,12 +10,15 @@
  *   node scripts/aislop-check-bootstrap.mjs test    正本のテストを実行する
  *
  * 版の固定は、隣の scripts/aislop-check-pin.json で行う。
- *   { "ref": "aislop-check-v8",
+ *   { "ref": "aislop-check-v9",
  *     "files": { "bootstrap.mjs": "<sha256>", "check-aislop.mjs": "<sha256>",
  *                "check-aislop.test.mjs": "<sha256>" } }
  * ref は j5ik2o/ci のタグ（aislop-check-v6 以上）で、files はその ref における
- * aislop/ 配下の3つのファイルの SHA-256 である。bootstrap.mjs の値はこの写しは
- * 読まず、j5ik2o/ci の actions/aislop-bootstrap-verify が CI で照らす（issue #52）。
+ * aislop/ 配下の3つのファイルの SHA-256 である。起動時に自分自身の写しの
+ * SHA-256 を files["bootstrap.mjs"] と照合し、欠落・形式不正・不一致なら
+ * キャッシュ参照や取得の前に即終了する（ローカル誤編集・旧写し取り残しへの
+ * 多層防御）。悪意ある改ざんに対する主たる関門は、写しの外で動く j5ik2o/ci の
+ * actions/aislop-bootstrap-verify である（issue #52）。
  * check-aislop.mjs と check-aislop.test.mjs は、取り寄せたファイルを必ず
  * このハッシュと照合してから使う。ハッシュが合わなければ落とす。
  * 取り寄せたファイルは、利用者ごとのキャッシュ（既定では
@@ -100,6 +103,43 @@ export const TREE_KILL_GRACE_MS = 10_000;
 const GROUP_POLL_MS = 100;
 
 const sha256 = (buffer) => createHash("sha256").update(buffer).digest("hex");
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+const SHA256_UPPER_RE = /^[0-9A-Fa-f]{64}$/;
+
+/**
+ * 起動役自身のファイルの SHA-256 を pin.files["bootstrap.mjs"] と照合する。
+ * 多層防御（ローカル実行時の誤編集・旧写しの取り残し検知）が目的であり、
+ * 悪意ある改ざんの主たる関門は CI の actions/aislop-bootstrap-verify である。
+ * 欠落・形式不正・不一致はいずれも例外を投げて fail-closed で止める。
+ */
+export function verifySelfHash(bootstrapPath, pin) {
+  const expected = pin?.files?.["bootstrap.mjs"];
+  if (expected === undefined || expected === null || expected === "") {
+    throw new Error(
+      'scripts/aislop-check-pin.json の files["bootstrap.mjs"] がありません。' +
+        "正本と同じ 64 桁小文字の SHA-256 を設定してください。",
+    );
+  }
+  if (typeof expected !== "string" || !SHA256_HEX_RE.test(expected)) {
+    if (typeof expected === "string" && SHA256_UPPER_RE.test(expected)) {
+      throw new Error(
+        `scripts/aislop-check-pin.json の files["bootstrap.mjs"] は小文字の 16 進数 64 桁で書いてください（現在: ${expected}）。`,
+      );
+    }
+    throw new Error(
+      `scripts/aislop-check-pin.json の files["bootstrap.mjs"] が 64 桁小文字の SHA-256 ではありません（現在: ${JSON.stringify(expected)}）。`,
+    );
+  }
+  const actual = sha256(readFileSync(bootstrapPath));
+  if (actual !== expected) {
+    throw new Error(
+      `scripts/aislop-check-bootstrap.mjs の SHA-256 が scripts/aislop-check-pin.json と合いません` +
+        `（pin: ${expected}、写し: ${actual}）。` +
+        `pin.ref（${pin.ref}）の正本から写し直すか、pin を更新してください。`,
+    );
+  }
+  return actual;
+}
 
 /** 起動役全体の制限時間を読む。AISLOP_CHECK_RUN_TIMEOUT_MS の正の整数だけを上書きとして受ける。 */
 export function childTimeoutMs(env = process.env) {
@@ -229,6 +269,7 @@ async function fetchCanonicalFile(ref, name, expectedHash, cacheDir, timeoutMs) 
   try {
     const response = await fetch(url, {
       signal: AbortSignal.timeout(timeoutMs),
+      redirect: "error",
     });
     if (!response.ok) {
       throw new Error(`HTTP ${response.status}`);
@@ -440,6 +481,7 @@ async function main() {
       "scripts/aislop-check-pin.json の形が違います（ref と files が要ります）。",
     );
   }
+  verifySelfHash(fileURLToPath(import.meta.url), pin);
   const budgetMs = childTimeoutMs(process.env);
   const cacheDir = path.join(cacheRootDir(), pin.ref);
   assertCacheDirOutsideRoot(cacheDir, ROOT);
