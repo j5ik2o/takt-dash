@@ -1,4 +1,4 @@
-import type { ReactElement } from "react";
+import { Fragment, type ReactElement } from "react";
 import Link from "next/link";
 import type { OverviewView } from "../state/dashboard";
 import { notRespondingProjectText } from "../state/dashboard";
@@ -9,7 +9,9 @@ import { decisionHref, projectHref, serverAnchorId } from "../state/anchors";
 import { readCountText } from "../state/read-coverage";
 import type { BackendUnavailableSituation } from "../grpc/client";
 import { projectWorkflowProgress, workflowProgressSource } from "../state/workflow-progress-view";
+import { isHighHostLoad } from "../state/host-load";
 import { BackendUnavailableNotice } from "./backend-unavailable-notice";
+import { HostLoadSummary } from "./host-load-summary";
 import { WorkflowProgressCard } from "./workflow-progress-card";
 
 type OverviewContentProps = {
@@ -115,6 +117,9 @@ export function OverviewContent({
             {view.unresponsiveProjects.map((project) => (
               <p key={`project-${project.name}`}>{project.name} から応答がありません。</p>
             ))}
+            {view.highLoadServers.map((server) => (
+              <p key={`host-load-${server.serverId}`}>{server.name} のホスト負荷が高水準です。</p>
+            ))}
             {view.silentRunCount > 0 ? (
               <p>ログが止まっている run が {view.silentRunCount}件あります。</p>
             ) : null}
@@ -219,41 +224,47 @@ export function OverviewContent({
         <div className="l-cluster server-strip">
           <h2 id="h-servers">サーバー</h2>
           {view.servers.map(({ server, state, stateLabel, notRespondingProjects }) => (
-            <div id={serverAnchorId(server.serverId)} className="l-cluster server-line" key={server.serverId}>
-              <span className={`dot ${state}`} aria-hidden="true" />
-              <span className="server-name">
-                表示名: {server.name}
-                <span className="srv-id">サーバー ID: {server.serverId}</span>
-                <span className="kind">機種: {server.kind}</span>
-              </span>
-              <span className="read-at">
-                {server.writeOnly
-                  ? "書き込み専用のため、takt-mcp からは読み取りません。"
-                  : server.lastReadAt
-                    ? `takt-mcp から ${formatClock(server.lastReadAt)} に読みました。`
-                    : "takt-mcp からまだ読めていません。"}
-              </span>
-              <span className={`big-badge ${state}`}>{stateLabel}</span>
-              {state === "down" ? (
-                <p className="stale-note">
-                  {server.lastReadAt
-                    ? `${formatClock(server.lastReadAt)} 時点の内容です。最後に読めた時点の状態を表示しています。`
-                    : "まだ一度も読めていません。"}
-                </p>
-              ) : null}
-              {/* サーバーの読み取り時刻は配下プロジェクトの最新の時刻であり、応答していない
-                  プロジェクトがあっても進んでしまう。プロジェクトごとの最後に読めた時刻を
-                  サーバーの1行に並べることで、サーバー単位の時刻とプロジェクトごとの時刻の
-                  関係が画面から読み取れるようにする（issue #264）。 */}
-              {notRespondingProjects.map((project) => (
-                <p className="stale-note" key={project.name}>
-                  {notRespondingProjectText(project)}
-                  {project.connectionState === CONNECTION_STATE.UNRESPONSIVE && project.lastReadAt
-                    ? `最後に読めたのは ${formatClock(project.lastReadAt)} です。`
-                    : null}
-                </p>
-              ))}
-            </div>
+            <Fragment key={server.serverId}>
+              <div
+                id={serverAnchorId(server.serverId)}
+                className={`l-cluster server-line${isHighHostLoad(server.hostLoad) ? " host-load-high" : ""}`}
+              >
+                <span className={`dot ${state}`} aria-hidden="true" />
+                <span className="server-name">
+                  表示名: {server.name}
+                  <span className="srv-id">サーバー ID: {server.serverId}</span>
+                  <span className="kind">機種: {server.kind}</span>
+                </span>
+                <span className="read-at">
+                  {server.writeOnly
+                    ? "書き込み専用のため、takt-mcp からは読み取りません。"
+                    : server.lastReadAt
+                      ? `takt-mcp から ${formatClock(server.lastReadAt)} に読みました。`
+                      : "takt-mcp からまだ読めていません。"}
+                </span>
+                <span className={`big-badge ${state}`}>{stateLabel}</span>
+                {state === "down" ? (
+                  <p className="stale-note">
+                    {server.lastReadAt
+                      ? `${formatClock(server.lastReadAt)} 時点の内容です。最後に読めた時点の状態を表示しています。`
+                      : "まだ一度も読めていません。"}
+                  </p>
+                ) : null}
+                {/* サーバーの読み取り時刻は配下プロジェクトの最新の時刻であり、応答していない
+                    プロジェクトがあっても進んでしまう。プロジェクトごとの最後に読めた時刻を
+                    サーバーの1行に並べることで、サーバー単位の時刻とプロジェクトごとの時刻の
+                    関係が画面から読み取れるようにする（issue #264）。 */}
+                {notRespondingProjects.map((project) => (
+                  <p className="stale-note" key={project.name}>
+                    {notRespondingProjectText(project)}
+                    {project.connectionState === CONNECTION_STATE.UNRESPONSIVE && project.lastReadAt
+                      ? `最後に読めたのは ${formatClock(project.lastReadAt)} です。`
+                      : null}
+                  </p>
+                ))}
+              </div>
+              <HostLoadSummary hostLoad={server.hostLoad} />
+            </Fragment>
           ))}
         </div>
       </section>

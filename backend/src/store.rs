@@ -14,7 +14,8 @@ use chrono::{DateTime, Duration, Utc};
 
 use crate::{
   config::{Project, ServerMeta, Thresholds},
-  domain::{GoalId, ProjectName, PullRequestNumber, PullRequestState, RunSlug, ServerId},
+  domain::{GoalId, ProjectName, PullRequestNumber, PullRequestState, RunSlug, ServerHost, ServerId},
+  host_load::HostLoadSample,
   model::{
     ConnectionState, ConnectionTransition, GoalStatus, InquiryRecipient, PendingDecision, PendingDecisionFilter,
     PendingDecisionType, ProjectSnapshot, ProjectView, RegistrationProposalEntry, RunEntry, TaskEntry,
@@ -155,6 +156,10 @@ pub struct StateStore {
 #[derive(Debug)]
 struct StoreInner {
   servers:             BTreeMap<String, ServerMeta>,
+  /// `mcpServers` ID ごとのファイル所属（issue #192 のローカルホスト負荷紐付けに使う）。
+  server_hosts:        BTreeMap<String, ServerHost>,
+  /// 直近サイクルで採取したローカルホスト負荷。ローカル対象が無いときは `None`。
+  host_load:           Option<HostLoadSample>,
   projects:            Vec<Project>,
   thresholds:          Thresholds,
   slots:               BTreeMap<String, ProjectSlot>,
@@ -181,6 +186,8 @@ impl StateStore {
     StateStore {
       inner: Arc::new(Mutex::new(StoreInner {
         servers,
+        server_hosts: BTreeMap::new(),
+        host_load: None,
         projects,
         thresholds,
         slots,
@@ -384,6 +391,18 @@ impl StateStore {
     inner.servers = servers;
   }
 
+  /// `mcpServers` ID ごとの所属情報を反映する。
+  pub fn set_server_hosts(&self, server_hosts: BTreeMap<String, ServerHost>) {
+    let mut inner = self.inner.lock().expect("状態ストアのロックが壊れています");
+    inner.server_hosts = server_hosts;
+  }
+
+  /// 直近サイクルで採取したローカルホスト負荷を記録する。
+  pub fn set_host_load(&self, host_load: Option<HostLoadSample>) {
+    let mut inner = self.inner.lock().expect("状態ストアのロックが壊れています");
+    inner.host_load = host_load;
+  }
+
   /// 接続先の設定が変わったプロジェクトのスロットを未読へ戻す。
   ///
   /// 旧接続先の snapshot・読めた時刻・接続状態を新接続先へ持ち越さないために使います。プロジェクト
@@ -460,6 +479,16 @@ impl StateStore {
   /// 読み取り対象のサーバーの表示情報を返す。
   pub fn servers(&self) -> BTreeMap<String, ServerMeta> {
     self.inner.lock().expect("状態ストアのロックが壊れています").servers.clone()
+  }
+
+  /// `mcpServers` ID ごとの所属情報を返す。
+  pub fn server_hosts(&self) -> BTreeMap<String, ServerHost> {
+    self.inner.lock().expect("状態ストアのロックが壊れています").server_hosts.clone()
+  }
+
+  /// 直近サイクルで採取したローカルホスト負荷を返す。
+  pub fn host_load(&self) -> Option<HostLoadSample> {
+    self.inner.lock().expect("状態ストアのロックが壊れています").host_load.clone()
   }
 
   /// 異常判定の閾値を返す。稼働中の設定変更を反映した現在の値です。

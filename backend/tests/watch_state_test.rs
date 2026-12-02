@@ -96,7 +96,35 @@ async fn watch_state_sends_the_current_state_immediately_then_follows_changes_on
 
 #[tokio::test]
 async fn watch_state_does_not_resend_when_a_cycle_leaves_the_state_unchanged() {
+  struct StaticNormalSampler;
+  impl takt_dash_backend::host_load::HostLoadSampler for StaticNormalSampler {
+    fn sample_raw(
+      &mut self,
+    ) -> Result<takt_dash_backend::host_load::RawHostMetrics, takt_dash_backend::host_load::HostLoadError> {
+      Ok(takt_dash_backend::host_load::RawHostMetrics {
+        cpu_ticks:          None,
+        memory_used_bytes:  1024,
+        memory_total_bytes: 4096,
+        load_avg:           [1.0, 1.0, 1.0],
+        cpu_logical_cores:  8,
+      })
+    }
+  }
+
   let harness = seeded_harness();
+  let config = takt_dash_backend::config::load_config(harness.config_path()).expect("設定を読めます");
+  harness.store.set_server_hosts(config.server_hosts.clone());
+  harness.store.set_host_load(Some(takt_dash_backend::host_load::HostLoadSample::Ok {
+    sampled_at:         time("2026-11-13T12:00:00Z"),
+    level:              takt_dash_backend::host_load::HostLoadLevel::Normal,
+    cpu_usage_percent:  None,
+    memory_used_bytes:  1024,
+    memory_total_bytes: 4096,
+    load_avg_1m:        1.0,
+    load_avg_5m:        1.0,
+    load_avg_15m:       1.0,
+    cpu_logical_cores:  8,
+  }));
   let server = start_server(&harness).await;
   let mut client = client(server.address).await;
 
@@ -115,7 +143,8 @@ async fn watch_state_does_not_resend_when_a_cycle_leaves_the_state_unchanged() {
     harness.store.clone(),
     harness.changes.clone(),
     harness.registry.clone(),
-  );
+  )
+  .with_host_load_sampler(Box::new(StaticNormalSampler));
   poller.read_cycle_once().await.expect("状態を変えないサイクルを実行できます");
 
   let unsent = timeout(Duration::from_millis(500), stream.message()).await;

@@ -132,6 +132,7 @@ fn generated_dashboard_state_carries_the_read_state() {
       connected:    false,
       last_read_at: None,
       write_only:   false,
+      host_load:    None,
     }],
     thresholds: Some(v1::AnomalyThresholds { pending_decision_stale_minutes: 240, run_log_silent_minutes: 10 }),
     ..Default::default()

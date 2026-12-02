@@ -10,6 +10,7 @@ import type {
 } from "../proto/taktdash";
 import { projectKey, toRunView, type RunInput, type RunView } from "./run-view";
 import { goalSection } from "./goal-badge";
+import { isHighHostLoad } from "./host-load";
 import { readCoverage, partialReadSummary, type ReadCoverage } from "./read-coverage";
 import { summarizeOverviewProjects, type OverviewProjectInput, type OverviewProjectView } from "./overview-projects";
 import type { ProjectLike } from "./project-like";
@@ -96,6 +97,7 @@ export type OverviewView = {
   silentRunCount: number;
   unresponsiveServers: Server[];
   unresponsiveProjects: ProjectLike[];
+  highLoadServers: Server[];
   partialReadSubject?: "サーバー" | "プロジェクト" | "サーバーとプロジェクト";
   partialReadAt?: Date;
   hasAnomalies: boolean;
@@ -267,6 +269,7 @@ export function buildOverviewView(state: OverviewStateInput, now: Date, snapshot
   // 書き込み専用のサーバーは読み取りの応答を期待されていないため、応答なしに数えない。
   const unresponsiveServers = state.servers.filter((server) => !server.connected && !server.writeOnly);
   const unresponsiveProjects = state.projects.filter(isUnresponsiveProject);
+  const highLoadServers = state.servers.filter((server) => isHighHostLoad(server.hostLoad));
   const servers = state.servers.map((server) => {
     const serverRuns = state.runs.filter((run) => run.serverId === server.serverId);
     const status = serverDisplayState(server, toRunCount(serverRuns.length), state.projects);
@@ -295,11 +298,13 @@ export function buildOverviewView(state: OverviewStateInput, now: Date, snapshot
     silentRunCount,
     unresponsiveServers,
     unresponsiveProjects,
+    highLoadServers,
     ...partialReadSummary(state.projects, unresponsiveServers, unresponsiveProjects),
     hasAnomalies:
       pendingCounts.total > 0 ||
       unresponsiveServers.length > 0 ||
       unresponsiveProjects.length > 0 ||
+      highLoadServers.length > 0 ||
       silentRunCount > 0,
     pendingCounts,
     pendingDecisions,

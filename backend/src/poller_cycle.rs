@@ -81,6 +81,7 @@ impl Poller {
     };
     self.store.set_thresholds(config.thresholds);
     self.store.set_servers(config.server_meta.clone());
+    self.store.set_server_hosts(config.server_hosts.clone());
     for previous in self.store.project_views() {
       if !config.projects.iter().any(|project| project.name == previous.name && project.server == previous.server_id) {
         self.reset_project_baseline(&previous.name);
@@ -464,6 +465,14 @@ impl Poller {
     // snapshot の反映の後に、PR が閉じていると確認できた中止済みゴールへ、manager 経由の
     // 終了依頼を投函します。表示補正のための PR 状態の確認は、反映の前に済ませています。
     self.auto_terminate_closed_goals(&config, &adopted_sequences, &verified_pr).await;
+    // ローカル所属のサーバーがあるサイクルだけ、プロジェクト読み取りの成否と独立して
+    // ホスト負荷を 1 回採取します。失敗してもサイクル全体は失敗させません（issue #192）。
+    if config.server_hosts.values().any(ServerHost::is_local) {
+      let sample = self.host_load.sample_at(Utc::now());
+      self.store.set_host_load(Some(sample));
+    } else {
+      self.store.set_host_load(None);
+    }
     let after = StoreSignature::capture(&self.store, now);
     let changed = after != before;
     self.last_signature = Some(after);
