@@ -154,7 +154,7 @@ impl TaktDashServiceImpl {
       run_slug: run_slug.as_str().to_owned(),
       session_id: stored_run.as_ref().map(|run| run.session_id.clone()).unwrap_or_default(),
       server_id: target.resolved.server_id.as_str().to_owned(),
-      project: target.view.name.clone(),
+      project: target.view.name.as_str().to_owned(),
       goal_id: goal_id.map(|goal_id| goal_id.as_str().to_owned()).unwrap_or_default(),
       task_name,
       summary: stored_run.as_ref().map(|run| crate::run_log::public_text(&run.summary)).unwrap_or_default(),
@@ -176,7 +176,7 @@ impl TaktDashServiceImpl {
         let last_log_at = fill_from_run_log(&mut response, &view, stored_task.as_ref());
         response.workflow_progress = crate::workflow_progress::build_workflow_progress(
           target.resolved.server_id.as_str(),
-          &target.view.name,
+          target.view.name.as_str(),
           run_slug.as_str(),
           &view,
         );

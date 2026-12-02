@@ -558,10 +558,10 @@ impl StateStore {
           | None => (Vec::new(), Vec::new(), Vec::new()),
         };
         ProjectView {
-          name: project.name.clone(),
+          name: project_name(project),
           about: project.about.clone(),
-          server_id: project.server.clone(),
-          write_server_id: project.write_server.clone(),
+          server_id: server_id(&project.server),
+          write_server_id: server_id(&project.write_server),
           concurrency: project.concurrency,
           host: project.host.clone(),
           connected: slot.is_connected(),
@@ -686,12 +686,22 @@ fn is_log_silent_at(last_log_at: Option<DateTime<Utc>>, now: DateTime<Utc>, sile
   now.signed_duration_since(last_log_at) > Duration::minutes(i64::from(silent_minutes))
 }
 
+fn project_name(project: &Project) -> ProjectName {
+  ProjectName::try_from(project.name.as_str()).expect("状態ストアのプロジェクト名は有効です")
+}
+
+fn server_id(raw: &str) -> ServerId {
+  ServerId::try_from(raw).expect("状態ストアのサーバー ID は有効です")
+}
+
 fn inquiry_decisions(
   project: &Project,
   snapshot: &ProjectSnapshot,
   now: DateTime<Utc>,
   stale_threshold: Duration,
 ) -> Vec<PendingDecision> {
+  let project_server = server_id(&project.server);
+  let name = project_name(project);
   snapshot
     .inquiries
     .iter()
@@ -700,9 +710,9 @@ fn inquiry_decisions(
       let wait = now.signed_duration_since(inquiry.created_at);
       PendingDecision {
         decision_type:       PendingDecisionType::Inquiry,
-        server_id:           project.server.clone(),
-        project:             project.name.clone(),
-        goal_id:             inquiry.goal_id.as_ref().map(|goal_id| goal_id.as_str().to_owned()),
+        server_id:           project_server.clone(),
+        project:             name.clone(),
+        goal_id:             inquiry.goal_id.clone(),
         inquiry_kind:        Some(inquiry.kind),
         created_at:          inquiry.created_at,
         body:                inquiry.body.clone(),
@@ -726,6 +736,8 @@ fn merge_decisions(
   now: DateTime<Utc>,
   stale_threshold: Duration,
 ) -> Vec<PendingDecision> {
+  let project_server = server_id(&project.server);
+  let name = project_name(project);
   let merge_tasks: Vec<&TaskEntry> = snapshot.tasks.iter().filter(|task| task.merge_task).collect();
   snapshot
     .goals
@@ -747,9 +759,9 @@ fn merge_decisions(
         merge_tasks.iter().rev().find(|task| task.goal_id.as_ref() == Some(&goal.goal_id)).map(|task| task.status);
       PendingDecision {
         decision_type: PendingDecisionType::AwaitingMerge,
-        server_id: project.server.clone(),
-        project: project.name.clone(),
-        goal_id: Some(goal.goal_id.as_str().to_owned()),
+        server_id: project_server.clone(),
+        project: name.clone(),
+        goal_id: Some(goal.goal_id.clone()),
         // マージ待ちは問い合わせではないため、問い合わせの種類は持たない。
         inquiry_kind: None,
         created_at,
@@ -772,13 +784,15 @@ fn merge_decisions(
 /// 承認待ちは作成時刻を持たないため、滞留の判定はせず `created_at` は射影の時刻を、`stale`
 /// は偽を入れます。本文には提案の要約を使い、承認・却下に使う revision を持ちます。
 fn registration_decisions(project: &Project, snapshot: &ProjectSnapshot, now: DateTime<Utc>) -> Vec<PendingDecision> {
+  let project_server = server_id(&project.server);
+  let name = project_name(project);
   snapshot
     .proposals
     .iter()
     .map(|proposal| PendingDecision {
       decision_type:       PendingDecisionType::GoalRegistration,
-      server_id:           project.server.clone(),
-      project:             project.name.clone(),
+      server_id:           project_server.clone(),
+      project:             name.clone(),
       goal_id:             None,
       inquiry_kind:        None,
       created_at:          now,

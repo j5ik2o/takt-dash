@@ -46,12 +46,12 @@ pub(crate) fn is_local_display_server(
     | Some(ServerHost::Remote(_)) => return false,
     | Some(ServerHost::Unknown) | None => {},
   }
-  let has_read_projects = views.iter().any(|view| view.server_id == server_id);
+  let has_read_projects = views.iter().any(|view| view.server_id.as_str() == server_id);
   if has_read_projects {
     return false;
   }
   let write_projects: Vec<&model::ProjectView> =
-    views.iter().filter(|view| view.write_server_id == server_id).collect();
+    views.iter().filter(|view| view.write_server_id.as_str() == server_id).collect();
   !write_projects.is_empty() && write_projects.iter().all(|view| view.host.is_local())
 }
 
@@ -66,14 +66,15 @@ fn assemble_servers(
     .iter()
     .map(|(server_id, meta)| {
       let server_projects: Vec<&model::ProjectView> =
-        views.iter().filter(|view| &view.server_id == server_id).collect();
+        views.iter().filter(|view| view.server_id.as_str() == server_id).collect();
       let connected = server_projects.iter().any(|view| view.connected);
       let last_read_at = server_projects.iter().filter_map(|view| view.last_read_at).max();
       // 書き込み専用は、読み取りプロジェクトを持たず、書き込み先として使われている
       // サーバーである。読み取りの応答を期待されていないため、frontend はこの印を
       // 見て「応答なし」と表示しない。読み取りも書き込みも担わない登録は対象外であり、
       // 従来どおり応答なしとして扱う。
-      let write_only = server_projects.is_empty() && views.iter().any(|view| &view.write_server_id == server_id);
+      let write_only =
+        server_projects.is_empty() && views.iter().any(|view| view.write_server_id.as_str() == server_id);
       let load =
         if is_local_display_server(server_id, server_hosts, views) { local_host_load.map(host_load) } else { None };
       Server {
@@ -96,11 +97,11 @@ fn assemble_projects(views: &[model::ProjectView], activity: &ActivityStore, now
     .iter()
     .map(|view| {
       let completed_tasks_24h =
-        activity.completed_tasks_since(&view.name, since).map(TaskCount::get).unwrap_or_default();
+        activity.completed_tasks_since(view.name.as_str(), since).map(TaskCount::get).unwrap_or_default();
       Project {
-        name: view.name.clone(),
+        name: view.name.as_str().to_owned(),
         about: view.about.clone(),
-        server_id: view.server_id.clone(),
+        server_id: view.server_id.as_str().to_owned(),
         concurrency: view.concurrency,
         concurrency_unknown: Some(view.concurrency <= 0),
         file_host: Some(view.host.generation_key()),
@@ -117,7 +118,7 @@ fn assemble_projects(views: &[model::ProjectView], activity: &ActivityStore, now
 pub(super) fn assemble_goals(store: &StateStore, views: &[model::ProjectView]) -> Vec<v1::Goal> {
   let mut goals = Vec::new();
   for view in views {
-    let terminations = store.terminations(&view.name);
+    let terminations = store.terminations(view.name.as_str());
     let merge_tasks: Vec<&TaskEntry> = view.tasks.iter().filter(|task| task.merge_task).collect();
     for goal in &view.goals {
       let goal_tasks: Vec<&TaskEntry> =
@@ -131,8 +132,8 @@ pub(super) fn assemble_goals(store: &StateStore, views: &[model::ProjectView]) -
         resolve_pull_request_state(goal, terminations.as_ref().and_then(|records| records.get(&goal.goal_id)));
       goals.push(v1::Goal {
         goal_id: goal.goal_id.as_str().to_owned(),
-        server_id: view.server_id.clone(),
-        project: view.name.clone(),
+        server_id: view.server_id.as_str().to_owned(),
+        project: view.name.as_str().to_owned(),
         name: goal.objective.text.clone(),
         name_truncated: goal.objective.truncated,
         status: goal_status(goal.status) as i32,
@@ -187,9 +188,9 @@ fn assemble_pending_decisions(store: &StateStore, now: DateTime<Utc>) -> Vec<Pen
     .into_iter()
     .map(|decision| PendingDecision {
       r#type:          pending_decision_type(decision.decision_type) as i32,
-      server_id:       decision.server_id,
-      project:         decision.project,
-      goal_id:         decision.goal_id,
+      server_id:       decision.server_id.as_str().to_owned(),
+      project:         decision.project.as_str().to_owned(),
+      goal_id:         decision.goal_id.map(|goal_id| goal_id.as_str().to_owned()),
       inquiry_kind:    inquiry_kind(decision.inquiry_kind) as i32,
       created_at:      Some(timestamp(decision.created_at)),
       body:            decision.body.text,
