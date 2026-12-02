@@ -8,6 +8,7 @@ use chrono::{DateTime, Utc};
 use crate::{
   conversation::ConversationSpeaker,
   domain::PullRequestState,
+  host_load::{HostLoadLevel, HostLoadSample},
   model::{self, ExecutionStatus, GoalStatus, InquiryKind, PendingDecisionType, RunStatus, TaskStatus},
   run_progress::PublicStepLog,
   takt_dash::v1,
@@ -178,5 +179,48 @@ pub fn goal_task(entry: model::GoalTaskEntry) -> v1::GoalTask {
     task_name: entry.task_name.as_str().to_owned(),
     status:    task_status(entry.status) as i32,
     run_slug:  entry.run_slug.map(|run_slug| run_slug.as_str().to_owned()),
+  }
+}
+
+/// ホスト負荷サンプルを proto の HostLoad へ変換する（issue #192）。
+pub fn host_load(sample: &HostLoadSample) -> v1::HostLoad {
+  match sample {
+    | HostLoadSample::Ok {
+      sampled_at,
+      level,
+      cpu_usage_percent,
+      memory_used_bytes,
+      memory_total_bytes,
+      load_avg_1m,
+      load_avg_5m,
+      load_avg_15m,
+      cpu_logical_cores,
+    } => v1::HostLoad {
+      status:             v1::HostLoadStatus::Ok as i32,
+      sampled_at:         Some(timestamp(*sampled_at)),
+      level:              match level {
+        | HostLoadLevel::Normal => v1::HostLoadLevel::Normal as i32,
+        | HostLoadLevel::High => v1::HostLoadLevel::High as i32,
+      },
+      cpu_usage_percent:  *cpu_usage_percent,
+      memory_used_bytes:  Some(*memory_used_bytes),
+      memory_total_bytes: Some(*memory_total_bytes),
+      load_avg_1m:        Some(*load_avg_1m),
+      load_avg_5m:        Some(*load_avg_5m),
+      load_avg_15m:       Some(*load_avg_15m),
+      cpu_logical_cores:  Some(*cpu_logical_cores),
+    },
+    | HostLoadSample::Unavailable { sampled_at } => v1::HostLoad {
+      status:             v1::HostLoadStatus::Unavailable as i32,
+      sampled_at:         Some(timestamp(*sampled_at)),
+      level:              v1::HostLoadLevel::Unspecified as i32,
+      cpu_usage_percent:  None,
+      memory_used_bytes:  None,
+      memory_total_bytes: None,
+      load_avg_1m:        None,
+      load_avg_5m:        None,
+      load_avg_15m:       None,
+      cpu_logical_cores:  None,
+    },
   }
 }

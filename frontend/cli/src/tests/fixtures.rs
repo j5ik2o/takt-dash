@@ -51,6 +51,7 @@ fn sample_overview_servers() -> Vec<ServerInfo> {
       connected:    true,
       last_read_at: Some(ts(1_731_599_000)),
       write_only:   false,
+      host_load:    None,
     },
     ServerInfo {
       server_id:    "studio".to_owned(),
@@ -59,6 +60,7 @@ fn sample_overview_servers() -> Vec<ServerInfo> {
       connected:    false,
       last_read_at: None,
       write_only:   false,
+      host_load:    None,
     },
   ]
 }

@@ -24,6 +24,7 @@ use crate::{
   config::{load_config, Config, HttpMcpServer, McpServer, Project, DEFAULT_INTERVAL_SECONDS},
   domain::{GoalId, PullRequestNumber, PullRequestState, RunSlug, ServerHost},
   events::{backend_started, detect, detect_with_terminations},
+  host_load::{HostLoadCollector, HostLoadSampler},
   mcp::{
     client_config, tools::read_keys, AuxBudget, HttpReadHandle, McpClientRegistry, ReadToolSet, ScopedOptions,
     ToolCallMetrics, ToolError, SHUTDOWN_DEADLINE,
@@ -131,6 +132,8 @@ pub struct Poller {
   tasks_skip:          bool,
   /// stat の 5 成分の取り方（試験の口 `with_file_key`）。
   file_key_fn:         read_keys::FileKeyFn,
+  /// backend が動作するローカルホストの負荷採取器（issue #192）。
+  host_load:           HostLoadCollector,
 }
 
 /// プロジェクトごとの workflow の覚え。
@@ -250,7 +253,14 @@ impl Poller {
       key_settle: Duration::from_secs(2),
       tasks_skip: true,
       file_key_fn: read_keys::default_file_key,
+      host_load: HostLoadCollector::default(),
     }
+  }
+
+  /// ホスト負荷の採取口を差し替える（テスト用）。
+  pub fn with_host_load_sampler(mut self, sampler: Box<dyn HostLoadSampler>) -> Self {
+    self.host_load = HostLoadCollector::new(sampler);
+    self
   }
 
   /// HTTP 読みの期限を差し替える（テスト用）。

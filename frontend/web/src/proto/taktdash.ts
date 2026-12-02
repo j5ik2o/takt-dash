@@ -598,6 +598,92 @@ export function refreshRateToJSON(object: RefreshRate): string {
   }
 }
 
+/** ホスト負荷の取得状態を表す（issue #192）。 */
+export enum HostLoadStatus {
+  /** HOST_LOAD_STATUS_UNSPECIFIED - 未指定・未知の値（旧 backend 互換） */
+  HOST_LOAD_STATUS_UNSPECIFIED = 0,
+  /** HOST_LOAD_STATUS_OK - 取得成功 */
+  HOST_LOAD_STATUS_OK = 1,
+  /** HOST_LOAD_STATUS_UNAVAILABLE - ローカルホストだが取得に失敗した */
+  HOST_LOAD_STATUS_UNAVAILABLE = 2,
+  UNRECOGNIZED = -1,
+}
+
+export function hostLoadStatusFromJSON(object: any): HostLoadStatus {
+  switch (object) {
+    case 0:
+    case "HOST_LOAD_STATUS_UNSPECIFIED":
+      return HostLoadStatus.HOST_LOAD_STATUS_UNSPECIFIED;
+    case 1:
+    case "HOST_LOAD_STATUS_OK":
+      return HostLoadStatus.HOST_LOAD_STATUS_OK;
+    case 2:
+    case "HOST_LOAD_STATUS_UNAVAILABLE":
+      return HostLoadStatus.HOST_LOAD_STATUS_UNAVAILABLE;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return HostLoadStatus.UNRECOGNIZED;
+  }
+}
+
+export function hostLoadStatusToJSON(object: HostLoadStatus): string {
+  switch (object) {
+    case HostLoadStatus.HOST_LOAD_STATUS_UNSPECIFIED:
+      return "HOST_LOAD_STATUS_UNSPECIFIED";
+    case HostLoadStatus.HOST_LOAD_STATUS_OK:
+      return "HOST_LOAD_STATUS_OK";
+    case HostLoadStatus.HOST_LOAD_STATUS_UNAVAILABLE:
+      return "HOST_LOAD_STATUS_UNAVAILABLE";
+    case HostLoadStatus.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
+/** ホスト負荷の異常水準を表す（issue #192）。 */
+export enum HostLoadLevel {
+  /** HOST_LOAD_LEVEL_UNSPECIFIED - 未判定（取得失敗時・旧 backend 互換） */
+  HOST_LOAD_LEVEL_UNSPECIFIED = 0,
+  /** HOST_LOAD_LEVEL_NORMAL - 正常 */
+  HOST_LOAD_LEVEL_NORMAL = 1,
+  /** HOST_LOAD_LEVEL_HIGH - 高負荷（異常水準） */
+  HOST_LOAD_LEVEL_HIGH = 2,
+  UNRECOGNIZED = -1,
+}
+
+export function hostLoadLevelFromJSON(object: any): HostLoadLevel {
+  switch (object) {
+    case 0:
+    case "HOST_LOAD_LEVEL_UNSPECIFIED":
+      return HostLoadLevel.HOST_LOAD_LEVEL_UNSPECIFIED;
+    case 1:
+    case "HOST_LOAD_LEVEL_NORMAL":
+      return HostLoadLevel.HOST_LOAD_LEVEL_NORMAL;
+    case 2:
+    case "HOST_LOAD_LEVEL_HIGH":
+      return HostLoadLevel.HOST_LOAD_LEVEL_HIGH;
+    case -1:
+    case "UNRECOGNIZED":
+    default:
+      return HostLoadLevel.UNRECOGNIZED;
+  }
+}
+
+export function hostLoadLevelToJSON(object: HostLoadLevel): string {
+  switch (object) {
+    case HostLoadLevel.HOST_LOAD_LEVEL_UNSPECIFIED:
+      return "HOST_LOAD_LEVEL_UNSPECIFIED";
+    case HostLoadLevel.HOST_LOAD_LEVEL_NORMAL:
+      return "HOST_LOAD_LEVEL_NORMAL";
+    case HostLoadLevel.HOST_LOAD_LEVEL_HIGH:
+      return "HOST_LOAD_LEVEL_HIGH";
+    case HostLoadLevel.UNRECOGNIZED:
+    default:
+      return "UNRECOGNIZED";
+  }
+}
+
 /** プルリクエストの状態を表す。 */
 export enum PullRequestState {
   /** PULL_REQUEST_STATE_UNSPECIFIED - 未確認・欠損・未知の値（旧 backend 互換） */
@@ -776,6 +862,47 @@ export function operationAnswerReportToJSON(object: OperationAnswerReport): stri
   }
 }
 
+/**
+ * backend が動作するローカルホストの負荷スナップショット（issue #192）。
+ * 秘密情報やプロセス情報を含まないシステム全体の数値指標と取得時刻のみを持つ。
+ */
+export interface HostLoad {
+  /** 取得状態（OK / UNAVAILABLE） */
+  status: HostLoadStatus;
+  /** 負荷を取得（または試行）した時刻 */
+  sampledAt:
+    | Date
+    | undefined;
+  /** 異常水準の判定結果（NORMAL / HIGH） */
+  level: HostLoadLevel;
+  /** CPU 使用率（0.0〜100.0%。初回など未確定時は省略） */
+  cpuUsagePercent?:
+    | number
+    | undefined;
+  /** 実効メモリ使用量（バイト。App + Wired + Compressed） */
+  memoryUsedBytes?:
+    | number
+    | undefined;
+  /** 物理メモリ総量（バイト） */
+  memoryTotalBytes?:
+    | number
+    | undefined;
+  /** load average（1分） */
+  loadAvg1m?:
+    | number
+    | undefined;
+  /** load average（5分） */
+  loadAvg5m?:
+    | number
+    | undefined;
+  /** load average（15分） */
+  loadAvg15m?:
+    | number
+    | undefined;
+  /** CPU 論理コア数（load average 異常判定の基準） */
+  cpuLogicalCores?: number | undefined;
+}
+
 /** 集約対象のサーバーを表す。 */
 export interface Server {
   /** 識別子 */
@@ -792,6 +919,8 @@ export interface Server {
     | undefined;
   /** 書き込み専用（読み取りプロジェクトを持たず、書き込み先としてだけ使われる） */
   writeOnly: boolean;
+  /** ローカルホスト（fileHost: "local"）の負荷。リモート・未宣言サーバーでは省略する。 */
+  hostLoad?: HostLoad | undefined;
 }
 
 /** 集約対象のプロジェクトを表す。 */
@@ -1946,8 +2075,272 @@ export interface ListGoalRegistrationProposalsResponse {
   proposals: GoalRegistrationProposal[];
 }
 
+function createBaseHostLoad(): HostLoad {
+  return {
+    status: 0,
+    sampledAt: undefined,
+    level: 0,
+    cpuUsagePercent: undefined,
+    memoryUsedBytes: undefined,
+    memoryTotalBytes: undefined,
+    loadAvg1m: undefined,
+    loadAvg5m: undefined,
+    loadAvg15m: undefined,
+    cpuLogicalCores: undefined,
+  };
+}
+
+export const HostLoad: MessageFns<HostLoad> = {
+  encode(message: HostLoad, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.status !== 0) {
+      writer.uint32(8).int32(message.status);
+    }
+    if (message.sampledAt !== undefined) {
+      Timestamp.encode(toTimestamp(message.sampledAt), writer.uint32(18).fork()).join();
+    }
+    if (message.level !== 0) {
+      writer.uint32(24).int32(message.level);
+    }
+    if (message.cpuUsagePercent !== undefined) {
+      writer.uint32(33).double(message.cpuUsagePercent);
+    }
+    if (message.memoryUsedBytes !== undefined) {
+      writer.uint32(40).uint64(message.memoryUsedBytes);
+    }
+    if (message.memoryTotalBytes !== undefined) {
+      writer.uint32(48).uint64(message.memoryTotalBytes);
+    }
+    if (message.loadAvg1m !== undefined) {
+      writer.uint32(57).double(message.loadAvg1m);
+    }
+    if (message.loadAvg5m !== undefined) {
+      writer.uint32(65).double(message.loadAvg5m);
+    }
+    if (message.loadAvg15m !== undefined) {
+      writer.uint32(73).double(message.loadAvg15m);
+    }
+    if (message.cpuLogicalCores !== undefined) {
+      writer.uint32(80).uint32(message.cpuLogicalCores);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): HostLoad {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseHostLoad();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 8) {
+              break;
+            }
+
+            message.status = reader.int32() as any;
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.sampledAt = fromTimestamp(Timestamp.decode(reader, reader.uint32()));
+            continue;
+          }
+          case 3: {
+            if (tag !== 24) {
+              break;
+            }
+
+            message.level = reader.int32() as any;
+            continue;
+          }
+          case 4: {
+            if (tag !== 33) {
+              break;
+            }
+
+            message.cpuUsagePercent = reader.double();
+            continue;
+          }
+          case 5: {
+            if (tag !== 40) {
+              break;
+            }
+
+            message.memoryUsedBytes = longToNumber(reader.uint64());
+            continue;
+          }
+          case 6: {
+            if (tag !== 48) {
+              break;
+            }
+
+            message.memoryTotalBytes = longToNumber(reader.uint64());
+            continue;
+          }
+          case 7: {
+            if (tag !== 57) {
+              break;
+            }
+
+            message.loadAvg1m = reader.double();
+            continue;
+          }
+          case 8: {
+            if (tag !== 65) {
+              break;
+            }
+
+            message.loadAvg5m = reader.double();
+            continue;
+          }
+          case 9: {
+            if (tag !== 73) {
+              break;
+            }
+
+            message.loadAvg15m = reader.double();
+            continue;
+          }
+          case 10: {
+            if (tag !== 80) {
+              break;
+            }
+
+            message.cpuLogicalCores = reader.uint32();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): HostLoad {
+    return {
+      status: isSet(object.status) ? hostLoadStatusFromJSON(object.status) : 0,
+      sampledAt: isSet(object.sampledAt)
+        ? fromJsonTimestamp(object.sampledAt)
+        : isSet(object.sampled_at)
+        ? fromJsonTimestamp(object.sampled_at)
+        : undefined,
+      level: isSet(object.level) ? hostLoadLevelFromJSON(object.level) : 0,
+      cpuUsagePercent: isSet(object.cpuUsagePercent)
+        ? globalThis.Number(object.cpuUsagePercent)
+        : isSet(object.cpu_usage_percent)
+        ? globalThis.Number(object.cpu_usage_percent)
+        : undefined,
+      memoryUsedBytes: isSet(object.memoryUsedBytes)
+        ? globalThis.Number(object.memoryUsedBytes)
+        : isSet(object.memory_used_bytes)
+        ? globalThis.Number(object.memory_used_bytes)
+        : undefined,
+      memoryTotalBytes: isSet(object.memoryTotalBytes)
+        ? globalThis.Number(object.memoryTotalBytes)
+        : isSet(object.memory_total_bytes)
+        ? globalThis.Number(object.memory_total_bytes)
+        : undefined,
+      loadAvg1m: isSet(object.loadAvg1m)
+        ? globalThis.Number(object.loadAvg1m)
+        : isSet(object.load_avg_1m)
+        ? globalThis.Number(object.load_avg_1m)
+        : undefined,
+      loadAvg5m: isSet(object.loadAvg5m)
+        ? globalThis.Number(object.loadAvg5m)
+        : isSet(object.load_avg_5m)
+        ? globalThis.Number(object.load_avg_5m)
+        : undefined,
+      loadAvg15m: isSet(object.loadAvg15m)
+        ? globalThis.Number(object.loadAvg15m)
+        : isSet(object.load_avg_15m)
+        ? globalThis.Number(object.load_avg_15m)
+        : undefined,
+      cpuLogicalCores: isSet(object.cpuLogicalCores)
+        ? globalThis.Number(object.cpuLogicalCores)
+        : isSet(object.cpu_logical_cores)
+        ? globalThis.Number(object.cpu_logical_cores)
+        : undefined,
+    };
+  },
+
+  toJSON(message: HostLoad): unknown {
+    const obj: any = {};
+    if (message.status !== 0) {
+      obj.status = hostLoadStatusToJSON(message.status);
+    }
+    if (message.sampledAt !== undefined) {
+      obj.sampledAt = message.sampledAt.toISOString();
+    }
+    if (message.level !== 0) {
+      obj.level = hostLoadLevelToJSON(message.level);
+    }
+    if (message.cpuUsagePercent !== undefined) {
+      obj.cpuUsagePercent = floatToJson(message.cpuUsagePercent);
+    }
+    if (message.memoryUsedBytes !== undefined) {
+      obj.memoryUsedBytes = Math.round(message.memoryUsedBytes);
+    }
+    if (message.memoryTotalBytes !== undefined) {
+      obj.memoryTotalBytes = Math.round(message.memoryTotalBytes);
+    }
+    if (message.loadAvg1m !== undefined) {
+      obj.loadAvg1m = floatToJson(message.loadAvg1m);
+    }
+    if (message.loadAvg5m !== undefined) {
+      obj.loadAvg5m = floatToJson(message.loadAvg5m);
+    }
+    if (message.loadAvg15m !== undefined) {
+      obj.loadAvg15m = floatToJson(message.loadAvg15m);
+    }
+    if (message.cpuLogicalCores !== undefined) {
+      obj.cpuLogicalCores = Math.round(message.cpuLogicalCores);
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<HostLoad>, I>>(base?: I): HostLoad {
+    return HostLoad.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<HostLoad>, I>>(object: I): HostLoad {
+    const message = createBaseHostLoad();
+    message.status = object.status ?? 0;
+    message.sampledAt = object.sampledAt ?? undefined;
+    message.level = object.level ?? 0;
+    message.cpuUsagePercent = object.cpuUsagePercent ?? undefined;
+    message.memoryUsedBytes = object.memoryUsedBytes ?? undefined;
+    message.memoryTotalBytes = object.memoryTotalBytes ?? undefined;
+    message.loadAvg1m = object.loadAvg1m ?? undefined;
+    message.loadAvg5m = object.loadAvg5m ?? undefined;
+    message.loadAvg15m = object.loadAvg15m ?? undefined;
+    message.cpuLogicalCores = object.cpuLogicalCores ?? undefined;
+    return message;
+  },
+};
+
 function createBaseServer(): Server {
-  return { serverId: "", name: "", kind: "", connected: false, lastReadAt: undefined, writeOnly: false };
+  return {
+    serverId: "",
+    name: "",
+    kind: "",
+    connected: false,
+    lastReadAt: undefined,
+    writeOnly: false,
+    hostLoad: undefined,
+  };
 }
 
 export const Server: MessageFns<Server> = {
@@ -1969,6 +2362,9 @@ export const Server: MessageFns<Server> = {
     }
     if (message.writeOnly !== false) {
       writer.uint32(56).bool(message.writeOnly);
+    }
+    if (message.hostLoad !== undefined) {
+      HostLoad.encode(message.hostLoad, writer.uint32(66).fork()).join();
     }
     return writer;
   },
@@ -2034,6 +2430,14 @@ export const Server: MessageFns<Server> = {
             message.writeOnly = reader.bool();
             continue;
           }
+          case 8: {
+            if (tag !== 66) {
+              break;
+            }
+
+            message.hostLoad = HostLoad.decode(reader, reader.uint32());
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -2066,6 +2470,11 @@ export const Server: MessageFns<Server> = {
         : isSet(object.write_only)
         ? globalThis.Boolean(object.write_only)
         : false,
+      hostLoad: isSet(object.hostLoad)
+        ? HostLoad.fromJSON(object.hostLoad)
+        : isSet(object.host_load)
+        ? HostLoad.fromJSON(object.host_load)
+        : undefined,
     };
   },
 
@@ -2089,6 +2498,9 @@ export const Server: MessageFns<Server> = {
     if (message.writeOnly !== false) {
       obj.writeOnly = message.writeOnly;
     }
+    if (message.hostLoad !== undefined) {
+      obj.hostLoad = HostLoad.toJSON(message.hostLoad);
+    }
     return obj;
   },
 
@@ -2103,6 +2515,9 @@ export const Server: MessageFns<Server> = {
     message.connected = object.connected ?? false;
     message.lastReadAt = object.lastReadAt ?? undefined;
     message.writeOnly = object.writeOnly ?? false;
+    message.hostLoad = (object.hostLoad !== undefined && object.hostLoad !== null)
+      ? HostLoad.fromPartial(object.hostLoad)
+      : undefined;
     return message;
   },
 };
@@ -13730,6 +14145,10 @@ export const TaktDashServiceClient = makeGenericClientConstructor(
   service: typeof TaktDashServiceService;
   serviceName: string;
 };
+
+function floatToJson(value: number | null | undefined): number | string | null | undefined {
+  return typeof value === "number" && !globalThis.Number.isFinite(value) ? globalThis.String(value) : value;
+}
 
 type Builtin = Date | Function | Uint8Array | string | number | boolean | undefined;
 

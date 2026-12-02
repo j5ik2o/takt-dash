@@ -79,6 +79,7 @@
 | HTTP 読み構成（書込専用カード・混在） | `shared-writer` | `mac-mini-read: "local"`, `spark-read: "dgx"` | 両方から `writeServer: "shared-writer"` | 規則 2（`W` に `Remote` 混在）→ **`false`** |
 | リモートサーバー | `dgx-spark` | `dgx-spark: "dgx-spark"` | `server: "dgx-spark"` | 規則 1 → **`false`** |
 | `fileHost` 全面省略（旧設定） | `mac-mini` | すべて省略 (`Unknown`) | `server: "mac-mini"` | 規則 1/2 とも不成立 → **`false`** |
+| ローカル読取→リモート書込（書込側 `fileHost` 省略） | `remote-writer` | `mac-mini-read: "local"`, `remote-writer`: 省略(`Unknown`) | `server: "mac-mini-read"`, `writeServer: "remote-writer"` | 規則 2 が `true` になり得るため、リモート書込サーバーには必ず `fileHost: "<host-id>"`（または `{ "remote": "<host-id>" }`）を明示宣言する |
 
 ### 3.3 判定上の追加不変条件
 
@@ -378,8 +379,8 @@ backend の純粋関数 `evaluate_host_load_level` で判定し、`HostLoad.leve
 2. **フォールバックとサイクル分離**：
    - `HostLoadSampler` が `Err` を返しても `read_cycle_once` が `Ok` で完走し `Unavailable` が記録されること。
    - 全プロジェクト読み取り失敗（`Unresponsive`）時でもローカルサーバーの `host_load` が最新値で公開されること。
-3. **キー空間整合・ローカル / リモート判定（§3.2 全 6 パターン）**：
-   - stdio ローカル、HTTP 読み（読みカード / 書込専用カード・`fileHost` 省略 / 書込専用カード・混在）、リモート、全面省略の各パターンで `assemble_servers` の `host_load` 有無を検証。
+3. **キー空間整合・ローカル / リモート判定（§3.2 全パターン）**：
+   - stdio ローカル、HTTP 読み（読みカード / 書込専用カード・`fileHost` 省略 / 書込専用カード・混在 / 書込専用カードに `Remote` 明示宣言）、リモート、全面省略の各パターンで `assemble_servers` の `host_load` 有無を検証。
    - 設定リロードで `Local → Remote` に変わった際に即座に `host_load = None` になること。
    - `StoreSignature`：`NORMAL ↔ HIGH` / `OK ↔ UNAVAILABLE` で変化検知し、正常時の数値微変動では不要発火しないこと。
 4. **macOS 実機テスト（`#[cfg(target_os = "macos")]`）**：

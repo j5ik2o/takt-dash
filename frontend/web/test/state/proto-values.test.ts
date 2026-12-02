@@ -11,6 +11,8 @@ import {
   ConversationSpeaker,
   ExecutionStatus,
   GoalStatus,
+  HostLoadLevel,
+  HostLoadStatus,
   InquiryKind,
   OperationAnswerReport,
   PendingDecisionType,
@@ -21,6 +23,8 @@ import {
   conversationSpeakerFromJSON,
   executionStatusFromJSON,
   goalStatusFromJSON,
+  hostLoadLevelFromJSON,
+  hostLoadStatusFromJSON,
   inquiryKindFromJSON,
   pendingDecisionTypeFromJSON,
   pullRequestStateFromJSON,
@@ -33,6 +37,8 @@ import {
   CONVERSATION_SPEAKER,
   EXECUTION_STATUS,
   GOAL_STATUS,
+  HOST_LOAD_LEVEL,
+  HOST_LOAD_STATUS,
   INQUIRY_KIND,
   OPERATION_ANSWER_REPORT,
   PENDING_DECISION_TYPE,
@@ -107,6 +113,14 @@ test("proto-values は生成コードの enum と一致する", () => {
   assert.equal(PULL_REQUEST_STATE.OPEN, PullRequestState.PULL_REQUEST_STATE_OPEN);
   assert.equal(PULL_REQUEST_STATE.CLOSED, PullRequestState.PULL_REQUEST_STATE_CLOSED);
   assert.equal(PULL_REQUEST_STATE.MERGED, PullRequestState.PULL_REQUEST_STATE_MERGED);
+
+  assert.equal(HOST_LOAD_STATUS.UNSPECIFIED, HostLoadStatus.HOST_LOAD_STATUS_UNSPECIFIED);
+  assert.equal(HOST_LOAD_STATUS.OK, HostLoadStatus.HOST_LOAD_STATUS_OK);
+  assert.equal(HOST_LOAD_STATUS.UNAVAILABLE, HostLoadStatus.HOST_LOAD_STATUS_UNAVAILABLE);
+
+  assert.equal(HOST_LOAD_LEVEL.UNSPECIFIED, HostLoadLevel.HOST_LOAD_LEVEL_UNSPECIFIED);
+  assert.equal(HOST_LOAD_LEVEL.NORMAL, HostLoadLevel.HOST_LOAD_LEVEL_NORMAL);
+  assert.equal(HOST_LOAD_LEVEL.HIGH, HostLoadLevel.HOST_LOAD_LEVEL_HIGH);
 });
 
 test("enumFromWire は生成コードの名称→数値の対応と一致する（受信した toJSON の列挙型を復元する）", () => {
@@ -118,6 +132,8 @@ test("enumFromWire は生成コードの名称→数値の対応と一致する�
     { wire: "InquiryKind", generated: InquiryKind, fromJSON: inquiryKindFromJSON },
     { wire: "PendingDecisionType", generated: PendingDecisionType, fromJSON: pendingDecisionTypeFromJSON },
     { wire: "ConnectionState", generated: ConnectionState, fromJSON: connectionStateFromJSON },
+    { wire: "HostLoadStatus", generated: HostLoadStatus, fromJSON: hostLoadStatusFromJSON },
+    { wire: "HostLoadLevel", generated: HostLoadLevel, fromJSON: hostLoadLevelFromJSON },
     { wire: "ConversationSpeaker", generated: ConversationSpeaker, fromJSON: conversationSpeakerFromJSON },
     { wire: "PullRequestState", generated: PullRequestState, fromJSON: pullRequestStateFromJSON },
   ];

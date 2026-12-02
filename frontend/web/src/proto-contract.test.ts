@@ -7,6 +7,9 @@ import {
   type BuildInfo,
   type DashboardState,
   type GetRunDetailRequest,
+  type HostLoad,
+  HostLoadLevel,
+  HostLoadStatus,
   type PendingDecision,
   PendingDecisionType,
 } from "./proto/taktdash";
@@ -16,7 +19,20 @@ export type ProtoContract = {
   inquiry: PendingDecision;
   runDetail: GetRunDetailRequest;
   buildInfo: BuildInfo;
+  hostLoad: HostLoad;
 };
+
+export const hostLoadStatuses: HostLoadStatus[] = [
+  HostLoadStatus.HOST_LOAD_STATUS_UNSPECIFIED,
+  HostLoadStatus.HOST_LOAD_STATUS_OK,
+  HostLoadStatus.HOST_LOAD_STATUS_UNAVAILABLE,
+];
+
+export const hostLoadLevels: HostLoadLevel[] = [
+  HostLoadLevel.HOST_LOAD_LEVEL_UNSPECIFIED,
+  HostLoadLevel.HOST_LOAD_LEVEL_NORMAL,
+  HostLoadLevel.HOST_LOAD_LEVEL_HIGH,
+];
 
 export const pendingDecisionTypes: PendingDecisionType[] = [
   PendingDecisionType.PENDING_DECISION_TYPE_UNSPECIFIED,

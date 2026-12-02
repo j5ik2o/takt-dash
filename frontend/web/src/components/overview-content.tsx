@@ -9,7 +9,9 @@ import { decisionHref, projectHref, serverAnchorId } from "../state/anchors";
 import { readCountText } from "../state/read-coverage";
 import type { BackendUnavailableSituation } from "../grpc/client";
 import { projectWorkflowProgress, workflowProgressSource } from "../state/workflow-progress-view";
+import { isHighHostLoad } from "../state/host-load";
 import { BackendUnavailableNotice } from "./backend-unavailable-notice";
+import { HostLoadSummary } from "./host-load-summary";
 import { WorkflowProgressCard } from "./workflow-progress-card";
 
 type OverviewContentProps = {
@@ -115,6 +117,9 @@ export function OverviewContent({
             {view.unresponsiveProjects.map((project) => (
               <p key={`project-${project.name}`}>{project.name} から応答がありません。</p>
             ))}
+            {view.highLoadServers.map((server) => (
+              <p key={`host-load-${server.serverId}`}>{server.name} のホスト負荷が高水準です。</p>
+            ))}
             {view.silentRunCount > 0 ? (
               <p>ログが止まっている run が {view.silentRunCount}件あります。</p>
             ) : null}
@@ -219,7 +224,11 @@ export function OverviewContent({
         <div className="l-cluster server-strip">
           <h2 id="h-servers">サーバー</h2>
           {view.servers.map(({ server, state, stateLabel, notRespondingProjects }) => (
-            <div id={serverAnchorId(server.serverId)} className="l-cluster server-line" key={server.serverId}>
+            <div
+              id={serverAnchorId(server.serverId)}
+              className={`l-cluster server-line${isHighHostLoad(server.hostLoad) ? " host-load-high" : ""}`}
+              key={server.serverId}
+            >
               <span className={`dot ${state}`} aria-hidden="true" />
               <span className="server-name">
                 表示名: {server.name}
@@ -234,6 +243,7 @@ export function OverviewContent({
                     : "takt-mcp からまだ読めていません。"}
               </span>
               <span className={`big-badge ${state}`}>{stateLabel}</span>
+              <HostLoadSummary hostLoad={server.hostLoad} />
               {state === "down" ? (
                 <p className="stale-note">
                   {server.lastReadAt
