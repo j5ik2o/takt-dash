@@ -220,7 +220,11 @@ async fn get_overview_assembles_the_dashboard_state_from_the_store() {
 
   assert_eq!(
     state.thresholds,
-    Some(AnomalyThresholds { pending_decision_stale_minutes: 240, run_log_silent_minutes: 10 })
+    Some(AnomalyThresholds {
+      pending_decision_stale_minutes: 240,
+      run_log_silent_minutes:         10,
+      mergeable_pr_stale_minutes:     Some(30),
+    })
   );
 
   server.stop().await;

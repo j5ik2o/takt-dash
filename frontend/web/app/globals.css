@@ -1441,6 +1441,18 @@ ol.log-tail li {
   padding: var(--space-10) var(--space-16);
 }
 
+.callout-title {
+  margin: 0 0 var(--space-6);
+  font-size: var(--font-size-14);
+  font-weight: 600;
+  color: var(--orange-d);
+}
+
+.stale-pr-callout .pr-title {
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
 .callout-list {
   display: flex;
   flex-direction: column;
@@ -1456,6 +1468,10 @@ ol.log-tail li {
   font-size: var(--font-size-14);
 }
 
+.stale-pr-callout li {
+  grid-template-columns: auto minmax(0, 1fr) auto auto;
+}
+
 .callout li:first-child {
   border-top: none;
 }
@@ -1466,7 +1482,8 @@ ol.log-tail li {
 }
 
 @container (max-width: 560px) {
-  .callout li {
+  .callout li,
+  .stale-pr-callout li {
     grid-template-columns: minmax(0, 1fr);
   }
 }
