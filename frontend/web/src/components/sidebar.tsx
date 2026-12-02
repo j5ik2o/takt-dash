@@ -14,6 +14,7 @@ import {
 } from "../state/dashboard";
 import { toRunCount } from "../state/domain-primitives";
 import { readCountText, readCoverage } from "../state/read-coverage";
+import { sidebarRestoredNoticeText } from "../state/restored-cache";
 
 type SidebarProps = {
   snapshotLoaded: boolean;
@@ -83,9 +84,11 @@ export function Sidebar({
   const readableServers = servers.filter((server) => !server.writeOnly);
   const connectedCount = readableServers.filter((server) => server.connected).length;
   const notResponding = notRespondingProjects(projects ?? []);
+  const restoredNotice = sidebarRestoredNoticeText(projects);
   const footerContent = (
     <>
       <p>最終読み取り時刻 {readAt ? formatClock(readAt) : "不明"}</p>
+      {restoredNotice ? <p className="stale-note">{restoredNotice}</p> : null}
       <p>
         {snapshotLoaded
           ? `${readableServers.length}台中${connectedCount}台から読めています`

@@ -6,4 +6,6 @@ export type ProjectLike = Omit<Project, "concurrency"> & {
   concurrency?: number;
   concurrencyUnknown?: boolean;
   fileHost?: string;
+  restoredFromCache?: boolean;
+  persistedAt?: Date;
 };

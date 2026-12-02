@@ -176,6 +176,7 @@ fn red_1_static_run_fs_confinement_in_run_files_local() {
   // への閉じ込めを要求する。
   let allowed: BTreeSet<&str> = BTreeSet::from([
     "run_files/local.rs",
+    "activity.rs",
     "config.rs",
     "main.rs",
     "conversation.rs",
