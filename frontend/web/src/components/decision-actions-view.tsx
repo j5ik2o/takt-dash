@@ -22,11 +22,13 @@ import {
   type DecisionResult,
 } from "../state/decision-actions";
 import {
+  ConfirmDialog,
   DIALOG_TRIGGERS,
   DecisionTargetDescription,
   DialogActionSection,
   OfflineNote,
   buildConfirmDialogs,
+  withdrawConfirmDialog,
   type DecisionActionsIntent,
   type DialogKind,
 } from "./confirm-dialog";
@@ -101,6 +103,12 @@ export function decideDecisionTransition(input: {
   text: string;
   state: DecisionDialogState;
 }): DecisionTransition {
+  if (
+    input.state.kind === "open" &&
+    (input.intent.type === "answer-option" || input.intent.type === "answer-text")
+  ) {
+    return { kind: "state", state: input.state };
+  }
   const target = input.state.kind === "open" ? input.state.target : null;
   const resolution = resolveDecisionIntent(
     input.decision,
@@ -151,6 +159,7 @@ export function DecisionActionsView({
     "reject-registration": null,
     "answer-report-completed": null,
     "answer-report-unable": null,
+    withdraw: null,
   });
   const previousDialog = useRef<DialogKind | null>(null);
   const pendingRestore = useRef<DialogKind | null>(null);
@@ -191,9 +200,51 @@ export function DecisionActionsView({
     }
   }, [dialog, busy, disconnected]);
 
+  const dialogOpen = dialog !== null;
+  const withdrawTrigger = (
+    <button
+      type="button"
+      disabled={busy || disconnected}
+      ref={(element) => {
+        triggerRefs.current.withdraw = element;
+      }}
+      aria-label="取り下げる"
+      aria-describedby={descriptionId}
+      onClick={() => onAction({ type: "open", dialog: "withdraw" })}
+    >
+      取り下げる
+    </button>
+  );
+  const withdrawDialog =
+    dialog === "withdraw" ? (
+      <ConfirmDialog
+        key="withdraw"
+        {...withdrawConfirmDialog(decision)}
+        busy={busy}
+        disconnected={disconnected}
+        onAction={onAction}
+      />
+    ) : null;
+
   switch (state.kind) {
     case "unavailable":
       return <p className="note">{state.reason}</p>;
+
+    case "withdraw-only":
+      return (
+        <DialogActionSection
+          triggers={DIALOG_TRIGGERS.withdraw}
+          configs={buildConfirmDialogs("withdraw", decision, dialogTarget)}
+          active={dialog}
+          descriptionId={descriptionId}
+          targetLabel={descriptionLabel}
+          note={state.reason}
+          busy={busy}
+          disconnected={disconnected}
+          triggerRefs={triggerRefs}
+          onAction={onAction}
+        />
+      );
 
     case "question-options":
       return (
@@ -203,7 +254,7 @@ export function DecisionActionsView({
             <button
               key={option}
               type="button"
-              disabled={busy || disconnected}
+              disabled={busy || disconnected || dialogOpen}
               aria-label={option}
               aria-describedby={descriptionId}
               onClick={() => onAction({ type: "answer-option", option })}
@@ -211,6 +262,8 @@ export function DecisionActionsView({
               {option}
             </button>
           ))}
+          {withdrawTrigger}
+          {withdrawDialog}
           <OfflineNote disconnected={disconnected} />
         </div>
       );
@@ -221,25 +274,29 @@ export function DecisionActionsView({
           className="actions"
           onSubmit={(event) => {
             event.preventDefault();
-            onAction({ type: "answer-text" });
+            if (!dialogOpen) {
+              onAction({ type: "answer-text" });
+            }
           }}
         >
           <DecisionTargetDescription id={descriptionId} targetLabel={descriptionLabel} />
           <input
             type="text"
             value={text}
-            disabled={busy || disconnected}
+            disabled={busy || disconnected || dialogOpen}
             aria-label={`回答（${targetLabel}）`}
             onChange={(event) => onTextChange(event.target.value)}
           />
           <button
             type="submit"
-            disabled={busy || disconnected || text.trim() === ""}
+            disabled={busy || disconnected || dialogOpen || text.trim() === ""}
             aria-label="回答する"
             aria-describedby={descriptionId}
           >
             回答する
           </button>
+          {withdrawTrigger}
+          {withdrawDialog}
           <OfflineNote disconnected={disconnected} />
         </form>
       );

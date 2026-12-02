@@ -217,7 +217,6 @@ test("作業の依頼は選択肢があっても回答ボタンより優先す�
 
 test("操作に必要な値が欠けた項目は操作不可として理由を返す", () => {
   const cases: Array<[string, PendingDecision]> = [
-    ["ゴールに属さない問い合わせ", inquiryWithoutGoal()],
     ["問い合わせの識別子が空", { ...optionsQuestion(), inquiryId: "" }],
     ["プルリクエストが無いマージ待ち", { ...merge(), pullRequest: undefined }],
     ["ゴール ID が無いマージ待ち", { ...merge(), goalId: undefined }],
@@ -228,6 +227,57 @@ test("操作に必要な値が欠けた項目は操作不可として理由を�
     assert.equal(state.kind, "unavailable", label);
     assert.ok(typeof state.reason === "string" && state.reason.length > 0, `${label} の理由`);
   }
+});
+
+test("ゴールに属さない問い合わせは回答不可だが取り下げアクションを組み立てられる", () => {
+  const standalone = inquiryWithoutGoal();
+  const state = decisionActionState(standalone);
+  assert.equal(state.kind, "withdraw-only");
+  assert.match(state.reason, /ゴールに属さない問い合わせには回答できません/);
+  assert.equal(buildAnswerAction(standalone, { text: "回答" }), undefined);
+
+  const opened = openDecisionDialogState(standalone, "withdraw");
+  assert.equal(opened.kind, "open");
+  assert.deepEqual(opened.target, { kind: "withdraw", inquiryId: standalone.inquiryId });
+
+  const resolved = resolveDecisionIntent(standalone, { type: "confirm", dialog: "withdraw" }, { text: "" }, opened.target ?? undefined);
+  assert.equal(resolved.kind, "submit");
+  assert.deepEqual(resolved.action, {
+    kind: "withdraw",
+    payload: {
+      serverId: standalone.serverId,
+      project: standalone.project,
+      goalId: undefined,
+      inquiryId: standalone.inquiryId,
+    },
+  });
+
+  const stale = resolveDecisionIntent(
+    { ...standalone, inquiryId: "other-id" },
+    { type: "confirm", dialog: "withdraw" },
+    { text: "" },
+    opened.target ?? undefined,
+  );
+  assert.equal(stale.kind, "stale");
+});
+
+test("問い合わせの取り下げ送信は /api/decisions/withdraw へ POST する", async () => {
+  const calls: Array<{ url: string; body: unknown }> = [];
+  const fakeFetch: typeof fetch = async (input, init) => {
+    calls.push({ url: String(input), body: JSON.parse(String(init?.body ?? "{}")) });
+    return new Response(JSON.stringify({ ok: true }), { status: 200 });
+  };
+  const standalone = inquiryWithoutGoal();
+  const opened = openDecisionDialogState(standalone, "withdraw");
+  const resolved = resolveDecisionIntent(standalone, { type: "confirm", dialog: "withdraw" }, { text: "" }, opened.kind === "open" ? (opened.target ?? undefined) : undefined);
+  assert.equal(resolved.kind, "submit");
+  assert.ok(resolved.action);
+
+  const outcome = await submitDecisionAction(resolved.action, fakeFetch, "0123456789abcdef0123456789abcdef");
+  assert.equal(outcome.ok, true);
+  assert.equal(outcome.message, "問い合わせを取り下げました。");
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0]!.url, "/api/decisions/withdraw");
 });
 
 test("自由記述の回答は問い合わせの識別子と本文を持つ", () => {

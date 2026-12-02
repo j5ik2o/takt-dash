@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
   config::StdioMcpServer,
-  domain::{GoalId, InquiryId, MergeUntil, ProjectName, PullRequestNumber, RunSlug, TaskName},
+  domain::{GoalId, ProjectName, RunSlug, TaskName},
   model::{
     GoalDetail, GoalEntry, GoalQuestionEntry, GoalTaskEntry, GoalWorkLogEntry, InquiryEntry, ProjectSnapshot, RunEntry,
     TaskDetail, TaskEntry, TaskStatus, TerminalReads,
@@ -38,6 +38,7 @@ mod run;
 mod scoped;
 mod sets;
 mod summary_cache;
+mod writes;
 
 use self::{
   goal::{
@@ -45,7 +46,7 @@ use self::{
     parse_goal_work_log, parse_inquiry, parse_task, parse_task_detail, prev_inquiries, resolve_awaiting_merge_at,
     resolve_inquiry, ParsedInquiry, TaskLinkFields,
   },
-  parse::{domain_value, optional_string, required_string, string_field, Page},
+  parse::{domain_value, optional_string, string_field, Page},
   previous::{call_outcome, degrades_to_previous, is_terminal, is_timeout, is_unchanged_terminal_goal, previous_run},
   run::{ensure_response_run, parse_remote_run, step_entries, step_log_entries, step_log_next_offset},
   summary_cache::{goal_summaries, GoalSummaryKey},
@@ -55,6 +56,7 @@ pub use self::{
   run::RemoteRun,
   scoped::{ReadScope, ScopedOptions, ScopedRead},
   sets::{ReadToolSet, WriteToolSet},
+  writes::MergeGoalPrResult,
 };
 
 /// 一覧読み取り（ゴール・タスク）の期限。応答が大きく、2026-11-17 の本番実測では
@@ -882,52 +884,6 @@ impl<'a> ToolSetCore<'a> {
     }
     Err(ToolError::Parse("takt_list_tasks のページ追従が上限に達しました".to_owned()))
   }
-
-  /// 問い合わせへ回答する。`answer` は takt の `answer` オブジェクト（例: `{"text": "..."}`）。
-  /// 応答の `questionId` を返します。takt の入力契約では `goalId` は必須（UUID）なので、
-  /// `goal_id` は必須の引数として受け取ります。
-  pub async fn answer_goal_question(
-    &mut self,
-    goal_id: &GoalId,
-    question_id: &InquiryId,
-    answer: Value,
-  ) -> Result<InquiryId, ToolError> {
-    let value = self
-      .call_json(
-        "takt_answer_goal_question",
-        json!({ "goalId": goal_id.as_str(), "questionId": question_id.as_str(), "answer": answer }),
-      )
-      .await?;
-    let question_id = optional_string(&value, "questionId")
-      .ok_or_else(|| ToolError::Parse("takt_answer_goal_question の応答に questionId がありません".to_owned()))?;
-    domain_value("inquiry ID", InquiryId::try_from(question_id.as_str()))
-  }
-
-  /// プルリクエストのマージを承認する。依頼したタスク名とワークフローを返します。
-  pub async fn merge_goal_pr(
-    &mut self,
-    goal_id: &GoalId,
-    pr_number: PullRequestNumber,
-    until: MergeUntil,
-  ) -> Result<MergeGoalPrResult, ToolError> {
-    let value = self
-      .call_json(
-        "takt_merge_goal_pr",
-        json!({ "goalId": goal_id.as_str(), "prNumber": pr_number.get(), "until": until.as_str() }),
-      )
-      .await?;
-    Ok(MergeGoalPrResult {
-      task_name: domain_value("タスク名", TaskName::try_from(required_string(&value, "taskName")?.as_str()))?,
-      workflow:  required_string(&value, "workflow")?,
-    })
-  }
-}
-
-/// takt_merge_goal_pr の結果。
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct MergeGoalPrResult {
-  pub task_name: TaskName,
-  pub workflow:  String,
 }
 
 #[cfg(test)]
