@@ -24,6 +24,7 @@ test:
 	cargo test --workspace
 	npm --prefix frontend/web run test
 	python3 tools/repo-gate/repo_gate_test.py
+	python3 tools/repo-gate/repo_gate.py --root . --skip-make
 	python3 tools/test-summary/test_summary_test.py
 	python3 tools/coverage/coverage_threshold_test.py
 	python3 tools/coverage/coverage_wiring_test.py

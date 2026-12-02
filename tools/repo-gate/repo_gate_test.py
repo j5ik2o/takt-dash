@@ -211,6 +211,7 @@ jobs:
           node-version: 22
       - run: make done
       - run: npm ci
+      - run: npm run test:aislop
       - run: node scripts/aislop-check-bootstrap.mjs check
 """
 
@@ -2156,6 +2157,40 @@ def test_ci_must_call_aislop_gate() -> None:
             assert_failure(sandbox, label, "ci-runs-make-done", snippet)
 
 
+def test_ci_must_call_aislop_test() -> None:
+    """CI から aislop 自己テスト（npm run test:aislop）を呼ぶ。"""
+    aislop_test_run = "      - run: npm run test:aislop\n"
+    cases = {
+        "aislop 自己テストを呼ばない": (
+            CI.replace(aislop_test_run, ""),
+            "npm run test:aislop",
+        ),
+        "チェックアウトの前に aislop 自己テストを呼ぶ": (
+            CI.replace(aislop_test_run, "").replace(
+                "      - uses: actions/checkout@v5\n",
+                aislop_test_run + "      - uses: actions/checkout@v5\n",
+            ),
+            "自己テストをチェックアウトより前に呼んでいます",
+        ),
+        "aislop 自己テストの失敗を || true で潰す": (
+            CI.replace(aislop_test_run, "      - run: npm run test:aislop || true\n"),
+            "npm run test:aislop",
+        ),
+        "aislop 自己テストに continue-on-error: true を付ける": (
+            CI.replace(
+                aislop_test_run,
+                "      - run: npm run test:aislop\n        continue-on-error: true\n",
+            ),
+            "npm run test:aislop",
+        ),
+    }
+    for label, (ci, snippet) in cases.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, ci=ci)
+            stub_external_tools(sandbox)
+            assert_failure(sandbox, label, "ci-runs-make-done", snippet)
+
+
 def test_ci_checkout_order_is_per_job() -> None:
     """チェックアウト順はジョブ単位で判定する。
 
@@ -3221,6 +3256,7 @@ def main() -> int:
         test_aislop_gate_success_must_complete,
         test_ci_must_run_make_done_with_toolchains,
         test_ci_must_call_aislop_gate,
+        test_ci_must_call_aislop_test,
         test_ci_aislop_gate_command_must_invoke_the_check,
         test_ci_aislop_gate_command_must_return_the_check_failure,
         test_ci_aislop_gate_accepts_multiline_run_with_comment,

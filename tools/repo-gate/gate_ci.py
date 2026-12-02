@@ -1,7 +1,13 @@
 """.github/workflows/ の CI が make done と aislop のゲートを呼び、ツールチェーンを用意するかを検査する。"""
 import re
 
-from gate_aislop import AISLOP_CHECK_COMMAND, AISLOP_FAILURE_NOTE, invokes_aislop_check
+from gate_aislop import (
+    AISLOP_CHECK_COMMAND,
+    AISLOP_FAILURE_NOTE,
+    AISLOP_TEST_COMMAND,
+    invokes_aislop_check,
+    invokes_aislop_test,
+)
 from gate_common import GateError, read_workflow
 
 
@@ -27,10 +33,14 @@ def check_ci(root):
         # ジョブ自身に checkout が無くても合格してしまう。
         aislop_misordered_jobs = []
         aislop_ordered_jobs = []
+        aislop_test_misordered_jobs = []
+        aislop_test_ordered_jobs = []
         for job_id, job in (workflow.get("jobs") or {}).items():
             checkout_seen = False
             job_calls_aislop = False
             job_aislop_ordered = False
+            job_calls_aislop_test = False
+            job_aislop_test_ordered = False
             for step in job.get("steps") or []:
                 if not isinstance(step, dict):
                     continue
@@ -56,15 +66,22 @@ def check_ci(root):
                 ):
                     continue
                 ordered_runs.append(run)
-                if not invokes_aislop_check(run):
-                    continue
-                job_calls_aislop = True
-                if checkout_seen:
-                    job_aislop_ordered = True
-                else:
-                    aislop_misordered_jobs.append(job_id)
+                if invokes_aislop_check(run):
+                    job_calls_aislop = True
+                    if checkout_seen:
+                        job_aislop_ordered = True
+                    else:
+                        aislop_misordered_jobs.append(job_id)
+                if invokes_aislop_test(run):
+                    job_calls_aislop_test = True
+                    if checkout_seen:
+                        job_aislop_test_ordered = True
+                    else:
+                        aislop_test_misordered_jobs.append(job_id)
             if job_calls_aislop:
                 aislop_ordered_jobs.append(job_aislop_ordered)
+            if job_calls_aislop_test:
+                aislop_test_ordered_jobs.append(job_aislop_test_ordered)
         make_done = [
             line
             for run in ordered_runs
@@ -74,6 +91,7 @@ def check_ci(root):
         if not make_done:
             continue
         aislop_called = bool(aislop_ordered_jobs)
+        aislop_test_called = bool(aislop_test_ordered_jobs)
         problems = []
         if not has_stable:
             problems.append("Rust の stable をセットアップしていません")
@@ -88,6 +106,13 @@ def check_ci(root):
             )
         elif aislop_misordered_jobs:
             problems.append("aislop のゲートをチェックアウトより前に呼んでいます")
+        if not aislop_test_called:
+            problems.append(
+                f"aislop の自己テスト（{AISLOP_TEST_COMMAND}）を呼んでいません"
+                f"（{AISLOP_FAILURE_NOTE}）"
+            )
+        elif aislop_test_misordered_jobs:
+            problems.append("aislop の自己テストをチェックアウトより前に呼んでいます")
         found.append({"file": str(path.relative_to(root)), "problems": problems})
 
     if not found:

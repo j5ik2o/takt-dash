@@ -3,10 +3,32 @@ from gate_shell import REDIRECTION, SHELL_KEYWORDS, contains_unquoted, is_shell_
 
 AISLOP_CHECK_COMMAND = "scripts/aislop-check-bootstrap.mjs check"
 AISLOP_CHECK_INVOCATION = ["node", "scripts/aislop-check-bootstrap.mjs", "check"]
+AISLOP_TEST_COMMAND = "npm run test:aislop"
+AISLOP_TEST_INVOCATIONS = (
+    ["npm", "run", "test:aislop"],
+    ["node", "scripts/aislop-check-bootstrap.mjs", "test"],
+)
 AISLOP_FAILURE_NOTE = (
     "|| true・; true・パイプ・後続のコマンドなどでチェックの失敗を潰す記述は、"
     "実行とみなしません"
 )
+
+
+def _invokes_command(command, invocations):
+    try:
+        tokens = shell_tokens(command)
+    except ValueError:
+        return False
+    for invocation in invocations:
+        width = len(invocation)
+        if any(
+            tokens[index : index + width] == invocation
+            and starts_command_list_item(tokens[:index])
+            and ends_command_list(tokens[index + width :])
+            for index in range(len(tokens))
+        ):
+            return True
+    return False
 
 
 def invokes_aislop_check(command):
@@ -21,17 +43,12 @@ def invokes_aislop_check(command):
     失敗が返ることを記述だけから確かめられる形に限る保守的な判定である。echo の引数・
     引用符内の文字列・コメントは単純コマンドの先頭にならないため、実行とみなさない。
     """
-    try:
-        tokens = shell_tokens(command)
-    except ValueError:
-        return False
-    width = len(AISLOP_CHECK_INVOCATION)
-    return any(
-        tokens[index : index + width] == AISLOP_CHECK_INVOCATION
-        and starts_command_list_item(tokens[:index])
-        and ends_command_list(tokens[index + width :])
-        for index in range(len(tokens))
-    )
+    return _invokes_command(command, (AISLOP_CHECK_INVOCATION,))
+
+
+def invokes_aislop_test(command):
+    """コマンド文字列が aislop 自己テストを起動し、その失敗を呼び出し元へ返すかを判定する。"""
+    return _invokes_command(command, AISLOP_TEST_INVOCATIONS)
 
 
 def starts_command_list_item(preceding):
