@@ -152,6 +152,25 @@ impl<'a> WriteToolSet<'a> {
     self.core.answer_goal_question(goal_id, question_id, answer).await
   }
 
+  /// ゴールに属する未回答の質問を取り下げる。
+  pub async fn withdraw_goal_question(
+    &mut self,
+    goal_id: &GoalId,
+    question_id: &InquiryId,
+    reason: Option<&str>,
+  ) -> Result<InquiryId, ToolError> {
+    self.core.withdraw_goal_question(goal_id, question_id, reason).await
+  }
+
+  /// ゴールに属さない未回答の問い合わせを取り下げる。
+  pub async fn withdraw_standalone_inquiry(
+    &mut self,
+    inquiry_id: &InquiryId,
+    reason: &str,
+  ) -> Result<InquiryId, ToolError> {
+    self.core.withdraw_standalone_inquiry(inquiry_id, reason).await
+  }
+
   /// ゴール登録案を承認する。
   pub async fn approve_goal_registration(
     &mut self,
