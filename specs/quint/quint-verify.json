@@ -10,6 +10,15 @@
       "full_timeout_sec": 90
     },
     {
+      "spec": "specs/quint/backend-shutdown-deadline/shutdownDeadline.qnt",
+      "main": "fixed",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 60,
+      "full_max_steps": 8,
+      "full_timeout_sec": 120
+    },
+    {
       "spec": "specs/quint/decision-offline-actions/offlineActions.qnt",
       "main": "fixed",
       "invariant": "safety",
@@ -26,6 +35,33 @@
       "timeout_sec": 60,
       "full_max_steps": 10,
       "full_timeout_sec": 90
+    },
+    {
+      "spec": "specs/quint/decision-write-retry/writeRetry.qnt",
+      "main": "fixed",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 60,
+      "full_max_steps": 6,
+      "full_timeout_sec": 120
+    },
+    {
+      "spec": "specs/quint/mcp-child-process/childProcess.qnt",
+      "main": "current",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 90,
+      "full_max_steps": 5,
+      "full_timeout_sec": 120
+    },
+    {
+      "spec": "specs/quint/mcp-http-session/httpSession.qnt",
+      "main": "fixed",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 60,
+      "full_max_steps": 6,
+      "full_timeout_sec": 120
     },
     {
       "spec": "specs/quint/mcp-http-session-endpoint/sessionEndpoint.qnt",
@@ -55,6 +91,15 @@
       "full_timeout_sec": 90
     },
     {
+      "spec": "specs/quint/refresh-demand/refreshDemand.qnt",
+      "main": "fixedVerify",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 90,
+      "full_max_steps": 5,
+      "full_timeout_sec": 120
+    },
+    {
       "spec": "specs/quint/review-thread-ack/reviewThreadAck.qnt",
       "main": "fixed",
       "invariant": "safety",
@@ -62,6 +107,24 @@
       "timeout_sec": 60,
       "full_max_steps": 5,
       "full_timeout_sec": 90
+    },
+    {
+      "spec": "specs/quint/run-detail-deadline/runDetailDeadline.qnt",
+      "main": "fixed",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 60,
+      "full_max_steps": 10,
+      "full_timeout_sec": 90
+    },
+    {
+      "spec": "specs/quint/state-stream-relay/stateStreamRelay.qnt",
+      "main": "fixedVerify",
+      "invariant": "safety",
+      "max_steps": 5,
+      "timeout_sec": 90,
+      "full_max_steps": 5,
+      "full_timeout_sec": 120
     },
     {
       "spec": "specs/quint/state-stream-watchdog/stateStreamWatchdog.qnt",

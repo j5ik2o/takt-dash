@@ -6,28 +6,36 @@
 module refreshDemand_test {
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = true) as after from "./refreshDemand"
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6) as after from "./refreshDemand"
   import refreshDemand(ACQUIRE_AFTER_INITIAL = false, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = true) as mAcquireEarly from "./refreshDemand"
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6) as mAcquireEarly from "./refreshDemand"
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = false, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = true) as mExpiryKeepsTask from "./refreshDemand"
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6) as mExpiryKeepsTask from "./refreshDemand"
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = false, RECOMPUTE = true,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = true) as mNoPostAssemblyCheck from "./refreshDemand"
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6) as mNoPostAssemblyCheck from "./refreshDemand"
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = false,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = true) as mFixedAtStart from "./refreshDemand"
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6) as mFixedAtStart from "./refreshDemand"
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
-    POLLER_REWAKE = false, SHARED_ATTEMPTS = true) as mNoRewake from "./refreshDemand"
+    POLLER_REWAKE = false, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6) as mNoRewake from "./refreshDemand"
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = true,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = false) as mResetAttempts from "./refreshDemand"
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = false,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6) as mResetAttempts from "./refreshDemand"
   import refreshDemand(ACQUIRE_AFTER_INITIAL = true, REJECT_STALE = true, CLOSE_SUPERSEDED = true, OWNER_CHECK = false,
     RELEASE_ON_CLOSE = true, EXPIRY_URGENT = true, EXPIRY_CLOSES = true, CHECK_AFTER_ASSEMBLY = true, RECOMPUTE = true,
-    POLLER_REWAKE = true, SHARED_ATTEMPTS = true) as mNoOwnerCheck from "./refreshDemand"
+    POLLER_REWAKE = true, SHARED_ATTEMPTS = true,
+    RATES = Set(1, 2, 5, 10), MIN_READS = Set(1, 3, 10), TICKS = Set(1, 4, 15), MAX_CONNS = 6) as mNoOwnerCheck from "./refreshDemand"
 
   // 前提の数値: 寿命の最大（max(3 × 10 秒, 15 秒) = 30 秒）は画面の見張り（40 秒）より短い。寿命の最小は
   // 要求なしの再送の間隔（15 秒）。要求なしの 15 秒の再送も、見張りの半分より短い
