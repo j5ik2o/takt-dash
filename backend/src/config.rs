@@ -18,7 +18,10 @@ use std::{
 use serde::Deserialize;
 
 use crate::{
-  domain::{ProjectName, RemoteHost, ScreenReadLanes, ServerHost, ServerId, SilentMinutes, StaleMinutes},
+  domain::{
+    MergeablePrStaleMinutes, ProjectName, RemoteHost, ScreenReadLanes, ServerHost, ServerId, SilentMinutes,
+    StaleMinutes,
+  },
   refresh::{MAX_REFRESH_MS, MIN_REFRESH_MS},
 };
 
@@ -30,6 +33,8 @@ pub const DEFAULT_MIN_READ_INTERVAL_MS: u32 = MIN_REFRESH_MS;
 pub const DEFAULT_PENDING_DECISION_STALE_MINUTES: u32 = 240;
 /// ログの無音の既定値（分）。
 pub const DEFAULT_RUN_LOG_SILENT_MINUTES: u32 = 10;
+/// マージ可能な PR の滞留の既定値（分）。真実の源（Single Source of Truth）。
+pub const DEFAULT_MERGEABLE_PR_STALE_MINUTES: u32 = 30;
 /// 接続の応答なしと判定する連続失敗回数の既定値。
 pub const DEFAULT_CONNECTION_FAILURE_COUNT: u32 = 3;
 /// 接続の遅延中を応答なしへ移す経過時間の既定値（秒）。
@@ -234,6 +239,7 @@ pub struct Project {
 pub struct Thresholds {
   pub pending_decision_stale_minutes: StaleMinutes,
   pub run_log_silent_minutes:         SilentMinutes,
+  pub mergeable_pr_stale_minutes:     MergeablePrStaleMinutes,
   pub connection_failure_count:       u32,
   pub connection_delay_seconds:       u32,
 }
@@ -305,6 +311,8 @@ struct RawThresholds {
   pending_decision_stale_minutes: Option<u32>,
   #[serde(rename = "runLogSilentMinutes")]
   run_log_silent_minutes:         Option<u32>,
+  #[serde(rename = "mergeablePrStaleMinutes")]
+  mergeable_pr_stale_minutes:     Option<u32>,
   #[serde(rename = "connectionFailureCount")]
   connection_failure_count:       Option<u32>,
   #[serde(rename = "connectionDelaySeconds")]
@@ -662,11 +670,15 @@ pub fn parse_config(text: &str, base_dir: &Path) -> Result<Config, ConfigError> 
   let pending_decision_stale_minutes =
     raw.thresholds.pending_decision_stale_minutes.unwrap_or(DEFAULT_PENDING_DECISION_STALE_MINUTES);
   let run_log_silent_minutes = raw.thresholds.run_log_silent_minutes.unwrap_or(DEFAULT_RUN_LOG_SILENT_MINUTES);
+  let mergeable_pr_stale_minutes =
+    raw.thresholds.mergeable_pr_stale_minutes.unwrap_or(DEFAULT_MERGEABLE_PR_STALE_MINUTES);
   let thresholds = Thresholds {
     pending_decision_stale_minutes: StaleMinutes::try_from(pending_decision_stale_minutes)
       .map_err(|error| ConfigError::Invalid(format!("pendingDecisionStaleMinutes が不正です: {error}")))?,
     run_log_silent_minutes:         SilentMinutes::try_from(run_log_silent_minutes)
       .map_err(|error| ConfigError::Invalid(format!("runLogSilentMinutes が不正です: {error}")))?,
+    mergeable_pr_stale_minutes:     MergeablePrStaleMinutes::try_from(mergeable_pr_stale_minutes)
+      .map_err(|error| ConfigError::Invalid(format!("mergeablePrStaleMinutes が不正です: {error}")))?,
     connection_failure_count:       raw.thresholds.connection_failure_count.unwrap_or(DEFAULT_CONNECTION_FAILURE_COUNT),
     connection_delay_seconds:       raw.thresholds.connection_delay_seconds.unwrap_or(DEFAULT_CONNECTION_DELAY_SECONDS),
   };
