@@ -2,7 +2,7 @@
 
 run 詳細の取得（GetRunDetail）が、backend の総上限と Web の gRPC の deadline の順にそろい、stdio の画面読み取りレーンの起動・初期化・道具の呼び出しが要求の打ち切りで止まらないことを、Quint の仕様で確かめた記録です。設計は `docs/design/issue-59-180.md` にあります。
 
-仕様とコードは機械的にはつながっていません。コードの挙動は `backend/tests/run_detail_test.rs` の統合のテストと、`backend/src/grpc/` の性質のテスト（tokio の時間を止めて確かめる）が確かめます。
+仕様とコードは `backend/src/grpc/run_detail_deadline_mbt_tests.rs`（`quint-connect`、`fixed`・`seed = "0x59"`・100 トレース × 60 ステップ＋`CHECK_WAITER` 補完テスト）で機械的に接続しています（設計：`docs/design/quint-connect-run-detail-deadline.md`）。あわせて `backend/tests/run_detail_test.rs` の統合テストと、`backend/src/grpc/` の性質のテスト（tokio の時間を止めて確かめる）が細部を確かめます。
 
 ## ファイル
 
