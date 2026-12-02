@@ -4,10 +4,12 @@
 照合基点：`origin/main` `83ee069`
 一次確認資料：
 - issue 本文：`j5ik2o/takt-dash#192`（2026-11-17 障害の経緯・対応方針・受け入れ条件・範囲外）
+- 設定例：`taktdash.config.example.json`（`mcpServers` と `servers` のキー構造・HTTP 読み構成）
 - proto 契約：`proto/taktdash.proto`（`Server` L163-175、`DashboardState` L450-460、`WatchState` L45-46）
-- Backend 実装：`backend/Cargo.toml`、`backend/src/domain.rs`（`ServerHost` L144-181）、`backend/src/config.rs`（`Config.server_hosts` L74-105、`parse_server_host` L706-748）、`backend/src/store.rs`（`StateStore` L149-468）、`backend/src/poller.rs`、`backend/src/poller_cycle.rs`（`read_cycle_once_on` L52-518）、`backend/src/poller_signature.rs`（`StoreSignature` L28-106）、`backend/src/grpc/assembly.rs`（`assemble_servers` L31-57、`assemble_state_for` L229-252）、`backend/src/grpc/mapping.rs`、`backend/src/grpc/mod.rs`（`WATCH_RESEND_INTERVAL` L87）
-- Frontend 実装：`frontend/web/src/components/overview-content.tsx`（L218-259）、`frontend/web/src/components/live-overview.tsx`、`frontend/web/app/api/state/route.ts`、`frontend/web/src/grpc/public-projection.ts`、`frontend/web/src/state/dashboard.ts`、`frontend/web/src/state/restore-state.ts`、`frontend/web/src/state/proto-values.ts`、`frontend/web/src/state/format.ts`、`frontend/web/app/globals.css`（L402-439）、`frontend/cli/src/render.rs`
-- CI / ゲート：`.github/workflows/ci.yml`（`ubuntu-latest`）、`Makefile`（`make done`・`cargo llvm-cov --fail-under-lines 80`・`c8 --lines 80`）
+- Backend 実装：`backend/Cargo.toml`、`backend/src/domain.rs`（`ServerHost` L144-181）、`backend/src/config.rs`（`Config.server_hosts` L74-105、`parse_config` L570-631、`parse_server_host` L706-748）、`backend/src/store.rs`（`StateStore` L149-468）、`backend/src/poller.rs`、`backend/src/poller_cycle.rs`（`read_cycle_once_on` L52-518）、`backend/src/poller_signature.rs`（`StoreSignature` L28-106）、`backend/src/grpc/assembly.rs`（`assemble_servers` L31-57、`assemble_state_for` L229-252）、`backend/src/grpc/mapping.rs`、`backend/src/grpc/mod.rs`（`WATCH_RESEND_INTERVAL` L87）
+- Frontend 実装：`frontend/web/src/components/overview-content.tsx`（398 行、L218-259）、`frontend/web/src/components/live-overview.tsx`、`frontend/web/app/api/state/route.ts`、`frontend/web/src/grpc/public-projection.ts`、`frontend/web/src/state/dashboard.ts`（397 行）、`frontend/web/src/state/restore-state.ts`（400 行）、`frontend/web/src/state/proto-values.ts`、`frontend/web/src/state/format.ts`、`frontend/web/app/globals.css`（L402-439）、`frontend/cli/src/render.rs`
+- macOS SDK ヘッダ実測：`/Library/Developer/CommandLineTools/SDKs/MacOSX.sdk/usr/include/mach/{vm_statistics.h,host_info.h}`、実機 `sysctl` / `top -l 1 -n 0` / `vm_stat` 同時刻計測
+- CI / 品質ゲート：`.github/workflows/ci.yml`（`ubuntu-latest`）、`Makefile`（`make done`・`cargo llvm-cov --fail-under-lines 80`・`c8 --lines 80`）、`scripts/aislop-accepted.json`（`complexity/file-too-large`：limit 400 行・441 行超で検出）
 
 ---
 
@@ -20,7 +22,7 @@
 ### 対象範囲と範囲外
 
 - **対象**：
-  - backend と同一ホスト（`fileHost: "local"`）の負荷取得と状態公開。
+  - backend と同一ホスト（ローカル所属と判定されたサーバー）の負荷取得と状態公開。
   - 概要画面のサーバーカードへの現在値・取得時刻・高負荷強調・取得失敗フォールバックの表示。
   - 異常水準時の概要上部バナーでの通知。
 - **範囲外（本 issue では実装しない）**：
@@ -35,98 +37,174 @@
 1. **`proto/taktdash.proto` の `Server` と `DashboardState`**：
    - `message Server`（L163-175）は `1..=5`, `6 (reserved "concurrency")`, `7 (write_only)` を使用しており、**次の空きフィールド番号は `8`**。
    - `GetOverview`（`returns (DashboardState)`）、`GetProjects`、`GetPendingDecisions`、`GetActivity`、`WatchState`（`returns (stream DashboardState)`）のすべてが `DashboardState.servers` を共有し、組み立ては `backend/src/grpc/assembly.rs::assemble_state_for` の 1 箇所に集約されている。
-2. **ローカル / リモートの権威判定（issue #281）**：
-   - `backend/src/config.rs:76-78, 571-577` と `backend/src/domain.rs:144-181` により、`mcpServers` の各エントリは `fileHost` から `ServerHost::{Local, Remote(RemoteHost), Unknown}` へ解決され、`Config.server_hosts: BTreeMap<String, ServerHost>` に保持されている。
-   - `domain.rs:146-147` は「省略された所属は `Unknown` とし、ローカルのファイルを読まない安全側へ倒す。ループバック URL・cwd の一致・輸送の種類・表示用の `kind`・`writeServer` を所属の根拠にしない」と規定している。
-   - 現状 `StateStore` は `servers: BTreeMap<String, ServerMeta>` のみを保持し、`server_hosts` は `Project.host` 経由でしか持っていない（プロジェクト 0 件のサーバーや `write_only` サーバーでは `StateStore` から直接 `ServerHost` を引けない）。
+2. **キー空間の分離（`mcpServers` ID と `servers` 表示 ID）**：
+   - `backend/src/config.rs:570-587` および `taktdash.config.example.json` のとおり、設定ファイルでは `mcpServers`（`Config.servers` / `Config.server_hosts` のキー）と `servers`（`Config.server_meta` のキー、`assemble_servers` が反復する表示サーバー ID）が独立したマップとして定義される。
+   - `fileHost` は `mcpServers.<id>.fileHost` に対して定義され、`ServerHost::{Local, Remote(RemoteHost), Unknown}` へ解決される（`config.rs:706-748`、`domain.rs:144-181`）。
+   - HTTP 読み構成では、プロジェクトが `server: "mac-mini-read"`（HTTP 読み取り専用、`fileHost: "local"`）と `writeServer: "mac-mini"`（stdio 書き込み専用、`fileHost` 未宣言の場合あり）を参照し、`servers`（表示カード）には `"mac-mini"` のみ、または `"mac-mini"` と `"mac-mini-read"` の双方が並ぶ構成があり得る。単純な `server_hosts.get(display_server_id)` だけでは書き込み専用表示カード側で `host_load` が黙って欠落するため、§3 で明確な解決規則を定める。
 3. **定期読み取りサイクルと `WatchState` 配信**：
    - `backend/src/poller_cycle.rs::read_cycle_once_on` が 1 サイクルごとに設定を再読み込みし、各プロジェクトを並列読み取りし、末尾で `StoreSignature::capture` の前後比較を行って変化があれば `self.changes.send(())` を送る。
    - `backend/src/grpc/mod.rs:87` の `WATCH_RESEND_INTERVAL` は 15 秒であり、状態変化がなくても 15 秒ごとに `assemble_state_for` で最新状態が再配信される。
-4. **Web の投影・復元・公開境界**：
+4. **Web の投影・復元・公開境界とファイル行数制約**：
    - `frontend/web/app/api/state/route.ts:18-19` および `frontend/web/src/grpc/client.ts:178-210` は `toPublicState`（`frontend/web/src/grpc/public-projection.ts`）を通して `publicProjectionVersion !== 1` の `Run` を縮退させる。`Server` は自由文を持たない構造化メタデータであり、本件で追加する `HostLoad` も純粋な数値・enum・タイムスタンプのみで構成するため、`toPublicState` の縮退対象外として安全に通過する。
-   - SSE の JSON は `frontend/web/src/state/restore-state.ts::toServer` で内部型 `DashboardServer` へ復元され、`frontend/web/src/state/dashboard.ts::buildOverviewView` を経て `frontend/web/src/components/overview-content.tsx:218-259` の `.server-line` に描画される。
+   - 既存の `overview-content.tsx`（398 行）・`restore-state.ts`（400 行）・`dashboard.ts`（397 行）は `aislop` の `complexity/file-too-large`（上限 400 行・441 行超で検出）に近接しているため、新規モジュール・コンポーネントへ分離する（§9.2）。
 5. **CLI と CI 制約**：
-   - `frontend/cli/src/render.rs:40-53` と `frontend/cli/src/tests/fixtures.rs` は `proto::v1::Server` を参照・構築しているため、proto フィールド追加時は CLI フィクスチャも追随する（CLI の表示拡張自体は本 issue の必須対象外だがコンパイル互換を維持する）。
-   - GitHub Actions の `done` ジョブは `ubuntu-latest`（Linux）で `make done` を実行し、`cargo llvm-cov -p takt-dash-backend --fail-under-lines 80` と `c8 --lines 80` を強制する。
+   - `frontend/cli/src/render.rs:40-53` と `frontend/cli/src/tests/fixtures.rs` は `proto::v1::Server` を参照・構築しているため、proto フィールド追加時は CLI フィクスチャも追随する。
+   - GitHub Actions の `done` ジョブは `ubuntu-latest`（Linux）で `make done` を実行し、`cargo llvm-cov -p takt-dash-backend --fail-under-lines 80` と `c8 --lines 80`、および `aislop` 検査を強制する。
 
 ---
 
-## 3. ローカルサーバーの判定規則（誤紐付け防止）
+## 3. ローカルサーバーの判定規則（キー空間整合・誤紐付け防止）
 
-リモートサーバー（DGX Spark 等）や所属未宣言のサーバーに Mac mini の負荷を誤って表示しないため、issue #281 と同一のフェイルクローズ原則を適用する。
+リモートサーバー（DGX Spark 等）や所属未宣言のサーバーに Mac mini の負荷を誤って表示せず、かつ HTTP 読み構成の表示サーバーカードで `host_load` が黙って欠落することも防ぐため、`assemble_servers`（`backend/src/grpc/assembly.rs`）における表示サーバー `server_id`（`Config.server_meta` のキー）のローカル判定を以下の **2 段フェイルクローズ規則**（純粋関数 `is_local_display_server(server_id, server_hosts, views) -> bool`）で定義する。
 
-| `Config.server_hosts.get(server_id)` | `Server.host_load` の出力 | 理由 |
-| --- | --- | --- |
-| `Some(ServerHost::Local)` | `Some(HostLoad)`（取得成功なら `OK`、失敗なら `UNAVAILABLE`） | 設定で明示的にローカル所属と宣言されたサーバーのみに紐付ける |
-| `Some(ServerHost::Remote(_))` | `None`（省略） | リモートホストに backend のローカル負荷を載せてはならない |
-| `Some(ServerHost::Unknown)` / `None` | `None`（省略） | `fileHost` 省略・未登録は安全側へ倒し、推測で紐付けない |
+### 3.1 判定規則
 
-### 判定上の追加不変条件
+1. **規則 1（`server_hosts` 直接照合・最優先）**：
+   - `server_hosts.get(server_id)` が `Some(ServerHost::Local)` → **`true`（ローカル対象）**。
+   - `server_hosts.get(server_id)` が `Some(ServerHost::Remote(_))` → **`false`（即座に除外。規則 2 へ進まない）**。
+   - `server_hosts.get(server_id)` が `Some(ServerHost::Unknown)` または `None` → 規則 2 へ進む。
+2. **規則 2（書き込み専用表示サーバーの読み取り先継承・フェイルクローズ）**：
+   - 対象 `server_id` が書き込み専用表示サーバー（`server_projects` が空、かつ `views` の中に `view.write_server_id == server_id` を満たすプロジェクト集合 `W` が 1 件以上存在）である場合：
+     - **`W` の全プロジェクトについて `view.host == ServerHost::Local` が成立する場合のみ `true`**。
+     - `W` に 1 件でも `Remote(_)` または `Unknown` が混在する場合は **`false`（フェイルクローズ）**。
+   - 上記以外（読み取りプロジェクトを持つが `server_hosts.get(server_id)` が `Unknown`/`None`、または読み取りも書き込みも持たない表示サーバー）→ **`false`**。
 
-- **推測の禁止**：表示用の `kind`（`"Mac mini"` 等）、`server_id` の命名、ループバック URL、プロジェクトの `cwd` の存在有無をローカル判定の根拠にしない。
-- **`StateStore` での保持**：`StateStore` に `server_hosts: BTreeMap<String, ServerHost>` を保持し、`poller_cycle.rs` で設定再読み込みのたびに `store.set_server_hosts(config.server_hosts.clone())` で同期する。設定変更で `Local` → `Remote`/`Unknown` になった場合、次の投影から即座に `host_load = None` となり残留しない。
-- **複数 `Local` サーバー ID の扱い**：同一 Mac mini 上で複数の `mcpServers` エントリが `fileHost: "local"` を持つ場合（例：読み取り用 HTTP と書き込み用 stdio）、ホスト負荷の採取は **1 サイクルに 1 回だけ** 行い、その結果を `ServerHost::Local` に該当するサーバーへ共有投影する。
-- **takt-mcp 障害時との独立性**：ホスト負荷の採取は、プロジェクトの takt-mcp 読み取り成否や `Server.connected`（`down`）状態とは完全に独立して毎サイクル実行する。これにより、Mac mini の過負荷で takt-mcp が応答不能（`down`）になっても、サーバーカードに最新のホスト負荷と高負荷警告が表示され、原因切り分けが可能になる。
+### 3.2 構成パターン別の解決結果
+
+| 構成パターン | `servers` 表示 ID | `mcpServers` の `fileHost` | `projects` 参照 | 判定結果 |
+| --- | --- | --- | --- | --- |
+| stdio ローカル構成 | `mac-mini` | `mac-mini: "local"` | `server: "mac-mini"` | 規則 1 → **`true`** |
+| HTTP 読み構成（読みカード） | `mac-mini-read` | `mac-mini-read: "local"` | `server: "mac-mini-read"`, `writeServer: "mac-mini"` | 規則 1 → **`true`** |
+| HTTP 読み構成（書込専用カード・`fileHost` 省略） | `mac-mini` | `mac-mini-read: "local"`, `mac-mini`: 省略(`Unknown`) | `server: "mac-mini-read"`, `writeServer: "mac-mini"` | 規則 2（`W` 全件 `Local`）→ **`true`** |
+| HTTP 読み構成（書込専用カード・混在） | `shared-writer` | `mac-mini-read: "local"`, `spark-read: "dgx"` | 両方から `writeServer: "shared-writer"` | 規則 2（`W` に `Remote` 混在）→ **`false`** |
+| リモートサーバー | `dgx-spark` | `dgx-spark: "dgx-spark"` | `server: "dgx-spark"` | 規則 1 → **`false`** |
+| `fileHost` 全面省略（旧設定） | `mac-mini` | すべて省略 (`Unknown`) | `server: "mac-mini"` | 規則 1/2 とも不成立 → **`false`** |
+
+### 3.3 判定上の追加不変条件
+
+- **推測の禁止**：表示用の `kind`（`"Mac mini"` 等）、`server_id` の文字列、ループバック URL、プロジェクト `cwd` の実在有無をローカル判定の根拠にしない（`domain.rs:146-147` と同一原則）。
+- **`StateStore` での保持と即時追随**：`StateStore` に `server_hosts: BTreeMap<String, ServerHost>` を保持し、起動時と毎サイクルで `set_server_hosts(config.server_hosts.clone())` を同期する。設定変更で `Local` → `Remote`/`Unknown` へ変わった場合、次の投影から即座に `host_load = None` となり残留しない。
+- **採取スキップ条件の整合**：規則 1 または規則 2 が `true` になるのは `config.server_hosts.values().any(ServerHost::is_local)` が真のときに限られるため、ローカル所属の `mcpServers` エントリが 0 件なら採取自体をスキップし `store.set_host_load(None)` にクリアする。
+- **複数ローカル表示サーバーの扱い**：同一 Mac mini 上で複数カードが `true` となる場合も、負荷採取は **1 サイクル 1 回だけ** 行い、同一スナップショットを共有投影する。
+- **takt-mcp 障害時との独立性**：負荷採取はプロジェクト読み取りの成否や `Server.connected`（`down`）と独立して毎サイクル実行する。takt-mcp がタイムアウトして `down` になっても、最新負荷と高負荷警告を表示し原因切り分けを可能にする。
+- **運用設定の推奨**：ローカル Mac mini の `mcpServers` エントリ（`mac-mini` と `mac-mini-read`）には明示的に `"fileHost": "local"` を記載することを推奨する。
 
 ---
 
 ## 4. ホスト負荷の取得方式とプラットフォーム抽象化
 
-### 4.1 対象指標と定義
+### 4.1 対象指標と実機実測によるメモリ定義の裏取り
 
-| 指標 | 型（内部） | 算出定義 |
+| 指標 | 内部型 | 算出定義 |
 | --- | --- | --- |
-| CPU 使用率 | `Option<f64>`（`0.0..=100.0`） | 前回サイクルからの累積 CPU ticks 差分 `(Δuser + Δsystem + Δnice) / Δtotal * 100.0`。`Δtotal == 0` または巻き戻し時は `None`（未確定） |
-| 実効メモリ使用量 | `u64`（バイト） | macOS Activity Monitor 準拠：`((internal_page_count - purgeable_count) + wire_count + compressor_page_count) * page_size`（`memory_total_bytes` で上限クランプ） |
-| 物理メモリ総量 | `u64`（バイト） | `hw.memsize` |
+| CPU 使用率 | `Option<f64>`（`0.0..=100.0`） | 前回サイクルの累積 CPU ticks との差分 `(Δuser + Δsystem + Δnice) / Δtotal * 100.0`。初回サイクル・`Δtotal == 0` 時は `None`（未確定） |
+| 実効メモリ使用量 | `u64`（バイト） | Activity Monitor 準拠：`((u64::from(internal_page_count).saturating_sub(u64::from(purgeable_count))) + u64::from(wire_count) + u64::from(compressor_page_count)) * page_size`（`memory_total_bytes` で上限クランプ） |
+| 物理メモリ総量 | `u64`（バイト） | `sysctlbyname("hw.memsize")`（`u64`） |
 | メモリ使用率 | 導出値（`f64`） | `memory_used_bytes / memory_total_bytes * 100.0`（`memory_total_bytes == 0` なら `0.0`） |
-| load average | `(f64, f64, f64)` | 1 分・5 分・15 分（POSIX `getloadavg`） |
-| CPU 論理コア数 | `u32` | `hw.logicalcpu`（取得不能時は `hw.ncpu` へフォールバック） |
+| load average | `[f64; 3]` | 1 分・5 分・15 分（POSIX `libc::getloadavg`） |
+| CPU 論理コア数 | `u32` | `sysctlbyname("hw.logicalcpu")`（失敗時 `hw.ncpu`、いずれも `i32` から正値検証後 `u32` 変換） |
 | 取得時刻 | `DateTime<Utc>` | サンプル取得（または試行）時点の UTC 時刻 |
 
-> **macOS メモリ算出式の選定理由（`top` の `PhysMem used` との差異）**：
-> 実機 macOS での一次確認（`hw.memsize = 64 GiB`、`page_size = 16384 B`）では、`top` の `PhysMem used`（`active + inactive + wired + compressor`）は OS が即座に解放可能なファイルキャッシュ（`File-backed pages`）を含むため、平常時でも 95% 前後（例：`62G / 64G`）を示す。これを異常判定に使うと平常時から誤報し続ける。
-> 一方、Activity Monitor の「使用済みメモリ」式（`App Memory (Anonymous - Purgeable) + Wired + Compressed`）はファイルキャッシュを除外した実効的なメモリ圧迫度を表し（同実測で `35.7 GiB / 64.0 GiB = 55.7%`）、異常閾値（90%）が実運用で正しく機能する。
+#### 実機 Mac mini 同時刻実測による数値裏取り（2026-12-02 10:09 JST）
+
+実機 Mac mini（`hw.logicalcpu = 14`、`hw.memsize = 68,719,476,736 B = 64.0 GiB`、`page_size = 16,384 B`）で `top -l 1 -n 0` と `vm_stat` を同時刻に計測した一次結果：
+
+- **`top -l 1 -n 0`**：
+  - `Load Avg: 8.85, 7.61, 6.43`
+  - `CPU usage: 22.37% user, 16.31% sys, 61.31% idle`（非 idle 合計 `38.68%`）
+  - `PhysMem: 58G used (4126M wired, 4382M compressor), 5501M unused.`
+- **`vm_stat` との検算（すべて 1024 進 MiB / GiB）**：
+  - `wired`: `264,071 * 16,384 = 4,326,539,264 B = 4,126.1 MiB` → `top` の `4126M wired` と一致
+  - `compressor`: `280,431 * 16,384 = 4,594,581,504 B = 4,381.7 MiB` → `top` の `4382M compressor` と一致
+  - `unused`: `(free 342,557 + speculative 9,204) * 16,384 = 5,763,252,224 B = 5,496.3 MiB` → `top` の `5501M unused` と一致（瞬間差のみ）
+  - `top` の `PhysMem used`（ファイルキャッシュ込み）: `(active 1,628,073 + inactive 1,623,329 + wired 264,071 + compressor 280,431) * 16,384 = 62,191,271,936 B = 57.92 GiB (90.5%)` → `top` の `58G used` と一致
+  - **本設計の採用式（Activity Monitor 準拠の実効メモリ使用量・ファイルキャッシュ除外）**：
+    - `App Memory = (Anonymous 1,968,032 - Purgeable 11,117) * 16,384 = 32,062,095,360 B = 29.86 GiB`
+    - `Wired = 4.03 GiB`、`Compressed = 4.28 GiB`
+    - **合計 = `40,983,216,128 B = 38.17 GiB (59.6%)`**（`top` との差 `19.72 GiB` は `File-backed pages = 1,292,574` のページキャッシュ）
+
+**設計判断と受け入れ条件との整合**：
+- 上記実測のとおり、`top` の `PhysMem used` は OS が即座に解放可能なファイルキャッシュを含むため平常時（実効 59.6%）でも `58G / 64G (90.5%)` を示し、異常閾値（90%）の判定に使うと常時誤報する。
+- そのため本システムは **Activity Monitor 準拠の実効メモリ使用量（`App + Wired + Compressed`）** を採用し、UI 上の項目名も「実効メモリ」ではなく既存用語に合わせつつ `title` 属性で「使用済みメモリ（App + Wired + Compressed、ファイルキャッシュ除く）」と明示する。
+- issue #192 受け入れ条件の実機照合では、`load average` は `uptime` / `top`、`CPU 使用率` は `top` の `100 - idle%`（サイクル平均と瞬間窓の差を考慮）、メモリ使用量は `vm_stat` の `(Anonymous - Purgeable + Wired + Compressor) * page_size`（および `top` の `wired`/`compressor` 内訳・Activity Monitor「使用済みメモリ」）と一致することを検証する（§8.3）。
 
 ### 4.2 取得方式の比較と選定
 
 | 方式 | 採否 | 理由 |
 | --- | --- | --- |
-| **A. macOS カーネル API 直接呼び出し（`libc` + Darwin `libSystem` の Mach `host_statistics` / `host_statistics64`）** | **採用** | 外部プロセス（`fork`/`exec`）を一切起動せずマイクロ秒単位で完結。load average 53 のような極限過負荷時でもプロセス生成待ち・`EAGAIN`・タイムアウトを起こさない。プロセス一覧・引数・環境変数を一切触らない。新規依存は `Cargo.lock` 既存の `libc` のみ（`[target.'cfg(target_os = "macos")'.dependencies]`）。 |
-| B. `sysctl` + `vm_stat` サブプロセス起動 | 不採用 | macOS には `sysctl kern.cp_time` が存在しない（一次確認済み：`sysctl: unknown oid 'kern.cp_time'`）ため CPU 使用率が取れない。また高負荷時の子プロセス起動自体が遅延・失敗要因になる。 |
-| C. `top -l 2 -n 0` 外部コマンド | 不採用 | サンプリングに 1 秒以上ブロックしプロセス走査コストも高く、高負荷時にタイムアウトしやすい。 |
-| D. `sysinfo` クレート導入 | 不採用 | 依存ツリーが増大し、macOS メモリ算出式の透明性・制御性が低下する。 |
+| **A. macOS カーネル API 直接呼び出し（`libc` + `macos.rs` の最小限の手書き `extern "C"` / `#[repr(C)]` 宣言、`mach2` 追加なし）** | **採用** | 外部プロセス（`fork`/`exec`）を一切起動せずマイクロ秒単位で完結。load average 53 のような極限過負荷時でも `EAGAIN` やタイムアウトを起こさない。プロセス一覧・引数・環境変数を一切読まない。新規サードパーティ依存は `Cargo.lock` 既存の `libc = "0.2"` のみ（macOS 限定依存）。 |
+| B. `mach2` クレート追加 | 不採用 | 必要なのは Darwin ABI で長期固定された 4 関数と 2 構造体のみであり、外部クレート追加の必要性が薄い。 |
+| C. `sysctl` + `vm_stat` サブプロセス起動 | 不採用 | macOS には `sysctl kern.cp_time` が存在しない（一次確認済み：`sysctl: unknown oid 'kern.cp_time'`）ため CPU 使用率が取れない。高負荷時の `fork`/`exec` 遅延リスクもある。 |
+| D. `top -l 2 -n 0` 外部コマンド | 不採用 | 1 秒以上のブロッキング待機とプロセス走査コストが高く、高負荷時にタイムアウトしやすい。 |
+| E. `sysinfo` クレート導入 | 不採用 | 依存ツリーが増大し、macOS メモリ算出式の透明性・制御性が低下する。 |
 
-### 4.3 macOS 固有実装の詳細（`backend/src/host_load/macos.rs`）
+### 4.3 macOS 固有実装・FFI 境界・`unsafe` 責務（`backend/src/host_load/macos.rs`）
 
-`#[cfg(target_os = "macos")]` 配下の薄い FFI 境界に `unsafe` を閉じ込め、純粋な計算ロジックはプラットフォーム非依存モジュール（`backend/src/host_load/mod.rs`）へ分離する。
+`backend/Cargo.toml` に `[target.'cfg(target_os = "macos")'.dependencies]` として `libc = "0.2"` のみを追加する。`libc` には Mach の `host_statistics` 系シンボルが含まれないため、**`#[cfg(target_os = "macos")]` 配下の `backend/src/host_load/macos.rs` 1 ファイルのみ**に最小限の手書き `extern "C"` と `#[repr(C)]` 構造体を閉じ込め、それ以外の全モジュールを 100% safe Rust とする。
 
-1. **load average**：`libc::getloadavg(buf.as_mut_ptr(), 3)`（戻り値 `< 3` または非有限値なら失敗）。
-2. **CPU 論理コア数・物理メモリ総量**：`libc::sysctlbyname` で `hw.logicalcpu`（失敗時は `hw.ncpu`）と `hw.memsize` を取得（`0` は失敗）。
-3. **ページサイズ**：`libc::sysconf(libc::_SC_PAGESIZE)`（`<= 0` は失敗）。
-4. **CPU 累積 ticks**：Darwin `libSystem` の `mach_host_self()` + `host_statistics(host, HOST_CPU_LOAD_INFO, ...)` で `[user, system, idle, nice]`（`[u32; 4]`）を取得。
-5. **仮想メモリ統計**：`host_statistics64(host, HOST_VM_INFO64, ...)` で `vm_statistics64_data_t`（`internal_page_count`, `purgeable_count`, `wire_count`, `compressor_page_count`）を取得。
-6. **Mach ポート解放**：`mach_host_self()` で取得したポートは、成否に関わらず `mach_port_deallocate(mach_task_self(), host)` で確実に解放し、ポートリークを防ぐ。
-7. **初回サイクルの CPU 使用率**：
-   - `Poller` 構築時にサンプラのベースライン CPU ticks を 1 回だけ採取しておく（失敗時は無視して次回に委ねる）。
-   - 最初の `read_cycle_once` で採取する時点で既にベースラインとの差分が取れるため、起動直後の初回表示から CPU 使用率が表示可能になる。
-   - もしベースライン採取に失敗していた場合や `Δtotal == 0` の場合でもエラーにはせず、`cpu_usage_percent = None` として load average とメモリ使用量を正常表示する（次サイクルから CPU 使用率も埋まる）。
-   - `u32` ticks カウンタのラップアラウンドには `wrapping_sub` を使用し、合計差分が 0 のときは `None` を返す。
+#### 1. `libc` 経由の呼び出し（`sysctlbyname` 型・サイズ厳密検証）
 
-### 4.4 プラットフォーム抽象化と Linux CI 互換
+- **load average**：`libc::getloadavg(buf.as_mut_ptr(), 3)`。戻り値 `< 3` またはいずれかが `!v.is_finite() || v < 0.0` なら `Err`。
+- **CPU 論理コア数**：`libc::sysctlbyname` で `"hw.logicalcpu\0"`（失敗時 `"hw.ncpu\0"`）を読む。
+  - 型は **`i32`（`libc::c_int`）**。`let mut val: i32 = 0; let mut len = std::mem::size_of::<i32>();` を渡し、`ret == 0 && len == std::mem::size_of::<i32>() && val > 0` を検証したうえで `u32::try_from(val)` へ変換する。
+- **物理メモリ総量**：`libc::sysctlbyname` で `"hw.memsize\0"` を読む。
+  - 型は **`u64`**。`let mut val: u64 = 0; let mut len = std::mem::size_of::<u64>();` を渡し、`ret == 0 && len == std::mem::size_of::<u64>() && val > 0` を検証する。
+- **ページサイズ**：`libc::sysconf(libc::_SC_PAGESIZE)`。`<= 0` なら `Err`、`u64::try_from(v)` で変換。
+
+#### 2. 手書き `extern "C"` / `#[repr(C)]` 宣言（Darwin `libSystem` 標準リンク）
+
+macOS SDK ヘッダ（`<mach/host_info.h>`, `<mach/vm_statistics.h>`）で一次確認した ABI レイアウトに従う：
+
+- **基本型・定数**：
+  - `type KernReturn = libc::c_int;`（`const KERN_SUCCESS: KernReturn = 0;`）
+  - `type MachPort = u32;`（`mach_port_t` = `natural_t` = `u32`）
+  - `type HostFlavor = libc::c_int;`（`HOST_CPU_LOAD_INFO = 3`, `HOST_VM_INFO64 = 4`）
+  - `type MachMsgTypeNumber = u32;`（`mach_msg_type_number_t` = `natural_t` = `u32`）
+- **宣言するシンボル**：
+  ```rust
+  extern "C" {
+    static mach_task_self_: MachPort;
+    fn mach_host_self() -> MachPort;
+    fn mach_port_deallocate(task: MachPort, name: MachPort) -> KernReturn;
+    fn host_statistics(
+      host_priv: MachPort,
+      flavor: HostFlavor,
+      host_info_out: *mut libc::c_int,
+      host_info_out_cnt: *mut MachMsgTypeNumber,
+    ) -> KernReturn;
+    fn host_statistics64(
+      host_priv: MachPort,
+      flavor: HostFlavor,
+      host_info64_out: *mut libc::c_int,
+      host_info64_out_cnt: *mut MachMsgTypeNumber,
+    ) -> KernReturn;
+  }
+  ```
+- **構造体レイアウトとコンパイル時検証**：
+  - `HostCpuLoadInfoData`（`#[repr(C)]`）：`cpu_ticks: [u32; 4]`（`USER=0, SYSTEM=1, IDLE=2, NICE=3`）。`HOST_CPU_LOAD_INFO_COUNT: MachMsgTypeNumber = 4`。`const _: () = assert!(std::mem::size_of::<HostCpuLoadInfoData>() == 16);`。
+  - `VmStatistics64Rev1`（`#[repr(C)]`）：`<mach/vm_statistics.h>` の `struct vm_statistics64` の rev1 末尾（`total_uncompressed_pages_in_compressor` まで、`offsetof(swapped_count) == 152` バイト、パディングなし）。`HOST_VM_INFO64_REV1_COUNT: MachMsgTypeNumber = 38`（`152 / 4`）。
+    - `const _: () = assert!(std::mem::size_of::<VmStatistics64Rev1>() == 152);` でサイズ不変をコンパイル時検証する。
+    - `host_statistics64` は呼び出し側が渡した `count`（`38`）までの先頭フィールドのみを書き込むバージョン付き ABI であり、将来の macOS で rev7 以降が追加されてもバッファオーバーランせず互換性を維持する。戻り値が `KERN_SUCCESS` かつ返却 `count >= HOST_VM_INFO64_REV1_COUNT` であることを検証する。
+- **`u32` カウンタの `u64` キャスト（オーバーフロー防止）**：
+  - `VmStatistics64Rev1` の `internal_page_count`, `purgeable_count`, `wire_count`, `compressor_page_count` はいずれも `u32`（`natural_t`）である。
+  - **ページ数の加減算および `page_size` 乗算の前に必ず `u64::from(...)` へキャスト**し、飽和演算（`saturating_sub` / `saturating_add` / `saturating_mul`）で 32 ビット・64 ビットオーバーフローを構造的に防ぐ。
+- **Mach ポート解放と `unsafe` 境界・ABI 維持責務**：
+  - `mach_host_self()` の戻り値は RAII ガード `struct MachHostPort(MachPort)` でラップし、`Drop` 実装で `mach_port_deallocate(mach_task_self_, self.0)` を必ず呼ぶ（エラー早期リターン時のリークを防止）。
+  - すべての `unsafe` ブロックは `macos.rs` 内の各 FFI 呼び出し 1 回ごとに局所化し、`// SAFETY:` コメントでポインタ有効性・バッファサイズ・返却 `count` 検証を明記する。
+  - ABI 維持責務：macOS メジャーアップデート時は §8.1 の `#[cfg(target_os = "macos")]` 実機テストで `sample_raw()` の成功と値域（`cores > 0`, `total > 0`, `used <= total`, 有限 `load_avg`）を検証する。
+
+### 4.4 初回サイクルの CPU 使用率の意味論
+
+初回サイクルの CPU 使用率は **`None`（未計測）** に統一し、**2 サイクル目以降から前回サイクルの CPU ticks との差分で算出する**。
+
+- `Poller::new` 構築時に OS 呼び出し（副作用）は行わず、`HostLoadCollector` は `prev_ticks: Option<CpuTicks> = None` で初期化する。これにより `Poller::with_host_load_sampler` によるテスト差し替えと完全に整合し、起動直後の極短時間窓によるノイズも避けられる。
+- **1 サイクル目**：`prev_ticks` を記録し、`cpu_usage_percent = None` で `HostLoadSample::Ok` を返す（load average・実効メモリ使用量・論理コア数・取得時刻は 1 サイクル目から即表示され、CPU 欄のみ「CPU 計測中」と表示される）。
+- **2 サイクル目以降**：前回 `prev_ticks` との差分（`u32::wrapping_sub` によるラップアラウンド対応）で `(Δuser + Δsystem + Δnice) / Δtotal * 100.0` を算出する。`Δtotal == 0` の場合のみ `None` に倒す。
+
+### 4.5 プラットフォーム抽象化と Linux CI 互換
 
 ```rust
 // backend/src/host_load/mod.rs（プラットフォーム非依存・safe Rust）
-
-/// 生のカーネル統計から取り出した中間スナップショット（テストで直接注入可能）。
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct RawHostMetrics {
-  pub cpu_ticks:               Option<CpuTicks>,
-  pub memory_used_bytes:       u64,
-  pub memory_total_bytes:      u64,
-  pub load_avg:                [f64; 3],
-  pub cpu_logical_cores:       u32,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct CpuTicks {
@@ -136,24 +214,31 @@ pub struct CpuTicks {
   pub nice:   u32,
 }
 
-/// ホスト負荷の採取口。本番は macOS カーネル実装、非 macOS は Unsupported 実装、テストはフェイク実装を差し込む。
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct RawHostMetrics {
+  pub cpu_ticks:          Option<CpuTicks>,
+  pub memory_used_bytes:  u64,
+  pub memory_total_bytes: u64,
+  pub load_avg:           [f64; 3],
+  pub cpu_logical_cores:  u32,
+}
+
 pub trait HostLoadSampler: Send {
   fn sample_raw(&mut self) -> Result<RawHostMetrics, HostLoadError>;
 }
 ```
 
-- **Linux CI（`ubuntu-latest`）での動作**：
-  - `#[cfg(not(target_os = "macos"))]` では `UnsupportedHostLoadSampler`（常に `Err(HostLoadError::UnsupportedPlatform)`）を既定実装としてコンパイルする。
-  - 計算（`compute_cpu_usage_percent`、`compute_memory_used_bytes`、`evaluate_host_load_level`）、フォールバック（`HostLoadCollector::sample_at`）、`StateStore` / `Poller` / `gRPC` 統合テストはすべてプラットフォーム非依存コードとして Linux CI で実行・検証される。
-  - `macos.rs` は `#[cfg(target_os = "macos")]` のため Linux CI の `cargo llvm-cov --fail-under-lines 80` 母数に影響せず、非依存モジュールの高カバレッジにより 80% 基準を安定して満たす。
+- **Linux CI（`ubuntu-latest`）**：
+  - `#[cfg(not(target_os = "macos"))]` では `UnsupportedHostLoadSampler`（常に `Err(HostLoadError::UnsupportedPlatform)`）を既定実装とする。
+  - CPU 差分計算・メモリ計算（`u32 -> u64` キャスト含む）・異常水準判定・フォールバック・`StateStore` / `Poller` / `gRPC` 統合はすべてプラットフォーム非依存の safe Rust であり、Linux CI で完全にテストされる。
+  - `macos.rs` は `#[cfg(target_os = "macos")]` のため Linux CI の `cargo llvm-cov --fail-under-lines 80` 母数に入らず、80% 基準を安定して満たす。
 
-### 4.5 失敗時フォールバックと読み取りサイクルからの分離
+### 4.6 失敗時フォールバックと読み取りサイクルからの完全分離
 
-- ホスト負荷採取が失敗した場合（権限・カーネルエラー・異常値・非対応 OS など）：
-  - `tracing::warn!` に構造化ログ（エラー種別のみ、秘密情報なし）を記録する。
-  - `StateStore` には `HostLoadSample::Unavailable { sampled_at }` を記録する（前回の古い成功値を黙って残し続けないことで、負荷取得が止まっている事実を利用者へ隠さない）。
-  - **読み取りサイクル（`read_cycle_once_on`）は絶対にエラー終了させない**。プロジェクト読み取り・出来事記録・`WatchState` 通知は通常どおり完走する。
-- カーネル API 直接呼び出しは非ブロッキングかつマイクロ秒単位で完了するため、外部コマンドのようなタイムアウト監視やプロセス強制終了の複雑さは不要である（将来の拡張でブロッキング I/O が入る場合も `HostLoadSampler` 境界で閉じられる）。
+- `HostLoadSampler::sample_raw()` が失敗した場合：
+  - `tracing::warn!` にエラー種別のみを記録（秘密情報なし）。
+  - `StateStore` には `HostLoadSample::Unavailable { sampled_at }` を記録する（古い成功値を黙って残さず、取得失敗中であることを明示する）。
+  - **読み取りサイクル（`read_cycle_once_on`）自体は絶対に失敗させない**。プロジェクト読み取り・出来事記録・`WatchState` 通知は通常どおり完走する。
 
 ---
 
@@ -161,7 +246,7 @@ pub trait HostLoadSampler: Send {
 
 ### 5.1 追加定義
 
-`proto/taktdash.proto` に以下を追加し、`make proto-gen` で `frontend/web/src/proto/taktdash.ts` を再生成する。
+`proto/taktdash.proto` に以下を追加し、`make proto-gen` で `frontend/web/src/proto/taktdash.ts` を同期する。
 
 ```protobuf
 // ホスト負荷の取得状態を表す（issue #192）。
@@ -194,17 +279,17 @@ message HostLoad {
 }
 ```
 
-`message Server` にフィールド 8 を追加する：
+`message Server` にフィールド `8` を追加する：
 
 ```protobuf
 message Server {
-  string server_id = 1;                        // 識別子
-  string name = 2;                             // 名前
-  string kind = 3;                             // 表示用の機種ラベル（"Mac mini" など）
-  bool connected = 4;                          // 応答の有無
-  google.protobuf.Timestamp last_read_at = 5;  // 最後に読めた時刻
-  bool write_only = 7;                         // 書き込み専用（読み取りプロジェクトを持たず、書き込み先としてだけ使われる）
-  optional HostLoad host_load = 8;             // ローカルホスト（fileHost: "local"）の負荷。リモート・未宣言サーバーでは省略する。
+  string server_id = 1;
+  string name = 2;
+  string kind = 3;
+  bool connected = 4;
+  google.protobuf.Timestamp last_read_at = 5;
+  bool write_only = 7;
+  optional HostLoad host_load = 8;  // ローカルホストの負荷。リモート・未宣言サーバーでは省略する。
 
   reserved 6;
   reserved "concurrency";
@@ -216,49 +301,30 @@ message Server {
 | backend | 旧 Web / BFF / CLI | 新 Web / BFF / CLI |
 | --- | --- | --- |
 | 旧 backend（field 8 なし） | 従来表示 | `hostLoad === undefined` → 負荷欄を非表示（既存表示と完全一致） |
-| 新 backend（リモート / `Unknown` サーバー：`host_load = None`） | 従来表示 | `hostLoad === undefined` → 負荷欄を非表示（誤紐付けゼロ） |
-| 新 backend（ローカルサーバー：`status = OK`） | unknown field 8 を無視し従来表示 | CPU・メモリ・load average・取得時刻を表示。`level = HIGH` なら異常強調 |
-| 新 backend（ローカルサーバー：`status = UNAVAILABLE`） | unknown field 8 を無視し従来表示 | 「ホスト負荷を取得できません」を表示 |
+| 新 backend（リモート / `Unknown`：`host_load = None`） | 従来表示 | `hostLoad === undefined` → 負荷欄を非表示（誤紐付けゼロ） |
+| 新 backend（ローカル：`status = OK`） | unknown field 8 を無視し従来表示 | CPU・メモリ・load average・取得時刻を表示。`level = HIGH` なら異常強調 |
+| 新 backend（ローカル：`status = UNAVAILABLE`） | unknown field 8 を無視し従来表示 | 「ホスト負荷を取得できません」を表示 |
 | 将来の未知 enum 値（`status` / `level`） | 無視 | 寛容デコードで `UNSPECIFIED (0)` へフォールバックし、画面復元を落とさない |
 
 ### 5.3 `publicProjectionVersion` 境界との関係
 
-`frontend/web/src/grpc/public-projection.ts::toPublicState` は `Run` の自由文・ログ保護境界であり、`Server` 自体は変換対象外である。`HostLoad` は自由文やエラー文字列を一切持たず（数値・固定 enum・タイムスタンプのみ）、`toPublicState` を通過しても秘密情報や未検証テキストが漏洩しないことを設計上の不変条件とする。
+`toPublicState`（`frontend/web/src/grpc/public-projection.ts`）は `Run` の自由文・ログ保護境界であり、`Server` は縮退対象外である。`HostLoad` は自由文・エラー文字列を一切持たず（数値・固定 enum・タイムスタンプのみ）、`toPublicState` を通過しても未検証テキストや秘密情報が漏洩しない。
 
 ---
 
 ## 6. `StateStore`・`Poller`・`StoreSignature`・gRPC 組み立て
 
-### 6.1 `StateStore`（`backend/src/store.rs`）
-
-- `StoreInner` に以下を追加する：
-  - `server_hosts: BTreeMap<String, ServerHost>`（`set_server_hosts` で更新、`server_hosts()` で取得）
-  - `host_load: Option<HostLoadSample>`（`set_host_load` で更新、`host_load()` で取得）
-- `StateStore::new` の既存シグネチャ破壊を最小限にするため、`server_hosts` は空（全サーバー `Unknown` の安全側既定値）で初期化し、起動時（`main.rs`）および毎サイクル（`poller_cycle.rs`）で `set_server_hosts(config.server_hosts.clone())` を呼ぶ。
-
-### 6.2 `Poller`（`backend/src/poller.rs`, `poller_cycle.rs`）
-
-- `Poller` に `host_load: HostLoadCollector`（内部に `Box<dyn HostLoadSampler>` と前回 `Option<CpuTicks>` を保持）を持たせ、テスト用の注入メソッド `pub fn with_host_load_sampler(mut self, sampler: Box<dyn HostLoadSampler>) -> Self` を用意する。
-- `read_cycle_once_on` 内での実行位置：
-  - 設定再読み込み・`store.set_servers(...)`・`store.set_server_hosts(config.server_hosts.clone())` の直後、またはプロジェクト読み取り回収後に **1 サイクルにつき 1 回** `let sample = self.host_load.sample_at(Utc::now()); self.store.set_host_load(sample);` を実行する。
-  - **推奨位置**：プロジェクト読み取りの回収後・`StoreSignature::capture` の直前。理由：① 初回サイクルで `Poller` 構築時ベースラインから十分な経過時間（プロジェクト読み取り所要時間）が確保され CPU 差分が安定しやすい、② すべてのプロジェクトが失敗・タイムアウトしても必ず到達する位置にある。
-  - なお、設定に `ServerHost::Local` のサーバーが 1 つも無い場合は、不要なカーネル呼び出しを省いて `set_host_load(None)` とすることもできる（あるいはローカルが 0 台なら `assemble_servers` でそもそもどのサーバーにも付かないため、採取自体をスキップするのが最も低負荷）。**`config.server_hosts.values().any(ServerHost::is_local)` が真のときだけ採取し、偽なら `store.set_host_load(None)` にクリアする**。
-
-### 6.3 `StoreSignature`（`backend/src/poller_signature.rs`）
-
-- ホスト負荷の数値は毎サイクル微小に変動するため、生の数値を `StoreSignature` に入れると毎サイクル `changes.send(())` が発火して不要な SSE 配信が増え、既存の「内容不変サイクルで通知しない」契約とも衝突する。
-- 一方、`NORMAL ↔ HIGH` の異常遷移や `OK ↔ UNAVAILABLE` の取得状態遷移、`server_hosts` の変更は即座に画面へ伝える必要がある。
-- したがって、`StoreSignature` には以下のみを含める：
-  - `server_hosts: BTreeMap<String, ServerHost>`
-  - `host_load_state: Option<(HostLoadStatus, HostLoadLevel)>`（数値・`sampled_at` は除外）
-- これにより：
-  - 異常発生・異常解消・取得失敗・取得復帰・`fileHost` 変更時は **即座に `WatchState` へプッシュ配信** される。
-  - 平常時の数値更新は既存の `WATCH_RESEND_INTERVAL`（15 秒）および他の状態変化・画面の `refreshRate` 要求に相乗りして自然に最新化される。
-
-### 6.4 gRPC 組み立て（`backend/src/grpc/assembly.rs`, `mapping.rs`）
-
-- `assemble_servers` に `server_hosts: &BTreeMap<String, ServerHost>` と `host_load: Option<&HostLoadSample>` を渡す。
-- 各 `server_id` について `server_hosts.get(server_id).is_some_and(ServerHost::is_local)` が真のときのみ `host_load.map(mapping::host_load)` を `Server.host_load` へ設定し、偽のときは `None` を設定する。
+1. **`StateStore`（`backend/src/store.rs`）**：
+   - `StoreInner` に `server_hosts: BTreeMap<String, ServerHost>` と `host_load: Option<HostLoadSample>` を追加する。
+   - `set_server_hosts` / `server_hosts`、`set_host_load` / `host_load` メソッドを追加する（`StateStore::new` は空マップ・`None` で初期化し既存シグネチャを維持）。
+2. **`Poller`（`backend/src/poller.rs`, `poller_cycle.rs`）**：
+   - `host_load: HostLoadCollector` を保持し、テスト用 `with_host_load_sampler(Box<dyn HostLoadSampler>)` を提供する。
+   - `read_cycle_once_on` で `store.set_server_hosts(config.server_hosts.clone())` を同期し、プロジェクト読み取り回収後・`StoreSignature::capture` 直前に 1 サイクル 1 回採取する（`config.server_hosts.values().any(ServerHost::is_local)` が偽なら採取を省き `set_host_load(None)`）。
+3. **`StoreSignature`（`backend/src/poller_signature.rs`）**：
+   - `server_hosts: BTreeMap<String, ServerHost>` と `host_load_state: Option<(HostLoadStatus, HostLoadLevel)>` を指紋に含め、生の数値と `sampled_at` は除外する。
+   - 異常発生・異常解消・取得失敗・取得復帰・`fileHost` 変更時は即座に `changes.send(())` が発火し、平常時の微小な数値変化は既存の `WATCH_RESEND_INTERVAL`（15 秒）と他状態変化に相乗りする。
+4. **gRPC 組み立て（`backend/src/grpc/assembly.rs`, `mapping.rs`）**：
+   - `assemble_servers` が §3.1 の `is_local_display_server(server_id, server_hosts, views)` を用いて、ローカルと確定した表示サーバーにのみ `host_load.map(mapping::host_load)` を設定する。
 
 ---
 
@@ -266,115 +332,99 @@ message Server {
 
 ### 7.1 異常水準の最終閾値
 
-issue #192 の目安（`load average > CPU コア数`）を踏まえ、以下の閾値を本設計で確定する。判定は backend の純粋関数 `evaluate_host_load_level` で行い、`HostLoad.level` として公開する。
+backend の純粋関数 `evaluate_host_load_level` で判定し、`HostLoad.level` として公開する：
 
 | 指標 | 正常（`NORMAL`） | 高負荷・異常（`HIGH`） | 根拠 |
 | --- | --- | --- | --- |
-| **load average（1分 または 5分）** | `load_1m <= cpu_logical_cores` かつ `load_5m <= cpu_logical_cores` | `load_1m > cpu_logical_cores` **または** `load_5m > cpu_logical_cores` | 実行待ちキューが論理コア数を超過し CPU 競合が発生している状態。15分平均は回復後も長く残るため単独トリガーにしない。 |
+| **load average（1分 または 5分）** | `load_1m <= cores` かつ `load_5m <= cores` | `load_1m > cores` **または** `load_5m > cores` | issue #192 の目安どおり。実行待ちキューが論理コア数を超過。15分平均は回復後も長く残るため単独トリガーにしない。 |
 | **CPU 使用率（%）** | `< 90.0%`（または未確定 `None`） | `>= 90.0%` | サイクル平均 90% 以上は持続的な CPU 飽和を示す。 |
-| **メモリ使用率（%）** | `< 90.0%` | `>= 90.0%` | ファイルキャッシュ除外の実効メモリ使用量で 90% 以上はコンプレッサ・スワップ逼迫の危険域。 |
+| **実効メモリ使用率（%）** | `< 90.0%` | `>= 90.0%` | ファイルキャッシュ除外の実効使用量で 90% 以上はコンプレッサ・スワップ逼迫の危険域。 |
 
-- 上記 3 条件のうち **1 つ以上** を満たせば `HOST_LOAD_LEVEL_HIGH`、いずれも満たさなければ `HOST_LOAD_LEVEL_NORMAL`。
-- 取得失敗時（`HOST_LOAD_STATUS_UNAVAILABLE`）は `HOST_LOAD_LEVEL_UNSPECIFIED`。
+- 上記 3 条件のうち 1 つ以上を満たせば `HIGH`、いずれも満たさなければ `NORMAL`。取得失敗時は `UNSPECIFIED`。
 
-### 7.2 Frontend 復元境界（`restore-state.ts` / `proto-values.ts`）
+### 7.2 Frontend 復元境界（`proto-values.ts` / `host-load.ts` / `restore-state.ts`）
 
-- `proto-values.ts` に `HOST_LOAD_STATUS`（`UNSPECIFIED: 0, OK: 1, UNAVAILABLE: 2`）と `HOST_LOAD_LEVEL`（`UNSPECIFIED: 0, NORMAL: 1, HIGH: 2`）を追加し、`ENUM_NAME_TO_NUMBER` にも登録する（`test/state/proto-values.test.ts` で生成コードと一致検査）。
-- `restore-state.ts` に `toHostLoad(raw: unknown): HostLoad | undefined` を追加する：
-  - `raw` が `undefined` / `null` / 非オブジェクトなら `undefined`。
-  - `status` / `level` は `pullRequestStateFromWire` と同様の寛容デコード（未知文字列・未知数値は `UNSPECIFIED (0)` へフォールバック）。
-  - `sampledAt` は既存の `toDate` で復元。
-  - `cpuUsagePercent` / `loadAvg1m` / `loadAvg5m` / `loadAvg15m` は有限数かつ `>= 0` のみ受理（`NaN` / `Infinity` / 負数 / 非数値は `undefined` に倒す）。
-  - `memoryUsedBytes` / `memoryTotalBytes` / `cpuLogicalCores` は proto JSON で文字列化され得る `uint64`（ts-proto の `toJSON` 仕様）にも対応し、非負の有限整数として安全にパースする。
+- `proto-values.ts` に `HOST_LOAD_STATUS` / `HOST_LOAD_LEVEL` と `ENUM_NAME_TO_NUMBER` エントリを追加。
+- 新規 `frontend/web/src/state/host-load.ts` に `toHostLoad(raw: unknown): HostLoad | undefined` を実装し、`restore-state.ts::toServer` から呼び出す：
+  - `status` / `level` は寛容デコード（未知文字列・未知数値は `UNSPECIFIED (0)` へフォールバック）。
+  - `sampledAt` は `toDate` で復元。
+  - 浮動小数（`cpuUsagePercent`, `loadAvg*`）は有限数かつ `>= 0` のみ受理（`NaN` / `Infinity` / 負数は `undefined`）。
+  - `uint64`（`memoryUsedBytes`, `memoryTotalBytes`）および `cpuLogicalCores` は proto JSON の文字列化表現にも対応し、非負の有限整数のみ受理する。
 
 ### 7.3 概要画面サーバーカード（`.server-line`）の表示仕様
 
-`frontend/web/src/components/overview-content.tsx:221-257` の各 `.server-line` 内に、`.stale-note` と同様に `flex-basis: 100%` のホスト負荷行（`.host-load`）を配置する。
+新規コンポーネント `frontend/web/src/components/host-load-summary.tsx` を作成し、`overview-content.tsx` の `.server-line` 内で `flex-basis: 100%` の行として描画する。
 
 | ケース | 条件 | 表示内容 |
 | --- | --- | --- |
-| **1. 非表示（対象外・旧 backend）** | `server.hostLoad === undefined` または `status === UNSPECIFIED` | 負荷欄を描画しない（リモートサーバー・`Unknown`・旧 backend）。 |
-| **2. 正常表示** | `status === OK` かつ `level !== HIGH` | `CPU 16.7%` ／ `メモリ 35.7 / 64.0 GiB (56%)` ／ `load 5.47 / 4.74 / 5.32（コア 14）` ／ `取得 10:03` |
-| **3. 高負荷・異常強調** | `status === OK` かつ `level === HIGH` | サーバーカード（`.server-line`）に `.host-load-high` クラスを付与（左アクセント線＋警告背景）。負荷行の先頭に `<span className="host-load-alert" role="status">高負荷</span>` バッジを出し、閾値超過した個別指標にも `.metric-high` を付与。さらに概要上部の `.health.attention` バナーに `{server.name} のホスト負荷が高水準です。` を追加する。 |
-| **4. 取得失敗表示** | `status === UNAVAILABLE` | `<p className="host-load host-load-unavailable" role="status">ホスト負荷を取得できません（10:03 時点）</p>`（`sampledAt` が無ければ時刻部分を省略）。サーバーの接続バッジ（動作中 / 接続中）は維持する。 |
+| **1. 非表示** | `hostLoad === undefined` または `status === UNSPECIFIED` | 負荷欄を描画しない（リモート・`Unknown`・旧 backend）。 |
+| **2. 正常表示** | `status === OK` かつ `level !== HIGH` | `CPU 38.7%`（初回未確定時は `CPU 計測中`） ／ `メモリ 38.2 / 64.0 GiB (60%)` ／ `load 8.85 / 7.61 / 6.43（コア 14）` ／ `取得 10:09` |
+| **3. 高負荷・異常強調** | `status === OK` かつ `level === HIGH` | `.server-line` に `.host-load-high` を付与。負荷行先頭に `<span className="host-load-alert" role="status">高負荷</span>`、閾値超過指標に `.metric-high` を付与。概要上部 `.health.attention` バナーに `{server.name} のホスト負荷が高水準です。` を追加（`OverviewView.highLoadServers` / `hasAnomalies` へ反映）。 |
+| **4. 取得失敗表示** | `status === UNAVAILABLE` | `<p className="host-load host-load-unavailable" role="status">ホスト負荷を取得できません（10:09 時点）</p>`（時刻無ければ省略）。サーバー接続バッジは変えない。 |
 
-#### 細部のフォーマット・アクセシビリティ規則
-
-- **CPU 使用率**：小数第 1 位まで（例：`16.7%`）。初回など `cpuUsagePercent === undefined` のときは `CPU 計測中`。
-- **メモリ使用量**：1024 進 GiB で小数第 1 位まで（例：`35.7 / 64.0 GiB (56%)`）。使用率は四捨五入整数 `%`。`memoryTotalBytes === 0` や欠損時は `メモリ 不明`。
-- **load average**：1分・5分・15分を小数第 2 位固定で `/` 区切り（例：`load 5.47 / 4.74 / 5.32`）。論理コア数が存在すれば `（コア 14）` を併記。
-- **取得時刻**：既存の `formatClock(sampledAt)`（JST `HH:MM`）で `取得 10:03` と表示し、`<time dateTime={sampledAt.toISOString()} title={formatDateTime(sampledAt)}>` で ISO 時刻と完全な JST 日時を提供する。
-- **アクセシビリティ**：色だけで異常を伝えず、「高負荷」テキストラベルと `role="status"` を必ず併記する。コントラスト比は既存 `globals.css` の警告トークン（issue #312 で検証済みのコントラスト基準）に従う。
+- **取得時刻**：`formatClock(sampledAt)`（JST `HH:MM`）＋ `<time dateTime={sampledAt.toISOString()} title={formatDateTime(sampledAt)}>`。
+- **アクセシビリティ**：色だけに依存せず「高負荷」ラベルと `role="status"` を併記。コントラストは既存 `globals.css` の警告トークン（issue #312 基準）に従う。
 
 ---
 
 ## 8. テスト計画と受け入れ条件
 
-### 8.1 Backend 単体テスト（Linux CI / macOS 共通で実行）
+### 8.1 Backend 単体テスト（Linux CI / macOS 共通）
 
-1. **計算・異常判定（`backend/src/host_load/mod.rs`）**：
-   - CPU ticks 差分計算：正常差分、0%（全 idle）、100%（idle=0）、`u32` ラップアラウンド（`wrapping_sub`）、`Δtotal == 0` 時の `None`、初回サンプル時の `None`。
-   - 実効メモリ計算：`App (internal - purgeable) + wired + compressor` の正常計算、`purgeable > internal` 時の飽和減算（アンダーフロー防止）、`used > total` 時のクランプ。
-   - 異常水準判定：
-     - `load_1m == cores` → `NORMAL`、`load_1m > cores` → `HIGH`（境界値）
-     - `load_5m > cores` → `HIGH`、`load_15m > cores` のみ → `NORMAL`
-     - `cpu >= 90.0` → `HIGH`、`89.9` → `NORMAL`、`None` → `NORMAL`
-     - `memory >= 90.0%` → `HIGH`、`89.9%` → `NORMAL`
-2. **フォールバックとサイクル分離（`poller_cycle` / `host_load` テスト）**：
-   - `HostLoadSampler` がエラーを返しても `read_cycle_once` が `Ok` で完走し、`StateStore` に `HostLoadSample::Unavailable` が記録されること。
-   - 全プロジェクトの読み取りが失敗（`Unresponsive`）しても、ローカルサーバーの `host_load` が最新値で更新・公開されること。
-3. **ローカル / リモート紐付けと設定変更（`assembly` / `poller` テスト）**：
-   - `fileHost: "local"` サーバーにのみ `Server.host_load` が設定され、`Remote` および `Unknown`（未宣言）サーバーでは常に `None` になること。
-   - 設定リロードで `Local` → `Remote` へ変わった際に `host_load` が即座に `None` へ落ちること。
-   - `StoreSignature`：`NORMAL → HIGH`・`OK → UNAVAILABLE` で変化検知（`changes` 発火）され、正常時の数値微変動のみでは不要発火しないこと。
+1. **計算・異常判定（`backend/src/host_load/tests.rs`）**：
+   - CPU 差分：初回 `None`、正常差分、0%、100%、`u32` ラップアラウンド、`Δtotal == 0` → `None`。
+   - 実効メモリ：`u32 -> u64` 変換で `page_size = 16384` かつ 64 GiB 超のページ数でもオーバーフローしないこと、`purgeable > internal` の飽和減算、`used > total` のクランプ。
+   - 異常判定：`load_1m == cores` → `NORMAL`、`load_1m > cores` → `HIGH`、`load_5m > cores` → `HIGH`、`load_15m > cores` のみ → `NORMAL`、`cpu >= 90.0` / `memory >= 90.0%` の境界。
+2. **フォールバックとサイクル分離**：
+   - `HostLoadSampler` が `Err` を返しても `read_cycle_once` が `Ok` で完走し `Unavailable` が記録されること。
+   - 全プロジェクト読み取り失敗（`Unresponsive`）時でもローカルサーバーの `host_load` が最新値で公開されること。
+3. **キー空間整合・ローカル / リモート判定（§3.2 全 6 パターン）**：
+   - stdio ローカル、HTTP 読み（読みカード / 書込専用カード・`fileHost` 省略 / 書込専用カード・混在）、リモート、全面省略の各パターンで `assemble_servers` の `host_load` 有無を検証。
+   - 設定リロードで `Local → Remote` に変わった際に即座に `host_load = None` になること。
+   - `StoreSignature`：`NORMAL ↔ HIGH` / `OK ↔ UNAVAILABLE` で変化検知し、正常時の数値微変動では不要発火しないこと。
 4. **macOS 実機テスト（`#[cfg(target_os = "macos")]`）**：
-   - 実際の `MacOsHostLoadSampler` で `sample_raw()` が成功し、`cpu_logical_cores > 0`・`memory_total_bytes > 0`・`memory_used_bytes <= memory_total_bytes`・全 `load_avg` が非負有限数であることを検証。
+   - `MacOsHostLoadSampler::sample_raw()` が成功し、`cpu_logical_cores > 0`, `memory_total_bytes > 0`, `memory_used_bytes <= memory_total_bytes`, 全 `load_avg` が非負有限数であることを検証。
 
 ### 8.2 Frontend 単体テスト（`npm --prefix frontend/web run test`）
 
-1. **`restore-state.test.ts`**：
-   - `hostLoad` あり（`OK` / `UNAVAILABLE` / `HIGH`）、`hostLoad` 省略（旧 backend / リモート）、`uint64` の文字列表現、未知 enum 値・`NaN` / 負数の安全なフォールバックを検証。
-2. **`dashboard.test.ts`**：
-   - `highLoadServers` の抽出と `hasAnomalies` への反映、`level !== HIGH` や `UNAVAILABLE` で誤って `highLoadServers` に入らないこと。
-3. **`overview-content.test.ts`（またはコンポーネントテスト）**：
-   - 正常表示（CPU・メモリ・load average・論理コア数・取得時刻）。
-   - CPU 未確定時（「CPU 計測中」）。
-   - 高負荷時（「高負荷」バッジ、`.host-load-high`、異常バナーの文言）。
-   - 取得失敗時（「ホスト負荷を取得できません」＋取得試行時刻）。
-   - リモート / `hostLoad === undefined` 時に負荷欄が出ないこと。
+1. **`host-load.test.ts` / `restore-state.test.ts`**：`OK` / `UNAVAILABLE` / `HIGH` / 省略 / `uint64` 文字列 / 未知 enum / `NaN`・負数フォールバック。
+2. **`dashboard.test.ts`**：`highLoadServers` と `hasAnomalies` の反映。
+3. **`overview-content.test.ts`**：正常表示、CPU 計測中、高負荷強調＋異常バナー、取得失敗表示、未設定時非表示の 5 ケース。
 
 ### 8.3 実機受け入れ照合手順
 
-Mac mini 実機上で taktDash を起動し、同じ時刻にターミナルで以下を実行して画面表示と照合する：
+Mac mini 実機で taktDash を起動し、同じ時刻にターミナルで以下と照合する：
 
-1. **load average 照合**：`uptime`（および `sysctl -n vm.loadavg`）の 1分・5分・15分値が、サーバーカードの `load X.XX / Y.YY / Z.ZZ` と一致すること。
-2. **CPU 論理コア数照合**：`sysctl -n hw.logicalcpu` が `（コア N）` と一致すること。
-3. **CPU 使用率照合**：`top -l 2 -n 0 | grep "CPU usage"` の `100 - idle%` と同水準であること（サイクル平均と瞬間サンプルの窓差を考慮）。
-4. **メモリ使用量照合**：`vm_stat` の `((Anonymous pages - Pages purgeable) + Pages wired down + Pages occupied by compressor) * page_size` および `sysctl -n hw.memsize` がサーバーカードの `使用量 / 総量 GiB (%)` と一致すること。
-5. **ゲート通過**：`make done`（`proto-check`, `fmt`, `clippy`, `test`, `typecheck`, `lint`, `coverage`）が全項目成功すること。
+1. **load average**：`uptime` および `top -l 1 -n 0` の `Load Avg:` とサーバーカードの `load X.XX / Y.YY / Z.ZZ` が一致すること。
+2. **CPU 論理コア数**：`sysctl -n hw.logicalcpu` と `（コア N）` が一致すること。
+3. **CPU 使用率**：`top -l 2 -n 0 | grep "CPU usage"` の `100 - idle%` と同水準であること（サイクル平均と瞬間窓の差を考慮）。
+4. **実効メモリ使用量**：`vm_stat` の `((Anonymous pages - Pages purgeable) + Pages wired down + Pages occupied by compressor) * page_size` および `sysctl -n hw.memsize`（かつ `top` の `wired` / `compressor` 内訳と Activity Monitor「使用済みメモリ」）がサーバーカードの `使用量 / 総量 GiB (%)` と一致すること。
+5. **ゲート通過**：`make done`（`proto-check`, `fmt`, `clippy`, `test`, `typecheck`, `lint`, `coverage`）および `aislop` 検査がすべて成功すること。
 
 ---
 
-## 9. セキュリティ・運用上の確認と実装影響範囲
+## 9. セキュリティ・運用上の確認とファイル分割方針
 
 ### 9.1 セキュリティ・運用上の不変条件
 
 - **秘密情報の非読み取り・非公開**：使用するカーネル API（`getloadavg`, `sysctlbyname`, `host_statistics`, `host_statistics64`）はシステム全体の数値統計のみを返し、プロセス一覧・コマンドライン引数・環境変数・トークン・ファイルパスを一切読まない。`HostLoad` proto にも自由文・エラー文字列を含めない。
-- **ネットワーク経路の非破壊**：既存の gRPC (`DashboardState`) と Next.js BFF（RSC / `/api/state` SSE）の経路のみを使用するため、新規ポート・新規エンドポイント・Host/Origin 規則の変更はなく、LAN・Tailscale・SoftEther VPN からの利用を一切壊さない。
+- **ネットワーク経路の非破壊**：既存の gRPC (`DashboardState`) と Next.js BFF（RSC / `/api/state` SSE）経路のみを使用するため、新規ポート・エンドポイント・Host/Origin 規則の変更はなく、LAN・Tailscale・SoftEther VPN からの利用を一切壊さない。
 
-### 9.2 実装フェーズの変更予定ファイル一覧
+### 9.2 実装変更ファイルと `aislop` 行数上限（400 行）への分割方針
 
-- **Proto**：`proto/taktdash.proto`、`frontend/web/src/proto/taktdash.ts`（`make proto-gen`）
+`scripts/aislop-accepted.json` で確認した `complexity/file-too-large`（上限 400 行、441 行超で検出）に収めるため、既存の大規模ファイル（`overview-content.tsx` 398 行、`restore-state.ts` 400 行、`dashboard.ts` 397 行）へ直接ロジックを肥大化させず、以下のとおり責務ごとに分割する：
+
+- **Proto**：
+  - `proto/taktdash.proto`、`frontend/web/src/proto/taktdash.ts`（`make proto-gen`）
 - **Backend**：
-  - `backend/Cargo.toml`（macOS 限定の `libc = "0.2"` 追加）
-  - `backend/src/host_load/mod.rs`（新規：型・計算・閾値判定・trait・collector・単体テスト）
-  - `backend/src/host_load/macos.rs`（新規：`#[cfg(target_os = "macos")]` の FFI 実装）
-  - `backend/src/lib.rs`、`backend/src/main.rs`
-  - `backend/src/store.rs`、`backend/src/poller.rs`、`backend/src/poller_cycle.rs`、`backend/src/poller_signature.rs`
-  - `backend/src/grpc/mapping.rs`、`backend/src/grpc/assembly.rs`
+  - `backend/Cargo.toml`（`[target.'cfg(target_os = "macos")'.dependencies]` に `libc = "0.2"` 追加）
+  - `backend/src/host_load/mod.rs`（新規・~200 行：型、`HostLoadSampler` trait、計算・閾値判定純粋関数、`HostLoadCollector`、`UnsupportedHostLoadSampler`）
+  - `backend/src/host_load/macos.rs`（新規・~180 行：`#[cfg(target_os = "macos")]` の FFI 宣言・RAII ポートガード・`MacOsHostLoadSampler`）
+  - `backend/src/host_load/tests.rs`（新規・~200 行：`#[cfg(test)]` 単体テストを分離し `mod.rs` を 400 行未満に維持）
+  - `backend/src/lib.rs`、`backend/src/main.rs`、`backend/src/store.rs`、`backend/src/poller.rs`、`backend/src/poller_cycle.rs`、`backend/src/poller_signature.rs`、`backend/src/grpc/mapping.rs`、`backend/src/grpc/assembly.rs`
 - **Frontend (Web)**：
-  - `frontend/web/src/state/proto-values.ts`、`frontend/web/src/state/restore-state.ts`、`frontend/web/src/state/dashboard.ts`
-  - `frontend/web/src/components/overview-content.tsx`、`frontend/web/app/globals.css`
-  - `frontend/web/src/proto-contract.test.ts` および各単体テスト
+  - `frontend/web/src/state/host-load.ts`（新規・~150 行：`toHostLoad` 復元、指標フォーマット、高負荷判定ヘルパー。`restore-state.ts` からは 1 行呼び出しのみ）
+  - `frontend/web/src/components/host-load-summary.tsx`（新規・~100 行：サーバーカード内の負荷表示コンポーネント。`overview-content.tsx` からは `<HostLoadSummary>` を 1 行呼び出しのみ）
+  - `frontend/web/src/state/proto-values.ts`、`frontend/web/src/state/restore-state.ts`、`frontend/web/src/state/dashboard.ts`（数行の配線追加のみ）、`frontend/web/src/components/overview-content.tsx`、`frontend/web/app/globals.css`、`frontend/web/src/proto-contract.test.ts` および各単体テスト
 - **Frontend (CLI)**：
   - `frontend/cli/src/tests/fixtures.rs`（`Server` 構造体リテラルへ `host_load: None` 追加）
