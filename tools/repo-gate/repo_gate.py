@@ -25,7 +25,7 @@
                        置かない場合は machine_gate の成功が aislop_gate へ直結する。status
                        だけを実行するステップは公開とみなさない。aislop の受け入れ一覧
                        （scripts/aislop-accepted.json）の各エントリが reason に解消 issue の
-                       URL を含み、各 finding が maxLines を持ち、対象ファイルの実測行数が
+                       URL を含み、対象ファイルごとの maxLines を持ち、対象ファイルの実測行数が
                        maxLines 以下であることも確かめる。
   gitignore-rules      .gitignore が Rust と Node とローカルデータの生成物を除外する。
   stable-toolchain     rust-toolchain.toml のチャネルが stable のままである。

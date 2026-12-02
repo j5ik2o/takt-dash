@@ -1,9 +1,10 @@
 """aislop の受け入れ一覧（scripts/aislop-accepted.json）の各エントリを検査する。
 
 受け入れは窓口が承認した一時的な措置で、解消を追跡する issue が閉じたらエントリを
-削除する。そのため各エントリの reason に解消 issue の URL を求め、各 finding に
-受け入れ時点の行数の上限（maxLines）を求めて、対象ファイルの実測行数と比べる。
-missingToolsAllowed と engines は検査しない。
+削除する。そのため各エントリの reason に解消 issue の URL を求め、各エントリの
+maxLines（{"<file>": <行数>}）に受け入れ時点の行数の上限を求めて、対象ファイルの
+実測行数と比べる。finding 自体は aislop-check の契約（engine・rule・file・message）
+に合わせるため maxLines を置かない。missingToolsAllowed と engines は検査しない。
 """
 import re
 from pathlib import PurePath
@@ -37,23 +38,33 @@ def _check_entry(root, index, entry):
     findings = entry.get("findings")
     if not isinstance(findings, list) or not findings:
         raise GateError(f"{label} の findings が空で、受け入れ時点の行数の上限（maxLines）がありません")
+    max_lines = entry.get("maxLines")
+    if not isinstance(max_lines, dict):
+        raise GateError(f"{label} に受け入れ時点の行数の上限 maxLines（ファイルごとの辞書）がありません: {max_lines!r}")
+    seen_files = set()
     for position, finding in enumerate(findings, start=1):
-        _check_finding(root, f"{label}.findings[{position}]", finding)
+        seen_files.add(_check_finding(root, f"{label}.findings[{position}]", finding, max_lines))
+    extra = sorted(set(max_lines) - seen_files)
+    if extra:
+        raise GateError(f"{label} の maxLines に findings に無いファイルが残っています: {', '.join(extra)}")
     return len(findings)
 
 
-def _check_finding(root, label, finding):
+def _check_finding(root, label, finding, max_lines):
     if not isinstance(finding, dict):
         raise GateError(f"{label} がオブジェクトではありません")
+    if "maxLines" in finding:
+        raise GateError(f"{label} に maxLines を置けません（エントリの maxLines に移動してください）")
     file = finding.get("file")
     if not isinstance(file, str) or not file:
         raise GateError(f"{label} の file がありません")
-    limit = finding.get("maxLines")
+    limit = max_lines.get(file)
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
         raise GateError(f"{label}（{file}）に受け入れ時点の行数の上限 maxLines（1 以上の整数）がありません: {limit!r}")
     lines = _count_lines(root, label, file)
     if lines > limit:
         raise GateError(f"{label} の {file} が {lines} 行で、受け入れ時点の上限 maxLines {limit} 行を超えています")
+    return file
 
 
 def _count_lines(root, label, file):

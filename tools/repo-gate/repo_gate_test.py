@@ -531,16 +531,21 @@ def accepted_finding(**overrides):
         "rule": "complexity/file-too-large",
         "file": ACCEPTED_FILE,
         "message": "File has 10 lines (max 400)",
-        "maxLines": 10,
     }
     finding.update(overrides)
     return finding
 
 
-def accepted_entry(reason=ISSUE_REASON, findings=None):
-    entry = {"findings": [accepted_finding()] if findings is None else findings}
+def accepted_entry(reason=ISSUE_REASON, findings=None, max_lines=None):
+    resolved_findings = [accepted_finding()] if findings is None else findings
+    entry = {"findings": resolved_findings}
     if reason is not None:
         entry["reason"] = reason
+    if max_lines is None:
+        files = [f["file"] for f in resolved_findings if isinstance(f, dict) and isinstance(f.get("file"), str) and f["file"]]
+        entry["maxLines"] = {file: 10 for file in files}
+    elif max_lines is not ...:
+        entry["maxLines"] = max_lines
     return entry
 
 
@@ -2924,29 +2929,42 @@ def test_aislop_accepted_entry_requires_issue_link() -> None:
 
 
 def test_aislop_accepted_finding_requires_max_lines() -> None:
-    without_limit = accepted_finding()
-    del without_limit["maxLines"]
-    for label, finding in {
-        "maxLines が無い": without_limit,
-        "maxLines が文字列": accepted_finding(maxLines="10"),
-        "maxLines が真偽値": accepted_finding(maxLines=True),
-        "maxLines が小数": accepted_finding(maxLines=10.0),
-        "maxLines が 0": accepted_finding(maxLines=0),
-        "maxLines が負": accepted_finding(maxLines=-1),
-        "maxLines が null": accepted_finding(maxLines=None),
+    for label, entry in {
+        "maxLines が無い": accepted_entry(max_lines=...),
+        "maxLines が辞書でない": accepted_entry(max_lines=10),
+        "対象ファイルの maxLines が無い": accepted_entry(max_lines={}),
+        "maxLines が文字列": accepted_entry(max_lines={ACCEPTED_FILE: "10"}),
+        "maxLines が真偽値": accepted_entry(max_lines={ACCEPTED_FILE: True}),
+        "maxLines が小数": accepted_entry(max_lines={ACCEPTED_FILE: 10.0}),
+        "maxLines が 0": accepted_entry(max_lines={ACCEPTED_FILE: 0}),
+        "maxLines が負": accepted_entry(max_lines={ACCEPTED_FILE: -1}),
+        "maxLines が null": accepted_entry(max_lines={ACCEPTED_FILE: None}),
+        "finding 側に maxLines がある": accepted_entry(findings=[accepted_finding(maxLines=10)]),
+        "findings に無いファイルが maxLines に残っている": accepted_entry(
+            max_lines={ACCEPTED_FILE: 10, "tools/other.py": 3},
+        ),
     }.items():
         with Sandbox() as sandbox:
-            accepted_repository(sandbox, [accepted_entry(findings=[finding])])
+            accepted_repository(sandbox, [entry])
             assert_failure(sandbox, label, "workflow-machine-gate", "maxLines")
 
-    # 2 件目の finding だけが上限の欄を欠く場合も失敗する。
+    # 2 件目の finding のファイルだけが上限を欠く場合も失敗する。
     with Sandbox() as sandbox:
-        accepted_repository(sandbox, [accepted_entry(findings=[accepted_finding(), without_limit])])
+        accepted_repository(
+            sandbox,
+            [
+                accepted_entry(
+                    findings=[accepted_finding(), accepted_finding(file="tools/other.py")],
+                    max_lines={ACCEPTED_FILE: 10},
+                ),
+            ],
+            files={ACCEPTED_FILE: numbered_lines(10), "tools/other.py": numbered_lines(3)},
+        )
         assert_failure(sandbox, "2 件目の finding", "workflow-machine-gate", "maxLines")
 
     for label, entry in {
         "findings が空": accepted_entry(findings=[]),
-        "findings が無い": {"reason": ISSUE_REASON},
+        "findings が無い": {"reason": ISSUE_REASON, "maxLines": {ACCEPTED_FILE: 10}},
         "finding が辞書でない": accepted_entry(findings=[ACCEPTED_FILE]),
         "file が無い": accepted_entry(findings=[{key: value for key, value in accepted_finding().items() if key != "file"}]),
         "file が空": accepted_entry(findings=[accepted_finding(file="")]),
@@ -2988,7 +3006,12 @@ def test_aislop_accepted_file_over_max_lines_fails() -> None:
     with Sandbox() as sandbox:
         accepted_repository(
             sandbox,
-            [accepted_entry(findings=[accepted_finding(), accepted_finding(file="tools/other.py", maxLines=3)])],
+            [
+                accepted_entry(
+                    findings=[accepted_finding(), accepted_finding(file="tools/other.py")],
+                    max_lines={ACCEPTED_FILE: 10, "tools/other.py": 3},
+                ),
+            ],
             files={ACCEPTED_FILE: numbered_lines(10), "tools/other.py": numbered_lines(4)},
         )
         assert_failure(sandbox, "2 件目のファイルが超過", "workflow-machine-gate", "tools/other.py")
@@ -3027,7 +3050,10 @@ def test_aislop_accepted_within_max_lines_passes() -> None:
         accepted_repository(
             sandbox,
             [
-                accepted_entry(findings=[accepted_finding(), accepted_finding(file="tools/other.py", maxLines=3)]),
+                accepted_entry(
+                    findings=[accepted_finding(), accepted_finding(file="tools/other.py")],
+                    max_lines={ACCEPTED_FILE: 10, "tools/other.py": 3},
+                ),
                 accepted_entry(reason="解消は https://github.com/j5ik2o/takt-dash/issues/7 で追跡する"),
             ],
             files={ACCEPTED_FILE: numbered_lines(10), "tools/other.py": numbered_lines(3)},
@@ -3078,7 +3104,7 @@ def test_aislop_accepted_at_registered_limit_passes() -> None:
     with Sandbox() as sandbox:
         accepted_repository(
             sandbox,
-            [accepted_entry(findings=[accepted_finding(maxLines=417)])],
+            [accepted_entry(max_lines={ACCEPTED_FILE: 417})],
             files={ACCEPTED_FILE: numbered_lines(417)},
         )
         payload = assert_success(sandbox, "登録上限417行と同じ行数")
@@ -3089,7 +3115,7 @@ def test_aislop_accepted_rejects_one_line_over_registered_limit() -> None:
     with Sandbox() as sandbox:
         accepted_repository(
             sandbox,
-            [accepted_entry(findings=[accepted_finding(maxLines=417)])],
+            [accepted_entry(max_lines={ACCEPTED_FILE: 417})],
             files={ACCEPTED_FILE: numbered_lines(417)},
         )
         assert_success(sandbox, "登録上限417行と同じ行数")

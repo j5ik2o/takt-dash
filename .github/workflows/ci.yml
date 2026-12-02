@@ -84,6 +84,7 @@ jobs:
       - run: python3 -m pip install pyyaml
       - run: make done
       - run: npm ci
+      - run: npm run test:aislop
       - run: node scripts/aislop-check-bootstrap.mjs check
 
   e2e:
