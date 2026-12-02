@@ -124,7 +124,7 @@ def is_install_guard(recipe):
     return has_check and bool(install_commands(recipe))
 
 
-def check_machine_gate(root, timeout_seconds, run):
+def check_machine_gate_declarations(root):
     makefile = root / "Makefile"
     targets = parse_makefile(makefile)
     gate = gate_commands(targets)
@@ -157,11 +157,27 @@ def check_machine_gate(root, timeout_seconds, run):
         raise GateError("typecheck に npm の typecheck script の実行がありません")
     if not any("run" in tokens and "lint" in tokens for tokens in npm_runs):
         raise GateError("lint に npm の lint script の実行がありません")
+    if not any("run" in tokens and "test:aislop" in tokens for tokens in npm_runs):
+        raise GateError("done に npm run test:aislop の実行がありません")
+    if not any("run" in tokens and "check:aislop" in tokens for tokens in npm_runs):
+        raise GateError("done に npm run check:aislop の実行がありません")
 
     if not is_install_guard(targets["done"]):
         raise GateError(
             "done に、node_modules が無いときにノードの依存を導入する手順がありません"
         )
+
+    return {
+        "targets": sorted(gate),
+        "install_guard": install_commands(targets["done"]),
+    }
+
+
+def check_machine_gate(root, timeout_seconds, run, skip_make=False):
+    detail = check_machine_gate_declarations(root)
+    if skip_make:
+        detail["make_done"] = "skipped"
+        return detail
 
     result = run(["make", "done"], root, timeout_seconds)
     if result["status"] != 0:
@@ -169,8 +185,5 @@ def check_machine_gate(root, timeout_seconds, run):
             f"make done が成功しませんでした（終了コード {result['status']}）: "
             f"{result['stderr'].strip()[-2000:]}"
         )
-    return {
-        "targets": sorted(gate),
-        "install_guard": install_commands(targets["done"]),
-        "make_done": result["status"],
-    }
+    detail["make_done"] = result["status"]
+    return detail

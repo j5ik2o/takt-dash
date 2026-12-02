@@ -12,6 +12,7 @@ from pathlib import Path
 from gate_common import GateError
 
 ASCII_WORD = re.compile(r"[A-Za-z0-9_]")
+HEX_DIGITS = frozenset("0123456789abcdefABCDEF")
 RUST_SCAN_DIRS = ("backend", "frontend/cli")
 
 
@@ -93,17 +94,48 @@ def _token_after(text, index):
     return text[index:end]
 
 
+def _consume_escape(text, index):
+    """バックスラッシュエスケープ全体を消費し、(次位置, デコード後文字または None) を返す。"""
+    length = len(text)
+    nxt = text[index + 1]
+    if nxt == "x" and index + 3 < length:
+        digits = text[index + 2 : index + 4]
+        if all(ch in HEX_DIGITS for ch in digits):
+            return index + 4, chr(int(digits, 16))
+    if nxt == "u" and index + 2 < length and text[index + 2] == "{":
+        close = text.find("}", index + 3)
+        if close != -1:
+            raw = text[index + 3 : close].replace("_", "")
+            if raw and len(raw) <= 6 and all(ch in HEX_DIGITS for ch in raw):
+                codepoint = int(raw, 16)
+                if codepoint <= 0x10FFFF:
+                    return close + 1, chr(codepoint)
+    return index + 2, None
+
+
+def _next_boundary_char(text, cursor):
+    length = len(text)
+    if cursor >= length:
+        return None, False
+    if text[cursor] == "\\" and cursor + 1 < length and text[cursor + 1] not in ("\n", "\r"):
+        _, decoded = _consume_escape(text, cursor)
+        return decoded, True
+    return text[cursor], False
+
+
 def _scan_string_literal(text, start, rel_path, findings):
     """通常・バイト・C 文字列リテラルを走査し、トークン連結する行継続を収集する。"""
     length = len(text)
     index = start
     prev_literal_char = None
+    prev_was_escape = False
     while index < length:
         char = text[index]
         if char == '"':
             return index + 1
         if char != "\\":
             prev_literal_char = char
+            prev_was_escape = False
             index += 1
             continue
         # バックスラッシュの次を確認する
@@ -115,14 +147,15 @@ def _scan_string_literal(text, start, rel_path, findings):
             cursor = index + (3 if nxt == "\r" else 2)
             while cursor < length and text[cursor] in (" ", "\t", "\n", "\r"):
                 cursor += 1
+            next_char, next_was_escape = _next_boundary_char(text, cursor)
             if (
                 prev_literal_char is not None
                 and _is_ascii_word(prev_literal_char)
-                and cursor < length
-                and _is_ascii_word(text[cursor])
+                and next_char is not None
+                and _is_ascii_word(next_char)
             ):
-                before = _token_before(text, index)
-                after = _token_after(text, cursor)
+                before = prev_literal_char if prev_was_escape else _token_before(text, index)
+                after = next_char if next_was_escape else _token_after(text, cursor)
                 findings.append(
                     f"{rel_path}:{line_no}: Rust 文字列の行継続 `\\` が "
                     f"`{before}` と `{after}` を `{before}{after}` に連結します。"
@@ -130,10 +163,10 @@ def _scan_string_literal(text, start, rel_path, findings):
                 )
             index = cursor
             prev_literal_char = None
+            prev_was_escape = False
             continue
-        # 通常のエスケープ（\n, \t, \\, \" など）: 次文字の連結対象にしない
-        prev_literal_char = None
-        index += 2
+        index, prev_literal_char = _consume_escape(text, index)
+        prev_was_escape = True
     return length
 
 

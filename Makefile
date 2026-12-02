@@ -1,4 +1,4 @@
-.PHONY: fmt clippy test typecheck lint proto-gen proto-check coverage done quint-mbt e2e e2e-build e2e-prod e2e-screenshots e2e-skip-only-check prod-check workflow-inspect takt-check
+.PHONY: fmt clippy test typecheck lint proto-gen proto-check coverage aislop done quint-mbt e2e e2e-build e2e-prod e2e-screenshots e2e-skip-only-check prod-check workflow-inspect takt-check
 
 BASE_URL ?= http://127.0.0.1:3000
 
@@ -91,6 +91,11 @@ coverage:
 	"$(COVERAGE_PY)" -m coverage json --data-file=target/coverage/.coverage -o target/coverage/repo-gate.json
 	"$(COVERAGE_PY)" tools/coverage/coverage_threshold.py --json target/coverage/repo-gate.json --layer repo-gate
 
+aislop:
+	test -x node_modules/.bin/aislop || npm ci
+	npm run test:aislop
+	npm run check:aislop
+
 done:
 	test -d frontend/web/node_modules || npm --prefix frontend/web ci
 	$(MAKE) proto-check
@@ -100,6 +105,7 @@ done:
 	$(MAKE) typecheck
 	$(MAKE) lint
 	$(MAKE) coverage
+	$(MAKE) aislop
 
 # Quint MBT（quint-connect / @firfi/quint-connect）。make done には入れず、CI の quint-mbt ジョブと手元で流す。
 quint-mbt:

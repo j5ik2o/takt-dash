@@ -82,8 +82,8 @@ jobs:
           version: "36.2"
           repo-token: ${{ secrets.GITHUB_TOKEN }}
       - run: python3 -m pip install pyyaml
-      - run: make done
       - run: npm ci
+      - run: make done
       - run: npm run test:aislop
       - run: node scripts/aislop-check-bootstrap.mjs check
 

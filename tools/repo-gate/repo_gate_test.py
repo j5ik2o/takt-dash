@@ -159,7 +159,7 @@ WEB_MANIFEST = json.dumps(
 )
 
 MAKEFILE = """\
-.PHONY: fmt clippy test typecheck lint proto-check done
+.PHONY: fmt clippy test typecheck lint proto-check aislop done
 
 fmt:
 	cargo +nightly fmt --all -- --check
@@ -181,6 +181,10 @@ proto-check:
 	$(MAKE) proto-gen
 	git diff --exit-code -- frontend/web/src/proto
 
+aislop:
+	npm run test:aislop
+	npm run check:aislop
+
 done:
 	test -d frontend/web/node_modules || npm --prefix frontend/web ci
 	$(MAKE) proto-check
@@ -189,6 +193,7 @@ done:
 	$(MAKE) test
 	$(MAKE) typecheck
 	$(MAKE) lint
+	$(MAKE) aislop
 """
 
 CI = """\
@@ -806,7 +811,7 @@ def test_clippy_must_compile_all_features() -> None:
 
 def test_done_must_install_node_dependencies_when_missing() -> None:
     makefile = """\
-.PHONY: fmt clippy test typecheck lint proto-check done
+.PHONY: fmt clippy test typecheck lint proto-check aislop done
 
 fmt:
 	cargo +nightly fmt --all -- --check
@@ -828,6 +833,10 @@ proto-check:
 	$(MAKE) proto-gen
 	git diff --exit-code -- frontend/web/src/proto
 
+aislop:
+	npm run test:aislop
+	npm run check:aislop
+
 done:
 	$(MAKE) proto-check
 	$(MAKE) fmt
@@ -835,11 +844,30 @@ done:
 	$(MAKE) test
 	$(MAKE) typecheck
 	$(MAKE) lint
+	$(MAKE) aislop
 """
     with Sandbox() as sandbox:
         repository(sandbox, makefile=makefile)
         stub_external_tools(sandbox)
         assert_failure(sandbox, "依存の導入が無い", "machine-gate", "node_modules")
+
+
+def test_done_must_run_aislop_checks() -> None:
+    cases = {
+        "test:aislop を呼ばない": (
+            MAKEFILE.replace("\tnpm run test:aislop\n", ""),
+            "npm run test:aislop",
+        ),
+        "check:aislop を呼ばない": (
+            MAKEFILE.replace("\tnpm run check:aislop\n", ""),
+            "npm run check:aislop",
+        ),
+    }
+    for label, (makefile, snippet) in cases.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, makefile=makefile)
+            stub_external_tools(sandbox)
+            assert_failure(sandbox, label, "machine-gate", snippet)
 
 
 def test_machine_gate_develop_complete_and_mode() -> None:
@@ -2267,6 +2295,23 @@ def test_skip_make_omits_the_command_run() -> None:
         assert ["make", "done"] not in [line.split() for line in called_commands(record)], called_commands(record)
 
 
+def test_skip_make_still_checks_makefile_declarations() -> None:
+    """--skip-make 時も Makefile の静的宣言検査（--all-features 等）は必ず実行する。"""
+    with Sandbox() as sandbox:
+        repository(
+            sandbox,
+            makefile=MAKEFILE.replace(
+                "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+                "cargo clippy --workspace --all-targets -- -D warnings",
+            ),
+        )
+        record = stub_external_tools(sandbox)
+        code, out, err = sandbox.run(["--skip-make"])
+        assert code == 1, f"skip-make で --all-features 欠落が失敗しません: out={out!r}, err={err!r}"
+        assert "machine-gate:" in err and "--all-features" in err, err
+        assert ["make", "done"] not in [line.split() for line in called_commands(record)], called_commands(record)
+
+
 def test_install_guard_detection() -> None:
     with Sandbox() as sandbox:
         module = sandbox.module
@@ -2697,6 +2742,46 @@ def test_rust_string_continuation_allows_safe_patterns() -> None:
             "fn life<'a>(x: &'a str) -> &'a str { x }\n",
         )
         assert_success(sandbox, "安全な Rust 文字列パターンはすべて通過する")
+
+
+def test_rust_string_continuation_handles_hex_and_unicode_escapes() -> None:
+    """\\xNN・\\u{...} エスケープ全体を消費し、デコード後の境界文字で判定する。"""
+    with Sandbox() as sandbox:
+        repository(sandbox)
+        stub_external_tools(sandbox)
+        sandbox.write(
+            "backend/src/escapes_safe.rs",
+            'const Q1: &str = "SELECT\\x20\\\n'
+            '  field";\n'
+            'const Q2: &str = "SELECT\\u{20}\\\n'
+            '  field";\n'
+            'const Q3: &str = "SELECT\\u{00_20}\\\n'
+            '  field";\n'
+            'const Q4: &str = "SELECT\\\n'
+            '  \\x20field";\n',
+        )
+        assert_success(sandbox, "空白を表す \\x20・\\u{20} の行継続は偽陽性にしない")
+
+    glued_cases = {
+        "\\x41 は単語文字 A として連結を検出する": (
+            'const BAD1: &str = "SELECT\\x41\\\n  field";\n',
+            "Afield",
+        ),
+        "\\u{41} は単語文字 A として連結を検出する": (
+            'const BAD2: &str = "SELECT\\u{41}\\\n  field";\n',
+            "Afield",
+        ),
+        "次行先頭の \\x41 は単語文字 A として連結を検出する": (
+            'const BAD3: &str = "SELECT\\\n  \\x41field";\n',
+            "SELECTA",
+        ),
+    }
+    for label, (source, snippet) in glued_cases.items():
+        with Sandbox() as sandbox:
+            repository(sandbox)
+            stub_external_tools(sandbox)
+            sandbox.write("backend/src/escapes_bad.rs", source)
+            assert_failure(sandbox, label, "rust-string-continuation", snippet)
 
 
 def test_aislop_check_accepts_leading_newlines() -> None:
@@ -3280,6 +3365,7 @@ def main() -> int:
         test_clippy_must_reject_warnings,
         test_clippy_must_compile_all_features,
         test_done_must_install_node_dependencies_when_missing,
+        test_done_must_run_aislop_checks,
         test_machine_gate_develop_complete_and_mode,
         test_status_only_step_is_not_a_publish_step,
         test_publish_stage_detection,
@@ -3312,6 +3398,7 @@ def main() -> int:
         test_ci_checkout_order_is_per_job,
         test_gitignore_and_toolchain_rules,
         test_skip_make_omits_the_command_run,
+        test_skip_make_still_checks_makefile_declarations,
         test_install_guard_detection,
         test_makefile_recipe_parsing,
         test_frontend_style_reports_css_colors,
@@ -3330,6 +3417,7 @@ def main() -> int:
         test_repository_frontend_passes_frontend_style,
         test_rust_string_continuation_rejects_glued_tokens,
         test_rust_string_continuation_allows_safe_patterns,
+        test_rust_string_continuation_handles_hex_and_unicode_escapes,
     ]
     failures = 0
     for test in tests:

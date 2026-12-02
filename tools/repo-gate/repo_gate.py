@@ -86,11 +86,11 @@ def run_checks(root, make_timeout_seconds, skip_make):
         ("stable-toolchain", lambda: check_toolchain(root)),
         ("frontend-style", lambda: check_frontend_style(root, GateError)),
         ("rust-string-continuation", lambda: check_rust_strings(root)),
+        (
+            "machine-gate",
+            lambda: check_machine_gate(root, make_timeout_seconds, _run, skip_make=skip_make),
+        ),
     ]
-    if skip_make:
-        checks.append(("machine-gate", lambda: {"make_done": "skipped"}))
-    else:
-        checks.append(("machine-gate", lambda: check_machine_gate(root, make_timeout_seconds, _run)))
 
     results = []
     failures = []

@@ -7,7 +7,7 @@
 - 要件の正本: `docs/requirements.md`
 - 製品・運用・レビュー方針の要約: `.takt/facets/knowledge/taktdash-rules.md`
 - ドメインプリミティブの適用方針と優先順: `docs/domain-primitives.md`
-- ローカル完了ゲート: `RUST_TEST_THREADS=1 make done`（`proto-check`・`fmt`・`clippy`・`test`・`typecheck`・`lint`・`coverage`）
+- ローカル完了ゲート: `RUST_TEST_THREADS=1 make done`（`proto-check`・`fmt`・`clippy`・`test`・`typecheck`・`lint`・`coverage`・`aislop`）
 - 追加ゲート:
   - Quint MBT: `make quint-mbt`
   - aislop 自己テスト・検査: `npm run test:aislop` / `npm run check:aislop`
@@ -23,7 +23,7 @@
 | ワークスペース構成は `backend`（lib）・`frontend/cli`（bin）・`frontend/web`・`proto/` を維持し、フロントエンドから `backend` 内部へ直接依存しない | 構造 + ゲート | `Cargo.toml` / `tools/repo-gate/gate_repository.py`（`workspace-layout`、`make test` で実リポジトリ実行） |
 | `.proto` と `frontend/web/src/proto` の生成物を常に一致させる | ゲート + CI | `Makefile` `proto-check`（`make done` / CI `done`） |
 | `#[cfg(feature = "quint-mbt")]` を含む全 feature ターゲットを `make done` でコンパイル・lint 検査し、`E0063` 等の追随漏れを防ぐ | 型 + ゲート | `Makefile` `clippy`（`cargo clippy --workspace --all-targets --all-features -- -D warnings`）+ `tools/repo-gate/gate_makefile.py`（`--all-features` 必須検査） |
-| `make done` と CI で `repo_gate`（実リポジトリ構造検査）および `npm run test:aislop` / `aislop-check` を抜けなく実行する | ゲート + CI | `Makefile` `test`（`python3 tools/repo-gate/repo_gate.py --root . --skip-make`）+ `tools/repo-gate/gate_ci.py`（`make done`・`npm run test:aislop`・`aislop-check` 必須検査）+ `.github/workflows/ci.yml` |
+| `make done` と CI で `repo_gate`（実リポジトリ構造検査）および `npm run test:aislop` / `aislop-check` を抜けなく実行する | ゲート + CI | `Makefile` `test`（`python3 tools/repo-gate/repo_gate.py --root . --skip-make`）・`Makefile` `aislop`（`make done` から実行）+ `tools/repo-gate/gate_makefile.py` + `tools/repo-gate/gate_ci.py` + `.github/workflows/ci.yml` |
 | `scripts/aislop-accepted.json` の例外は解消 issue URL とエントリ階層の `maxLines` を持ち、対象ファイルの実測行数が上限以下である | ゲート + テスト | `tools/repo-gate/gate_aislop_accepted.py` + `npm run test:aislop`（`make test` / CI `done`） |
 | Rust の文字列リテラル行継続 `\` で ASCII トークン同士を無空白連結しない（GraphQL・SQL 等の破壊防止） | ゲート | `tools/repo-gate/gate_rust_strings.py`（`rust-string-continuation`、`make test` / CI `done`） |
 | フロントエンドの CSS・コンポーネントで生のハードコード色や固定列グリッドを使わず CSS 変数とレスポンシブ列を使う | ゲート | `tools/repo-gate/gate_frontend_style.py`（`frontend-style`、`make test` / CI `done`） |
