@@ -680,6 +680,7 @@ def assert_success(sandbox, label):
         "gitignore-rules",
         "stable-toolchain",
         "frontend-style",
+        "rust-string-continuation",
     }, f"{label}: 検査の内訳が違います: {names}"
     return payload
 
@@ -2650,6 +2651,54 @@ def test_repository_frontend_passes_frontend_style() -> None:
     assert "app/globals.css" in detail["css_files"], f"globals.css を走査していません: {detail!r}"
 
 
+def test_rust_string_continuation_rejects_glued_tokens() -> None:
+    """Rust 文字列行継続 `\\` で ASCII トークンが連結される記法を拒否する（PR #526 再発防止）。"""
+    with Sandbox() as sandbox:
+        repository(sandbox)
+        stub_external_tools(sandbox)
+        sandbox.write(
+            "backend/src/query.rs",
+            'const Q: &str = "\\\n'
+            "  headRefOid\\\n"
+            '  reviewThreads(first: 50)";\n',
+        )
+        assert_failure(
+            sandbox,
+            "Rust 文字列の行継続で ASCII トークンが連結される",
+            "rust-string-continuation",
+            "headRefOidreviewThreads",
+        )
+
+
+def test_rust_string_continuation_allows_safe_patterns() -> None:
+    """空白付き行継続・\\n\\・日本語文・raw 文字列・コメント・文字リテラルを誤検出しない。"""
+    with Sandbox() as sandbox:
+        repository(sandbox)
+        stub_external_tools(sandbox)
+        sandbox.write(
+            "backend/src/safe.rs",
+            '// comment headRefOid\\\n'
+            "// reviewThreads\n"
+            "/* nested /* block headRefOid\\\n"
+            "   reviewThreads */ */\n"
+            'const RAW: &str = r#"headRefOid\\\n'
+            '  reviewThreads"#;\n'
+            'const BRAW: &[u8] = br#"foo\\\n'
+            '  bar"#;\n'
+            "const SPACED: &str = \"headRefOid \\\n"
+            '  reviewThreads";\n'
+            "const NEWLINE_ESC: &str = \"line1\\n\\\n"
+            '  line2";\n'
+            "const ESCAPED_BS: &str = \"foo\\\\\n"
+            '  bar";\n'
+            "const JP: &str = \"日本語の文を\\\n"
+            '  続けます";\n'
+            "const CH: char = '\\'';\n"
+            "fn life<'a>(x: &'a str) -> &'a str { x }\n",
+        )
+        assert_success(sandbox, "安全な Rust 文字列パターンはすべて通過する")
+
+
 def test_aislop_check_accepts_leading_newlines() -> None:
     with Sandbox() as sandbox:
         assert sandbox.module.invokes_aislop_check("\n\n" + AISLOP_CHECK)
@@ -3279,6 +3328,8 @@ def main() -> int:
         test_frontend_style_reports_css_variables_outside_root,
         test_frontend_style_requires_css_files,
         test_repository_frontend_passes_frontend_style,
+        test_rust_string_continuation_rejects_glued_tokens,
+        test_rust_string_continuation_allows_safe_patterns,
     ]
     failures = 0
     for test in tests:
