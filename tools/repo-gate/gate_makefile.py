@@ -2,14 +2,17 @@
 import re
 import shlex
 
+from gate_aislop import AISLOP_FAILURE_NOTE, invokes_aislop_check_script, invokes_aislop_test
 from gate_common import GATE_TARGETS, GateError, gate_make_target, read_text
+from gate_shell import shell_tokens, simple_commands
 
 
 def parse_makefile(path):
     """レシピをターゲット名からコマンド行の一覧へ変換する。
 
     継続行は前の行へ連結する。レシピは行頭のタブで始まる行だけを拾う。コマンド行の
-    先頭の @ と - は、実行結果の表示と失敗の無視を制御する make の記法であるため外す。
+    先頭の @ と + は、実行結果の表示と実行条件を制御する make の記法であるため外す。
+    先頭の - は失敗を無視する指定なので、必須検査の呼出しと数えないよう印として残す。
     """
     targets = {}
     current = None
@@ -47,12 +50,21 @@ def parse_makefile(path):
 def _store_recipe(targets, current, line):
     if current is None or not line:
         return
-    command = line.lstrip("@-")
+    stripped = line.lstrip("@+-")
+    prefix = line[: len(line) - len(stripped)]
+    command = ("-" if "-" in prefix else "") + stripped
     targets[current].append(command)
+
+
+def _ignores_errors(line):
+    """make の行頭 - が付いたレシピ行か（その行の失敗は無視される）。"""
+    return line.startswith("-")
 
 
 def invoked_target(command, targets):
     """レシピの行が呼び出しているターゲット名を返す。呼び出していなければ None を返す。"""
+    if _ignores_errors(command):
+        return None
     if "$(MAKE)" not in command and "make" not in command.split():
         return None
     try:
@@ -83,9 +95,14 @@ def gate_commands(targets):
 
 
 def compound_commands(recipe):
-    """レシピの 1 行を、&& と ; と || で区切った単純コマンドへ分ける。"""
+    """レシピの 1 行を、&& と ; と || で区切った単純コマンドへ分ける。
+
+    行頭 - の行は失敗が無視されるため、必須検査の呼出しには数えない。
+    """
     simple = []
     for line in recipe:
+        if _ignores_errors(line):
+            continue
         for part in re.split(r"&&|\|\||;", line):
             tokens = [token for token in part.strip().split() if token]
             if tokens:
@@ -124,7 +141,47 @@ def is_install_guard(recipe):
     return has_check and bool(install_commands(recipe))
 
 
-def check_machine_gate(root, timeout_seconds, run):
+def _clippy_commands(recipe):
+    """clippy レシピからシェルコメントと失敗無視の行を除いた cargo clippy 単純コマンド列を返す。"""
+    matched = []
+    for line in recipe:
+        if _ignores_errors(line):
+            continue
+        try:
+            tokens = shell_tokens(line)
+        except ValueError:
+            continue
+        for command in simple_commands(tokens):
+            if len(command) >= 2 and command[0] == "cargo" and command[1] == "clippy":
+                matched.append(command)
+    return matched
+
+
+def _has_deny_warnings(command):
+    return any(
+        command[index : index + 3] == ["--", "-D", "warnings"]
+        for index in range(len(command) - 2)
+    )
+
+
+def _check_clippy_recipe(recipe):
+    commands = _clippy_commands(recipe)
+    if not any("--all-targets" in command for command in commands):
+        raise GateError("clippy に cargo clippy --all-targets（--workspace）の実行がありません")
+    if not any("--all-targets" in command and "--all-features" in command for command in commands):
+        raise GateError(
+            "clippy に --all-features がありません。"
+            "Makefile の clippy ターゲットに --all-features を付けて、"
+            "quint-mbt 等の feature-gated テストも make done でコンパイル検査してください"
+        )
+    if not any(
+        "--all-targets" in command and "--all-features" in command and _has_deny_warnings(command)
+        for command in commands
+    ):
+        raise GateError("clippy に -- -D warnings がありません。警告が残っても成功してしまいます")
+
+
+def check_machine_gate_declarations(root):
     makefile = root / "Makefile"
     targets = parse_makefile(makefile)
     gate = gate_commands(targets)
@@ -134,13 +191,9 @@ def check_machine_gate(root, timeout_seconds, run):
         raise GateError(f"Makefile の done が実行しない検査があります: {missing}")
 
     cargo_runs = commands_for(gate, "cargo")
-    clippy_line = " ".join(targets.get("clippy", []))
     if not any("+nightly" in tokens and "fmt" in tokens for tokens in cargo_runs):
         raise GateError("fmt に cargo +nightly fmt の実行がありません")
-    if "clippy" not in clippy_line or "--all-targets" not in clippy_line:
-        raise GateError("clippy に cargo clippy --all-targets（--workspace）の実行がありません")
-    if "-- -D warnings" not in clippy_line:
-        raise GateError("clippy に -- -D warnings がありません。警告が残っても成功してしまいます")
+    _check_clippy_recipe(targets.get("clippy", []))
     if not any("test" in tokens and "--workspace" in tokens for tokens in cargo_runs):
         raise GateError("test に cargo test --workspace の実行がありません")
 
@@ -151,11 +204,33 @@ def check_machine_gate(root, timeout_seconds, run):
         raise GateError("typecheck に npm の typecheck script の実行がありません")
     if not any("run" in tokens and "lint" in tokens for tokens in npm_runs):
         raise GateError("lint に npm の lint script の実行がありません")
+    gate_lines = [
+        line
+        for recipe in gate.values()
+        for line in recipe
+        if not _ignores_errors(line)
+    ]
+    if not any(invokes_aislop_test(line) for line in gate_lines):
+        raise GateError(f"done に npm run test:aislop の実行がありません（{AISLOP_FAILURE_NOTE}）")
+    if not any(invokes_aislop_check_script(line) for line in gate_lines):
+        raise GateError(f"done に npm run check:aislop の実行がありません（{AISLOP_FAILURE_NOTE}）")
 
     if not is_install_guard(targets["done"]):
         raise GateError(
             "done に、node_modules が無いときにノードの依存を導入する手順がありません"
         )
+
+    return {
+        "targets": sorted(gate),
+        "install_guard": install_commands(targets["done"]),
+    }
+
+
+def check_machine_gate(root, timeout_seconds, run, skip_make=False):
+    detail = check_machine_gate_declarations(root)
+    if skip_make:
+        detail["make_done"] = "skipped"
+        return detail
 
     result = run(["make", "done"], root, timeout_seconds)
     if result["status"] != 0:
@@ -163,8 +238,5 @@ def check_machine_gate(root, timeout_seconds, run):
             f"make done が成功しませんでした（終了コード {result['status']}）: "
             f"{result['stderr'].strip()[-2000:]}"
         )
-    return {
-        "targets": sorted(gate),
-        "install_guard": install_commands(targets["done"]),
-        "make_done": result["status"],
-    }
+    detail["make_done"] = result["status"]
+    return detail

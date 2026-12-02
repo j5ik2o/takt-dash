@@ -54,6 +54,7 @@ from gate_frontend_style import check_frontend_style
 from gate_makefile import check_machine_gate, install_commands, is_install_guard, parse_makefile
 from gate_publish import publish_stages
 from gate_repository import check_gitignore, check_toolchain, check_workspace_layout
+from gate_rust_strings import check_rust_strings
 from gate_workflow import check_workflow_machine_gate
 
 # 外部コマンド（cargo metadata と make done）を実行する関数。テストはこの名前を
@@ -84,11 +85,12 @@ def run_checks(root, make_timeout_seconds, skip_make):
         ("gitignore-rules", lambda: check_gitignore(root)),
         ("stable-toolchain", lambda: check_toolchain(root)),
         ("frontend-style", lambda: check_frontend_style(root, GateError)),
+        ("rust-string-continuation", lambda: check_rust_strings(root)),
+        (
+            "machine-gate",
+            lambda: check_machine_gate(root, make_timeout_seconds, _run, skip_make=skip_make),
+        ),
     ]
-    if skip_make:
-        checks.append(("machine-gate", lambda: {"make_done": "skipped"}))
-    else:
-        checks.append(("machine-gate", lambda: check_machine_gate(root, make_timeout_seconds, _run)))
 
     results = []
     failures = []

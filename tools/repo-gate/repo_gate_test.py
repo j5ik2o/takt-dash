@@ -159,13 +159,13 @@ WEB_MANIFEST = json.dumps(
 )
 
 MAKEFILE = """\
-.PHONY: fmt clippy test typecheck lint proto-check done
+.PHONY: fmt clippy test typecheck lint proto-check aislop done
 
 fmt:
 	cargo +nightly fmt --all -- --check
 
 clippy:
-	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 test:
 	cargo test --workspace
@@ -181,6 +181,10 @@ proto-check:
 	$(MAKE) proto-gen
 	git diff --exit-code -- frontend/web/src/proto
 
+aislop:
+	npm run test:aislop
+	npm run check:aislop
+
 done:
 	test -d frontend/web/node_modules || npm --prefix frontend/web ci
 	$(MAKE) proto-check
@@ -189,6 +193,7 @@ done:
 	$(MAKE) test
 	$(MAKE) typecheck
 	$(MAKE) lint
+	$(MAKE) aislop
 """
 
 CI = """\
@@ -211,6 +216,7 @@ jobs:
           node-version: 22
       - run: make done
       - run: npm ci
+      - run: npm run test:aislop
       - run: node scripts/aislop-check-bootstrap.mjs check
 """
 
@@ -679,6 +685,7 @@ def assert_success(sandbox, label):
         "gitignore-rules",
         "stable-toolchain",
         "frontend-style",
+        "rust-string-continuation",
     }, f"{label}: 検査の内訳が違います: {names}"
     return payload
 
@@ -781,23 +788,93 @@ def test_clippy_must_reject_warnings() -> None:
         repository(
             sandbox,
             makefile=MAKEFILE.replace(
-                "cargo clippy --workspace --all-targets -- -D warnings",
-                "cargo clippy --workspace --all-targets",
+                "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+                "cargo clippy --workspace --all-targets --all-features",
             ),
         )
         stub_external_tools(sandbox)
         assert_failure(sandbox, "clippy が警告を失敗にしない", "machine-gate", "-- -D warnings")
 
 
+def test_clippy_must_compile_all_features() -> None:
+    with Sandbox() as sandbox:
+        repository(
+            sandbox,
+            makefile=MAKEFILE.replace(
+                "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+                "cargo clippy --workspace --all-targets -- -D warnings",
+            ),
+        )
+        stub_external_tools(sandbox)
+        assert_failure(sandbox, "clippy が --all-features を付けない", "machine-gate", "--all-features")
+
+
+def test_clippy_ignores_shell_comment_flags() -> None:
+    """シェルコメント内の --all-features を実引数と誤認しない。"""
+    with Sandbox() as sandbox:
+        repository(
+            sandbox,
+            makefile=MAKEFILE.replace(
+                "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+                "cargo clippy --workspace --all-targets -- -D warnings # --all-features",
+            ),
+        )
+        stub_external_tools(sandbox)
+        assert_failure(
+            sandbox,
+            "コメント内の --all-features を実引数と誤認しない",
+            "machine-gate",
+            "--all-features",
+        )
+
+
+def test_done_must_not_swallow_aislop_failures() -> None:
+    """npm run test:aislop / check:aislop の失敗を || などで握りつぶすレシピを拒否する。"""
+    cases = {
+        "test:aislop の失敗を || true で潰す": (
+            MAKEFILE.replace("\tnpm run test:aislop\n", "\tnpm run test:aislop || true\n"),
+            "npm run test:aislop",
+        ),
+        "check:aislop の失敗を || true で潰す": (
+            MAKEFILE.replace("\tnpm run check:aislop\n", "\tnpm run check:aislop || true\n"),
+            "npm run check:aislop",
+        ),
+    }
+    for label, (makefile, snippet) in cases.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, makefile=makefile)
+            stub_external_tools(sandbox)
+            assert_failure(sandbox, label, "machine-gate", snippet)
+
+
+def test_done_must_not_ignore_aislop_errors_with_make_prefix() -> None:
+    """make の行頭 - で aislop の失敗を無視するレシピを、必須検査の呼出しとみなさない。"""
+    cases = {
+        "test:aislop の失敗を行頭 - で無視する": (
+            MAKEFILE.replace("\tnpm run test:aislop\n", "\t-npm run test:aislop\n"),
+            "npm run test:aislop",
+        ),
+        "check:aislop の失敗を行頭 - で無視する": (
+            MAKEFILE.replace("\tnpm run check:aislop\n", "\t-npm run check:aislop\n"),
+            "npm run check:aislop",
+        ),
+    }
+    for label, (makefile, snippet) in cases.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, makefile=makefile)
+            stub_external_tools(sandbox)
+            assert_failure(sandbox, label, "machine-gate", snippet)
+
+
 def test_done_must_install_node_dependencies_when_missing() -> None:
     makefile = """\
-.PHONY: fmt clippy test typecheck lint proto-check done
+.PHONY: fmt clippy test typecheck lint proto-check aislop done
 
 fmt:
 	cargo +nightly fmt --all -- --check
 
 clippy:
-	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 test:
 	cargo test --workspace
@@ -813,6 +890,10 @@ proto-check:
 	$(MAKE) proto-gen
 	git diff --exit-code -- frontend/web/src/proto
 
+aislop:
+	npm run test:aislop
+	npm run check:aislop
+
 done:
 	$(MAKE) proto-check
 	$(MAKE) fmt
@@ -820,11 +901,30 @@ done:
 	$(MAKE) test
 	$(MAKE) typecheck
 	$(MAKE) lint
+	$(MAKE) aislop
 """
     with Sandbox() as sandbox:
         repository(sandbox, makefile=makefile)
         stub_external_tools(sandbox)
         assert_failure(sandbox, "依存の導入が無い", "machine-gate", "node_modules")
+
+
+def test_done_must_run_aislop_checks() -> None:
+    cases = {
+        "test:aislop を呼ばない": (
+            MAKEFILE.replace("\tnpm run test:aislop\n", ""),
+            "npm run test:aislop",
+        ),
+        "check:aislop を呼ばない": (
+            MAKEFILE.replace("\tnpm run check:aislop\n", ""),
+            "npm run check:aislop",
+        ),
+    }
+    for label, (makefile, snippet) in cases.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, makefile=makefile)
+            stub_external_tools(sandbox)
+            assert_failure(sandbox, label, "machine-gate", snippet)
 
 
 def test_machine_gate_develop_complete_and_mode() -> None:
@@ -2143,6 +2243,132 @@ def test_ci_must_call_aislop_gate() -> None:
             assert_failure(sandbox, label, "ci-runs-make-done", snippet)
 
 
+def test_ci_must_call_aislop_test() -> None:
+    """CI から aislop 自己テスト（npm run test:aislop）を呼ぶ。"""
+    aislop_test_run = "      - run: npm run test:aislop\n"
+    cases = {
+        "aislop 自己テストを呼ばない": (
+            CI.replace(aislop_test_run, ""),
+            "npm run test:aislop",
+        ),
+        "チェックアウトの前に aislop 自己テストを呼ぶ": (
+            CI.replace(aislop_test_run, "").replace(
+                "      - uses: actions/checkout@v5\n",
+                aislop_test_run + "      - uses: actions/checkout@v5\n",
+            ),
+            "自己テストをチェックアウトより前に呼んでいます",
+        ),
+        "aislop 自己テストの失敗を || true で潰す": (
+            CI.replace(aislop_test_run, "      - run: npm run test:aislop || true\n"),
+            "npm run test:aislop",
+        ),
+        "aislop 自己テストに continue-on-error: true を付ける": (
+            CI.replace(
+                aislop_test_run,
+                "      - run: npm run test:aislop\n        continue-on-error: true\n",
+            ),
+            "npm run test:aislop",
+        ),
+    }
+    for label, (ci, snippet) in cases.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, ci=ci)
+            stub_external_tools(sandbox)
+            assert_failure(sandbox, label, "ci-runs-make-done", snippet)
+
+
+def test_ci_ignores_statically_false_if_steps() -> None:
+    """if: false など静的に偽の条件が付いたステップを aislop 自己テストの起動とみなさない。"""
+    aislop_test_run = "      - run: npm run test:aislop\n"
+    cases = {
+        "if: false": CI.replace(
+            aislop_test_run,
+            "      - run: npm run test:aislop\n        if: false\n",
+        ),
+        "if: ${{ false }}": CI.replace(
+            aislop_test_run,
+            "      - run: npm run test:aislop\n        if: ${{ false }}\n",
+        ),
+        "if: 0": CI.replace(
+            aislop_test_run,
+            "      - run: npm run test:aislop\n        if: 0\n",
+        ),
+    }
+    for label, ci in cases.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, ci=ci)
+            stub_external_tools(sandbox)
+            assert_failure(
+                sandbox,
+                f"静的に偽の {label} を起動とみなさない",
+                "ci-runs-make-done",
+                "npm run test:aislop",
+            )
+
+
+def test_ci_ignores_statically_false_if_jobs() -> None:
+    """ジョブ全体が静的に偽の条件なら、そのジョブの必須検査の呼出しを数えない。"""
+    cases = {
+        "if: false": "    if: false\n",
+        "if: ${{ false }}": "    if: ${{ false }}\n",
+    }
+    for label, attribute in cases.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, ci=CI.replace("  done:\n", "  done:\n" + attribute))
+            stub_external_tools(sandbox)
+            assert_failure(
+                sandbox,
+                f"静的に偽のジョブ {label} を起動とみなさない",
+                "ci-runs-make-done",
+                "make done",
+            )
+
+    with Sandbox() as sandbox:
+        repository(
+            sandbox,
+            ci=CI.replace(
+                "  done:\n",
+                "  done:\n    if: ${{ github.event_name == 'pull_request' }}\n",
+            ),
+        )
+        stub_external_tools(sandbox)
+        assert_success(sandbox, "実行時に決まるジョブ条件は従来どおり集計する")
+
+
+def test_ci_ignores_failure_tolerant_jobs() -> None:
+    """ジョブの continue-on-error が静的に有効なら、その呼出しを必須検査に数えない。
+
+    未指定と明示的な false、実行時に決まるジョブ設定は従来どおり集計する。
+    """
+    for label, attribute in {
+        "true": "    continue-on-error: true\n",
+        "${{ true }}": "    continue-on-error: ${{ true }}\n",
+    }.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, ci=CI.replace("  done:\n", "  done:\n" + attribute))
+            stub_external_tools(sandbox)
+            assert_failure(
+                sandbox,
+                f"失敗を許容するジョブ（{label}）の make done を必須検査に数えない",
+                "ci-runs-make-done",
+                "make done",
+            )
+
+    for label, attribute in {
+        "false": "    continue-on-error: false\n",
+        "${{ false }}": "    continue-on-error: ${{ false }}\n",
+        "matrix": "    continue-on-error: ${{ matrix.allow_failure }}\n",
+        "inputs": "    continue-on-error: ${{ inputs.allow_failure }}\n",
+    }.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, ci=CI.replace("  done:\n", "  done:\n" + attribute))
+            stub_external_tools(sandbox)
+            assert_success(
+                sandbox,
+                f"ジョブの continue-on-error: {label} は従来どおり集計する",
+            )
+
+
 def test_ci_checkout_order_is_per_job() -> None:
     """チェックアウト順はジョブ単位で判定する。
 
@@ -2215,6 +2441,23 @@ def test_skip_make_omits_the_command_run() -> None:
         payload = json.loads(out)
         detail = {check["name"]: check for check in payload["checks"]}["machine-gate"]
         assert detail["detail"]["make_done"] == "skipped", detail
+        assert ["make", "done"] not in [line.split() for line in called_commands(record)], called_commands(record)
+
+
+def test_skip_make_still_checks_makefile_declarations() -> None:
+    """--skip-make 時も Makefile の静的宣言検査（--all-features 等）は必ず実行する。"""
+    with Sandbox() as sandbox:
+        repository(
+            sandbox,
+            makefile=MAKEFILE.replace(
+                "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+                "cargo clippy --workspace --all-targets -- -D warnings",
+            ),
+        )
+        record = stub_external_tools(sandbox)
+        code, out, err = sandbox.run(["--skip-make"])
+        assert code == 1, f"skip-make で --all-features 欠落が失敗しません: out={out!r}, err={err!r}"
+        assert "machine-gate:" in err and "--all-features" in err, err
         assert ["make", "done"] not in [line.split() for line in called_commands(record)], called_commands(record)
 
 
@@ -2600,6 +2843,153 @@ def test_repository_frontend_passes_frontend_style() -> None:
     except gate.GateError as error:
         raise AssertionError(f"実リポジトリの frontend/web が frontend-style に違反しています: {error}")
     assert "app/globals.css" in detail["css_files"], f"globals.css を走査していません: {detail!r}"
+
+
+def test_rust_string_continuation_rejects_glued_tokens() -> None:
+    """Rust 文字列行継続 `\\` で ASCII トークンが連結される記法を拒否する（PR #526 再発防止）。"""
+    with Sandbox() as sandbox:
+        repository(sandbox)
+        stub_external_tools(sandbox)
+        sandbox.write(
+            "backend/src/query.rs",
+            'const Q: &str = "\\\n'
+            "  headRefOid\\\n"
+            '  reviewThreads(first: 50)";\n',
+        )
+        assert_failure(
+            sandbox,
+            "Rust 文字列の行継続で ASCII トークンが連結される",
+            "rust-string-continuation",
+            "headRefOidreviewThreads",
+        )
+
+
+def test_rust_string_continuation_allows_safe_patterns() -> None:
+    """空白付き行継続・\\n\\・日本語文・raw 文字列・コメント・文字リテラルを誤検出しない。"""
+    with Sandbox() as sandbox:
+        repository(sandbox)
+        stub_external_tools(sandbox)
+        sandbox.write(
+            "backend/src/safe.rs",
+            '// comment headRefOid\\\n'
+            "// reviewThreads\n"
+            "/* nested /* block headRefOid\\\n"
+            "   reviewThreads */ */\n"
+            'const RAW: &str = r#"headRefOid\\\n'
+            '  reviewThreads"#;\n'
+            'const BRAW: &[u8] = br#"foo\\\n'
+            '  bar"#;\n'
+            "const SPACED: &str = \"headRefOid \\\n"
+            '  reviewThreads";\n'
+            "const NEWLINE_ESC: &str = \"line1\\n\\\n"
+            '  line2";\n'
+            "const ESCAPED_BS: &str = \"foo\\\\\n"
+            '  bar";\n'
+            "const JP: &str = \"日本語の文を\\\n"
+            '  続けます";\n'
+            "const CH: char = '\\'';\n"
+            "fn life<'a>(x: &'a str) -> &'a str { x }\n",
+        )
+        assert_success(sandbox, "安全な Rust 文字列パターンはすべて通過する")
+
+
+def test_rust_string_continuation_handles_hex_and_unicode_escapes() -> None:
+    """\\xNN・\\u{...} エスケープ全体を消費し、デコード後の境界文字で判定する。"""
+    with Sandbox() as sandbox:
+        repository(sandbox)
+        stub_external_tools(sandbox)
+        sandbox.write(
+            "backend/src/escapes_safe.rs",
+            'const Q1: &str = "SELECT\\x20\\\n'
+            '  field";\n'
+            'const Q2: &str = "SELECT\\u{20}\\\n'
+            '  field";\n'
+            'const Q3: &str = "SELECT\\u{00_20}\\\n'
+            '  field";\n'
+            'const Q4: &str = "SELECT\\\n'
+            '  \\x20field";\n',
+        )
+        assert_success(sandbox, "空白を表す \\x20・\\u{20} の行継続は偽陽性にしない")
+
+    glued_cases = {
+        "\\x41 は単語文字 A として連結を検出する": (
+            'const BAD1: &str = "SELECT\\x41\\\n  field";\n',
+            "Afield",
+        ),
+        "\\u{41} は単語文字 A として連結を検出する": (
+            'const BAD2: &str = "SELECT\\u{41}\\\n  field";\n',
+            "Afield",
+        ),
+        "次行先頭の \\x41 は単語文字 A として連結を検出する": (
+            'const BAD3: &str = "SELECT\\\n  \\x41field";\n',
+            "SELECTA",
+        ),
+    }
+    for label, (source, snippet) in glued_cases.items():
+        with Sandbox() as sandbox:
+            repository(sandbox)
+            stub_external_tools(sandbox)
+            sandbox.write("backend/src/escapes_bad.rs", source)
+            assert_failure(sandbox, label, "rust-string-continuation", snippet)
+
+
+def test_rust_string_continuation_handles_consecutive_empty_continuations() -> None:
+    """文字を出力しない行継続が 2 回以上連続しても、直前のトークンと次行のトークンの連結を検出する。"""
+    sources = {
+        "空の行継続が 2 回連続する": (
+            'const Q: &str = "head\\\n'
+            "\\\n"
+            '  review";\n'
+        ),
+        "空の行継続が 3 回連続する": (
+            'const Q: &str = "head\\\n'
+            "\\\n"
+            "\\\n"
+            '  review";\n'
+        ),
+    }
+    for label, source in sources.items():
+        with Sandbox() as sandbox:
+            repository(sandbox)
+            stub_external_tools(sandbox)
+            sandbox.write("backend/src/consecutive.rs", source)
+            assert_failure(
+                sandbox,
+                label,
+                "rust-string-continuation",
+                "headreview",
+            )
+
+
+def test_rust_string_continuation_skips_escaped_quote_char_literal() -> None:
+    """`'\\''` のようにエスケープされた引用符の文字リテラルを読み飛ばし、後続の文字列の行継続を検出する。"""
+    with Sandbox() as sandbox:
+        repository(sandbox)
+        stub_external_tools(sandbox)
+        sandbox.write(
+            "backend/src/macro_char.rs",
+            "macro_rules! pick { ($e:expr) => {} }\n"
+            "pick!('\\'' '\"' \"head\\\n"
+            '  review");\n',
+        )
+        assert_failure(
+            sandbox,
+            "エスケープ済み引用符の文字リテラルの後でも連結を検出する",
+            "rust-string-continuation",
+            "headreview",
+        )
+
+    with Sandbox() as sandbox:
+        repository(sandbox)
+        stub_external_tools(sandbox)
+        sandbox.write(
+            "backend/src/macro_char_safe.rs",
+            "macro_rules! pick { ($e:expr) => {} }\n"
+            "pick!('\\'' '\"' \"head \\\n"
+            '  review");\n'
+            "fn life<'a>(x: &'a str) -> &'a str { x }\n",
+        )
+        assert_success(sandbox, "文字リテラルと lifetime は誤検出しない")
 
 
 def test_aislop_check_accepts_leading_newlines() -> None:
@@ -3181,7 +3571,9 @@ def main() -> int:
         test_make_done_must_run_every_check,
         test_make_done_must_fail_when_a_check_fails,
         test_clippy_must_reject_warnings,
+        test_clippy_must_compile_all_features,
         test_done_must_install_node_dependencies_when_missing,
+        test_done_must_run_aislop_checks,
         test_machine_gate_develop_complete_and_mode,
         test_status_only_step_is_not_a_publish_step,
         test_publish_stage_detection,
@@ -3207,12 +3599,14 @@ def main() -> int:
         test_aislop_gate_success_must_complete,
         test_ci_must_run_make_done_with_toolchains,
         test_ci_must_call_aislop_gate,
+        test_ci_must_call_aislop_test,
         test_ci_aislop_gate_command_must_invoke_the_check,
         test_ci_aislop_gate_command_must_return_the_check_failure,
         test_ci_aislop_gate_accepts_multiline_run_with_comment,
         test_ci_checkout_order_is_per_job,
         test_gitignore_and_toolchain_rules,
         test_skip_make_omits_the_command_run,
+        test_skip_make_still_checks_makefile_declarations,
         test_install_guard_detection,
         test_makefile_recipe_parsing,
         test_frontend_style_reports_css_colors,
@@ -3229,6 +3623,17 @@ def main() -> int:
         test_frontend_style_reports_css_variables_outside_root,
         test_frontend_style_requires_css_files,
         test_repository_frontend_passes_frontend_style,
+        test_rust_string_continuation_rejects_glued_tokens,
+        test_rust_string_continuation_allows_safe_patterns,
+        test_rust_string_continuation_handles_hex_and_unicode_escapes,
+        test_rust_string_continuation_handles_consecutive_empty_continuations,
+        test_rust_string_continuation_skips_escaped_quote_char_literal,
+        test_clippy_ignores_shell_comment_flags,
+        test_done_must_not_swallow_aislop_failures,
+        test_done_must_not_ignore_aislop_errors_with_make_prefix,
+        test_ci_ignores_statically_false_if_steps,
+        test_ci_ignores_statically_false_if_jobs,
+        test_ci_ignores_failure_tolerant_jobs,
     ]
     failures = 0
     for test in tests:
