@@ -1,4 +1,9 @@
 {
+  "scope": {
+    "aislopVersion": "0.22.2",
+    "paths": ["e2e/smoke"],
+    "allowedTestPatterns": ["^e2e/smoke/[^/]+\\.spec\\.ts$"]
+  },
   "engines": ["format", "lint", "code-quality", "ai-slop", "security"],
   "missingToolsAllowed": {
     "ruff": "このリポジトリの Python は tools/ 配下の補助スクリプトだけで、ruff を導入していない。format と lint の Python 側は未検査になる。"
