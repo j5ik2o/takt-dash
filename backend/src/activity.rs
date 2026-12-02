@@ -124,7 +124,12 @@ impl ActivityStore {
       return Self::open_in_memory();
     }
     let writer = Connection::open(path)?;
+    // 先に本体ファイルへ 0600 を設定してから WAL を有効化し、SQLite が生成する
+    // -wal / -shm にも 0600 が引き継がれるようにする（既存 0644 DB 移行時は補助も揃える）。
+    enforce_owner_only_permissions(path);
     configure(&writer)?;
+    configure_wal(&writer)?;
+    enforce_wal_sidecar_permissions(path);
     migrate(&writer)?;
     Ok(ActivityStore {
       writer:             Mutex::new(writer),
@@ -151,6 +156,17 @@ impl ActivityStore {
     let guard = self.writer.lock().expect("SQLite のロックが壊れています");
     self.record_wait(started_at);
     guard
+  }
+
+  /// 同一 SQLite 内の補助モジュール（`snapshot_store`）へ書き込み接続を貸し出す。
+  pub(crate) fn with_writer<T>(&self, write: impl FnOnce(&Connection) -> T) -> T {
+    let guard = self.writer();
+    write(&guard)
+  }
+
+  /// 同一 SQLite 内の補助モジュール（`snapshot_store`）へ読み取り接続を貸し出す。
+  pub(crate) fn with_reader_conn<T>(&self, read: impl FnOnce(&Connection) -> T) -> T {
+    self.with_reader(read)
   }
 
   /// 読み取り用の接続で `read` を実行する。接続の取り出しに待った時間を累積へ加算する。
@@ -357,6 +373,37 @@ fn configure(connection: &Connection) -> rusqlite::Result<()> {
   connection.busy_timeout(SQLITE_BUSY_TIMEOUT)
 }
 
+/// ファイルの SQLite で WAL モードを有効化し、読み取りプールが書き込み待ちで止まらないようにする。
+fn configure_wal(connection: &Connection) -> rusqlite::Result<()> {
+  connection.execute_batch("PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL;")
+}
+
+#[cfg(unix)]
+fn enforce_owner_only_permissions(path: &Path) {
+  use std::os::unix::fs::PermissionsExt;
+  if let Err(error) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+    tracing::warn!(path = %path.display(), error = %error, "SQLite ファイルの権限 0600 の設定に失敗しました。");
+  }
+}
+
+#[cfg(not(unix))]
+fn enforce_owner_only_permissions(_path: &Path) {}
+
+#[cfg(unix)]
+fn enforce_wal_sidecar_permissions(path: &Path) {
+  for suffix in ["-wal", "-shm"] {
+    let mut sidecar = path.as_os_str().to_os_string();
+    sidecar.push(suffix);
+    let sidecar_path = std::path::PathBuf::from(sidecar);
+    if sidecar_path.exists() {
+      enforce_owner_only_permissions(&sidecar_path);
+    }
+  }
+}
+
+#[cfg(not(unix))]
+fn enforce_wal_sidecar_permissions(_path: &Path) {}
+
 /// スキーマを用意する。
 fn migrate(connection: &Connection) -> rusqlite::Result<()> {
   connection.execute_batch(
@@ -370,7 +417,8 @@ fn migrate(connection: &Connection) -> rusqlite::Result<()> {
        run_slug TEXT
      );
      CREATE INDEX IF NOT EXISTS events_occurred_at ON events (occurred_at DESC);",
-  )
+  )?;
+  crate::snapshot_store::migrate(connection)
 }
 
 /// JST の日の開始と終了を、UTC の時刻の文字列の組で返す。

@@ -28,24 +28,30 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectSlot {
   /// まだ一度も読めていない場合は None。
-  pub connection_state:     Option<ConnectionState>,
+  pub connection_state:         Option<ConnectionState>,
   /// 直近の読み取りに連続して失敗した回数。
-  pub consecutive_failures: u32,
+  pub consecutive_failures:     u32,
   /// 応答なしへ移った時刻。応答なしが続く間は更新しません。
-  pub unresponsive_since:   Option<DateTime<Utc>>,
-  pub last_read_at:         Option<DateTime<Utc>>,
-  pub snapshot:             Option<ProjectSnapshot>,
+  pub unresponsive_since:       Option<DateTime<Utc>>,
+  pub last_read_at:             Option<DateTime<Utc>>,
+  pub snapshot:                 Option<ProjectSnapshot>,
+  /// 永続化スナップショットから復元した未更新状態の保存時刻。初回成功またはリセットで None。
+  pub restored_saved_at:        Option<DateTime<Utc>>,
+  /// 永続化スナップショットから復元した行の `authority_scope`。初回成功またはリセットで None。
+  pub restored_authority_scope: Option<String>,
 }
 
 impl ProjectSlot {
   /// まだ一度も読めていないスロット。
   pub fn unread() -> Self {
     ProjectSlot {
-      connection_state:     None,
-      consecutive_failures: 0,
-      unresponsive_since:   None,
-      last_read_at:         None,
-      snapshot:             None,
+      connection_state:         None,
+      consecutive_failures:     0,
+      unresponsive_since:       None,
+      last_read_at:             None,
+      snapshot:                 None,
+      restored_saved_at:        None,
+      restored_authority_scope: None,
     }
   }
 
@@ -251,6 +257,8 @@ impl StateStore {
       })
       .collect();
     slot.snapshot = Some(snapshot);
+    slot.restored_saved_at = None;
+    slot.restored_authority_scope = None;
     if !closed_prs.is_empty() {
       if let Some(state) = inner.mergeable_prs.get_mut(project) {
         for number in closed_prs {
@@ -259,6 +267,48 @@ impl StateStore {
       }
     }
     Some(transition)
+  }
+
+  /// 起動時に永続化スナップショットから1プロジェクト分の表示状態を復元する（issue #181）。
+  ///
+  /// 接続状態は未読（`None`、`is_connected() == false`）のまま維持し、復元時の保存時刻を
+  /// `restored_saved_at` に記録する。確認済み PR 状態と終了依頼済み状態も合わせて復元し、
+  /// マージ待ちのゴースト復活と二重終了依頼を防ぐ。
+  pub fn restore_project_snapshot(
+    &self,
+    project: &str,
+    snapshot: ProjectSnapshot,
+    last_read_at: DateTime<Utc>,
+    saved_at: DateTime<Utc>,
+    authority_scope: Option<String>,
+    terminations: BTreeMap<GoalId, GoalTermination>,
+  ) -> bool {
+    let mut inner = self.inner.lock().expect("状態ストアのロックが壊れています");
+    let Some(slot) = inner.slots.get_mut(project) else {
+      return false;
+    };
+    slot.connection_state = None;
+    slot.consecutive_failures = 0;
+    slot.unresponsive_since = None;
+    slot.last_read_at = Some(last_read_at);
+    slot.snapshot = Some(snapshot);
+    slot.restored_saved_at = Some(saved_at);
+    slot.restored_authority_scope = authority_scope;
+    if !terminations.is_empty() {
+      inner.terminations.insert(project.to_owned(), terminations);
+    }
+    true
+  }
+
+  /// 復元済みスロットが保持する `authority_scope` を返す。未復元なら `None`。
+  pub fn restored_authority_scope(&self, project: &str) -> Option<String> {
+    self
+      .inner
+      .lock()
+      .expect("状態ストアのロックが壊れています")
+      .slots
+      .get(project)
+      .and_then(|slot| slot.restored_authority_scope.clone())
   }
 
   /// Poller が検証した進行図を記録する。`None` は、その run の進行図を公開できない
@@ -512,6 +562,7 @@ impl StateStore {
     if let Some(slot) = inner.slots.get_mut(project) {
       *slot = ProjectSlot::unread();
     }
+    inner.terminations.remove(project);
     inner.workflow_progress.retain(|(_, name, _), _| name != project);
     let generation = inner.project_generations.entry(project.to_owned()).or_insert(0);
     *generation = generation.saturating_add(1);
@@ -567,6 +618,7 @@ impl StateStore {
           connected: slot.is_connected(),
           connection_state: slot.connection_state,
           last_read_at: slot.last_read_at,
+          restored_saved_at: slot.restored_saved_at,
           goals,
           tasks,
           runs,

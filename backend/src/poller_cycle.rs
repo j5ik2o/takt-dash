@@ -97,7 +97,7 @@ impl Poller {
         .iter()
         .any(|project| project.name == previous.name.as_str() && project.server == previous.server_id.as_str())
       {
-        self.reset_project_baseline(previous.name.as_str());
+        self.reset_project_baseline(previous.server_id.as_str(), previous.name.as_str(), &authority_scope);
       }
     }
     // 所属を含む設定世代を照合する。同じ server ID・プロジェクト名・cwd でも所属が
@@ -106,7 +106,7 @@ impl Poller {
     for project in &config.projects {
       let host = config.host_for_project(project);
       if self.hosts.get(&project.name).is_some_and(|known| known != &host) {
-        self.reset_project_baseline(&project.name);
+        self.reset_project_baseline(&project.server, &project.name, &authority_scope);
       }
       self.hosts.insert(project.name.clone(), host);
     }
@@ -115,12 +115,12 @@ impl Poller {
     #[cfg(test)]
     self.pause_read(rebuild_tests::ReadBoundary::AfterProjectsPublished).await;
     self.sync_clients(&config);
-    self.sync_reads(&config);
+    self.sync_reads(&config, &authority_scope);
     self.run_logs.retain(|name| config.projects.iter().any(|project| &project.name == name));
     if config_changed {
       // stdio の読み取りは、次にレーンを取得したときに `rebuilt` で再構築が分かる。
       // 新世代を有効にする前に、その旧基準の破棄まで済ませる。
-      self.discard_rebuilt_stdio_baselines(&config);
+      self.discard_rebuilt_stdio_baselines(&config, &authority_scope);
       if let Some(authority) = self.authority.as_mut() {
         if let Err(error) = authority.confirm_change(&authority_scope, effective_fingerprint) {
           tracing::warn!(error = %error, "アクティビティ権威の「有効」を書けませんでした。");
@@ -156,7 +156,7 @@ impl Poller {
       let acquired = self.registry.take_for_read(&project.server, &project.name, &project.write_server);
       // 他レーンの置換ではなく、実際の読取先の変更に合わせて比較基準を捨てます。
       if acquired.as_ref().is_some_and(|read| read.rebuilt) {
-        self.reset_project_baseline(&project.name);
+        self.reset_project_baseline(&project.server, &project.name, &authority_scope);
       }
       // 書き込みの通し番号は、読取先の取得と同じ時点で固定します。取得後に書き込みが
       // 成功した周期の読み取り結果は、書き込み前の状態を映すため採用しません。
@@ -429,6 +429,9 @@ impl Poller {
                         Some(crate::store::ConfirmedPullRequest { number: entry.number, state: entry.state }),
                       );
                     }
+                  }
+                  if let Some(saved_snapshot) = self.previous.get(&project.name).cloned() {
+                    self.persist_project_snapshot(&config, project, &saved_snapshot, read_at);
                   }
                   // 記録済みの接続の出来事への照会がまだ成功していないプロジェクトは、
                   // 空の出来事群の記録が成功しても接続状態の比較基準を確定しません。

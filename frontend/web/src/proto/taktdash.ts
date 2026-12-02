@@ -957,7 +957,15 @@ export interface Project {
    * 読み取り server が宣言した所属世代の識別子（"local" / "unknown" / "remote:<host-id>"）。
    * 既存の proto リテラルとの互換のため optional とする。
    */
-  fileHost?: string | undefined;
+  fileHost?:
+    | string
+    | undefined;
+  /** 再起動直後に永続化スナップショットを復元表示しており、まだ最新読み取りが成功していないとき true（issue #181）。 */
+  restoredFromCache?:
+    | boolean
+    | undefined;
+  /** 復元表示中の永続化スナップショットが SQLite へ保存された時刻（監査・デバッグ用。UI 鮮度表示は last_read_at を使用）。 */
+  persistedAt?: Date | undefined;
 }
 
 /** タスクの状態ごとの件数を表す。 */
@@ -1592,7 +1600,11 @@ export interface GetRunDetailResponse {
     | WorkflowProgressPayload
     | undefined;
   /** この詳細を取得した時点の所属世代の識別子（"local" / "unknown" / "remote:<host-id>"）。 */
-  fileHost?: string | undefined;
+  fileHost?:
+    | string
+    | undefined;
+  /** この run の所属プロジェクトが永続化スナップショットの復元表示中であるとき true（issue #181）。 */
+  restoredFromCache?: boolean | undefined;
 }
 
 /** run のレポートまたは指示書の本文の取得を要求する。 */
@@ -2593,6 +2605,8 @@ function createBaseProject(): Project {
     concurrency: 0,
     concurrencyUnknown: undefined,
     fileHost: undefined,
+    restoredFromCache: undefined,
+    persistedAt: undefined,
   };
 }
 
@@ -2627,6 +2641,12 @@ export const Project: MessageFns<Project> = {
     }
     if (message.fileHost !== undefined) {
       writer.uint32(82).string(message.fileHost);
+    }
+    if (message.restoredFromCache !== undefined) {
+      writer.uint32(88).bool(message.restoredFromCache);
+    }
+    if (message.persistedAt !== undefined) {
+      Timestamp.encode(toTimestamp(message.persistedAt), writer.uint32(98).fork()).join();
     }
     return writer;
   },
@@ -2724,6 +2744,22 @@ export const Project: MessageFns<Project> = {
             message.fileHost = reader.string();
             continue;
           }
+          case 11: {
+            if (tag !== 88) {
+              break;
+            }
+
+            message.restoredFromCache = reader.bool();
+            continue;
+          }
+          case 12: {
+            if (tag !== 98) {
+              break;
+            }
+
+            message.persistedAt = fromTimestamp(Timestamp.decode(reader, reader.uint32()));
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -2772,6 +2808,16 @@ export const Project: MessageFns<Project> = {
         : isSet(object.file_host)
         ? globalThis.String(object.file_host)
         : undefined,
+      restoredFromCache: isSet(object.restoredFromCache)
+        ? globalThis.Boolean(object.restoredFromCache)
+        : isSet(object.restored_from_cache)
+        ? globalThis.Boolean(object.restored_from_cache)
+        : undefined,
+      persistedAt: isSet(object.persistedAt)
+        ? fromJsonTimestamp(object.persistedAt)
+        : isSet(object.persisted_at)
+        ? fromJsonTimestamp(object.persisted_at)
+        : undefined,
     };
   },
 
@@ -2807,6 +2853,12 @@ export const Project: MessageFns<Project> = {
     if (message.fileHost !== undefined) {
       obj.fileHost = message.fileHost;
     }
+    if (message.restoredFromCache !== undefined) {
+      obj.restoredFromCache = message.restoredFromCache;
+    }
+    if (message.persistedAt !== undefined) {
+      obj.persistedAt = message.persistedAt.toISOString();
+    }
     return obj;
   },
 
@@ -2825,6 +2877,8 @@ export const Project: MessageFns<Project> = {
     message.concurrency = object.concurrency ?? 0;
     message.concurrencyUnknown = object.concurrencyUnknown ?? undefined;
     message.fileHost = object.fileHost ?? undefined;
+    message.restoredFromCache = object.restoredFromCache ?? undefined;
+    message.persistedAt = object.persistedAt ?? undefined;
     return message;
   },
 };
@@ -8598,6 +8652,7 @@ function createBaseGetRunDetailResponse(): GetRunDetailResponse {
     publicProjectionVersion: 0,
     workflowProgress: undefined,
     fileHost: undefined,
+    restoredFromCache: undefined,
   };
 }
 
@@ -8686,6 +8741,9 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
     }
     if (message.fileHost !== undefined) {
       writer.uint32(274).string(message.fileHost);
+    }
+    if (message.restoredFromCache !== undefined) {
+      writer.uint32(280).bool(message.restoredFromCache);
     }
     return writer;
   },
@@ -8927,6 +8985,14 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
             message.fileHost = reader.string();
             continue;
           }
+          case 35: {
+            if (tag !== 280) {
+              break;
+            }
+
+            message.restoredFromCache = reader.bool();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -9057,6 +9123,11 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
         : isSet(object.file_host)
         ? globalThis.String(object.file_host)
         : undefined,
+      restoredFromCache: isSet(object.restoredFromCache)
+        ? globalThis.Boolean(object.restoredFromCache)
+        : isSet(object.restored_from_cache)
+        ? globalThis.Boolean(object.restored_from_cache)
+        : undefined,
     };
   },
 
@@ -9146,6 +9217,9 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
     if (message.fileHost !== undefined) {
       obj.fileHost = message.fileHost;
     }
+    if (message.restoredFromCache !== undefined) {
+      obj.restoredFromCache = message.restoredFromCache;
+    }
     return obj;
   },
 
@@ -9184,6 +9258,7 @@ export const GetRunDetailResponse: MessageFns<GetRunDetailResponse> = {
       ? WorkflowProgressPayload.fromPartial(object.workflowProgress)
       : undefined;
     message.fileHost = object.fileHost ?? undefined;
+    message.restoredFromCache = object.restoredFromCache ?? undefined;
     return message;
   },
 };

@@ -30,3 +30,4 @@
 ## 関連
 
 - 前の版へ戻さずに新しい版を入れ直すときは、proto の列挙値と出来事の種類が増えているため、backend と web の両方を入れ替えます。データの移行は要りません。
+- issue #181 で追加した `project_snapshots` テーブルは旧版 backend では参照されず無害なため、ロールバック時に削除する必要はありません。また、SQLite の `PRAGMA journal_mode = WAL` は DB ヘッダーに永続しますが、旧版 backend の読み書きに影響しません。

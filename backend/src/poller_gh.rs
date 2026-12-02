@@ -180,6 +180,7 @@ impl Poller {
         continue;
       };
       let merge_tasks: Vec<&TaskEntry> = snapshot.tasks.iter().filter(|task| task.merge_task).collect();
+      let mut finish_requested = false;
       for goal in &snapshot.goals {
         if goal.pull_request_number.is_none() {
           continue;
@@ -188,7 +189,14 @@ impl Poller {
           continue;
         }
         let verified = verified_pr.get(&project.name).and_then(|by_goal| by_goal.get(&goal.goal_id)).copied();
-        self.terminate_goal_if_closed(project, &manager_server, &manager, goal, *adopted_sequence, verified).await;
+        if self.terminate_goal_if_closed(project, &manager_server, &manager, goal, *adopted_sequence, verified).await {
+          finish_requested = true;
+        }
+      }
+      if finish_requested {
+        if let Some(last_read_at) = self.store.slot(&project.name).and_then(|slot| slot.last_read_at) {
+          self.persist_project_snapshot(config, project, &snapshot, last_read_at);
+        }
       }
     }
   }
@@ -229,9 +237,9 @@ impl Poller {
     goal: &GoalEntry,
     adopted_sequence: u64,
     verified: Option<VerifiedPullRequest>,
-  ) {
+  ) -> bool {
     let Some(pull_request) = goal.pull_request_number else {
-      return;
+      return false;
     };
     let write_gate = self.registry.write_gate(&project.write_server, &project.name);
     let _write_gate = write_gate.lock().await;
@@ -241,7 +249,7 @@ impl Poller {
         goal_id = %goal.goal_id,
         "読み取りの採用後に書き込みがあったため、このサイクルの終了依頼を見送ります。"
       );
-      return;
+      return false;
     }
     // 終了は、この周期に gh で直接確かめた同じ PR 番号の状態だけで出します。
     // MCP 由来のみ（PullRequestStateSource::Mcp）では上流鮮度契約が未固定のため
@@ -249,7 +257,7 @@ impl Poller {
     let confirmed = match verified {
       | Some(VerifiedPullRequest { number, state, source: PullRequestStateSource::Gh }) => {
         if number != pull_request || !state.is_closed() {
-          return;
+          return false;
         }
         state
       },
@@ -263,11 +271,11 @@ impl Poller {
               Some(ConfirmedPullRequest { number: pull_request, state }),
             );
             if !state.is_closed() {
-              return;
+              return false;
             }
             state
           },
-          | PullRequestProbe::Unknown => return,
+          | PullRequestProbe::Unknown => return false,
         }
       },
     };
@@ -282,6 +290,7 @@ impl Poller {
       let mut client = handle.0.lock().await;
       request_finish_goal(&mut client, &project.cwd, &goal.goal_id, &reason).await
     };
+    let requested = finish_request.is_ok();
     let record = match finish_request {
       | Ok(()) => FinishRequest::Requested,
       | Err(reason) => {
@@ -295,6 +304,7 @@ impl Poller {
       },
     };
     self.store.record_finish_request(&project.name, goal.goal_id.clone(), record);
+    requested
   }
 
   /// Local プロジェクトの開いている PR を `gh api graphql`

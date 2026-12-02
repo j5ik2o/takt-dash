@@ -82,6 +82,8 @@ fn sample_overview_projects() -> Vec<Project> {
     concurrency:         2,
     concurrency_unknown: None,
     file_host:           None,
+    restored_from_cache: None,
+    persisted_at:        None,
   }]
 }
 
