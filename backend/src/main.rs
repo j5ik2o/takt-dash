@@ -82,6 +82,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
   let initial_fingerprint = ActivityAuthority::fingerprint_for(&config);
   let activity = Arc::new(ActivityStore::open(&sqlite_path)?);
   let store = Arc::new(StateStore::new(config.server_meta.clone(), config.projects.clone(), config.thresholds));
+  store.set_server_hosts(config.server_hosts.clone());
   // 初期設定はストアの構築で適用済みである。基準破棄の対象はまだ無いため、ここで
   // 新しい世代・閲覧範囲・「有効」を確定する。
   authority.confirm_initial(&authority_scope, initial_fingerprint)?;

@@ -11,7 +11,7 @@ use chrono::{DateTime, Utc};
 
 use super::{
   mapping::{
-    activity_kind, connection_state, conversation_speaker, execution_status, goal_status, inquiry_kind,
+    activity_kind, connection_state, conversation_speaker, execution_status, goal_status, host_load, inquiry_kind,
     optional_timestamp, pending_decision_type, pull_request_state, task_status, timestamp,
   },
   v1::{
@@ -22,14 +22,44 @@ use super::{
 use crate::{
   activity::ActivityStore,
   conversation::ConversationPage,
-  domain::{PullRequestNumber, PullRequestState, RegistrationRevision, TaskCount},
+  domain::{PullRequestNumber, PullRequestState, RegistrationRevision, ServerHost, TaskCount},
+  host_load::HostLoadSample,
   model::{self, TaskEntry},
   store::{resolve_pull_request_state, StateStore},
 };
 
+/// 表示サーバー ID が backend と同一のローカルホストに該当するかを 2
+/// 段フェイルクローズ規則で判定する（issue #192）。
+///
+/// 1. `server_hosts.get(server_id)` が `Local` なら真、`Remote(_)` なら偽（最優先）。
+/// 2. `Unknown` / 未登録の場合で、`write_only`（読み取りプロジェクトが空かつ `write_server_id ==
+///    server_id` のプロジェクトが 1 件以上ある）のとき、その全プロジェクトの読み取り所属が `Local`
+///    の場合のみ真。
+/// 3. それ以外はすべて偽（リモートや未宣言サーバーへローカル負荷を誤紐付けしない）。
+pub(crate) fn is_local_display_server(
+  server_id: &str,
+  server_hosts: &BTreeMap<String, ServerHost>,
+  views: &[model::ProjectView],
+) -> bool {
+  match server_hosts.get(server_id) {
+    | Some(ServerHost::Local) => return true,
+    | Some(ServerHost::Remote(_)) => return false,
+    | Some(ServerHost::Unknown) | None => {},
+  }
+  let has_read_projects = views.iter().any(|view| view.server_id == server_id);
+  if has_read_projects {
+    return false;
+  }
+  let write_projects: Vec<&model::ProjectView> =
+    views.iter().filter(|view| view.write_server_id == server_id).collect();
+  !write_projects.is_empty() && write_projects.iter().all(|view| view.host.is_local())
+}
+
 /// サーバーの接続状態と読めた時刻を、そのサーバーのプロジェクト群から組み立てる。
 fn assemble_servers(
   servers: &BTreeMap<String, crate::config::ServerMeta>,
+  server_hosts: &BTreeMap<String, ServerHost>,
+  local_host_load: Option<&HostLoadSample>,
   views: &[model::ProjectView],
 ) -> Vec<Server> {
   servers
@@ -44,6 +74,8 @@ fn assemble_servers(
       // 見て「応答なし」と表示しない。読み取りも書き込みも担わない登録は対象外であり、
       // 従来どおり応答なしとして扱う。
       let write_only = server_projects.is_empty() && views.iter().any(|view| &view.write_server_id == server_id);
+      let load =
+        if is_local_display_server(server_id, server_hosts, views) { local_host_load.map(host_load) } else { None };
       Server {
         server_id: server_id.clone(),
         name: meta.name.clone(),
@@ -51,6 +83,7 @@ fn assemble_servers(
         connected,
         last_read_at: optional_timestamp(last_read_at),
         write_only,
+        host_load: load,
       }
     })
     .collect()
@@ -234,10 +267,12 @@ pub(super) fn assemble_state_for(
 ) -> DashboardState {
   let views = store.project_views();
   let servers = store.servers();
+  let server_hosts = store.server_hosts();
+  let local_host_load = store.host_load();
   let thresholds = store.thresholds();
   DashboardState {
     read_at: optional_timestamp(views.iter().filter_map(|view| view.last_read_at).max()),
-    servers: assemble_servers(&servers, &views),
+    servers: assemble_servers(&servers, &server_hosts, local_host_load.as_ref(), &views),
     projects: assemble_projects(&views, activity, now),
     goals: assemble_goals(store, &views),
     runs: assemble_runs(&views, store, now),
@@ -250,3 +285,7 @@ pub(super) fn assemble_state_for(
     applied_refresh_interval_ms: 0,
   }
 }
+
+#[cfg(test)]
+#[path = "host_load_tests.rs"]
+mod host_load_tests;

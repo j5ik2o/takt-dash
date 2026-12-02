@@ -159,6 +159,35 @@ enum RefreshRate {
   REFRESH_RATE_TEN_SECONDS = 10000;
 }
 
+// ホスト負荷の取得状態を表す（issue #192）。
+enum HostLoadStatus {
+  HOST_LOAD_STATUS_UNSPECIFIED = 0;  // 未指定・未知の値（旧 backend 互換）
+  HOST_LOAD_STATUS_OK = 1;           // 取得成功
+  HOST_LOAD_STATUS_UNAVAILABLE = 2;  // ローカルホストだが取得に失敗した
+}
+
+// ホスト負荷の異常水準を表す（issue #192）。
+enum HostLoadLevel {
+  HOST_LOAD_LEVEL_UNSPECIFIED = 0;  // 未判定（取得失敗時・旧 backend 互換）
+  HOST_LOAD_LEVEL_NORMAL = 1;       // 正常
+  HOST_LOAD_LEVEL_HIGH = 2;         // 高負荷（異常水準）
+}
+
+// backend が動作するローカルホストの負荷スナップショット（issue #192）。
+// 秘密情報やプロセス情報を含まないシステム全体の数値指標と取得時刻のみを持つ。
+message HostLoad {
+  HostLoadStatus status = 1;                 // 取得状態（OK / UNAVAILABLE）
+  google.protobuf.Timestamp sampled_at = 2;  // 負荷を取得（または試行）した時刻
+  HostLoadLevel level = 3;                   // 異常水準の判定結果（NORMAL / HIGH）
+  optional double cpu_usage_percent = 4;     // CPU 使用率（0.0〜100.0%。初回など未確定時は省略）
+  optional uint64 memory_used_bytes = 5;     // 実効メモリ使用量（バイト。App + Wired + Compressed）
+  optional uint64 memory_total_bytes = 6;    // 物理メモリ総量（バイト）
+  optional double load_avg_1m = 7;           // load average（1分）
+  optional double load_avg_5m = 8;           // load average（5分）
+  optional double load_avg_15m = 9;          // load average（15分）
+  optional uint32 cpu_logical_cores = 10;    // CPU 論理コア数（load average 異常判定の基準）
+}
+
 // 集約対象のサーバーを表す。
 message Server {
   string server_id = 1;                        // 識別子
@@ -167,6 +196,7 @@ message Server {
   bool connected = 4;                          // 応答の有無
   google.protobuf.Timestamp last_read_at = 5;  // 最後に読めた時刻
   bool write_only = 7;                         // 書き込み専用（読み取りプロジェクトを持たず、書き込み先としてだけ使われる）
+  optional HostLoad host_load = 8;             // ローカルホスト（fileHost: "local"）の負荷。リモート・未宣言サーバーでは省略する。
 
   // 同時実行の上限はサーバー単位には存在せず、プロジェクト単位であるため、
   // かつて使っていた 6 番（concurrency）は欠番にする。
