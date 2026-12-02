@@ -1080,3 +1080,6 @@ pub async fn serve_with_listener(
     .serve_with_incoming_shutdown(incoming, shutdown)
     .await
 }
+
+#[cfg(all(test, feature = "quint-mbt"))]
+mod run_detail_deadline_mbt_tests;

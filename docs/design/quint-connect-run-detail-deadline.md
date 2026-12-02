@@ -71,12 +71,12 @@
 | --- | --- | --- |
 | `WEB_DEADLINE = 50`（L30, L497） | `frontend/web/src/grpc/client.ts` L168：`export const RUN_DETAIL_DEADLINE_MS = 50_000;` | ドライバ初期化時に `../frontend/web/src/grpc/client.ts` から `RUN_DETAIL_DEADLINE_MS` を解析し、`Duration::from_millis(...)` として外側の `tokio::time::timeout(web_deadline, ...)` に適用する（Rust/TS 間の定数ドリフトも検出） |
 | `BUDGET = 45`（L31, L497） | `backend/src/grpc/mod.rs` L94：`pub const RUN_DETAIL_BUDGET: std::time::Duration = std::time::Duration::from_secs(45);` | `within_budget(started_at + RUN_DETAIL_BUDGET, &run_slug, ...)` へ本番定数をそのまま渡す |
-| `CALL_TIMEOUT = 15`（L36）, `CALLS = 3`（L37） | `backend/src/grpc/mod.rs` L89（`READ_TIMEOUT = 15s`）, L95（`assert!(3 * READ_TIMEOUT <= RUN_DETAIL_BUDGET)`）, `backend/src/grpc/resolve.rs` L185-L206（`read_remote_run_detail` の 3 呼び出し） | `detached` に渡す `read` クロージャ内で `AwaitedCaller::call_tool` を `CALLS = 3` 回ループ呼び出しする |
+| `CALL_TIMEOUT = 15`（L36）, `CALLS = 3`（L37） | `backend/src/mcp/tools/mod.rs` L79（stdio 経路の `request_timeout: Duration::from_secs(15)`）, `backend/src/grpc/resolve.rs` L185-L206（`read_remote_run_detail` の 3 呼び出し）。注：`backend/src/grpc/mod.rs` L89 の `READ_TIMEOUT = 15s` は HTTP 経路の 1 呼び出し期限であり、L95 の `assert!(3 * READ_TIMEOUT <= RUN_DETAIL_BUDGET)` の根拠にも使われる | `detached` に渡す `read` クロージャ内で `AwaitedCaller::call_tool` を `CALLS = 3` 回ループ呼び出しする |
 | `INIT_TIMEOUT = 60`（L35） | `backend/src/mcp/client.rs` L242：`const INITIALIZE_TIMEOUT: Duration = Duration::from_secs(60);` | 仕様が生成する `initD ∈ 1..=59` をドライバがそのまま受ける |
 | `OpPhase = OpNone \| OpInit \| OpCalling`（L40）, `opPhase`（L55） | `backend/src/grpc/detached_read.rs` L51（`ensure_started`）→ L57（`call_tool`）→ 完了/中断（`AwaitedCaller` drop） | `FakeToolCaller` 共有状態で観測：`ensure_started` 待機中は `OpInit`、`call_tool` 待機中は `OpCalling`、それ以外は `OpNone` |
 | `now: int`（L48） | `tokio::time::Instant::now()`（仮想時計 `start_paused(true)`） | `origin` からの経過秒 `Instant::now().duration_since(origin).as_secs() as i64` を直接投影 |
 | `procReady: bool`（L50） | `McpClient::process.is_some()` 相当（`backend/src/mcp/client.rs` L277） | `FakeToolCaller` 共有状態の `proc_ready: bool`（`ensure_started` 完了時に `true`） |
-| `spawns: int`（L52） | `McpClient::spawn` 呼び出し回数（`backend/src/mcp/client.rs` L278-L294） | `FakeToolCaller::ensure_started` で `!proc_ready` のときに起動した回数 |
+| `spawns: int`（L52） | `McpClient::spawn` 呼び出し回数（`backend/src/mcp/client.rs` L425 `async fn spawn`、`start` からの呼び出しは L406） | `FakeToolCaller::ensure_started` で `!proc_ready` のときに起動した回数 |
 | `killedByCancel: bool`（L54） | `detached`（`detached_read.rs` L85）が `tokio::spawn` で切り離すことにより、要求打ち切りで進行中の `ensure_started` / `call_tool` future が drop されないこと | `FakeToolCaller::ensure_started` / `call_tool` 内に `DropGuard` を置き、完了前に future が drop されたら `killed_by_cancel = true`（かつ `op_phase = OpNone`, `proc_ready = false`）を記録 |
 | `opEventAt: int`（L57） | 進行中の `ensure_started` / `call_tool` が完了する仮想時刻 | ドライバが `initD` / `callD` を受け取った時点で `now + initD` / `now + callD` を記録（`OpNone` 遷移時は前値を保持し L231/L270/L278 と一致させる） |
 | `opCallsLeft: int`（L58） | `read` クロージャ内の残り `call_tool` 回数（`3 → 2 → 1 → 0`） | `read` クロージャが共有状態へ直接書き込む残り回数 |
@@ -97,7 +97,7 @@
 | `CHECK_WAITER = true` の鍵待ち中止（L116, L193-L195） | `backend/src/grpc/detached_read.rs` L86-L93：`tokio::select! { client = handle.lock_owned() => client, () = sender.closed() => return }` および L91 `if sender.is_closed() { return; }` | 完全一致。要求が drop されて `receiver` が消えると `sender.closed()` が発火し、鍵を取らずにタスク終了する（`Arc::strong_count` も即減る） |
 | `opOrphan` 時の新規 `call_tool` 拒否（L229-L233, L258-L275） | `backend/src/grpc/detached_read.rs` L51-L57：`AwaitedCaller::call_tool` が `self.client.ensure_started().await?` の直後に `if !self.awaited()` を検査し、`TransportError::NotSent` を返して `self.client.call_tool` を呼ばない | 完全一致。初期化中に要求が諦めても初期化は完了させ（`procReady = true`）、最初の `call_tool` には進まない。呼び出し 1・2 回目中に諦めた場合も進行中の 1 回だけ終えて次の `call_tool` を断る |
 | `budgetExpires`（L298-L303） | `backend/src/grpc/run_detail.rs` L47-L62：`within_budget` の `tokio::time::timeout_at(deadline, work)` → `Status::deadline_exceeded` | 完全一致。`timeout_at` は内側の `work` を先に poll する（L45-L46）ため、期限ちょうど（`now == opEventAt == reqStartedAt + BUDGET`）に終わる `callDone` が先に選ばれた場合も `Ok` を返せる |
-| `BUDGET < WEB_DEADLINE`（L415, L497） | `backend/src/grpc/mod.rs` L94（`RUN_DETAIL_BUDGET = 45s`）< `frontend/web/src/grpc/client.ts` L168（`RUN_DETAIL_DEADLINE_MS = 50_000`） | 完全一致。外側の `web_deadline` より先に `within_budget` が `BackendDeadline` を返す |
+| `BUDGET < WEB_DEADLINE`（L497 の `fixed` import 定数値；L415 の `backendAnswersFirst` がその帰結を検査する） | `backend/src/grpc/mod.rs` L94（`RUN_DETAIL_BUDGET = 45s`）< `frontend/web/src/grpc/client.ts` L168（`RUN_DETAIL_DEADLINE_MS = 50_000`） | 完全一致。外側の `web_deadline` より先に `within_budget` が `BackendDeadline` を返す |
 
 ---
 
@@ -124,15 +124,15 @@
 
 本モデルでは、`runDetailDeadline.qnt` の**全 17 状態変数すべてを `RunDetailDeadlineState`（`impl State<RunDetailDeadlineDriver>`）へ投影し、毎ステップ完全一致検証にかける（除外フィールドは 0 件）**。
 
-- **本番コードの観測値から直接投影する変数（12 件）**：`now`（Tokio 仮想時計）、`procReady`・`spawns`・`killedByCancel`・`opPhase`・`opCallsLeft`・`opOrphan`（`FakeToolCaller` / `DropGuard` / `read` クロージャ）、`reqActive`・`reqQueued`・`outcomes`（`within_budget` / `web_deadline` 実戻り値）、`waitingTasks`（`Arc::strong_count(&handle)`）、`abandonedOps`・`orphanCalls`（`detached` / `AwaitedCaller` のガード突破検知カウンタ）。
-- **環境入力・スナップショットをドライバが保持する変数（5 件）**：`opEventAt`（`nondetPicks` の `initD`/`callD` から決まる次イベント時刻）、`reqCount`・`reqStartedAt`・`reqFoundReady`（要求開始時の記録）。
+- **本番コードの観測値から直接投影する変数（13 件）**：`now`（Tokio 仮想時計）、`procReady`・`spawns`・`killedByCancel`・`opPhase`・`opCallsLeft`・`opOrphan`（`FakeToolCaller` / `DropGuard` / `read` クロージャ）、`reqActive`・`reqQueued`・`outcomes`（`within_budget` / `web_deadline` 実戻り値）、`waitingTasks`（`Arc::strong_count(&handle)`）、`abandonedOps`・`orphanCalls`（`detached` / `AwaitedCaller` のガード突破検知カウンタ）。
+- **環境入力・スナップショットをドライバが保持する変数（4 件）**：`opEventAt`（`nondetPicks` の `initD`/`callD` から決まる次イベント時刻）、`reqCount`・`reqStartedAt`・`reqFoundReady`（要求開始時の記録）。
 - **既存 Rust / TS 側の先例との整合**：
   - Rust 側の `write_ledger_mbt_tests.rs`（L60-L68：`applied` カウンタと `attempts` の環境状態をドライバが保持しつつ `ledger` を本番 `WriteLedger` から直接投影）および `refresh_mbt_tests.rs`（L75-L99：全 11 状態変数を除外なしで完全投影）と同一の規律である。
   - TS 側の `state-stream-watchdog.mbt.test.ts`（`docs/design/quint-connect.md` L201：`witness*` 専用カウンタのみ除外し観測可能な実状態と不変条件を照合）とも矛盾しない（`runDetailDeadline.qnt` には `witness*` 状態変数が無く、到達条件はすべて既存状態変数 `spawns`・`outcomes` 上の述語で定義されている）。
 
 ### 4.3 `fixed`（`BUDGET = 45`）における `reqQueued` 期限切れの数理的境界と補完テスト
 
-`runDetailDeadline.qnt` の `fixed`（`BUDGET = 45`, `INIT_TIMEOUT = 60`, `CALL_TIMEOUT = 15`）では、先行要求が `budgetExpires`（45 秒）で終了した時点で残っている初期化時間は最大 `59 - 45 = 14` 秒、残っている呼び出し時間は最大 `14` 秒である。したがって後続要求が鍵待ち（`reqQueued == true`）で待たされる時間は最大 14 秒（`< BUDGET = 45`）となり、**`fixed` のトレース上では `reqQueued == true` 中の `budgetExpires` は数理的に 0 回**である（本設計時の 100 トレース実測でも `0` 件、かつ `specs/quint/run-detail-deadline/mutants.sh` L60 の `M08` が `CHECK_WAITER = false` を検出するために `BUDGET = 15` へ引き下げている事実と完全に一致する）。
+`runDetailDeadline.qnt` の `fixed`（`BUDGET = 45`, `INIT_TIMEOUT = 60`, `CALL_TIMEOUT = 15`）では、`initD <= INIT_TIMEOUT - 1 = 59`・`callD <= CALL_TIMEOUT - 1 = 14`（L395-L396）のため、先行要求が `budgetExpires`（45 秒）で終了した時点で残っている初期化時間は最大 `59 - 45 = 14` 秒、残っている呼び出し時間は最大 `14` 秒である。したがって後続要求が鍵待ち（`reqQueued == true`）で待たされる時間は最大 14 秒（`< BUDGET = 45`）となり、**`fixed` のトレース上では `reqQueued == true` 中の `budgetExpires` は数理的に 0 回**である（本設計時の 100 トレース実測でも `0` 件、かつ `specs/quint/run-detail-deadline/mutants.sh` L60 の `M08` が `CHECK_WAITER = false` を検出するために `BUDGET = 15` へ引き下げている事実と完全に一致する）。
 
 このため、同一テストファイル `run_detail_deadline_mbt_tests.rs` 内に以下 2 本を並置する：
 1. **主 MBT テスト（`mbt_detached_read_and_within_budget_match_run_detail_deadline_spec`）**：`#[quint_run(..., main = "fixed", max_samples = 100, max_steps = 60, seed = "0x59")]` により全 7 有効 action・両 witness（`recoveryAfterInitTimeout`, `slowSuccess`）・本番定数 `RUN_DETAIL_BUDGET`（45s）と `RUN_DETAIL_DEADLINE_MS`（50s）の整合を検証。
