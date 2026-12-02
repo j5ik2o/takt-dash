@@ -84,6 +84,16 @@ impl Poller {
     self.store.set_server_hosts(config.server_hosts.clone());
     for previous in self.store.project_views() {
       if !config.projects.iter().any(|project| project.name == previous.name && project.server == previous.server_id) {
+        if let Err(error) =
+          crate::snapshot_store::delete_project_snapshot(&self.activity, &previous.server_id, &previous.name)
+        {
+          tracing::warn!(
+            server_id = %previous.server_id,
+            project = %previous.name,
+            error = %error,
+            "設定から外れたプロジェクトの永続化スナップショットを削除できませんでした。"
+          );
+        }
         self.reset_project_baseline(&previous.name);
       }
     }
@@ -416,6 +426,9 @@ impl Poller {
                         Some(crate::store::ConfirmedPullRequest { number: entry.number, state: entry.state }),
                       );
                     }
+                  }
+                  if let Some(saved_snapshot) = self.previous.get(&project.name) {
+                    self.persist_project_snapshot(&config, project, saved_snapshot, read_at);
                   }
                   // 記録済みの接続の出来事への照会がまだ成功していないプロジェクトは、
                   // 空の出来事群の記録が成功しても接続状態の比較基準を確定しません。

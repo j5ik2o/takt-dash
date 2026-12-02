@@ -222,6 +222,10 @@ message Project {
   // 読み取り server が宣言した所属世代の識別子（"local" / "unknown" / "remote:<host-id>"）。
   // 既存の proto リテラルとの互換のため optional とする。
   optional string file_host = 10;
+  // 再起動直後に永続化スナップショットを復元表示しており、まだ最新読み取りが成功していないとき true（issue #181）。
+  optional bool restored_from_cache = 11;
+  // 復元表示中の永続化スナップショットが SQLite へ保存された時刻（監査・デバッグ用。UI 鮮度表示は last_read_at を使用）。
+  optional google.protobuf.Timestamp persisted_at = 12;
 }
 
 // タスクの状態ごとの件数を表す。
@@ -607,6 +611,8 @@ message GetRunDetailResponse {
   optional WorkflowProgressPayload workflow_progress = 33;  // 進行図（issue #280。概要と同じ公開メッセージ）
   // この詳細を取得した時点の所属世代の識別子（"local" / "unknown" / "remote:<host-id>"）。
   optional string file_host = 34;
+  // この run の所属プロジェクトが永続化スナップショットの復元表示中であるとき true（issue #181）。
+  optional bool restored_from_cache = 35;
 }
 
 // run のレポートまたは指示書の本文の取得を要求する。

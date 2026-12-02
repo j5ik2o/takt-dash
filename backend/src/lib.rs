@@ -26,6 +26,7 @@ pub mod run_files;
 pub mod run_log;
 pub mod run_log_handles;
 pub mod run_progress;
+pub mod snapshot_store;
 pub mod store;
 pub mod termination;
 pub(crate) mod workflow_progress;

@@ -12,6 +12,7 @@ import { projectWorkflowProgress, workflowProgressSource } from "../state/workfl
 import { isHighHostLoad } from "../state/host-load";
 import { BackendUnavailableNotice } from "./backend-unavailable-notice";
 import { HostLoadSummary } from "./host-load-summary";
+import { RestoredStateNotice } from "./restored-state-notice";
 import { WorkflowProgressCard } from "./workflow-progress-card";
 
 type OverviewContentProps = {
@@ -107,6 +108,7 @@ export function OverviewContent({
             </p>
           ) : null}
           {disconnected ? <p className="stale-note">{lastReadText}</p> : null}
+          <RestoredStateNotice summary={view.restoredCache} />
         </div>
         {view.hasAnomalies ? (
           <div className="health attention" role="status">

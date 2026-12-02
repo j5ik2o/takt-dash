@@ -108,6 +108,8 @@ fn assemble_projects(views: &[model::ProjectView], activity: &ActivityStore, now
         connected: view.connected,
         last_read_at: optional_timestamp(view.last_read_at),
         connection_state: connection_state(view.connection_state) as i32,
+        restored_from_cache: Some(view.restored_saved_at.is_some()),
+        persisted_at: optional_timestamp(view.restored_saved_at),
       }
     })
     .collect()

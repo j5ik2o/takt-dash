@@ -11,6 +11,7 @@ import type {
 import { projectKey, toRunView, type RunInput, type RunView } from "./run-view";
 import { goalSection } from "./goal-badge";
 import { isHighHostLoad } from "./host-load";
+import { summarizeRestoredCache, type RestoredCacheSummary } from "./restored-cache";
 import { readCoverage, partialReadSummary, type ReadCoverage } from "./read-coverage";
 import { summarizeOverviewProjects, type OverviewProjectInput, type OverviewProjectView } from "./overview-projects";
 import type { ProjectLike } from "./project-like";
@@ -103,6 +104,7 @@ export type OverviewView = {
   hasAnomalies: boolean;
   pendingCounts: PendingCounts;
   pendingDecisions: PendingDecisionView[];
+  restoredCache: RestoredCacheSummary;
 };
 
 export type SortOptions = {
@@ -308,6 +310,7 @@ export function buildOverviewView(state: OverviewStateInput, now: Date, snapshot
       silentRunCount > 0,
     pendingCounts,
     pendingDecisions,
+    restoredCache: summarizeRestoredCache(state.projects),
   };
 }
 

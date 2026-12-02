@@ -21,6 +21,7 @@ fn project_view(name: &str, server_id: &str, write_server_id: &str, host: Server
     connected: true,
     connection_state: Some(model::ConnectionState::Connected),
     last_read_at: None,
+    restored_saved_at: None,
     goals: Vec::new(),
     tasks: Vec::new(),
     runs: Vec::new(),

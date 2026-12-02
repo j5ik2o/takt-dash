@@ -161,6 +161,7 @@ impl TaktDashServiceImpl {
       instructions: instructions.as_ref().map(|list| list.iter().map(run_instruction).collect()).unwrap_or_default(),
       server_connected: target.view.connected,
       server_last_read_at: optional_timestamp(target.view.last_read_at),
+      restored_from_cache: Some(target.view.restored_saved_at.is_some()),
       public_projection_version: super::PUBLIC_PROJECTION_VERSION,
       file_host: Some(target.resolved.host.generation_key()),
       ..Default::default()

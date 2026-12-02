@@ -219,6 +219,8 @@ const toProject = (raw: unknown): DashboardProject => {
       value.connectionState === undefined || value.connectionState === null
         ? 0
         : enumFromWire("ConnectionState", value.connectionState),
+    restoredFromCache: value.restoredFromCache === true,
+    persistedAt: toDate(value.persistedAt),
   };
 };
 

@@ -688,6 +688,36 @@ impl Poller {
     }
   }
 
+  /// プロジェクトの正常読み取りスナップショットを SQLite へ永続化する（issue #181）。
+  ///
+  /// 書き込み失敗時は警告ログのみに留め、メモリ上の状態更新と画面配信は止めない。
+  pub(super) fn persist_project_snapshot(
+    &self,
+    config: &Config,
+    project: &Project,
+    snapshot: &ProjectSnapshot,
+    read_at: DateTime<Utc>,
+  ) {
+    let file_host = config.host_for_project(project).generation_key();
+    let authority_scope = ActivityAuthority::scope_for(config);
+    let meta = crate::snapshot_store::SnapshotMeta::for_project(project, &file_host, &authority_scope);
+    let terminations = self.store.terminations(&project.name);
+    if let Err(error) = crate::snapshot_store::save_project_snapshot(
+      &self.activity,
+      &meta,
+      snapshot,
+      terminations.as_ref(),
+      read_at,
+      Utc::now(),
+    ) {
+      tracing::warn!(
+        project = %project.name,
+        error = %error,
+        "プロジェクトの状態スナップショットを SQLite へ保存できませんでした。"
+      );
+    }
+  }
+
   /// クライアントを作り直したプロジェクトの差分基準と状態をリセットする。
   ///
   /// 旧接続先の snapshot と接続状態を新接続先の所属で投影しないよう、スロットを未読へ戻し、
@@ -706,6 +736,13 @@ impl Poller {
     self.deferred_lost.remove(project);
     self.unrecorded_lost.remove(project);
     self.store.reset_project(project);
+    if let Err(error) = crate::snapshot_store::delete_project_snapshots_by_name(&self.activity, project) {
+      tracing::warn!(
+        project = %project,
+        error = %error,
+        "リセット対象プロジェクトの永続化スナップショットを削除できませんでした。"
+      );
+    }
   }
 }
 

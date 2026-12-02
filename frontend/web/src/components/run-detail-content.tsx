@@ -5,6 +5,7 @@ import { LiveRunLog } from "./live-run-log";
 import { projectHref } from "../state/anchors";
 import { RunContentToggle } from "./run-content-toggle";
 import { detailWorkflowProgressSource, projectWorkflowProgress } from "../state/workflow-progress-view";
+import { runDetailRestoredNoticeText } from "../state/restored-cache";
 import { WorkflowProgressCard } from "./workflow-progress-card";
 
 type RunDetailContentProps = {
@@ -118,6 +119,7 @@ export function RunDetailContent({ detail, now, serverName }: RunDetailContentPr
     ? { text: "ゴール詳細に戻る", href: `/goals/${encodeURIComponent(detail.goalId)}` }
     : { text: "プロジェクトに戻る", href: projectHref(detail.project) };
   const workflowProjection = projectWorkflowProgress(detailWorkflowProgressSource(detail));
+  const restoredNotice = runDetailRestoredNoticeText(detail);
   return (
     <main className="page">
       <a className="back" href={back.href}>
@@ -129,6 +131,11 @@ export function RunDetailContent({ detail, now, serverName }: RunDetailContentPr
           <p>
             {detail.project} の run です。ワークフローは {detail.workflow} です。
           </p>
+          {restoredNotice ? (
+            <p className="stale-note" role="status">
+              {restoredNotice}
+            </p>
+          ) : null}
         </div>
       </header>
 
