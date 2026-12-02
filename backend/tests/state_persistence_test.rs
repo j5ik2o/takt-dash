@@ -1,10 +1,13 @@
+mod common;
+
 use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use chrono::{DateTime, Utc};
+use common::HttpMockServer;
 use takt_dash_backend::{
   activity::ActivityStore,
   authority::ActivityAuthority,
-  config::{Config, Project, ServerMeta, Thresholds},
+  config::{load_config, Config, Project, ServerMeta, Thresholds},
   conversation::{ConversationPaths, ConversationReader},
   domain::{
     GoalId, PullRequestNumber, PullRequestState, RunSlug, ScreenReadLanes, ServerHost, SilentMinutes, StaleMinutes,
@@ -13,8 +16,8 @@ use takt_dash_backend::{
   grpc::{ServiceDeps, TaktDashServiceImpl},
   mcp::McpClientRegistry,
   model::{
-    ExecutionStatus, GoalEntry, GoalStatus, PreviewText, ProjectSnapshot, RunEntry, RunStatus, TaskEntry, TaskStatus,
-    TerminalReads,
+    ConnectionState, ExecutionStatus, GoalEntry, GoalStatus, PreviewText, ProjectSnapshot, RunEntry, RunStatus,
+    TaskEntry, TaskStatus, TerminalReads,
   },
   poller::Poller,
   refresh::RefreshDemand,
@@ -271,4 +274,197 @@ async fn removing_project_from_config_deletes_persisted_snapshot_row() {
     initial_config.thresholds,
   ));
   assert_eq!(restore_into_state_store(&activity, &store_after, &initial_config, &scope), 0);
+}
+
+#[tokio::test]
+async fn http_project_preserves_restored_cache_on_initial_failed_read_and_updates_on_success() {
+  let dir = tempfile::tempdir().unwrap();
+  let db_path = dir.path().join("taktdash.sqlite");
+  let config_path = dir.path().join("taktdash.config.json");
+  let project_dir = dir.path().join("takt-dash");
+  std::fs::create_dir_all(&project_dir).unwrap();
+  let canonical_cwd = std::fs::canonicalize(&project_dir).unwrap();
+
+  // 空きポートを確保して一旦閉じ、初回ポーリングで HTTP 接続失敗を起こす。
+  let port = {
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.local_addr().unwrap().port()
+  };
+  let url = format!("http://127.0.0.1:{port}/");
+  let config_json = serde_json::json!({
+    "mcpServers": {
+      "mac-mini": {
+        "type": "http",
+        "url": url,
+        "headers": { "Authorization": "Bearer test-token" },
+        "fileHost": "local"
+      }
+    },
+    "servers": { "mac-mini": { "name": "Mac mini", "kind": "Mac mini" } },
+    "projects": [{
+      "name": "takt-dash",
+      "server": "mac-mini",
+      "about": "HTTP プロジェクト",
+      "cwd": canonical_cwd.display().to_string()
+    }],
+    "sqlite": { "path": db_path.display().to_string() }
+  });
+  std::fs::write(&config_path, serde_json::to_string_pretty(&config_json).unwrap()).unwrap();
+  let config = load_config(&config_path).unwrap();
+  let scope = ActivityAuthority::scope_for(&config);
+
+  // 再起動前：前回の正常スナップショットを SQLite へ保存済みとする。
+  let activity = Arc::new(ActivityStore::open(&db_path).unwrap());
+  let meta = SnapshotMeta::for_project(&config.projects[0], "local", &scope);
+  save_project_snapshot(
+    &activity,
+    &meta,
+    &sample_snapshot(),
+    None,
+    ts("2026-12-01T10:06:00Z"),
+    ts("2026-12-01T10:06:01Z"),
+  )
+  .unwrap();
+
+  // 再起動模擬：復元後に新しい Poller で初回ポーリング（HTTP サーバー未起動で失敗）を実行。
+  let store = Arc::new(StateStore::new(config.server_meta.clone(), config.projects.clone(), config.thresholds));
+  assert_eq!(restore_into_state_store(&activity, &store, &config, &scope), 1);
+
+  let (changes, _) = broadcast::channel(16);
+  let mut poller = Poller::new(config_path.clone(), activity.clone(), store.clone(), changes, McpClientRegistry::new());
+  let report1 = poller.read_cycle_once().await.unwrap();
+  assert_eq!(report1.projects_failed, 1);
+  assert_eq!(report1.projects_read, 0);
+
+  // 初回 HTTP ハンドル生成で復元キャッシュが消去されず保持されていること。
+  let view1 = &store.project_views()[0];
+  assert!(view1.restored_saved_at.is_some(), "初回 HTTP 失敗後も復元キャッシュは消えない");
+  assert_eq!(view1.connection_state, Some(ConnectionState::Delayed));
+  assert_eq!(view1.goals.len(), 2);
+  assert_eq!(view1.runs.len(), 1);
+
+  // SQLite 側の永続化行も消えていないこと。
+  let check_store = StateStore::new(config.server_meta.clone(), config.projects.clone(), config.thresholds);
+  assert_eq!(restore_into_state_store(&activity, &check_store, &config, &scope), 1);
+
+  // 同じポートで HTTP MCP サーバーを起動し、次の読み取り成功で最新値へ更新されることを検証。
+  let state_path = dir.path().join("state.json");
+  let live_state = serde_json::json!({
+    "goals": [{
+      "id": "goal-live",
+      "status": "created",
+      "executionStatus": "active",
+      "objective": "復旧後の最新ゴール",
+      "integrationBranch": "takt/goal-live"
+    }]
+  });
+  std::fs::write(&state_path, live_state.to_string()).unwrap();
+  let _server = HttpMockServer::start_on_port(&state_path, None, port);
+
+  let report2 = poller.read_cycle_once().await.unwrap();
+  poller.shutdown().await;
+  assert_eq!(report2.projects_read, 1);
+  assert_eq!(report2.projects_failed, 0);
+
+  let view2 = &store.project_views()[0];
+  assert!(view2.restored_saved_at.is_none(), "読み取り成功で古い状態表示が解除される");
+  assert!(view2.connected);
+  assert_eq!(view2.goals.len(), 1);
+  assert_eq!(view2.goals[0].goal_id.as_str(), "goal-live");
+
+  // SQLite にも最新値が上書き保存されていること。
+  let reloaded_store = StateStore::new(config.server_meta.clone(), config.projects.clone(), config.thresholds);
+  assert_eq!(restore_into_state_store(&activity, &reloaded_store, &config, &scope), 1);
+  assert_eq!(reloaded_store.project_views()[0].goals[0].goal_id.as_str(), "goal-live");
+}
+
+#[tokio::test]
+async fn reset_project_baseline_preserves_same_name_snapshot_on_other_server_and_scope() {
+  let dir = tempfile::tempdir().unwrap();
+  let db_path = dir.path().join("taktdash.sqlite");
+  let config_path = dir.path().join("taktdash.config.json");
+  let initial_config = test_config(db_path.clone(), vec![project("shared-app")]);
+  let scope_a = ActivityAuthority::scope_for(&initial_config);
+
+  let activity = Arc::new(ActivityStore::open(&db_path).unwrap());
+  let meta_a = SnapshotMeta::for_project(&initial_config.projects[0], "local", &scope_a);
+  save_project_snapshot(
+    &activity,
+    &meta_a,
+    &sample_snapshot(),
+    None,
+    ts("2026-12-01T10:06:00Z"),
+    ts("2026-12-01T10:06:01Z"),
+  )
+  .unwrap();
+
+  // 別サーバー・別 authority_scope に同名プロジェクトのスナップショットを保存する。
+  let meta_other = SnapshotMeta {
+    server_id:       "other-server",
+    project_name:    "shared-app",
+    write_server_id: "other-server",
+    file_host:       "local",
+    authority_scope: "other-scope-hash",
+  };
+  save_project_snapshot(
+    &activity,
+    &meta_other,
+    &sample_snapshot(),
+    None,
+    ts("2026-12-01T10:06:00Z"),
+    ts("2026-12-01T10:06:01Z"),
+  )
+  .unwrap();
+
+  // mac-mini の shared-app を設定から外して reset_project_baseline を発火させる。
+  let empty_config_json = serde_json::json!({
+    "mcpServers": {
+      "mac-mini": { "command": "true", "args": [] }
+    },
+    "servers": { "mac-mini": { "name": "Mac mini", "kind": "Mac mini" } },
+    "projects": [],
+    "sqlite": { "path": db_path.to_string_lossy() }
+  });
+  std::fs::write(&config_path, serde_json::to_string_pretty(&empty_config_json).unwrap()).unwrap();
+
+  let store = Arc::new(StateStore::new(
+    initial_config.server_meta.clone(),
+    initial_config.projects.clone(),
+    initial_config.thresholds,
+  ));
+  assert_eq!(restore_into_state_store(&activity, &store, &initial_config, &scope_a), 1);
+
+  let (changes, _) = broadcast::channel(16);
+  let mut poller = Poller::new(config_path, activity.clone(), store, changes, McpClientRegistry::new());
+  poller.read_cycle_once().await.unwrap();
+
+  // mac-mini の行だけが消え、other-server / other-scope-hash の同名プロジェクト行は残っていること。
+  let mut other_config = test_config(db_path, vec![Project {
+    name:         "shared-app".to_owned(),
+    about:        "別サーバー".to_owned(),
+    server:       "other-server".to_owned(),
+    write_server: "other-server".to_owned(),
+    cwd:          PathBuf::from("/tmp/other"),
+    concurrency:  1,
+    host:         ServerHost::Local,
+  }]);
+  other_config.server_hosts.insert("other-server".to_owned(), ServerHost::Local);
+  other_config
+    .server_meta
+    .insert("other-server".to_owned(), ServerMeta { name: "Other".to_owned(), kind: "Linux".to_owned() });
+
+  let store_other =
+    StateStore::new(other_config.server_meta.clone(), other_config.projects.clone(), other_config.thresholds);
+  assert_eq!(
+    restore_into_state_store(&activity, &store_other, &other_config, "other-scope-hash"),
+    1,
+    "別サーバー・別 scope の同名プロジェクト行は保持されます"
+  );
+  let store_mac =
+    StateStore::new(initial_config.server_meta.clone(), initial_config.projects.clone(), initial_config.thresholds);
+  assert_eq!(
+    restore_into_state_store(&activity, &store_mac, &initial_config, &scope_a),
+    0,
+    "リセットした mac-mini の行は削除されています"
+  );
 }

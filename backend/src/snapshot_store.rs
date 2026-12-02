@@ -113,21 +113,23 @@ pub fn save_project_snapshot(
   })
 }
 
-/// 指定した `(server_id, project_name)` の永続化スナップショットを削除する。
-pub fn delete_project_snapshot(activity: &ActivityStore, server_id: &str, project_name: &str) -> rusqlite::Result<()> {
+/// 指定した `(server_id, authority_scope, project_name)` の永続化スナップショットを削除する。
+///
+/// 別サーバーや別 `authority_scope`
+/// に同名のプロジェクトが存在する場合でも、他方のスナップショットを 誤って消さないよう 3
+/// 列すべてで絞り込みます。
+pub fn delete_project_snapshot_scoped(
+  activity: &ActivityStore,
+  server_id: &str,
+  authority_scope: &str,
+  project_name: &str,
+) -> rusqlite::Result<()> {
   activity.with_writer(|connection| {
-    connection.execute("DELETE FROM project_snapshots WHERE server_id = ?1 AND project_name = ?2", params![
-      server_id,
-      project_name
-    ])?;
-    Ok(())
-  })
-}
-
-/// 指定したプロジェクト名の永続化スナップショットをすべて削除する（所属切替・リセット用）。
-pub fn delete_project_snapshots_by_name(activity: &ActivityStore, project_name: &str) -> rusqlite::Result<()> {
-  activity.with_writer(|connection| {
-    connection.execute("DELETE FROM project_snapshots WHERE project_name = ?1", params![project_name])?;
+    connection.execute(
+      "DELETE FROM project_snapshots
+       WHERE server_id = ?1 AND authority_scope = ?2 AND project_name = ?3",
+      params![server_id, authority_scope, project_name],
+    )?;
     Ok(())
   })
 }
@@ -151,10 +153,14 @@ pub fn restore_into_state_store(
   };
   let mut restored_count = 0;
   let mut scope_changed_logged = false;
-  let mut stale_keys: Vec<(String, String)> = Vec::new();
+  let mut stale_keys: Vec<(String, String, String)> = Vec::new();
   for row in rows {
     let Some(project) = config.projects.iter().find(|p| p.server == row.server_id && p.name == row.project_name) else {
-      stale_keys.push((row.server_id, row.project_name));
+      // 別 authority_scope に属する行は掃除対象にせず、同一 authority_scope
+      // の残留行だけを削除する。
+      if row.authority_scope == authority_scope {
+        stale_keys.push((row.server_id, row.authority_scope, row.project_name));
+      }
       continue;
     };
     let expected_host = config.host_for_project(project).generation_key();
@@ -164,7 +170,7 @@ pub fn restore_into_state_store(
         project = %row.project_name,
         "設定の書き込み先または所属世代が変化したため、前回の永続化スナップショットを破棄します。"
       );
-      stale_keys.push((row.server_id, row.project_name));
+      stale_keys.push((row.server_id, row.authority_scope, row.project_name));
       continue;
     }
     if row.schema_version != i64::from(SNAPSHOT_SCHEMA_VERSION) {
@@ -187,6 +193,7 @@ pub fn restore_into_state_store(
           decoded.snapshot,
           decoded.last_read_at,
           decoded.saved_at,
+          Some(row.authority_scope.clone()),
           decoded.terminations,
         ) {
           restored_count += 1;
@@ -202,8 +209,8 @@ pub fn restore_into_state_store(
       },
     }
   }
-  for (server_id, project_name) in stale_keys {
-    if let Err(error) = delete_project_snapshot(activity, &server_id, &project_name) {
+  for (server_id, row_scope, project_name) in stale_keys {
+    if let Err(error) = delete_project_snapshot_scoped(activity, &server_id, &row_scope, &project_name) {
       tracing::warn!(
         server_id = %server_id,
         project = %project_name,

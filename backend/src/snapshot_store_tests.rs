@@ -327,3 +327,44 @@ fn sqlite_and_wal_sidecars_have_0600_permissions() {
     }
   }
 }
+
+#[test]
+fn delete_project_snapshot_scoped_preserves_other_server_and_scope() {
+  let dir = tempfile::tempdir().unwrap();
+  let db_path = dir.path().join("taktdash.sqlite");
+  let activity = ActivityStore::open(&db_path).unwrap();
+  let snap = sample_snapshot();
+
+  let meta_a = SnapshotMeta {
+    server_id:       "server-a",
+    project_name:    "shared-app",
+    write_server_id: "server-a",
+    file_host:       "local",
+    authority_scope: "scope-1",
+  };
+  let meta_b = SnapshotMeta {
+    server_id:       "server-b",
+    project_name:    "shared-app",
+    write_server_id: "server-b",
+    file_host:       "local",
+    authority_scope: "scope-1",
+  };
+  save_project_snapshot(&activity, &meta_a, &snap, None, ts("2026-12-01T10:00:00Z"), ts("2026-12-01T10:00:01Z"))
+    .unwrap();
+  save_project_snapshot(&activity, &meta_b, &snap, None, ts("2026-12-01T10:00:00Z"), ts("2026-12-01T10:00:01Z"))
+    .unwrap();
+
+  // 1) 異なる authority_scope での削除は server-a の行を消さない
+  delete_project_snapshot_scoped(&activity, "server-a", "scope-other", "shared-app").unwrap();
+  let count_after_wrong_scope: i64 = activity
+    .with_reader_conn(|conn| conn.query_row("SELECT COUNT(*) FROM project_snapshots", [], |row| row.get(0)).unwrap());
+  assert_eq!(count_after_wrong_scope, 2, "別 authority_scope の削除指定では既存行を消しません");
+
+  // 2) server-a / scope-1 を削除しても server-b の同名プロジェクト行は残る
+  delete_project_snapshot_scoped(&activity, "server-a", "scope-1", "shared-app").unwrap();
+  let remaining: Vec<String> = activity.with_reader_conn(|conn| {
+    let mut stmt = conn.prepare("SELECT server_id FROM project_snapshots ORDER BY server_id").unwrap();
+    stmt.query_map([], |row| row.get(0)).unwrap().map(|r| r.unwrap()).collect()
+  });
+  assert_eq!(remaining, vec!["server-b".to_owned()], "他サーバーの同名プロジェクト行は保持されます");
+}

@@ -27,27 +27,30 @@ use crate::{
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ProjectSlot {
   /// まだ一度も読めていない場合は None。
-  pub connection_state:     Option<ConnectionState>,
+  pub connection_state:         Option<ConnectionState>,
   /// 直近の読み取りに連続して失敗した回数。
-  pub consecutive_failures: u32,
+  pub consecutive_failures:     u32,
   /// 応答なしへ移った時刻。応答なしが続く間は更新しません。
-  pub unresponsive_since:   Option<DateTime<Utc>>,
-  pub last_read_at:         Option<DateTime<Utc>>,
-  pub snapshot:             Option<ProjectSnapshot>,
+  pub unresponsive_since:       Option<DateTime<Utc>>,
+  pub last_read_at:             Option<DateTime<Utc>>,
+  pub snapshot:                 Option<ProjectSnapshot>,
   /// 永続化スナップショットから復元した未更新状態の保存時刻。初回成功またはリセットで None。
-  pub restored_saved_at:    Option<DateTime<Utc>>,
+  pub restored_saved_at:        Option<DateTime<Utc>>,
+  /// 永続化スナップショットから復元した行の `authority_scope`。初回成功またはリセットで None。
+  pub restored_authority_scope: Option<String>,
 }
 
 impl ProjectSlot {
   /// まだ一度も読めていないスロット。
   pub fn unread() -> Self {
     ProjectSlot {
-      connection_state:     None,
-      consecutive_failures: 0,
-      unresponsive_since:   None,
-      last_read_at:         None,
-      snapshot:             None,
-      restored_saved_at:    None,
+      connection_state:         None,
+      consecutive_failures:     0,
+      unresponsive_since:       None,
+      last_read_at:             None,
+      snapshot:                 None,
+      restored_saved_at:        None,
+      restored_authority_scope: None,
     }
   }
 
@@ -244,6 +247,7 @@ impl StateStore {
     slot.last_read_at = Some(read_at);
     slot.snapshot = Some(snapshot);
     slot.restored_saved_at = None;
+    slot.restored_authority_scope = None;
     Some(transition)
   }
 
@@ -258,6 +262,7 @@ impl StateStore {
     snapshot: ProjectSnapshot,
     last_read_at: DateTime<Utc>,
     saved_at: DateTime<Utc>,
+    authority_scope: Option<String>,
     terminations: BTreeMap<GoalId, GoalTermination>,
   ) -> bool {
     let mut inner = self.inner.lock().expect("状態ストアのロックが壊れています");
@@ -270,10 +275,22 @@ impl StateStore {
     slot.last_read_at = Some(last_read_at);
     slot.snapshot = Some(snapshot);
     slot.restored_saved_at = Some(saved_at);
+    slot.restored_authority_scope = authority_scope;
     if !terminations.is_empty() {
       inner.terminations.insert(project.to_owned(), terminations);
     }
     true
+  }
+
+  /// 復元済みスロットが保持する `authority_scope` を返す。未復元なら `None`。
+  pub fn restored_authority_scope(&self, project: &str) -> Option<String> {
+    self
+      .inner
+      .lock()
+      .expect("状態ストアのロックが壊れています")
+      .slots
+      .get(project)
+      .and_then(|slot| slot.restored_authority_scope.clone())
   }
 
   /// Poller が検証した進行図を記録する。`None` は、その run の進行図を公開できない

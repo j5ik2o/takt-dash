@@ -52,6 +52,11 @@ pub struct Poller {
   /// アクティビティ閲覧範囲の権威発行者。テストでは持たない場合がある。
   authority:           Option<ActivityAuthority>,
   reads:               BTreeMap<String, ProjectRead>,
+  /// 前周期に解決したプロジェクトごとの読み取り経路（HTTP / stdio）。
+  /// 初回起動時の HTTP ハンドル新規生成と、稼働中の stdio → HTTP 切替を区別する（issue #181）。
+  read_transports:     BTreeMap<String, ReadTransport>,
+  /// このプロセスが最後に SQLite へ永続化したプロジェクトの `(server_id, authority_scope)`。
+  snapshot_scopes:     BTreeMap<String, (String, String)>,
   previous:            BTreeMap<String, ProjectSnapshot>,
   /// 前の周期に解決したプロジェクトの所属。所属が切り替わった周期に、旧世代の
   /// 差分基準・集計・公開別名を捨てるために使います。
@@ -180,12 +185,20 @@ pub fn read_scope(
   }
 }
 
+/// プロジェクトの読み取り経路（HTTP 常駐サーバーか stdio 子プロセスか）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ReadTransport {
+  Http,
+  Stdio,
+}
+
 /// 1 プロジェクトの読み取りハンドルと、そのハンドルを作った接続先。接続先が変わったら
 /// ハンドルを作り直し、セッションと差分基準をリセットします。
 struct ProjectRead {
-  server: HttpMcpServer,
-  cwd:    PathBuf,
-  handle: Arc<tokio::sync::Mutex<HttpReadHandle>>,
+  server_id: String,
+  server:    HttpMcpServer,
+  cwd:       PathBuf,
+  handle:    Arc<tokio::sync::Mutex<HttpReadHandle>>,
 }
 
 /// 1サイクルで読み取った件数と、記録した出来事の件数、次の待機に使う間隔。
@@ -219,6 +232,8 @@ impl Poller {
       registry,
       authority: None,
       reads: BTreeMap::new(),
+      read_transports: BTreeMap::new(),
+      snapshot_scopes: BTreeMap::new(),
       previous: BTreeMap::new(),
       hosts: BTreeMap::new(),
       notified: BTreeMap::new(),
@@ -613,7 +628,7 @@ impl Poller {
   /// 差分基準をリセットします。HTTP から stdio へ切り替わってハンドルを失った
   /// プロジェクトも、旧接続先の差分基準を新しい読み取り元へ投影しないようリセット
   /// します。stdio 接続先のプロジェクトは読み取りハンドルを持ちません。
-  fn sync_reads(&mut self, config: &Config) {
+  fn sync_reads(&mut self, config: &Config, authority_scope: &str) {
     let mut rebuilt = Vec::new();
     let mut next = BTreeMap::new();
     for project in &config.projects {
@@ -621,17 +636,26 @@ impl Poller {
         continue;
       };
       match self.reads.remove(&project.name) {
-        | Some(read) if &read.server == server && read.cwd == project.cwd => {
+        | Some(read) if read.server_id == project.server && &read.server == server && read.cwd == project.cwd => {
           next.insert(project.name.clone(), read);
         },
-        | _ => {
+        | existing => {
           let handle = HttpReadHandle::new(McpServer::Http(server.clone()).connection(), self.read_timeout);
           next.insert(project.name.clone(), ProjectRead {
-            server: server.clone(),
-            cwd:    project.cwd.clone(),
-            handle: Arc::new(tokio::sync::Mutex::new(handle)),
+            server_id: project.server.clone(),
+            server:    server.clone(),
+            cwd:       project.cwd.clone(),
+            handle:    Arc::new(tokio::sync::Mutex::new(handle)),
           });
-          rebuilt.push(project.name.clone());
+          // 既存 HTTP ハンドルからの再構築、または稼働中の stdio → HTTP 切替だけを
+          // 真の rebuild として基準をリセットする。初回起動時に初めてハンドルを作るだけでは
+          // 復元済みキャッシュおよび永続化スナップショットを消去しない（issue #181）。
+          let switched_from_stdio = self.read_transports.get(&project.name) == Some(&ReadTransport::Stdio);
+          if let Some(old) = existing {
+            rebuilt.push((old.server_id, project.name.clone()));
+          } else if switched_from_stdio {
+            rebuilt.push((project.server.clone(), project.name.clone()));
+          }
         },
       }
     }
@@ -650,16 +674,30 @@ impl Poller {
         self.read_permits.insert(url, (count, Arc::new(tokio::sync::Semaphore::new(count.max(1)))));
       }
     }
-    let dropped: Vec<String> = self.reads.keys().filter(|name| !next.contains_key(*name)).cloned().collect();
+    let dropped: Vec<(String, String)> = self
+      .reads
+      .iter()
+      .filter(|(name, _)| !next.contains_key(*name))
+      .map(|(name, read)| (read.server_id.clone(), name.clone()))
+      .collect();
     self.reads = next;
-    for project in rebuilt.into_iter().chain(dropped) {
-      self.reset_project_baseline(&project);
+    let mut next_transports = BTreeMap::new();
+    for project in &config.projects {
+      let transport = match config.servers.get(&project.server) {
+        | Some(McpServer::Http(_)) => ReadTransport::Http,
+        | Some(McpServer::Stdio(_)) | None => ReadTransport::Stdio,
+      };
+      next_transports.insert(project.name.clone(), transport);
+    }
+    self.read_transports = next_transports;
+    for (server_id, project) in rebuilt.into_iter().chain(dropped) {
+      self.reset_project_baseline(&server_id, &project, authority_scope);
     }
   }
 
   /// stdio の読み取り先で、設定の置き換えにより `rebuilt` が立ったプロジェクトの
   /// 旧基準を破棄する。レーンの取得自体は取り消さず、次の周期の読み取りで再利用する。
-  fn discard_rebuilt_stdio_baselines(&mut self, config: &Config) {
+  fn discard_rebuilt_stdio_baselines(&mut self, config: &Config, authority_scope: &str) {
     for project in &config.projects {
       if !matches!(config.servers.get(&project.server), Some(McpServer::Stdio(_))) {
         continue;
@@ -669,7 +707,7 @@ impl Poller {
         .take_for_read(&project.server, &project.name, &project.write_server)
         .is_some_and(|read| read.rebuilt);
       if rebuilt {
-        self.reset_project_baseline(&project.name);
+        self.reset_project_baseline(&project.server, &project.name, authority_scope);
       }
     }
   }
@@ -692,7 +730,7 @@ impl Poller {
   ///
   /// 書き込み失敗時は警告ログのみに留め、メモリ上の状態更新と画面配信は止めない。
   pub(super) fn persist_project_snapshot(
-    &self,
+    &mut self,
     config: &Config,
     project: &Project,
     snapshot: &ProjectSnapshot,
@@ -702,7 +740,7 @@ impl Poller {
     let authority_scope = ActivityAuthority::scope_for(config);
     let meta = crate::snapshot_store::SnapshotMeta::for_project(project, &file_host, &authority_scope);
     let terminations = self.store.terminations(&project.name);
-    if let Err(error) = crate::snapshot_store::save_project_snapshot(
+    match crate::snapshot_store::save_project_snapshot(
       &self.activity,
       &meta,
       snapshot,
@@ -710,19 +748,28 @@ impl Poller {
       read_at,
       Utc::now(),
     ) {
-      tracing::warn!(
-        project = %project.name,
-        error = %error,
-        "プロジェクトの状態スナップショットを SQLite へ保存できませんでした。"
-      );
+      | Ok(()) => {
+        self.snapshot_scopes.insert(project.name.clone(), (project.server.clone(), authority_scope));
+      },
+      | Err(error) => {
+        tracing::warn!(
+          project = %project.name,
+          error = %error,
+          "プロジェクトの状態スナップショットを SQLite へ保存できませんでした。"
+        );
+      },
     }
   }
 
   /// クライアントを作り直したプロジェクトの差分基準と状態をリセットする。
   ///
   /// 旧接続先の snapshot と接続状態を新接続先の所属で投影しないよう、スロットを未読へ戻し、
-  /// 前サイクルの差分基準と run の集計も捨てます。新接続先の初回読み取りは基準化のみになります。
-  fn reset_project_baseline(&mut self, project: &str) {
+  /// 前サイクルの差分基準と run の集計も捨てます。永続化スナップショットの削除は
+  /// `(server_id, authority_scope, project_name)` で絞り、他サーバーや別 scope の同名プロジェクトを
+  /// 誤って消さないようにします。
+  fn reset_project_baseline(&mut self, server_id: &str, project: &str, authority_scope: &str) {
+    let restored_scope = self.store.restored_authority_scope(project);
+    let saved_scope = self.snapshot_scopes.remove(project);
     self.full_reads.remove(project);
     self.keys_usable.remove(project);
     self.workflows_cache.remove(project);
@@ -736,12 +783,28 @@ impl Poller {
     self.deferred_lost.remove(project);
     self.unrecorded_lost.remove(project);
     self.store.reset_project(project);
-    if let Err(error) = crate::snapshot_store::delete_project_snapshots_by_name(&self.activity, project) {
-      tracing::warn!(
-        project = %project,
-        error = %error,
-        "リセット対象プロジェクトの永続化スナップショットを削除できませんでした。"
-      );
+    let mut targets: Vec<(&str, &str)> = vec![(server_id, authority_scope)];
+    if let Some((ref prev_server, ref prev_scope)) = saved_scope {
+      if (prev_server.as_str(), prev_scope.as_str()) != (server_id, authority_scope) {
+        targets.push((prev_server.as_str(), prev_scope.as_str()));
+      }
+    }
+    if let Some(ref prev_scope) = restored_scope {
+      if !targets.iter().any(|&(s, sc)| s == server_id && sc == prev_scope.as_str()) {
+        targets.push((server_id, prev_scope.as_str()));
+      }
+    }
+    for (target_server, target_scope) in targets {
+      if let Err(error) =
+        crate::snapshot_store::delete_project_snapshot_scoped(&self.activity, target_server, target_scope, project)
+      {
+        tracing::warn!(
+          server_id = %target_server,
+          project = %project,
+          error = %error,
+          "リセット対象プロジェクトの永続化スナップショットを削除できませんでした。"
+        );
+      }
     }
   }
 }
