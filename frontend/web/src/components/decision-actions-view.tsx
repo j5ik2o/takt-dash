@@ -103,6 +103,12 @@ export function decideDecisionTransition(input: {
   text: string;
   state: DecisionDialogState;
 }): DecisionTransition {
+  if (
+    input.state.kind === "open" &&
+    (input.intent.type === "answer-option" || input.intent.type === "answer-text")
+  ) {
+    return { kind: "state", state: input.state };
+  }
   const target = input.state.kind === "open" ? input.state.target : null;
   const resolution = resolveDecisionIntent(
     input.decision,
@@ -194,6 +200,7 @@ export function DecisionActionsView({
     }
   }, [dialog, busy, disconnected]);
 
+  const dialogOpen = dialog !== null;
   const withdrawTrigger = (
     <button
       type="button"
@@ -247,7 +254,7 @@ export function DecisionActionsView({
             <button
               key={option}
               type="button"
-              disabled={busy || disconnected}
+              disabled={busy || disconnected || dialogOpen}
               aria-label={option}
               aria-describedby={descriptionId}
               onClick={() => onAction({ type: "answer-option", option })}
@@ -267,20 +274,22 @@ export function DecisionActionsView({
           className="actions"
           onSubmit={(event) => {
             event.preventDefault();
-            onAction({ type: "answer-text" });
+            if (!dialogOpen) {
+              onAction({ type: "answer-text" });
+            }
           }}
         >
           <DecisionTargetDescription id={descriptionId} targetLabel={descriptionLabel} />
           <input
             type="text"
             value={text}
-            disabled={busy || disconnected}
+            disabled={busy || disconnected || dialogOpen}
             aria-label={`回答（${targetLabel}）`}
             onChange={(event) => onTextChange(event.target.value)}
           />
           <button
             type="submit"
-            disabled={busy || disconnected || text.trim() === ""}
+            disabled={busy || disconnected || dialogOpen || text.trim() === ""}
             aria-label="回答する"
             aria-describedby={descriptionId}
           >
