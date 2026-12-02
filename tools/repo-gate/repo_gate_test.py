@@ -847,6 +847,25 @@ def test_done_must_not_swallow_aislop_failures() -> None:
             assert_failure(sandbox, label, "machine-gate", snippet)
 
 
+def test_done_must_not_ignore_aislop_errors_with_make_prefix() -> None:
+    """make の行頭 - で aislop の失敗を無視するレシピを、必須検査の呼出しとみなさない。"""
+    cases = {
+        "test:aislop の失敗を行頭 - で無視する": (
+            MAKEFILE.replace("\tnpm run test:aislop\n", "\t-npm run test:aislop\n"),
+            "npm run test:aislop",
+        ),
+        "check:aislop の失敗を行頭 - で無視する": (
+            MAKEFILE.replace("\tnpm run check:aislop\n", "\t-npm run check:aislop\n"),
+            "npm run check:aislop",
+        ),
+    }
+    for label, (makefile, snippet) in cases.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, makefile=makefile)
+            stub_external_tools(sandbox)
+            assert_failure(sandbox, label, "machine-gate", snippet)
+
+
 def test_done_must_install_node_dependencies_when_missing() -> None:
     makefile = """\
 .PHONY: fmt clippy test typecheck lint proto-check aislop done
@@ -2287,6 +2306,45 @@ def test_ci_ignores_statically_false_if_steps() -> None:
             )
 
 
+def test_ci_ignores_statically_false_if_jobs() -> None:
+    """ジョブ全体が静的に偽の条件なら、そのジョブの必須検査の呼出しを数えない。"""
+    cases = {
+        "if: false": "    if: false\n",
+        "if: ${{ false }}": "    if: ${{ false }}\n",
+    }
+    for label, attribute in cases.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, ci=CI.replace("  done:\n", "  done:\n" + attribute))
+            stub_external_tools(sandbox)
+            assert_failure(
+                sandbox,
+                f"静的に偽のジョブ {label} を起動とみなさない",
+                "ci-runs-make-done",
+                "make done",
+            )
+
+
+def test_ci_ignores_failure_tolerant_jobs() -> None:
+    """ジョブの continue-on-error が有効なら、そのジョブの呼出しを必須検査に数えない。
+
+    未指定と明示的な false は従来どおり集計する。
+    """
+    with Sandbox() as sandbox:
+        repository(sandbox, ci=CI.replace("  done:\n", "  done:\n    continue-on-error: true\n"))
+        stub_external_tools(sandbox)
+        assert_failure(
+            sandbox,
+            "失敗を許容するジョブの make done を必須検査に数えない",
+            "ci-runs-make-done",
+            "make done",
+        )
+
+    with Sandbox() as sandbox:
+        repository(sandbox, ci=CI.replace("  done:\n", "  done:\n    continue-on-error: false\n"))
+        stub_external_tools(sandbox)
+        assert_success(sandbox, "ジョブの continue-on-error: false は従来どおり集計する")
+
+
 def test_ci_checkout_order_is_per_job() -> None:
     """チェックアウト順はジョブ単位で判定する。
 
@@ -3548,7 +3606,10 @@ def main() -> int:
         test_rust_string_continuation_skips_escaped_quote_char_literal,
         test_clippy_ignores_shell_comment_flags,
         test_done_must_not_swallow_aislop_failures,
+        test_done_must_not_ignore_aislop_errors_with_make_prefix,
         test_ci_ignores_statically_false_if_steps,
+        test_ci_ignores_statically_false_if_jobs,
+        test_ci_ignores_failure_tolerant_jobs,
     ]
     failures = 0
     for test in tests:

@@ -11,7 +11,8 @@ def parse_makefile(path):
     """レシピをターゲット名からコマンド行の一覧へ変換する。
 
     継続行は前の行へ連結する。レシピは行頭のタブで始まる行だけを拾う。コマンド行の
-    先頭の @ と - は、実行結果の表示と失敗の無視を制御する make の記法であるため外す。
+    先頭の @ と + は、実行結果の表示と実行条件を制御する make の記法であるため外す。
+    先頭の - は失敗を無視する指定なので、必須検査の呼出しと数えないよう印として残す。
     """
     targets = {}
     current = None
@@ -49,12 +50,21 @@ def parse_makefile(path):
 def _store_recipe(targets, current, line):
     if current is None or not line:
         return
-    command = line.lstrip("@-")
+    stripped = line.lstrip("@+-")
+    prefix = line[: len(line) - len(stripped)]
+    command = ("-" if "-" in prefix else "") + stripped
     targets[current].append(command)
+
+
+def _ignores_errors(line):
+    """make の行頭 - が付いたレシピ行か（その行の失敗は無視される）。"""
+    return line.startswith("-")
 
 
 def invoked_target(command, targets):
     """レシピの行が呼び出しているターゲット名を返す。呼び出していなければ None を返す。"""
+    if _ignores_errors(command):
+        return None
     if "$(MAKE)" not in command and "make" not in command.split():
         return None
     try:
@@ -85,9 +95,14 @@ def gate_commands(targets):
 
 
 def compound_commands(recipe):
-    """レシピの 1 行を、&& と ; と || で区切った単純コマンドへ分ける。"""
+    """レシピの 1 行を、&& と ; と || で区切った単純コマンドへ分ける。
+
+    行頭 - の行は失敗が無視されるため、必須検査の呼出しには数えない。
+    """
     simple = []
     for line in recipe:
+        if _ignores_errors(line):
+            continue
         for part in re.split(r"&&|\|\||;", line):
             tokens = [token for token in part.strip().split() if token]
             if tokens:
@@ -127,9 +142,11 @@ def is_install_guard(recipe):
 
 
 def _clippy_commands(recipe):
-    """clippy レシピからシェルコメントを除いた cargo clippy 単純コマンド列を返す。"""
+    """clippy レシピからシェルコメントと失敗無視の行を除いた cargo clippy 単純コマンド列を返す。"""
     matched = []
     for line in recipe:
+        if _ignores_errors(line):
+            continue
         try:
             tokens = shell_tokens(line)
         except ValueError:
@@ -187,7 +204,12 @@ def check_machine_gate_declarations(root):
         raise GateError("typecheck に npm の typecheck script の実行がありません")
     if not any("run" in tokens and "lint" in tokens for tokens in npm_runs):
         raise GateError("lint に npm の lint script の実行がありません")
-    gate_lines = [line for recipe in gate.values() for line in recipe]
+    gate_lines = [
+        line
+        for recipe in gate.values()
+        for line in recipe
+        if not _ignores_errors(line)
+    ]
     if not any(invokes_aislop_test(line) for line in gate_lines):
         raise GateError(f"done に npm run test:aislop の実行がありません（{AISLOP_FAILURE_NOTE}）")
     if not any(invokes_aislop_check_script(line) for line in gate_lines):

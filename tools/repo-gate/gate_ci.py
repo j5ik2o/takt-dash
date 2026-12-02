@@ -47,6 +47,11 @@ def _scan_workflow(workflow):
     aislop_test_misordered_jobs = []
     aislop_test_ordered_jobs = []
     for job_id, job in (workflow.get("jobs") or {}).items():
+        # ジョブ全体が静的に偽なら実行されない。失敗を許容するジョブも、その中の
+        # 必須検査が失敗してもワークフローを失敗させない。どちらも必須検査の
+        # 呼出しには数えない（未指定と明示的な false は従来どおり数える）。
+        if not isinstance(job, dict) or _is_statically_false_if(job) or _allows_failure(job):
+            continue
         checkout_seen = False
         job_calls_aislop = False
         job_aislop_ordered = False
