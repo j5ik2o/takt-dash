@@ -18,7 +18,7 @@ fmt:
 	cargo +nightly fmt --all -- --check
 
 clippy:
-	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 test:
 	cargo test --workspace

@@ -139,6 +139,12 @@ def check_machine_gate(root, timeout_seconds, run):
         raise GateError("fmt に cargo +nightly fmt の実行がありません")
     if "clippy" not in clippy_line or "--all-targets" not in clippy_line:
         raise GateError("clippy に cargo clippy --all-targets（--workspace）の実行がありません")
+    if "--all-features" not in clippy_line:
+        raise GateError(
+            "clippy に --all-features がありません。"
+            "Makefile の clippy ターゲットに --all-features を付けて、"
+            "quint-mbt 等の feature-gated テストも make done でコンパイル検査してください"
+        )
     if "-- -D warnings" not in clippy_line:
         raise GateError("clippy に -- -D warnings がありません。警告が残っても成功してしまいます")
     if not any("test" in tokens and "--workspace" in tokens for tokens in cargo_runs):

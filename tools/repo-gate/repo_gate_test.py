@@ -165,7 +165,7 @@ fmt:
 	cargo +nightly fmt --all -- --check
 
 clippy:
-	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 test:
 	cargo test --workspace
@@ -781,12 +781,25 @@ def test_clippy_must_reject_warnings() -> None:
         repository(
             sandbox,
             makefile=MAKEFILE.replace(
-                "cargo clippy --workspace --all-targets -- -D warnings",
-                "cargo clippy --workspace --all-targets",
+                "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+                "cargo clippy --workspace --all-targets --all-features",
             ),
         )
         stub_external_tools(sandbox)
         assert_failure(sandbox, "clippy が警告を失敗にしない", "machine-gate", "-- -D warnings")
+
+
+def test_clippy_must_compile_all_features() -> None:
+    with Sandbox() as sandbox:
+        repository(
+            sandbox,
+            makefile=MAKEFILE.replace(
+                "cargo clippy --workspace --all-targets --all-features -- -D warnings",
+                "cargo clippy --workspace --all-targets -- -D warnings",
+            ),
+        )
+        stub_external_tools(sandbox)
+        assert_failure(sandbox, "clippy が --all-features を付けない", "machine-gate", "--all-features")
 
 
 def test_done_must_install_node_dependencies_when_missing() -> None:
@@ -797,7 +810,7 @@ fmt:
 	cargo +nightly fmt --all -- --check
 
 clippy:
-	cargo clippy --workspace --all-targets -- -D warnings
+	cargo clippy --workspace --all-targets --all-features -- -D warnings
 
 test:
 	cargo test --workspace
@@ -3181,6 +3194,7 @@ def main() -> int:
         test_make_done_must_run_every_check,
         test_make_done_must_fail_when_a_check_fails,
         test_clippy_must_reject_warnings,
+        test_clippy_must_compile_all_features,
         test_done_must_install_node_dependencies_when_missing,
         test_machine_gate_develop_complete_and_mode,
         test_status_only_step_is_not_a_publish_step,
