@@ -13,15 +13,14 @@ import type {
   Goal as ProtoGoal,
   PendingDecision as ProtoPendingDecision,
   Project as ProtoProject,
-  PullRequest as ProtoPullRequest,
   Run as ProtoRun,
   Server as ProtoServer,
 } from "../proto/taktdash";
 import {
   toGoalId,
   toInquiryId,
+  toMergeablePrStaleMinutes,
   toProjectName,
-  toPullRequestNumber,
   toRegistrationRevision,
   toRunLimit,
   toRunSlug,
@@ -36,7 +35,6 @@ import {
   type InquiryId,
   type PendingDecisionType,
   type ProjectName,
-  type PullRequestNumber,
   type RegistrationRevision,
   type RunLimit,
   type RunStatus,
@@ -49,11 +47,18 @@ import {
 } from "./domain-primitives";
 import { enumFromWire, enumFromWireOrUnrecognizedName } from "./proto-values";
 import { toHostLoad } from "./host-load";
-import { pullRequestStateFromWire } from "./pull-request";
+import {
+  LEGACY_DEFAULT_MERGEABLE_PR_STALE_MINUTES,
+  toPullRequest,
+  toStaleMergeablePullRequest,
+  type DashboardPullRequest,
+  type DashboardStaleMergeablePr,
+} from "./pull-request";
 import { arrayOf, toDate } from "./restore-detail";
 import { toWorkflowProgress } from "./restore-workflow-progress";
 
 export { restoreGoalDetail, restoreTaskDetail } from "./restore-detail";
+export type { DashboardPullRequest, DashboardStaleMergeablePr } from "./pull-request";
 
 export type ValidatedTaskStatusCounts = {
   pending: TaskCount;
@@ -62,10 +67,6 @@ export type ValidatedTaskStatusCounts = {
   failed: TaskCount;
   exceeded: TaskCount;
   prFailed: TaskCount;
-};
-
-export type DashboardPullRequest = Omit<ProtoPullRequest, "number"> & {
-  number: PullRequestNumber;
 };
 
 export type DashboardServer = Omit<ProtoServer, "serverId"> & {
@@ -122,7 +123,7 @@ export type DashboardPendingDecision = Omit<
 
 export type DashboardState = Omit<
   ProtoDashboardState,
-  "servers" | "projects" | "goals" | "runs" | "pendingDecisions" | "thresholds"
+  "servers" | "projects" | "goals" | "runs" | "pendingDecisions" | "thresholds" | "staleMergeablePrs"
 > & {
   servers: DashboardServer[];
   projects: DashboardProject[];
@@ -130,6 +131,7 @@ export type DashboardState = Omit<
   runs: DashboardRun[];
   pendingDecisions: DashboardPendingDecision[];
   thresholds: ValidatedAnomalyThresholds | undefined;
+  staleMergeablePrs: DashboardStaleMergeablePr[];
 };
 
 const asNumber = (value: unknown): number => (typeof value === "number" ? value : Number(value ?? 0));
@@ -157,18 +159,6 @@ const optionalInquiryId = (value: unknown): InquiryId | undefined => {
     return undefined;
   }
   return toInquiryId(value);
-};
-
-const toPullRequest = (raw: unknown): DashboardPullRequest | undefined => {
-  if (raw === undefined || raw === null || typeof raw !== "object") {
-    return undefined;
-  }
-  const value = recordOf(raw);
-  return {
-    number: toPullRequestNumber(value.number),
-    url: String(value.url ?? ""),
-    state: pullRequestStateFromWire(value.state),
-  };
 };
 
 const toTaskCounts = (raw: unknown): ValidatedTaskStatusCounts | undefined => {
@@ -328,6 +318,9 @@ const toThresholds = (raw: unknown): ValidatedAnomalyThresholds | undefined => {
   return {
     pendingDecisionStaleMinutes: toStaleMinutes(value.pendingDecisionStaleMinutes ?? 0),
     runLogSilentMinutes: toSilentMinutes(value.runLogSilentMinutes ?? 0),
+    mergeablePrStaleMinutes: toMergeablePrStaleMinutes(
+      value.mergeablePrStaleMinutes ?? LEGACY_DEFAULT_MERGEABLE_PR_STALE_MINUTES,
+    ),
   };
 };
 
@@ -382,6 +375,7 @@ export function restoreDashboardState(payload: unknown): DashboardState {
     thresholds: toThresholds(raw.thresholds),
     buildInfo: toBuildInfo(raw.buildInfo),
     appliedRefreshIntervalMs: asNumber(raw.appliedRefreshIntervalMs),
+    staleMergeablePrs: arrayOf(raw.staleMergeablePrs).map(toStaleMergeablePullRequest),
   };
 }
 
@@ -398,5 +392,6 @@ export function dashboardStateFromProto(state: ProtoDashboardState): DashboardSt
     thresholds: toThresholds(state.thresholds),
     buildInfo: toBuildInfo(state.buildInfo),
     appliedRefreshIntervalMs: state.appliedRefreshIntervalMs,
+    staleMergeablePrs: state.staleMergeablePrs.map(toStaleMergeablePullRequest),
   };
 }

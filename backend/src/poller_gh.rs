@@ -296,4 +296,54 @@ impl Poller {
     };
     self.store.record_finish_request(&project.name, goal.goal_id.clone(), record);
   }
+
+  /// Local プロジェクトの開いている PR を `gh api graphql`
+  /// で直列照会し、マージ可能滞留状態を更新する。
+  ///
+  /// 書き込みゲート（`write_gate`）の外側で呼び出します。Remote / Unknown プロジェクトでは
+  /// ローカル `gh` を一切起動しません（#281 / #498 / #135）。
+  pub(super) async fn probe_mergeable_prs(&mut self, config: &Config, now: DateTime<Utc>) {
+    if self.pr_readiness_backoff_until.is_some_and(|until| now < until) {
+      self.store.evict_expired_mergeable_prs(now);
+      return;
+    }
+    self.pr_readiness_backoff_until = None;
+    let local_count = config.projects.iter().filter(|project| config.host_for_project(project).is_local()).count();
+    let interval = self
+      .pr_readiness_interval_override
+      .unwrap_or_else(|| crate::mergeable_pr::effective_probe_interval(self.config_interval, local_count));
+    for project in &config.projects {
+      if !config.host_for_project(project).is_local() {
+        continue;
+      }
+      let due = match self.pr_readiness_last_probe.get(&project.name) {
+        | Some(last) => self.cycle_instant.saturating_duration_since(*last) >= interval,
+        | None => true,
+      };
+      if !due {
+        continue;
+      }
+      self.pr_readiness_last_probe.insert(project.name.clone(), self.cycle_instant);
+      match crate::mergeable_pr::probe_open_pull_requests_with(&self.gh_program, &project.cwd).await {
+        | Ok(result) => {
+          self.store.record_mergeable_pr_probe_success(&project.name, &result.prs, now);
+          if let Some(until) =
+            result.rate_limit.as_ref().and_then(|rl| crate::mergeable_pr::compute_backoff_until(rl, now))
+          {
+            self.pr_readiness_backoff_until = Some(until);
+            break;
+          }
+        },
+        | Err(failure) => {
+          self.store.record_mergeable_pr_probe_failure(&project.name);
+          if let Some(until) =
+            failure.rate_limit.as_ref().and_then(|rl| crate::mergeable_pr::compute_backoff_until(rl, now))
+          {
+            self.pr_readiness_backoff_until = Some(until);
+            break;
+          }
+        },
+      }
+    }
+  }
 }

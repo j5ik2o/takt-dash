@@ -465,6 +465,9 @@ impl Poller {
     // snapshot の反映の後に、PR が閉じていると確認できた中止済みゴールへ、manager 経由の
     // 終了依頼を投函します。表示補正のための PR 状態の確認は、反映の前に済ませています。
     self.auto_terminate_closed_goals(&config, &adopted_sequences, &verified_pr).await;
+    // 書き込みゲートの外側で、Local プロジェクトの開いている PR
+    // のマージ可能状態を直列照会します（issue #135）。
+    self.probe_mergeable_prs(&config, now).await;
     // ローカル所属のサーバーがあるサイクルだけ、プロジェクト読み取りの成否と独立して
     // ホスト負荷を 1 回採取します。失敗してもサイクル全体は失敗させません（issue #192）。
     if config.server_hosts.values().any(ServerHost::is_local) {
@@ -535,7 +538,11 @@ impl Poller {
     if report.projects_failed > 0 || report.tool_timeouts > 0 || report.projects_read != config.projects.len() {
       return false;
     }
-    if !self.seed_pending.is_empty() || !self.unrecorded_lost.is_empty() || self.pending_start.is_some() {
+    if !self.seed_pending.is_empty()
+      || !self.unrecorded_lost.is_empty()
+      || self.pending_start.is_some()
+      || self.store.has_tracked_mergeable_prs()
+    {
       return false;
     }
     config.projects.iter().all(|project| {
