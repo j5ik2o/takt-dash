@@ -569,7 +569,7 @@ fn set_projects_keeps_existing_project_slot() {
   ]);
 
   let views = store.project_views();
-  let takt_dash = views.iter().find(|view| view.name == "takt-dash").expect("既存プロジェクトは残ります");
+  let takt_dash = views.iter().find(|view| view.name.as_str() == "takt-dash").expect("既存プロジェクトは残ります");
   assert!(takt_dash.connected, "既存プロジェクトの接続状態を保持します");
   assert_eq!(takt_dash.last_read_at, Some(read_at), "既存プロジェクトの読めた時刻を保持します");
   assert_eq!(takt_dash.snapshot.as_ref().expect("既存の状態を保持します").goals[0].goal_id.as_str(), "g1");
@@ -618,7 +618,7 @@ fn project_view_returns_goal_and_event_kind_helpers_stay_consistent() {
   );
 
   let view = &store.project_views()[0];
-  assert_eq!(view.name, "takt-dash");
+  assert_eq!(view.name.as_str(), "takt-dash");
   assert!(view.connected);
   assert_eq!(view.goals[0].goal_id.as_str(), "g1");
   assert_eq!(EventKind::from_stored(EventKind::Inquiry.as_str()), Some(EventKind::Inquiry));
@@ -677,7 +677,7 @@ fn awaiting_merge_active_goal_stays_a_pending_decision() {
   let decisions = store.pending_decisions(now(), PendingDecisionFilter::AwaitingMerge);
 
   assert_eq!(decisions.len(), 1, "active のマージ待ちゴールは判断待ちに残ります");
-  assert_eq!(decisions[0].goal_id.as_deref(), Some("g1"));
+  assert_eq!(decisions[0].goal_id.as_ref().map(|id| id.as_str()), Some("g1"));
 }
 
 #[test]

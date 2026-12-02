@@ -302,8 +302,8 @@ fn assemble_runs(
       runs.push(Run {
         run_slug:                  run.run_slug.clone(),
         session_id:                run.session_id.clone(),
-        server_id:                 view.server_id.clone(),
-        project:                   view.name.clone(),
+        server_id:                 view.server_id.as_str().to_owned(),
+        project:                   view.name.as_str().to_owned(),
         goal_id:                   run.goal_id.as_ref().map(|goal_id| goal_id.as_str().to_owned()).unwrap_or_default(),
         task_name:                 crate::run_log::public_text(run.task_name.as_str()),
         summary:                   crate::run_log::public_text(&run.summary),
@@ -322,7 +322,7 @@ fn assemble_runs(
         current_step_name:         None,
         last_log_at:               optional_timestamp(run.last_log_at),
         reports:                   report_registry
-          .publish_merging(&view.name, &run.run_slug, &view.host, &run.reports)
+          .publish_merging(view.name.as_str(), &run.run_slug, &view.host, &run.reports)
           .iter()
           .map(|report| v1::ReportSummary { filename: report.filename.clone(), size_bytes: report.size_bytes })
           .collect(),
@@ -332,7 +332,7 @@ fn assemble_runs(
         total_steps:               run.total_steps,
         current_iteration:         run.current_iteration,
         public_projection_version: PUBLIC_PROJECTION_VERSION,
-        workflow_progress:         store.workflow_progress(&view.server_id, &view.name, &run.run_slug),
+        workflow_progress:         store.workflow_progress(view.server_id.as_str(), view.name.as_str(), &run.run_slug),
       });
     }
   }
@@ -623,11 +623,7 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
       .store
       .find_goal_project(goal_id.as_str())
       .ok_or_else(|| Status::not_found(format!("goalId {} は状態ストアにありません。", goal_id.as_str())))?;
-    let view_server_id = ServerId::try_from(view.server_id.as_str())
-      .map_err(|error| Status::internal(format!("状態ストアの server_id が不正です: {error}")))?;
-    let view_project = ProjectName::try_from(view.name.as_str())
-      .map_err(|error| Status::internal(format!("状態ストアの project が不正です: {error}")))?;
-    let resolved = self.resolve_project(&view_server_id, &view_project)?;
+    let resolved = self.resolve_project(&view.server_id, &view.name)?;
     let mut source = self.read_source(&resolved);
     let detail = match source.read_goal_detail(&resolved.cwd, &goal_id).await {
       | Ok(detail) => detail,
@@ -635,8 +631,8 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
     };
     Ok(Response::new(GetGoalDetailResponse {
       goal_id:             detail.goal_id.as_str().to_owned(),
-      server_id:           view.server_id.clone(),
-      project:             view.name.clone(),
+      server_id:           view.server_id.as_str().to_owned(),
+      project:             view.name.as_str().to_owned(),
       status:              goal_status(detail.status) as i32,
       execution_status:    execution_status(detail.execution_status) as i32,
       objective:           detail.objective,

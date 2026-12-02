@@ -1567,7 +1567,7 @@ async fn closed_pr_is_visible_only_after_the_cycle_is_adopted() {
       .store
       .pending_decisions(chrono::Utc::now(), PendingDecisionFilter::AwaitingMerge)
       .iter()
-      .any(|decision| decision.goal_id.as_deref() == Some(goal.as_str()))
+      .any(|decision| decision.goal_id.as_ref() == Some(&goal))
   };
   assert!(pending());
   let last_read_at = fixture.store.slot("project").unwrap().last_read_at;

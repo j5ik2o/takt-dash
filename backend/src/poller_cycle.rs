@@ -92,8 +92,12 @@ impl Poller {
     self.store.set_servers(config.server_meta.clone());
     self.store.set_server_hosts(config.server_hosts.clone());
     for previous in self.store.project_views() {
-      if !config.projects.iter().any(|project| project.name == previous.name && project.server == previous.server_id) {
-        self.reset_project_baseline(&previous.name);
+      if !config
+        .projects
+        .iter()
+        .any(|project| project.name == previous.name.as_str() && project.server == previous.server_id.as_str())
+      {
+        self.reset_project_baseline(previous.name.as_str());
       }
     }
     // 所属を含む設定世代を照合する。同じ server ID・プロジェクト名・cwd でも所属が

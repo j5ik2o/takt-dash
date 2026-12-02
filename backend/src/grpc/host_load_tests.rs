@@ -6,16 +6,16 @@ use prost::Message;
 use super::*;
 use crate::{
   config::ServerMeta,
-  domain::{RemoteHost, ServerHost},
+  domain::{ProjectName, RemoteHost, ServerHost, ServerId},
   host_load::{HostLoadLevel, HostLoadSample},
 };
 
 fn project_view(name: &str, server_id: &str, write_server_id: &str, host: ServerHost) -> model::ProjectView {
   model::ProjectView {
-    name: name.to_owned(),
+    name: ProjectName::try_from(name).expect("valid project name"),
     about: String::new(),
-    server_id: server_id.to_owned(),
-    write_server_id: write_server_id.to_owned(),
+    server_id: ServerId::try_from(server_id).expect("valid server id"),
+    write_server_id: ServerId::try_from(write_server_id).expect("valid write server id"),
     concurrency: 1,
     host,
     connected: true,
