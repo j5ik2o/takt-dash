@@ -239,6 +239,8 @@ impl Harness {
     let store = Arc::new(StateStore::new(servers, vec![project("takt-dash", &project_dir)], Thresholds {
       pending_decision_stale_minutes: StaleMinutes::try_from(240).expect("テストの閾値は有効です"),
       run_log_silent_minutes:         SilentMinutes::try_from(10).expect("テストの閾値は有効です"),
+      mergeable_pr_stale_minutes:     takt_dash_backend::domain::MergeablePrStaleMinutes::try_from(30)
+        .expect("テストの閾値は有効です"),
       connection_failure_count:       3,
       connection_delay_seconds:       120,
     }));
@@ -275,6 +277,8 @@ impl Harness {
     let store = Arc::new(StateStore::new(servers, vec![project("takt-dash", &self.project_dir)], Thresholds {
       pending_decision_stale_minutes: StaleMinutes::try_from(240).expect("テストの閾値は有効です"),
       run_log_silent_minutes:         SilentMinutes::try_from(10).expect("テストの閾値は有効です"),
+      mergeable_pr_stale_minutes:     takt_dash_backend::domain::MergeablePrStaleMinutes::try_from(30)
+        .expect("テストの閾値は有効です"),
       connection_failure_count:       3,
       connection_delay_seconds:       120,
     }));
@@ -3264,7 +3268,7 @@ async fn failed_finish_request_warns_and_retries_next_cycle() {
 fn write_fake_gh_with_marker(directory: &Path, state_file: &Path, marker: &Path) -> PathBuf {
   let script = directory.join("fake-gh-marker.sh");
   let body = format!(
-    "#!/bin/sh\ntouch '{marker}'\nstate_file='{state}'\nif [ ! -f \"$state_file\" ]; then\n  exit 0\nfi\nvalue=$(cat \"$state_file\")\ncase \"$value\" in\n  EXIT:*) exit \"${{value#EXIT:}}\" ;;\nesac\nprintf '{{\"state\":\"%s\"}}' \"$value\"\n",
+    "#!/bin/sh\nif [ \"$1\" = \"api\" ]; then\n  exit 1\nfi\ntouch '{marker}'\nstate_file='{state}'\nif [ ! -f \"$state_file\" ]; then\n  exit 0\nfi\nvalue=$(cat \"$state_file\")\ncase \"$value\" in\n  EXIT:*) exit \"${{value#EXIT:}}\" ;;\nesac\nprintf '{{\"state\":\"%s\"}}' \"$value\"\n",
     marker = marker.display(),
     state = state_file.display()
   );

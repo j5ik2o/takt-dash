@@ -468,6 +468,20 @@ message PendingDecision {
 message AnomalyThresholds {
   int32 pending_decision_stale_minutes = 1;  // 判断待ちの滞留の基準（分）
   int32 run_log_silent_minutes = 2;          // ログの無音の基準（分）
+  // マージ可能 PR の滞留の基準（分）。旧 backend 互換のため optional とし、
+  // 新 backend は常に設定値を送出する。未設定時のみ frontend が後方互換の既定値（30 分）へ解決する（issue #135）。
+  optional int32 mergeable_pr_stale_minutes = 3;
+}
+
+// マージ可能な状態のまま滞留しているプルリクエストを表す（issue #135）。
+message StaleMergeablePullRequest {
+  string server_id = 1;                           // サーバー ID
+  string project = 2;                             // プロジェクト名
+  int64 number = 3;                               // プルリクエスト番号
+  string url = 4;                                 // プルリクエストの URL
+  string title = 5;                               // プルリクエストのタイトル
+  optional string goal_id = 6;                    // 紐づくゴール ID（ゴール非紐づけは省略）
+  google.protobuf.Timestamp mergeable_since = 7;  // 連続してマージ可能と確認した起点時刻
 }
 
 // ビルド元の情報を表す。
@@ -487,6 +501,8 @@ message DashboardState {
   AnomalyThresholds thresholds = 7;         // 異常判定の基準
   BuildInfo build_info = 8;                 // backend 自身のビルド元
   uint32 applied_refresh_interval_ms = 9;   // その送信で予定した間隔（0 は要求なし）
+  // マージ可能な状態のまま滞留しているプルリクエストの一覧（issue #135）。
+  repeated StaleMergeablePullRequest stale_mergeable_prs = 10;
 }
 
 // 概要の取得を要求する。

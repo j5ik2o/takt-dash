@@ -11,6 +11,7 @@ use crate::{
   config::{ServerMeta, Thresholds},
   domain::{GoalId, ServerHost},
   host_load::HostLoadSummary,
+  mergeable_pr::StaleMergeablePr,
   model::{ConnectionState, PendingDecisionFilter, PendingDecisionType, ProjectSnapshot, TerminalReads},
   store::{ConfirmedPullRequest, StateStore},
   takt_dash::v1::WorkflowProgressPayload,
@@ -52,6 +53,8 @@ struct ProjectSignature {
   /// 確認済み PR 状態（`gh` または `takt-mcp`）。snapshot が不変でも PR 状態が変わった
   /// サイクルを `WatchState` へ配信するため指紋に含める（#498）。
   confirmed_pull_requests: BTreeMap<GoalId, ConfirmedPullRequest>,
+  /// 滞留中のマージ可能 PR 一覧。時刻経過で閾値を跨いだサイクルを `WatchState` へ配信する（#135）。
+  stale_mergeable_prs:     Vec<StaleMergeablePr>,
   // 書き込み先は、サーバーの「書き込み専用」の印を決める。書き込み先だけが変わる
   // 設定変更でも画面の表示が変わるため、指紋に含める。
   write_server_id:         String,
@@ -79,6 +82,7 @@ impl StoreSignature {
             records.into_iter().filter_map(|(goal_id, record)| record.pull_request.map(|pr| (goal_id, pr))).collect()
           })
           .unwrap_or_default();
+        let stale_mergeable_prs = store.stale_mergeable_prs_for_project(&view.name, now);
         ProjectSignature {
           name: view.name,
           concurrency: view.concurrency,
@@ -90,6 +94,7 @@ impl StoreSignature {
           workflow_progress,
           silent_runs,
           confirmed_pull_requests,
+          stale_mergeable_prs,
           write_server_id: view.write_server_id,
         }
       })
