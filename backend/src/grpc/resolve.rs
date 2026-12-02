@@ -108,11 +108,7 @@ impl TaktDashServiceImpl {
       .store
       .find_run_project(run_slug)
       .ok_or_else(|| Status::not_found(format!("runSlug {} は状態ストアにありません。", run_slug.as_str())))?;
-    let server_id = ServerId::try_from(view.server_id.as_str())
-      .map_err(|error| Status::internal(format!("状態ストアの server_id が不正です: {error}")))?;
-    let project = ProjectName::try_from(view.name.as_str())
-      .map_err(|error| Status::internal(format!("状態ストアの project が不正です: {error}")))?;
-    let resolved = self.resolve_project(&server_id, &project)?;
+    let resolved = self.resolve_project(&view.server_id, &view.name)?;
     Ok(RunTarget { view, resolved })
   }
 

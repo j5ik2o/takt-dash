@@ -222,7 +222,7 @@ fn round_trip_saves_and_restores_without_secrets_and_prevents_finish_request_gho
   // 終了依頼済みゴール（goal-requested）がマージ待ちへゴースト復活していないことを検証。
   let decisions = store2.pending_decisions(ts("2026-12-01T10:15:00Z"), PendingDecisionFilter::AwaitingMerge);
   assert_eq!(decisions.len(), 1);
-  assert_eq!(decisions[0].goal_id.as_deref(), Some("goal-open"));
+  assert_eq!(decisions[0].goal_id.as_ref().map(|id| id.as_str()), Some("goal-open"));
   assert_eq!(
     store2.termination("takt-dash", &GoalId::try_from("goal-requested").unwrap()).unwrap().finish_request,
     FinishRequest::Requested

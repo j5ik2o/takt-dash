@@ -1779,7 +1779,7 @@ async fn project_concurrency_change_is_applied_and_notified_on_the_same_running_
     .store
     .project_views()
     .into_iter()
-    .find(|view| view.name == "takt-dash")
+    .find(|view| view.name.as_str() == "takt-dash")
     .expect("プロジェクトの投影があります");
   assert_eq!(view.concurrency, 1, "takt 設定が無い間は既定値の上限です");
 
@@ -1792,7 +1792,7 @@ async fn project_concurrency_change_is_applied_and_notified_on_the_same_running_
     .store
     .project_views()
     .into_iter()
-    .find(|view| view.name == "takt-dash")
+    .find(|view| view.name.as_str() == "takt-dash")
     .expect("プロジェクトの投影があります");
   assert_eq!(view.concurrency, 4, "稼働中でも新しい上限を同じストアへ反映します");
   assert!(changes.try_recv().is_ok(), "concurrency だけが変わったサイクルでも変化を通知します");
@@ -2580,7 +2580,7 @@ async fn changing_the_project_server_assignment_reads_the_new_server_state() {
   let mut poller = harness.poller();
   poller.read_cycle_once().await.expect("初回のサイクルを実行できます");
   let before = harness.store.project_views();
-  assert_eq!(before[0].server_id, "mac-mini", "初回は元のサーバー割り当てです");
+  assert_eq!(before[0].server_id.as_str(), "mac-mini", "初回は元のサーバー割り当てです");
 
   harness.rewrite_config(|value| {
     value["projects"][0]["server"] = json!("mini-two");
@@ -2590,7 +2590,7 @@ async fn changing_the_project_server_assignment_reads_the_new_server_state() {
 
   let views = harness.store.project_views();
   let view = &views[0];
-  assert_eq!(view.server_id, "mini-two", "投影の server_id は新しい割り当てになります");
+  assert_eq!(view.server_id.as_str(), "mini-two", "投影の server_id は新しい割り当てになります");
   let goals: Vec<String> = view
     .snapshot
     .as_ref()

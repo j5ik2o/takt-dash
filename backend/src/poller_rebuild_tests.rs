@@ -441,7 +441,7 @@ async fn reassign_server(first_read_fails: bool, remove_first: bool) {
   .unwrap();
   let report = report.unwrap();
   let first = harness.store.project_views().remove(0);
-  assert_eq!(exposed.server_id, "mini-two");
+  assert_eq!(exposed.server_id.as_str(), "mini-two");
   assert!(exposed.snapshot.is_none(), "新所属の公開時点で旧 snapshot を持ち越しません");
   assert!(exposed.last_read_at.is_none(), "新所属へ旧成功時刻を持ち越しません");
   assert!(exposed.goals.is_empty());
@@ -461,7 +461,7 @@ async fn reassign_server(first_read_fails: bool, remove_first: bool) {
     assert_eq!(report.events_recorded, 0);
   }
   let first_success = harness.store.project_views().remove(0);
-  assert_eq!(first_success.server_id, "mini-two");
+  assert_eq!(first_success.server_id.as_str(), "mini-two");
   assert_eq!(first_success.goals.len(), 1);
   assert_eq!(first_success.goals[0].goal_id.as_str(), ADDED_A);
   assert!(first_success.last_read_at.is_some());
@@ -574,11 +574,11 @@ async fn server_reassignment_publishes_the_new_server_without_the_old_projection
   }));
   assert_eq!(poller.read_cycle_once().await.expect("mac-mini の初回を読めます").projects_read, 1);
   let before = harness.store.project_views().remove(0);
-  assert_eq!(before.server_id, "mac-mini");
+  assert_eq!(before.server_id.as_str(), "mac-mini");
   assert!(before.goals.iter().any(|goal| goal.goal_id.as_str() == GOAL), "変更前に旧ゴールを保持します");
   let before_run = RunSlug::try_from("r1").expect("runSlug を作れます");
   assert_eq!(
-    harness.store.find_run_project(&before_run).map(|view| view.server_id).as_deref(),
+    harness.store.find_run_project(&before_run).map(|view| view.server_id.as_str().to_owned()).as_deref(),
     Some("mac-mini"),
     "変更前は旧 run を旧 server のプロジェクトへ解決します"
   );
@@ -621,7 +621,7 @@ async fn server_reassignment_publishes_the_new_server_without_the_old_projection
     tokio::join!(poller.read_cycle_once(), async {
       reached.await.expect("設定の公開後に到達します");
       let view = harness.store.project_views().remove(0);
-      assert_eq!(view.server_id, "mini-two", "公開直後から新しい server_id を見ます");
+      assert_eq!(view.server_id.as_str(), "mini-two", "公開直後から新しい server_id を見ます");
       assert!(view.snapshot.is_none(), "公開直後に旧 snapshot が見えません");
       assert!(view.goals.is_empty(), "公開直後に旧ゴールが見えません");
       assert!(view.tasks.is_empty(), "公開直後に旧タスクが見えません");
@@ -655,7 +655,7 @@ async fn server_reassignment_publishes_the_new_server_without_the_old_projection
   assert_eq!(cycle.projects_read, 1, "切り替え周期は新しい設定で読みます");
 
   let after = harness.store.project_views().remove(0);
-  assert_eq!(after.server_id, "mini-two", "切り替え周期の読み取りは新しい設定を使います");
+  assert_eq!(after.server_id.as_str(), "mini-two", "切り替え周期の読み取りは新しい設定を使います");
   assert_eq!(after.goals.len(), 1, "切り替え周期の読み取りは新しい server の状態です");
   assert_eq!(after.goals[0].goal_id.as_str(), ADDED_A);
   assert!(after.last_read_at.is_some());
@@ -845,7 +845,7 @@ async fn issue27(switch_write: bool) {
   let report = poller.read_cycle_once().await.unwrap();
   assert_eq!(report.projects_failed, 1);
   let view = harness.store.project_views().remove(0);
-  assert_eq!(view.server_id, "mini-two");
+  assert_eq!(view.server_id.as_str(), "mini-two");
   assert!(view.snapshot.is_none(), "読み取りに失敗しても旧 snapshot を残しません");
   assert!(view.last_read_at.is_none());
   assert!(view.goals.is_empty());
