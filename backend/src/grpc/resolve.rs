@@ -324,6 +324,43 @@ impl WriteSource {
     }
   }
 
+  /// takt_withdraw_goal_question でゴールに属する質問を取り下げる。
+  pub(super) async fn withdraw_goal_question(
+    &mut self,
+    cwd: &std::path::Path,
+    goal_id: &GoalId,
+    question_id: &InquiryId,
+    reason: Option<&str>,
+  ) -> Result<InquiryId, ToolError> {
+    match self {
+      | WriteSource::Http(handle) => {
+        WriteToolSet::new(&mut **handle, cwd.to_path_buf()).withdraw_goal_question(goal_id, question_id, reason).await
+      },
+      | WriteSource::Stdio(handle) => {
+        let mut client = handle.lock().await;
+        WriteToolSet::new(&mut *client, cwd.to_path_buf()).withdraw_goal_question(goal_id, question_id, reason).await
+      },
+    }
+  }
+
+  /// takt_withdraw_standalone_inquiry でゴールに属さない問い合わせを取り下げる。
+  pub(super) async fn withdraw_standalone_inquiry(
+    &mut self,
+    cwd: &std::path::Path,
+    inquiry_id: &InquiryId,
+    reason: &str,
+  ) -> Result<InquiryId, ToolError> {
+    match self {
+      | WriteSource::Http(handle) => {
+        WriteToolSet::new(&mut **handle, cwd.to_path_buf()).withdraw_standalone_inquiry(inquiry_id, reason).await
+      },
+      | WriteSource::Stdio(handle) => {
+        let mut client = handle.lock().await;
+        WriteToolSet::new(&mut *client, cwd.to_path_buf()).withdraw_standalone_inquiry(inquiry_id, reason).await
+      },
+    }
+  }
+
   /// takt_approve_goal_registration でゴール登録案を承認する。
   pub(super) async fn approve_goal_registration(
     &mut self,

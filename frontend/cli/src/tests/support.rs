@@ -318,6 +318,14 @@ impl v1::takt_dash_service_server::TaktDashService for DummyTaktDashService {
     Err(Status::unimplemented("このダミーサーバーは AnswerInquiry を提供しません。"))
   }
 
+  async fn withdraw_inquiry(
+    &self,
+    _request: Request<v1::WithdrawInquiryRequest>,
+  ) -> Result<Response<v1::WithdrawInquiryResponse>, Status> {
+    self.record("WithdrawInquiry");
+    Err(Status::unimplemented("このダミーサーバーは WithdrawInquiry を提供しません。"))
+  }
+
   async fn approve_goal_merge(
     &self,
     _request: Request<v1::ApproveGoalMergeRequest>,

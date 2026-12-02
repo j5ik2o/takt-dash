@@ -959,3 +959,7 @@ mod tests {
     }
   }
 }
+
+#[cfg(all(test, feature = "quint-mbt"))]
+#[path = "registry_mbt_tests.rs"]
+mod mbt_tests;
