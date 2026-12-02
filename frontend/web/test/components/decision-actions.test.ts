@@ -31,7 +31,7 @@ import {
 } from "../../src/state/decision-actions.ts";
 
 // 確認ダイアログの種類。null は閉じている状態を表す。
-type DialogKind = "merge" | "approve-registration" | "reject-registration" | null;
+type DialogKind = DecisionDialogKind | null;
 
 const decisions = createActionableDashboardState().pendingDecisions;
 
@@ -152,12 +152,34 @@ test("選択肢付きの質問には作業結果の2択を描画しない", () =
 });
 
 test("操作に必要な値が欠けた項目は操作要素を出さず、操作できない理由を表示する", () => {
-  const html = renderDecisions(stateWith([findDecision((decision) => decision.inquiryId === "inquiry-without-goal")]));
+  const withoutId = { ...findDecision((decision) => decision.inquiryId === "inquiry-options"), inquiryId: "" };
+  const html = renderDecisions(stateWith([withoutId]));
 
   assert.doesNotMatch(html, /<button/);
   assert.doesNotMatch(html, /<input/);
   assert.match(html, /class="note"/);
   assert.doesNotMatch(html, /判断待ちはありません/);
+});
+
+test("ゴールに属さない問い合わせは回答不可の理由と取り下げるボタンを表示する", () => {
+  const html = renderDecisions(stateWith([findDecision((decision) => decision.inquiryId === "inquiry-without-goal")]));
+
+  assert.match(html, /ゴールに属さない問い合わせには回答できません。/);
+  assert.match(html, /<button[^>]*>取り下げる<\/button>/);
+  assert.doesNotMatch(html, /回答する/);
+  assert.doesNotMatch(html, /<input/);
+});
+
+test("問い合わせの取り下げ確認ダイアログは対象と確定ボタンを描画する", () => {
+  const decision = findDecision((item) => item.inquiryId === "inquiry-without-goal");
+  const html = renderActions(decision, "withdraw", false, {
+    kind: "withdraw",
+    inquiryId: decision.inquiryId,
+  });
+
+  assert.match(html, /問い合わせの取り下げ/);
+  assert.match(html, /この問い合わせを取り下げます。よろしいですか。/);
+  assert.match(html, /<button[^>]*class="danger"[^>]*>取り下げる<\/button>/);
 });
 
 test("ゴール登録の承認待ちを問い合わせと区別して表示し、脚注を3種の合計にする", () => {

@@ -9,6 +9,7 @@ import {
   buildAnswerAction,
   buildGoalRegistrationAction,
   buildMergeAction,
+  buildWithdrawAction,
   decisionActionState,
   isPositiveInteger,
   pullRequestLinkUrl,
@@ -17,7 +18,14 @@ import { decisionKey, decisionLabel } from "./decision-labels";
 import { OPERATION_ANSWER_REPORT } from "./proto-values";
 
 export type { DecisionAction, DecisionActionState };
-export { decisionActionState, buildAnswerAction, buildGoalRegistrationAction, buildMergeAction, pullRequestLinkUrl };
+export {
+  decisionActionState,
+  buildAnswerAction,
+  buildGoalRegistrationAction,
+  buildMergeAction,
+  buildWithdrawAction,
+  pullRequestLinkUrl,
+};
 export { decisionKey, decisionLabel };
 export { decisionDisplayBody, decisionTargetDescription, decisionTargetLabel, decisionTypeLabel } from "./decision-labels";
 
@@ -55,7 +63,8 @@ export type DecisionDialogKind =
   | "approve-registration"
   | "reject-registration"
   | "answer-report-completed"
-  | "answer-report-unable";
+  | "answer-report-unable"
+  | "withdraw";
 
 export type DecisionIntent =
   | { type: "answer-text" }
@@ -71,7 +80,8 @@ export type DecisionDialogTarget =
   | { kind: "approve-registration"; revision: number }
   | { kind: "reject-registration"; revision: number }
   | { kind: "answer-report-completed" }
-  | { kind: "answer-report-unable" };
+  | { kind: "answer-report-unable" }
+  | { kind: "withdraw"; inquiryId: string };
 
 export function openDecisionDialog(
   decision: PendingDecision,
@@ -98,6 +108,13 @@ export function openDecisionDialog(
     case "answer-report-unable":
       // 回答の値は種別から導く。対象に値を持たせないため、種別と矛盾する値は表現できない。
       return { kind: dialog };
+    case "withdraw": {
+      const inquiryId = decision.inquiryId;
+      if (!inquiryId) {
+        return undefined;
+      }
+      return { kind: "withdraw", inquiryId };
+    }
   }
 }
 
@@ -175,6 +192,12 @@ export function resolveDecisionIntent(
             : OPERATION_ANSWER_REPORT.UNABLE;
         return { kind: "submit", action: buildAnswerAction(decision, { report }) };
       }
+      if (intent.dialog === "withdraw") {
+        if (dialogTarget.kind !== "withdraw" || dialogTarget.inquiryId !== decision.inquiryId) {
+          return staleTarget();
+        }
+        return { kind: "submit", action: buildWithdrawAction(decision) };
+      }
       if (dialogTarget.kind !== "approve-registration" && dialogTarget.kind !== "reject-registration") {
         return staleTarget();
       }
@@ -194,6 +217,7 @@ export function resolveDecisionIntent(
 
 const ENDPOINTS: Record<DecisionAction["kind"], string> = {
   answer: "/api/decisions/answer",
+  withdraw: "/api/decisions/withdraw",
   merge: "/api/decisions/merge",
   "approve-registration": "/api/decisions/goal-registration/approve",
   "reject-registration": "/api/decisions/goal-registration/reject",
@@ -201,6 +225,7 @@ const ENDPOINTS: Record<DecisionAction["kind"], string> = {
 
 const SUCCESS_MESSAGES: Record<DecisionAction["kind"], string> = {
   answer: "回答を送信しました。",
+  withdraw: "問い合わせを取り下げました。",
   merge: "マージを依頼しました。",
   "approve-registration": "ゴール登録を承認しました。",
   "reject-registration": "ゴール登録を却下しました。",

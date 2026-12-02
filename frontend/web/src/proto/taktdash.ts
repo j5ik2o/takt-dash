@@ -1979,6 +1979,38 @@ export interface AnswerInquiryResponse {
   inquiryId: string;
 }
 
+/**
+ * 問い合わせの取り下げを要求する。
+ *
+ * 取り下げは、判断待ちの一覧（GetPendingDecisions、WatchState）にある問い合わせにだけ送る。一覧に無い
+ * inquiry_id は NOT_FOUND で断る。goal_id を指定したときは、一覧の判断待ちが持つゴールと照合し、
+ * 食い違えば takt へ送らずに FAILED_PRECONDITION で断る。
+ */
+export interface WithdrawInquiryRequest {
+  /** サーバー */
+  serverId: string;
+  /** プロジェクト */
+  project: string;
+  /** ゴール ID（省略すると判断待ちの一覧から引き当てる。指定するなら一覧のゴールと同じ値） */
+  goalId?:
+    | string
+    | undefined;
+  /** 問い合わせの識別子（判断待ちの inquiry_id） */
+  inquiryId: string;
+  /** 取り下げの理由（省略可。ゴールに属さない問い合わせで省略したときは既定の理由を使う） */
+  reason?:
+    | string
+    | undefined;
+  /** 重複を防ぐ鍵（省略可） */
+  idempotencyKey?: string | undefined;
+}
+
+/** 問い合わせの取り下げへの応答を表す。 */
+export interface WithdrawInquiryResponse {
+  /** 受け付けた取り下げの対象の識別子 */
+  inquiryId: string;
+}
+
 /** プルリクエストのマージの承認を要求する。 */
 export interface ApproveGoalMergeRequest {
   /** サーバー */
@@ -12636,6 +12668,244 @@ export const AnswerInquiryResponse: MessageFns<AnswerInquiryResponse> = {
   },
 };
 
+function createBaseWithdrawInquiryRequest(): WithdrawInquiryRequest {
+  return { serverId: "", project: "", goalId: undefined, inquiryId: "", reason: undefined, idempotencyKey: undefined };
+}
+
+export const WithdrawInquiryRequest: MessageFns<WithdrawInquiryRequest> = {
+  encode(message: WithdrawInquiryRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.serverId !== "") {
+      writer.uint32(10).string(message.serverId);
+    }
+    if (message.project !== "") {
+      writer.uint32(18).string(message.project);
+    }
+    if (message.goalId !== undefined) {
+      writer.uint32(26).string(message.goalId);
+    }
+    if (message.inquiryId !== "") {
+      writer.uint32(34).string(message.inquiryId);
+    }
+    if (message.reason !== undefined) {
+      writer.uint32(42).string(message.reason);
+    }
+    if (message.idempotencyKey !== undefined) {
+      writer.uint32(50).string(message.idempotencyKey);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WithdrawInquiryRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWithdrawInquiryRequest();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.serverId = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.project = reader.string();
+            continue;
+          }
+          case 3: {
+            if (tag !== 26) {
+              break;
+            }
+
+            message.goalId = reader.string();
+            continue;
+          }
+          case 4: {
+            if (tag !== 34) {
+              break;
+            }
+
+            message.inquiryId = reader.string();
+            continue;
+          }
+          case 5: {
+            if (tag !== 42) {
+              break;
+            }
+
+            message.reason = reader.string();
+            continue;
+          }
+          case 6: {
+            if (tag !== 50) {
+              break;
+            }
+
+            message.idempotencyKey = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WithdrawInquiryRequest {
+    return {
+      serverId: isSet(object.serverId)
+        ? globalThis.String(object.serverId)
+        : isSet(object.server_id)
+        ? globalThis.String(object.server_id)
+        : "",
+      project: isSet(object.project) ? globalThis.String(object.project) : "",
+      goalId: isSet(object.goalId)
+        ? globalThis.String(object.goalId)
+        : isSet(object.goal_id)
+        ? globalThis.String(object.goal_id)
+        : undefined,
+      inquiryId: isSet(object.inquiryId)
+        ? globalThis.String(object.inquiryId)
+        : isSet(object.inquiry_id)
+        ? globalThis.String(object.inquiry_id)
+        : "",
+      reason: isSet(object.reason) ? globalThis.String(object.reason) : undefined,
+      idempotencyKey: isSet(object.idempotencyKey)
+        ? globalThis.String(object.idempotencyKey)
+        : isSet(object.idempotency_key)
+        ? globalThis.String(object.idempotency_key)
+        : undefined,
+    };
+  },
+
+  toJSON(message: WithdrawInquiryRequest): unknown {
+    const obj: any = {};
+    if (message.serverId !== "") {
+      obj.serverId = message.serverId;
+    }
+    if (message.project !== "") {
+      obj.project = message.project;
+    }
+    if (message.goalId !== undefined) {
+      obj.goalId = message.goalId;
+    }
+    if (message.inquiryId !== "") {
+      obj.inquiryId = message.inquiryId;
+    }
+    if (message.reason !== undefined) {
+      obj.reason = message.reason;
+    }
+    if (message.idempotencyKey !== undefined) {
+      obj.idempotencyKey = message.idempotencyKey;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WithdrawInquiryRequest>, I>>(base?: I): WithdrawInquiryRequest {
+    return WithdrawInquiryRequest.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WithdrawInquiryRequest>, I>>(object: I): WithdrawInquiryRequest {
+    const message = createBaseWithdrawInquiryRequest();
+    message.serverId = object.serverId ?? "";
+    message.project = object.project ?? "";
+    message.goalId = object.goalId ?? undefined;
+    message.inquiryId = object.inquiryId ?? "";
+    message.reason = object.reason ?? undefined;
+    message.idempotencyKey = object.idempotencyKey ?? undefined;
+    return message;
+  },
+};
+
+function createBaseWithdrawInquiryResponse(): WithdrawInquiryResponse {
+  return { inquiryId: "" };
+}
+
+export const WithdrawInquiryResponse: MessageFns<WithdrawInquiryResponse> = {
+  encode(message: WithdrawInquiryResponse, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.inquiryId !== "") {
+      writer.uint32(10).string(message.inquiryId);
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): WithdrawInquiryResponse {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseWithdrawInquiryResponse();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.inquiryId = reader.string();
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): WithdrawInquiryResponse {
+    return {
+      inquiryId: isSet(object.inquiryId)
+        ? globalThis.String(object.inquiryId)
+        : isSet(object.inquiry_id)
+        ? globalThis.String(object.inquiry_id)
+        : "",
+    };
+  },
+
+  toJSON(message: WithdrawInquiryResponse): unknown {
+    const obj: any = {};
+    if (message.inquiryId !== "") {
+      obj.inquiryId = message.inquiryId;
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<WithdrawInquiryResponse>, I>>(base?: I): WithdrawInquiryResponse {
+    return WithdrawInquiryResponse.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<WithdrawInquiryResponse>, I>>(object: I): WithdrawInquiryResponse {
+    const message = createBaseWithdrawInquiryResponse();
+    message.inquiryId = object.inquiryId ?? "";
+    return message;
+  },
+};
+
 function createBaseApproveGoalMergeRequest(): ApproveGoalMergeRequest {
   return { serverId: "", project: "", goalId: "", prNumber: 0, until: "", idempotencyKey: undefined };
 }
@@ -13765,6 +14035,18 @@ export const TaktDashServiceService = {
       Buffer.from(AnswerInquiryResponse.encode(value).finish()),
     responseDeserialize: (value: Buffer): AnswerInquiryResponse => AnswerInquiryResponse.decode(value),
   },
+  /** 判断待ちの問い合わせを取り下げる。ゴールに属する質問と、ゴールに属さない問い合わせの両方に対応する。 */
+  withdrawInquiry: {
+    path: "/takt_dash.v1.TaktDashService/WithdrawInquiry" as const,
+    requestStream: false as const,
+    responseStream: false as const,
+    requestSerialize: (value: WithdrawInquiryRequest): Buffer =>
+      Buffer.from(WithdrawInquiryRequest.encode(value).finish()),
+    requestDeserialize: (value: Buffer): WithdrawInquiryRequest => WithdrawInquiryRequest.decode(value),
+    responseSerialize: (value: WithdrawInquiryResponse): Buffer =>
+      Buffer.from(WithdrawInquiryResponse.encode(value).finish()),
+    responseDeserialize: (value: Buffer): WithdrawInquiryResponse => WithdrawInquiryResponse.decode(value),
+  },
   /** プルリクエストのマージを承認し、マージのタスクを依頼する。 */
   approveGoalMerge: {
     path: "/takt_dash.v1.TaktDashService/ApproveGoalMerge" as const,
@@ -13852,6 +14134,8 @@ export interface TaktDashServiceServer extends UntypedServiceImplementation {
   watchState: handleServerStreamingCall<WatchStateRequest, DashboardState>;
   /** 判断待ちの問い合わせへ回答する。回答の内容は問い合わせの種類に応じて text か report を使う。 */
   answerInquiry: handleUnaryCall<AnswerInquiryRequest, AnswerInquiryResponse>;
+  /** 判断待ちの問い合わせを取り下げる。ゴールに属する質問と、ゴールに属さない問い合わせの両方に対応する。 */
+  withdrawInquiry: handleUnaryCall<WithdrawInquiryRequest, WithdrawInquiryResponse>;
   /** プルリクエストのマージを承認し、マージのタスクを依頼する。 */
   approveGoalMerge: handleUnaryCall<ApproveGoalMergeRequest, ApproveGoalMergeResponse>;
   /** ゴール登録の承認待ちを承認する。 */
@@ -14070,6 +14354,22 @@ export interface TaktDashServiceClient extends Client {
     metadata: Metadata,
     options: Partial<CallOptions>,
     callback: (error: ServiceError | null, response: AnswerInquiryResponse) => void,
+  ): ClientUnaryCall;
+  /** 判断待ちの問い合わせを取り下げる。ゴールに属する質問と、ゴールに属さない問い合わせの両方に対応する。 */
+  withdrawInquiry(
+    request: WithdrawInquiryRequest,
+    callback: (error: ServiceError | null, response: WithdrawInquiryResponse) => void,
+  ): ClientUnaryCall;
+  withdrawInquiry(
+    request: WithdrawInquiryRequest,
+    metadata: Metadata,
+    callback: (error: ServiceError | null, response: WithdrawInquiryResponse) => void,
+  ): ClientUnaryCall;
+  withdrawInquiry(
+    request: WithdrawInquiryRequest,
+    metadata: Metadata,
+    options: Partial<CallOptions>,
+    callback: (error: ServiceError | null, response: WithdrawInquiryResponse) => void,
   ): ClientUnaryCall;
   /** プルリクエストのマージを承認し、マージのタスクを依頼する。 */
   approveGoalMerge(

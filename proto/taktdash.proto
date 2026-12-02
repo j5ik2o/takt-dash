@@ -48,6 +48,9 @@ service TaktDashService {
   // 判断待ちの問い合わせへ回答する。回答の内容は問い合わせの種類に応じて text か report を使う。
   rpc AnswerInquiry(AnswerInquiryRequest) returns (AnswerInquiryResponse);
 
+  // 判断待ちの問い合わせを取り下げる。ゴールに属する質問と、ゴールに属さない問い合わせの両方に対応する。
+  rpc WithdrawInquiry(WithdrawInquiryRequest) returns (WithdrawInquiryResponse);
+
   // プルリクエストのマージを承認し、マージのタスクを依頼する。
   rpc ApproveGoalMerge(ApproveGoalMergeRequest) returns (ApproveGoalMergeResponse);
 
@@ -847,6 +850,25 @@ message AnswerInquiryRequest {
 // 問い合わせへの回答への応答を表す。
 message AnswerInquiryResponse {
   string inquiry_id = 1;                             // 受け付けた回答の対象の識別子
+}
+
+// 問い合わせの取り下げを要求する。
+//
+// 取り下げは、判断待ちの一覧（GetPendingDecisions、WatchState）にある問い合わせにだけ送る。一覧に無い
+// inquiry_id は NOT_FOUND で断る。goal_id を指定したときは、一覧の判断待ちが持つゴールと照合し、
+// 食い違えば takt へ送らずに FAILED_PRECONDITION で断る。
+message WithdrawInquiryRequest {
+  string server_id = 1;                              // サーバー
+  string project = 2;                                // プロジェクト
+  optional string goal_id = 3;                       // ゴール ID（省略すると判断待ちの一覧から引き当てる。指定するなら一覧のゴールと同じ値）
+  string inquiry_id = 4;                             // 問い合わせの識別子（判断待ちの inquiry_id）
+  optional string reason = 5;                        // 取り下げの理由（省略可。ゴールに属さない問い合わせで省略したときは既定の理由を使う）
+  optional string idempotency_key = 6;               // 重複を防ぐ鍵（省略可）
+}
+
+// 問い合わせの取り下げへの応答を表す。
+message WithdrawInquiryResponse {
+  string inquiry_id = 1;                             // 受け付けた取り下げの対象の識別子
 }
 
 // プルリクエストのマージの承認を要求する。

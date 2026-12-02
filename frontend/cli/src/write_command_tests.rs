@@ -263,6 +263,13 @@ impl v1::takt_dash_service_server::TaktDashService for DummyService {
     Ok(Response::new(v1::AnswerInquiryResponse { inquiry_id: self.config.answer_inquiry_id.clone() }))
   }
 
+  async fn withdraw_inquiry(
+    &self,
+    _request: Request<v1::WithdrawInquiryRequest>,
+  ) -> Result<Response<v1::WithdrawInquiryResponse>, Status> {
+    Err(Status::unimplemented("このダミーサーバーは WithdrawInquiry を提供しません。"))
+  }
+
   async fn approve_goal_merge(
     &self,
     request: Request<v1::ApproveGoalMergeRequest>,

@@ -24,7 +24,7 @@ use takt_dash_backend::{
   takt_dash::v1::{
     AnswerInquiryRequest, ApproveGoalMergeRequest, ApproveGoalRegistrationRequest, GetPendingDecisionsRequest,
     ListGoalRegistrationProposalsRequest, OperationAnswerReport, PendingDecisionType, RejectGoalRegistrationRequest,
-    WatchStateRequest,
+    WatchStateRequest, WithdrawInquiryRequest,
   },
 };
 use tokio::time::{timeout, Duration};
@@ -2538,6 +2538,149 @@ async fn a_write_with_an_unreadable_config_does_not_show_the_config_path() {
   assert!(!status.message().contains(&directory), "設定のパスを出しません: {}", status.message());
   assert!(status.message().contains("設定ファイルを直して"), "次にすることを伝えます: {}", status.message());
   assert!(calls_named(&harness, "takt_approve_goal_registration").is_empty(), "takt を呼びません");
+
+  server.stop().await;
+}
+
+#[tokio::test]
+async fn withdrawn_question_of_a_terminal_goal_leaves_pending_decisions_on_the_next_cycle() {
+  let inquiry_id = "8f14e45f-ceea-4f6a-9a3c-0f1a2b3c4d5e";
+  let (harness, mut poller) = polled_harness(state_with_completed_goal_inquiry("pending")).await;
+  let server = start_server(&harness).await;
+  let mut client = client(server.address).await;
+
+  assert_eq!(pending_inquiry_ids(&mut client).await, vec![inquiry_id.to_owned()], "取り下げ前は判断待ちにあります");
+
+  client
+    .withdraw_inquiry(WithdrawInquiryRequest {
+      idempotency_key: None,
+      server_id:       "mac-mini".to_owned(),
+      project:         "takt-dash".to_owned(),
+      goal_id:         None,
+      inquiry_id:      inquiry_id.to_owned(),
+      reason:          Some("不要になりました".to_owned()),
+    })
+    .await
+    .expect("完了したゴールの問い合わせを取り下げられます");
+  harness.rewrite_state(state_with_completed_goal_inquiry("withdrawn"));
+
+  let before_refresh = harness.recorded_calls().len();
+  poller.read_cycle_once().await.expect("取り下げの後の周期を実行できます");
+  assert_eq!(
+    goal_question_reads_since(&harness, before_refresh),
+    1,
+    "取り下げの後の周期では完了ゴールの質問を読み直します"
+  );
+  assert!(pending_inquiry_ids(&mut client).await.is_empty(), "取り下げた問い合わせは判断待ちから消えます");
+
+  poller.shutdown().await;
+  server.stop().await;
+}
+
+#[tokio::test]
+async fn withdraw_inquiry_calls_goal_question_and_standalone_tools() {
+  let harness = harness_with(json!({}));
+  let goal_id = GoalId::try_from("3f9c1a54-2b41-4d1e-9d2e-2c1a5b8f7e11").expect("ゴール ID は有効です");
+  let goal_question_id = "8f14e45f-ceea-4f6a-9a3c-0f1a2b3c4d5e";
+  let standalone_id = "9f14e45f-ceea-4f6a-9a3c-0f1a2b3c4d5f";
+  harness.store.record_success(
+    "takt-dash",
+    ProjectSnapshot {
+      inquiries: vec![
+        InquiryEntry {
+          inquiry_id: InquiryId::try_from(goal_question_id).expect("inquiry ID は有効です"),
+          goal_id:    Some(goal_id.clone()),
+          kind:       InquiryKind::Question,
+          recipient:  InquiryRecipient::Human,
+          body:       "ゴールに属する質問".to_owned().into(),
+          options:    vec![],
+          answered:   false,
+          created_at: time("2026-11-13T07:00:00Z"),
+        },
+        InquiryEntry {
+          inquiry_id: InquiryId::try_from(standalone_id).expect("inquiry ID は有効です"),
+          goal_id:    None,
+          kind:       InquiryKind::Question,
+          recipient:  InquiryRecipient::Human,
+          body:       "ゴールに属さない問い合わせ".to_owned().into(),
+          options:    vec![],
+          answered:   false,
+          created_at: time("2026-11-13T07:05:00Z"),
+        },
+      ],
+      ..ProjectSnapshot::empty()
+    },
+    time("2026-11-13T12:00:00Z"),
+  );
+  let server = start_server(&harness).await;
+  let mut client = client(server.address).await;
+
+  // 1. ゴール紐づき質問の取り下げ
+  let reply = client
+    .withdraw_inquiry(WithdrawInquiryRequest {
+      server_id:       "mac-mini".to_owned(),
+      project:         "takt-dash".to_owned(),
+      goal_id:         Some(goal_id.as_str().to_owned()),
+      inquiry_id:      goal_question_id.to_owned(),
+      reason:          Some("不要になりました".to_owned()),
+      idempotency_key: None,
+    })
+    .await
+    .expect("ゴール質問を取り下げられます")
+    .into_inner();
+  assert_eq!(reply.inquiry_id, goal_question_id);
+  let goal_calls = calls_named(&harness, "takt_withdraw_goal_question");
+  assert_eq!(goal_calls.len(), 1);
+  assert_eq!(goal_calls[0]["goalId"], goal_id.as_str());
+  assert_eq!(goal_calls[0]["questionId"], goal_question_id);
+  assert_eq!(goal_calls[0]["reason"], "不要になりました");
+
+  // 2. ゴールに属さない問い合わせの取り下げ（reason 省略時は既定の理由を送る）
+  let reply = client
+    .withdraw_inquiry(WithdrawInquiryRequest {
+      server_id:       "mac-mini".to_owned(),
+      project:         "takt-dash".to_owned(),
+      goal_id:         None,
+      inquiry_id:      standalone_id.to_owned(),
+      reason:          None,
+      idempotency_key: None,
+    })
+    .await
+    .expect("ゴールなしの問い合わせを取り下げられます")
+    .into_inner();
+  assert_eq!(reply.inquiry_id, standalone_id);
+  let standalone_calls = calls_named(&harness, "takt_withdraw_standalone_inquiry");
+  assert_eq!(standalone_calls.len(), 1);
+  assert_eq!(standalone_calls[0]["id"], standalone_id);
+  assert_eq!(standalone_calls[0]["reason"], "ダッシュボードから取り下げました");
+
+  // 3. ゴール ID が食い違う要求は FAILED_PRECONDITION で断る
+  let mismatch = client
+    .withdraw_inquiry(WithdrawInquiryRequest {
+      server_id:       "mac-mini".to_owned(),
+      project:         "takt-dash".to_owned(),
+      goal_id:         Some(goal_id.as_str().to_owned()),
+      inquiry_id:      standalone_id.to_owned(),
+      reason:          None,
+      idempotency_key: None,
+    })
+    .await
+    .expect_err("ゴール ID の食い違いは断ります");
+  assert_eq!(mismatch.code(), Code::FailedPrecondition);
+
+  // 4. 一覧に無い問い合わせは NOT_FOUND で断る
+  let missing = client
+    .withdraw_inquiry(WithdrawInquiryRequest {
+      server_id:       "mac-mini".to_owned(),
+      project:         "takt-dash".to_owned(),
+      goal_id:         None,
+      inquiry_id:      "00000000-0000-4000-8000-000000000000".to_owned(),
+      reason:          None,
+      idempotency_key: None,
+    })
+    .await
+    .expect_err("一覧に無い問い合わせは断ります");
+  assert_eq!(missing.code(), Code::NotFound);
 
   server.stop().await;
 }

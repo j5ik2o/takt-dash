@@ -22,11 +22,13 @@ import {
   type DecisionResult,
 } from "../state/decision-actions";
 import {
+  ConfirmDialog,
   DIALOG_TRIGGERS,
   DecisionTargetDescription,
   DialogActionSection,
   OfflineNote,
   buildConfirmDialogs,
+  withdrawConfirmDialog,
   type DecisionActionsIntent,
   type DialogKind,
 } from "./confirm-dialog";
@@ -151,6 +153,7 @@ export function DecisionActionsView({
     "reject-registration": null,
     "answer-report-completed": null,
     "answer-report-unable": null,
+    withdraw: null,
   });
   const previousDialog = useRef<DialogKind | null>(null);
   const pendingRestore = useRef<DialogKind | null>(null);
@@ -191,9 +194,50 @@ export function DecisionActionsView({
     }
   }, [dialog, busy, disconnected]);
 
+  const withdrawTrigger = (
+    <button
+      type="button"
+      disabled={busy || disconnected}
+      ref={(element) => {
+        triggerRefs.current.withdraw = element;
+      }}
+      aria-label="取り下げる"
+      aria-describedby={descriptionId}
+      onClick={() => onAction({ type: "open", dialog: "withdraw" })}
+    >
+      取り下げる
+    </button>
+  );
+  const withdrawDialog =
+    dialog === "withdraw" ? (
+      <ConfirmDialog
+        key="withdraw"
+        {...withdrawConfirmDialog(decision)}
+        busy={busy}
+        disconnected={disconnected}
+        onAction={onAction}
+      />
+    ) : null;
+
   switch (state.kind) {
     case "unavailable":
       return <p className="note">{state.reason}</p>;
+
+    case "withdraw-only":
+      return (
+        <DialogActionSection
+          triggers={DIALOG_TRIGGERS.withdraw}
+          configs={buildConfirmDialogs("withdraw", decision, dialogTarget)}
+          active={dialog}
+          descriptionId={descriptionId}
+          targetLabel={descriptionLabel}
+          note={state.reason}
+          busy={busy}
+          disconnected={disconnected}
+          triggerRefs={triggerRefs}
+          onAction={onAction}
+        />
+      );
 
     case "question-options":
       return (
@@ -211,6 +255,8 @@ export function DecisionActionsView({
               {option}
             </button>
           ))}
+          {withdrawTrigger}
+          {withdrawDialog}
           <OfflineNote disconnected={disconnected} />
         </div>
       );
@@ -240,6 +286,8 @@ export function DecisionActionsView({
           >
             回答する
           </button>
+          {withdrawTrigger}
+          {withdrawDialog}
           <OfflineNote disconnected={disconnected} />
         </form>
       );

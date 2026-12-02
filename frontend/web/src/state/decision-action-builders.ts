@@ -30,6 +30,7 @@ export type DecisionActionState =
   | { kind: "question-options"; options: string[] }
   | { kind: "question-text" }
   | { kind: "operation" }
+  | { kind: "withdraw-only"; reason: string }
   | { kind: "merge" }
   | { kind: "goal-registration" }
   | { kind: "unavailable"; reason: string };
@@ -63,7 +64,7 @@ const inquiryActionState = (decision: PendingDecision): DecisionActionState => {
     return unavailable("問い合わせの識別子が無いため、回答できません。");
   }
   if (!decision.goalId) {
-    return unavailable("ゴールに属さない問い合わせには回答できません。");
+    return { kind: "withdraw-only", reason: "ゴールに属さない問い合わせには回答できません。" };
   }
   if (decision.inquiryKind === INQUIRY_KIND.OPERATION_REQUEST) {
     return { kind: "operation" };
@@ -96,6 +97,13 @@ type AnswerPayload = {
   report?: number;
 };
 
+type WithdrawPayload = {
+  serverId: string;
+  project: string;
+  goalId?: string;
+  inquiryId: string;
+};
+
 type MergePayload = {
   serverId: string;
   project: string;
@@ -111,6 +119,7 @@ type GoalRegistrationPayload = {
 
 export type DecisionAction =
   | { kind: "answer"; payload: AnswerPayload }
+  | { kind: "withdraw"; payload: WithdrawPayload }
   | { kind: "merge"; payload: MergePayload }
   | { kind: "approve-registration"; payload: GoalRegistrationPayload }
   | { kind: "reject-registration"; payload: GoalRegistrationPayload };
@@ -166,6 +175,30 @@ export function buildAnswerAction(
       goalId: decision.goalId,
       inquiryId: decision.inquiryId,
       text,
+    },
+  };
+}
+
+export function buildWithdrawAction(decision: PendingDecision): DecisionAction | undefined {
+  const state = decisionActionState(decision);
+  if (
+    state.kind !== "question-options" &&
+    state.kind !== "question-text" &&
+    state.kind !== "operation" &&
+    state.kind !== "withdraw-only"
+  ) {
+    return undefined;
+  }
+  if (!decision.inquiryId) {
+    return undefined;
+  }
+  return {
+    kind: "withdraw",
+    payload: {
+      serverId: decision.serverId,
+      project: decision.project,
+      goalId: decision.goalId,
+      inquiryId: decision.inquiryId,
     },
   };
 }
