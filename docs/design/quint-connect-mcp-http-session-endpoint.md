@@ -48,7 +48,7 @@
 
 | 候補 | バグ影響度 | 状態遷移の重要度 | 接続の明確さ（本番コード改変要否） | 判定 |
 | --- | --- | --- | --- | --- |
-| **`mcp-http-session-endpoint`** | **高**：接続先変更・トークンローテーション直後に旧設定要求が新 `slot` を上書きし、以降の全画面読み書きが旧接続先へ吸い込まれる／takt-mcp 側に TTL なしセッションが永続リーク（issue #364） | **高**：`UNCONFIGURED` → 反映済み → 接続先変更／削除、共有 `slot`・ephemeral 払い出し・`Drop` による `DELETE` 回収の全 5 action・4 安全不変条件 | **最高（本番改変ゼロ）**：`McpClientRegistry::retain_configured`・`http_session` は同期・決定的。`HttpSession::shares_with`/`server`/`holder_count` 既存の観測 API に加え、インプロセス fake HTTP サーバーへ `SessionInner::drop` の実 `DELETE` を流して `closeUnowned` まで丸ごと実機検証可能 | **採用** |
+| **`mcp-http-session-endpoint`** | **高**：接続先変更・トークンローテーション直後に旧設定要求が新 `slot` を上書きし、以降の全画面読み書きが旧接続先へ吸い込まれる／takt-mcp 側に TTL なしセッションが永続リーク（issue #364） | **高**：`UNCONFIGURED` → 反映済み → 接続先変更／削除、共有 `slot`・ephemeral 払い出し・`Drop` による `DELETE` 回収の全 5 action・4 安全不変条件 | **最高（本番改変ゼロ）**：`McpClientRegistry::retain_configured`・`http_session` は同期・決定的。`HttpSession::shares_with`/`server` 既存の観測 API に加え、インプロセス fake HTTP サーバー（別ポート＋別トークンの主テストと、同一ポート＋別トークンのトークン単独変更テストの 2 本構成）へ `SessionInner::drop` の実 `DELETE` を流して `closeUnowned` まで丸ごと実機検証可能 | **採用** |
 | `mcp-http-session` | **最高**：セッションリーク・重複書き込み・誤 `Unknown`（`WriteLedger` 汚染） | **最高**：6 action・6 不変条件・並行 6 要求 | **中〜低**：`HttpReadHandle::tools_call`（`http.rs` L515-L568）が `ensure_session`・`call_once`・読み取り I/O リトライ・404 `forget`→再確立→再試行を単一 async 関数に畳み込んでおり、モデルが要求する 404 後 `Retrying` 中の他要求割り込みや `stop`/`start` 割り込み（同一ポート再バインド含む）を本番改変なしでステップ分割できない | 次々期（seam 設計後に着手） |
 | `backend-shutdown-deadline` | **高**：launchd の 20 秒 SIGKILL 超過によるセッション残留 | **高**：7 action・6 不変条件 | **低**：`main.rs`・`poller_stop.rs`・`registry.rs`・`http.rs` の 4 モジュール横断＋`tokio::time::pause()` と応答しない HTTP 接続・stdio `child.kill()` の 1 秒刻み同期が必要 | 後回し |
 | `run-detail-deadline` | **中〜高**：stdio 画面読み取りの打ち切りによる子プロセス破棄・再起動ループ | **中**：9 action・8 不変条件 | **低**：stdio 子プロセス起動＋Web 50s / Backend 45s の Rust/TS 境界横断 | 後回し |
@@ -70,7 +70,7 @@
 
 | Quint 仕様（`sessionEndpoint.qnt`） | 本番コード（ファイル名・行番号） | 対応・観測方法 |
 | --- | --- | --- |
-| `ENDPOINTS = Set(1, 2)`（L19） | `crate::config::HttpMcpServer { endpoint, authorization }`（`backend/src/mcp/registry.rs` L28, L122, L133） | エンドポイント 1・2 にそれぞれ独立したループバック fake HTTP サーバー（別ポート＋別 Bearer トークン）を割り当て、`HttpMcpServer` の値一致（`PartialEq`）で識別する |
+| `ENDPOINTS = Set(1, 2)`（L19） | `crate::config::HttpMcpServer { endpoint, authorization }`（`backend/src/mcp/registry.rs` L28, L122, L133、`backend/src/config.rs` L148-L153） | 仕様は endpoint を原子値 `1` / `2` で抽象化しているため、実装側の「URL 変更」と「同一 URL でのトークン単独変更」の両方を漏れなく検証するため 2 本の必須テストを用意する。主テストは別ポート＋別 Bearer トークンの 2 サーバー、トークン単独変更テストは同一ポート＋別 Bearer トークン（`Authorization` ヘッダで endpoint 1/2 を判別）を割り当てる |
 | `REMOVED = -1`（L20） | `RegistryInner::http_endpoints` に `server_id` が存在しない状態（`registry.rs` L133, L269, L427） | `retain_configured` へ空の `BTreeMap` を渡した状態に対応 |
 | `UNCONFIGURED = -2`（L21） | `RegistryInner::configured == false`（`registry.rs` L136, L269, L433） | `McpClientRegistry::new()` 直後の未反映状態。最初の `retain_configured` 呼び出しで `true` に遷移する |
 | `reflected: int`（L42） | `RegistryInner::{configured, http_endpoints}`（`registry.rs` L133-L136） | `registry.inner.lock()` から直接投影：`!configured` → `-2`、`http_endpoints.get(SERVER_ID)` → `Some(ep1) => 1` / `Some(ep2) => 2` / `None => -1` |
@@ -101,10 +101,10 @@
 | --- | --- | --- |
 | `init`（および初期ステップ） | — | `McpClientRegistry::new()` を生成し、fake HTTP サーバー 1・2 のセッション表・採番カウンタを初期化。`file = 1`, `edits = 0`, `requests.clear()` |
 | `editConfig` | `endpoint: i64`（`1`, `2`, `-1`） | ドライバの設定ファイル状態 `file = endpoint`、`edits += 1` を更新（本番の `takt-dash.toml` 書き換えに対応） |
-| `reflect` | — | Tokio ランタイム内で `registry.retain_configured(&BTreeSet::new(), http_map_for(file))`（`registry.rs` L415-L437）を実行。`file` が `1`/`2` なら該当 `HttpMcpServer` を 1 件登録、`REMOVED (-1)` なら空マップを渡す。呼び出し前に `slot` にあった `HttpSession` の `holder_count()` が 1（レジストリ単独所有）だった場合、`Drop` による `DELETE` が fake サーバーへ届くまで待機する |
+| `reflect` | — | Tokio ランタイム内で実行する。呼び出し前に `registry.inner.lock()` で現在の `slot`（`http_sessions.get(SERVER_ID)`）を確認し（`HttpSession` はクローンせず、`slot_sid` と `entry.server` のみ観測してロックを解放）、`file == REMOVED` または `entry.server != server_for(file)` の場合に**「ドライバ自身の `requests` テーブルに `phase == Holding` かつ `session.shares_with(slot_session)`（または `r.sid == slot_sid`）の要求が 0 件か」**でレジストリ単独所有を判定する。続いて `registry.retain_configured(&BTreeSet::new(), http_map_for(file))`（`registry.rs` L415-L437）を実行し、レジストリ単独所有だった場合のみ `Drop` による `DELETE` が fake サーバーへ届くまで待機する |
 | `resolve` | `id: i64`（`0..=3`） | 現在の `file`（`1` または `2`）を要求 `id` の解決済み接続先として `requests[id] = { phase: Resolved, endpoint: file, sid: -1, session: None }` に記録（`resolve.rs` L91-L94 の `load_config` 時点のスナップショットに対応） |
-| `acquire` | `id: i64`（`0..=3`） | Tokio ランタイム内で `let session = registry.http_session(SERVER_ID, &server_for(req.endpoint));`（`registry.rs` L266-L284）を呼び出す。直後に `HttpReadHandle::with_session(session.clone(), Duration::from_secs(5)).connect().await`（`http.rs` L427-L429, L478-L480）を実行する。<br>・**新規 `HttpSession` の場合**：fake サーバーが `POST initialize` + `POST notifications/initialized` を受け取り新規 `sid` を採番・`live = true` で登録する。ドライバは `Authorization` ヘッダおよび到達ポートが `req.endpoint` と一致することを検証する。<br>・**既存 `slot` 共有の場合**：`ensure_session`（`http.rs` L485-L487）が既存の `session_id` を即時返却するため `initialize` は発生しない。`session.shares_with(&slot_session)`（`http.rs` L116）で共有一致を確認し、既存の `sid` を記録する。<br>・**旧 `slot` 置換で単独所有が外れた場合**：`registry.rs` L282 の `drop(replaced)` で発火した `DELETE` の到着を待機する。<br>・最後に `requests[id]` を `phase = Holding`, `sid = observed_sid`, `session = Some(session)` へ更新する |
-| `finish` | `id: i64`（`0..=3`） | Tokio ランタイム内で `let held = requests[id].session.take().unwrap();` を取り出し、drop 前の `held.holder_count() == 1` を記録したうえで `drop(held)` する。最後の持ち主だった場合は `SessionInner::drop`（`http.rs` L375-L378）が送る `DELETE` の到着を待機し、`requests[id].phase = Done` へ更新する |
+| `acquire` | `id: i64`（`0..=3`） | Tokio ランタイム内で実行する。呼び出し前に `registry.inner.lock()` で置換対象になり得る既存 `slot`（`UNCONFIGURED` かつ `entry.server != server_for(req.endpoint)`）の `old_sid` と、`requests` テーブル上に `phase == Holding` かつ `r.sid == old_sid` の要求が 0 件か（レジストリ単独所有か）を確認しロックを解放する。次に `let session = registry.http_session(SERVER_ID, &server_for(req.endpoint));`（`registry.rs` L266-L284）を呼び出す。直後に一時値 `&mut self` の `.await` 跨ぎを避けつつ一時クローンを明示解放するため、`let mut handle = HttpReadHandle::with_session(session.clone(), Duration::from_secs(5)); handle.connect().await; drop(handle);`（`http.rs` L427-L429, L478-L480）を実行する。<br>・**新規 `HttpSession` の場合**：fake サーバーが `POST initialize` + `POST notifications/initialized` を受け取り新規 `sid` を採番・`live = true` で登録する。ドライバは `Authorization` ヘッダおよび到達ポートが `req.endpoint` と一致することを検証する。<br>・**既存 `slot` 共有の場合**：`ensure_session`（`http.rs` L485-L487）が既存の `session_id` を即時返却するため `initialize` は発生しない。`session.shares_with(&slot_session)`（`http.rs` L116）で共有一致を確認し、既存の `sid` を記録する。<br>・**旧 `slot` 置換でレジストリ単独所有が外れた場合**：上記の事前判定が単独所有であれば、`registry.rs` L282 の `drop(replaced)` で発火した `DELETE` の到着を待機する。<br>・最後に `requests[id]` を `phase = Holding`, `sid = observed_sid`, `session = Some(session)` へ更新する |
+| `finish` | `id: i64`（`0..=3`） | Tokio ランタイム内で `let held = requests[id].session.take().unwrap();` を取り出し、**最後の持ち主か**を「(a) `registry.inner.lock()` 上の `slot` が `req.sid` を保持していない（`HttpSession` はクローンせず `shares_with` / `slot_sid` で照合して即ロック解放）かつ (b) ドライバの `requests` テーブルに `j != id`・`phase == Holding`・`r.sid == req.sid` の他要求が 0 件」で判定したうえで `drop(held)` する。最後の持ち主だった場合のみ `SessionInner::drop`（`http.rs` L375-L378）が送る `DELETE` の到着を待機し、`requests[id].phase = Done` へ更新する |
 
 ### 4.2 State 投影と除外フィールドの根拠
 
@@ -119,13 +119,13 @@
 | `fixed::sessionEndpoint::requests`（L45） | **比較する**（`phase`, `endpoint`, `sid`） | ドライバの要求テーブルから投影（`endpoint` は `session.server()` との一致も毎回検証） |
 | `fixed::sessionEndpoint::nextSid`（L46） | **比較する** | fake HTTP サーバーの総 `initialize` 採番数から直接投影 |
 | `fixed::sessionEndpoint::edits`（L47） | **比較する** | ドライバの `editConfig` 実行回数 |
-| `Request.staleAtAcquire`（L34, L129） | **除外（ゴースト）** | witness `staleRequestServed`（L212-L213）の到達集計専用の補助フィールドであり、本番コードに相当する状態を持たない。`serde::Deserialize` で `RequestState` から省略する（既存 MBT の `docs/design/quint-connect.md` L201 と同方針） |
+| `Request.staleAtAcquire`（L34, L129） | **除外（ゴースト）** | witness `staleRequestServed`（L212-L213）の到達集計専用の補助フィールドであり、本番コードに相当する状態を持たない。Rust 側の既存先例 `backend/src/grpc/write_ledger_mbt_tests.rs`（L60-L68 の `WriteRetryState`：`#[serde(rename = ...)]` で比較対象フィールドのみ宣言し、未宣言の変数は serde が無視する仕組み）に倣い `RequestState` から省略する |
 | `fixed::sessionEndpoint::releasedByReflect`（L49, L112-L113） | **除外（ゴースト）** | witness `oldSlotClosedOnReflect`（L223）の到達集計専用の補助変数。本番の観測対象である `slot` の解放と `sessions[sid].live == false`（実 `DELETE` 到着）は `slot` と `sessions` の投影で完全に検証される |
 
 ### 4.3 仕様と本番コードの抽象化ギャップと扱い
 
 - **セッション確立タイミング（仕様 README L36）**：仕様では `acquire` 時点でセッションが takt-mcp に存在するものとみなすが、本番の `McpClientRegistry::http_session` は遅延確立（`HttpSession::for_server` は `session_id = None` で返し、最初の `tools/call` / `connect` で `initialize` を送る）。本ドライバでは `acquire` 内で `http_session` の直後に `HttpReadHandle::connect().await` を呼ぶことで、仕様の「置き場を作った時点でセッションがサーバーに存在する」前提と本番の `SessionInner::establish`・`SessionInner::drop`（`session_id.take()` が `Some` のときのみ `DELETE` を送る）を厳密に一致させる。
-- **ドライバによる余分な `Arc` 保持の禁止**：`SessionInner::drop` は `Arc::strong_count == 0` になった瞬間にのみ発火する。そのため、ドライバは `sessions` 追跡テーブルに `HttpSession` のクローンを保持してはならない。`HttpSession` の強い参照を持つのは本番の `registry.inner.http_sessions` と、現在 `phase == Holding` の要求スロット（`requests[id].session`）だけに限定し、セッション ID の逆引きは「生成時に fake サーバーから得た `sid`」と `HttpSession::shares_with`（`registry.inner.http_sessions` および `Holding` 中の要求の `HttpSession` との比較）またはポインタ識別子（`Arc` を保持しない非所有トークン）で行う。
+- **ドライバによる余分な `Arc` 保持の禁止と最後の持ち主判定**：`SessionInner::drop` は `Arc::strong_count == 0` になった瞬間にのみ発火する。そのため、ドライバは `sessions` 追跡テーブルに `HttpSession` のクローンを保持してはならない。`HttpSession` の強い参照を持つのは本番の `registry.inner.http_sessions` と、現在 `phase == Holding` の要求スロット（`requests[id].session`）だけに限定する（`acquire` 内の `HttpReadHandle` も `connect().await` 後に即 `drop(handle)` で解放する）。また、`holder_count()`（`http.rs` L128）を呼ぶための一時クローンによる参照カウント変動を避けるため、`reflect` / `acquire`（置換時）/ `finish` の 3 経路すべてで「最後の持ち主か（`DELETE` 待機が必要か）」の判定は **ドライバ自身の `requests` テーブル（`phase == Holding` かつ `session.shares_with(...)` / `sid` 一致の有無）と `registry.inner.http_sessions` の参照照合（非クローン）** を主材料とする。セッション ID の逆引きは「生成時に fake サーバーから得た `sid`」と `HttpSession::shares_with`（`registry.inner.http_sessions` および `Holding` 中の要求の `HttpSession` との比較）またはポインタ識別子（`Arc` を保持しない非所有トークン）で行う。
 - **`DELETE` 到着待機の有限上限**：`reflect` / `acquire`（置換時）/ `finish` で最後の持ち主が drop された場合、ドライバは fake サーバーの `Notify`（または `tokio::sync::watch`）で対象 `sid` の `live == false` 遷移を待機する。万一本番コードが壊れて `DELETE` を送らない場合にテストがハングしないよう、待機には短い上限（例：`Duration::from_secs(2)`）を設け、タイムアウト時は `live == true` のまま返して直後の `State` 比較で即座に失敗させる。
 
 ---
@@ -188,11 +188,12 @@ mod mbt_tests;
 | `McpClientRegistry`（`http_session`, `retain_configured`） | **実コード** | 検証対象の中核。`configured`・`http_endpoints`・`http_sessions` の遷移をそのまま実行 |
 | `HttpSession`・`HttpReadHandle::connect`・`SessionInner::drop` | **実コード** | セッション確立の再利用（`ensure_session`）、接続先ごとの HTTP 送信、`Arc` 解放時の自動 `DELETE` 送信をそのまま実行 |
 | 設定ファイル（`takt-dash.toml`）と `resolve_project` | **軽量スタブ（メモリ上の `file: i64`）** | `sessionEndpoint.qnt` がモデル化しているのは「解決時点の接続先」と「反映時点の接続先」のズレのみ。実ファイル I/O を省き決定性と速度を確保 |
-| 常駐 takt-mcp HTTP サーバー（Endpoint 1 / 2） | **インプロセス fake HTTP サーバー（`tokio::net::TcpListener` on `127.0.0.1:0`）** | 既存の `pending_check_mbt_tests.rs`（L15-L21）と同じ軽量 HTTP 実装で `POST`（`initialize` / `notifications/initialized`）と `DELETE`（`Mcp-Session-Id`）を処理し、`Authorization` ヘッダ一致を検証したうえで `sessions` テーブルを更新する。トークン単独変更もカバーしたい場合は、同一ポート＋別トークン（`Authorization` ヘッダで endpoint 1/2 を判別）の追加 `#[quint_run]` テスト関数を同ファイルに 1 本併設できる |
+| 常駐 takt-mcp HTTP サーバー（Endpoint 1 / 2） | **インプロセス fake HTTP サーバー（`tokio::net::TcpListener` on `127.0.0.1:0`）** | 既存の `pending_check_mbt_tests.rs`（L15-L21）と同じ軽量 HTTP 実装で `POST`（`initialize` / `notifications/initialized`）と `DELETE`（`Mcp-Session-Id`）を処理し、`Authorization` ヘッダ一致を検証したうえで `sessions` テーブルを更新する。`sessionEndpoint.qnt` は endpoint を原子値 `Set(1, 2)` としてモデル化しているため、**主テスト（別ポート＋別トークンの 2 サーバー）**に加え、**トークン単独変更テスト（同一ポート＋別トークン、`Authorization` ヘッダで endpoint 1/2 を判別）を必須の 2 本目の `#[quint_run]` テスト関数として同ファイルに配置する**（これにより「URL は同じでトークンだけ変えた場合に旧 `slot` を共有し続ける比較バグ（V6a）」を確実に検出できる） |
 
-### 5.3 `#[quint_run]` 実行パラメータと到達性
+### 5.3 `#[quint_run]` 実行パラメータと到達性（必須 2 本構成）
 
 ```rust
+/// 主テスト：Endpoint 1 / 2 に別ポート＋別 Bearer トークンを割り当てる。
 #[quint_run(
   spec = "../specs/quint/mcp-http-session-endpoint/sessionEndpoint.qnt",
   main = "fixed",
@@ -201,12 +202,27 @@ mod mbt_tests;
   seed = "0x364"
 )]
 fn mbt_registry_matches_mcp_http_session_endpoint_spec() -> impl Driver {
-  SessionEndpointDriver::default()
+  SessionEndpointDriver::distinct_ports_and_tokens()
+}
+
+/// トークン単独変更テスト（必須）：Endpoint 1 / 2 に同一ポート＋別 Bearer トークンを割り当て、
+/// fake サーバーが `Authorization` ヘッダで endpoint を判別する。
+#[quint_run(
+  spec = "../specs/quint/mcp-http-session-endpoint/sessionEndpoint.qnt",
+  main = "fixed",
+  max_samples = 100,
+  max_steps = 25,
+  seed = "0x364"
+)]
+fn mbt_registry_matches_mcp_http_session_endpoint_token_rotation_spec() -> impl Driver {
+  SessionEndpointDriver::same_port_distinct_tokens()
 }
 ```
 
 - **パラメータ根拠**：`specs/quint/mcp-http-session-endpoint/README.md`（L74-L87）および `mutants.sh`（L21-L24, L133）で実績のある `max_steps = 25`, `seed = "0x364"` を基準とし、CI 実行時間（1 モデル数秒以内）とのバランスから `max_samples = 100` を初期値とする。
-- **到達性アサーション**：テスト実装時に `seed = "0x364"`・`max_samples = 100`・`max_steps = 25` で全 5 action（`editConfig`, `reflect`, `resolve`, `acquire`, `finish`）と、少なくとも 1 回以上の `DELETE` 送信（`oldSlotClosedOnReflect`・`staleRequestServed`・`slotShared`・`slotMovedToNewEndpoint` 相当）が到達することを実機ログで確認し、不足があれば `max_samples` または `seed` を調整する。
+- **到達性アサーション（action・witness・変異検出の 3 点）**：
+  1. 実装時に `seed = "0x364"`・`max_samples = 100`・`max_steps = 25` で全 5 action（`editConfig`, `reflect`, `resolve`, `acquire`, `finish`）と、少なくとも 1 回以上の `DELETE` 送信（`oldSlotClosedOnReflect`・`staleRequestServed`・`slotShared`・`slotMovedToNewEndpoint` 相当）が到達することを実機ログで確認する。
+  2. **§6 の変異 V1〜V6b の全件**について、実際に本番コードを 1 箇所ずつ壊した状態で上記テストが非 0 で失敗することを実測確認する（特に V2 は「初回 `reflect` 前の `acquire`」経路に依存するため、100 サンプルで未到達となる変異が 1 件でもあれば、`max_samples` の引き上げまたは全変異に到達する `seed` への変更を行って再確認する）。
 
 ### 5.4 `quint-mbt` CI への組み込み方
 
@@ -218,7 +234,7 @@ fn mbt_registry_matches_mcp_http_session_endpoint_spec() -> impl Driver {
   	PATH="$(CURDIR)/node_modules/.bin:$$PATH" cargo test -p takt-dash-backend --locked --features quint-mbt -- mbt
   	QUINT_BIN="$(CURDIR)/node_modules/.bin/quint" npm --prefix frontend/web run test:mbt
   ```
-  フィルタ引数 `-- mbt` により、テスト関数名に `mbt` を含む `mbt_registry_matches_mcp_http_session_endpoint_spec` が **Makefile・CI ワークフロー（`.github/workflows/ci.yml` L151-L181, L183-L204 `required-ci`）の変更なしで自動的に実行・必須ゲート対象へ組み込まれる**。
+  フィルタ引数 `-- mbt` により、テスト関数名に `mbt` を含む上記 2 本（`mbt_registry_matches_mcp_http_session_endpoint_spec` および `mbt_registry_matches_mcp_http_session_endpoint_token_rotation_spec`）が **Makefile・CI ワークフロー（`.github/workflows/ci.yml` L151-L181, L183-L204 `required-ci`）の変更なしで自動的に実行・必須ゲート対象へ組み込まれる**。
 - **ドキュメント同期**：実装 PR で `docs/design/quint-connect.md`（L236-L249）の Phase 3 表と `specs/quint/mcp-http-session-endpoint/README.md`（L5）の「機械的にはつながっていません」の記述を「導入済み」へ更新する。
 
 ---
@@ -234,16 +250,19 @@ fn mbt_registry_matches_mcp_http_session_endpoint_spec() -> impl Driver {
 | V3 | `backend/src/mcp/registry.rs` L274：`if &entry.server == server` を削除し、接続先を見ずに既存 `slot` を返す | `sharesSlot` の接続先照合漏れ（`requestUsesItsEndpoint` 違反） | 異なる接続先の要求が既存 `slot` の `HttpSession` を返され、`requests[id].sid` および `session.server()` 一致検証で失敗する |
 | V4 | `backend/src/mcp/registry.rs` L427：`retain_configured` の `http.get(*id) != Some(&entry.server)` を `!http.contains_key(*id)` に緩める | 接続先変更時の `retain_configured` で旧 `slot` を手放さない（`slotMatchesReflected` / `noOrphanSession` 違反） | `reflect` 後も `registry.inner.http_sessions` に旧エントリが残り、`slot` および `sessions[sid].live`（`DELETE` 未送信）の不一致で失敗する |
 | V5 | `backend/src/mcp/http.rs` L376-L378：`impl Drop for SessionInner` の `spawn_close(closing)` をコメントアウトする | 最後の持ち主が消えても takt-mcp へ `DELETE` を送らない（`noOrphanSession` 違反） | `reflect` / `finish` / `slot` 置換後に fake HTTP サーバーへ `DELETE` が届かず、`sessions[sid].live` が `true` のまま残って `State` 比較で失敗する |
-| V6 | `backend/src/mcp/http.rs` L280-L288 または L274-L276：トークン変更時の `HttpMcpServer` 比較や `Authorization` ヘッダ付与を壊す | トークンローテーション後に旧トークンの `slot` を共有し続ける | 別トークン版テスト（または Endpoint 1/2 の `Authorization` 検証）で `shares_with` / `Authorization` 不一致により失敗する |
+| V6a | `backend/src/mcp/registry.rs` L269（`inner.http_endpoints.get(server_id) != Some(server)`）または L274（`&entry.server == server`）の `HttpMcpServer` 比較を `endpoint`（URL/ポート）のみの比較に緩め、`authorization` を無視する | 同一 URL でトークンだけローテーションした際に、旧トークンの `slot` を共有し続ける／旧トークンの要求を ephemeral にしない（`slotMatchesReflected` / `requestUsesItsEndpoint` 違反） | **必須のトークン単独変更テスト**（`mbt_registry_matches_mcp_http_session_endpoint_token_rotation_spec`）で、同一ポートかつ別トークンの要求が旧 `slot` に当たることで `slot`・`requests[id].sid`・`Authorization` 不一致により確実に失敗する（※別ポートの主テストでは検出できないため 2 本目が必須） |
+| V6b | `backend/src/mcp/http.rs` L274-L276：`SessionInner::request` の `authorization` ヘッダ付与を削除または固定値に壊す | 接続先ごとの Bearer トークンが HTTP 要求へ正しく付与されない | 主テスト・トークン単独変更テスト双方の fake HTTP サーバー側 `Authorization` ヘッダ検証で即座に失敗する |
 
 ### 検証実行手順（実装 PR 時のコマンド）
 
 ```sh
-# 1. 正常系：新規 MBT テスト単体および全 quint-mbt スイートの通過確認
-PATH="$PWD/node_modules/.bin:$PATH" cargo test -p takt-dash-backend --locked --features quint-mbt -- mbt_registry_matches_mcp_http_session_endpoint_spec
+# 1. 正常系：新規 MBT テスト 2 本および全 quint-mbt スイートの通過確認
+PATH="$PWD/node_modules/.bin:$PATH" cargo test -p takt-dash-backend --locked --features quint-mbt -- mbt_registry_matches_mcp_http_session_endpoint
 make quint-mbt
 
-# 2. V1〜V6 の各変異を 1 件ずつ適用し、上記単体コマンドが非 0 で失敗することを確認後、git checkout -- backend/src/ で戻す
+# 2. V1〜V6b の各変異を 1 件ずつ適用し、上記コマンドがすべて非 0 で失敗することを実測確認する
+#    ※ 100 サンプル・seed="0x364" で未到達の変異がある場合は、全変異が失敗するまで max_samples / seed を引き上げて再確認する
+#    ※ 確認後は git checkout -- backend/src/ で必ず元に戻す
 # 3. 通常ビルド・テストへの非干渉確認
 make done
 ```
