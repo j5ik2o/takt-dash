@@ -2323,26 +2323,50 @@ def test_ci_ignores_statically_false_if_jobs() -> None:
                 "make done",
             )
 
+    with Sandbox() as sandbox:
+        repository(
+            sandbox,
+            ci=CI.replace(
+                "  done:\n",
+                "  done:\n    if: ${{ github.event_name == 'pull_request' }}\n",
+            ),
+        )
+        stub_external_tools(sandbox)
+        assert_success(sandbox, "実行時に決まるジョブ条件は従来どおり集計する")
+
 
 def test_ci_ignores_failure_tolerant_jobs() -> None:
-    """ジョブの continue-on-error が有効なら、そのジョブの呼出しを必須検査に数えない。
+    """ジョブの continue-on-error が静的に有効なら、その呼出しを必須検査に数えない。
 
-    未指定と明示的な false は従来どおり集計する。
+    未指定と明示的な false、実行時に決まるジョブ設定は従来どおり集計する。
     """
-    with Sandbox() as sandbox:
-        repository(sandbox, ci=CI.replace("  done:\n", "  done:\n    continue-on-error: true\n"))
-        stub_external_tools(sandbox)
-        assert_failure(
-            sandbox,
-            "失敗を許容するジョブの make done を必須検査に数えない",
-            "ci-runs-make-done",
-            "make done",
-        )
+    for label, attribute in {
+        "true": "    continue-on-error: true\n",
+        "${{ true }}": "    continue-on-error: ${{ true }}\n",
+    }.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, ci=CI.replace("  done:\n", "  done:\n" + attribute))
+            stub_external_tools(sandbox)
+            assert_failure(
+                sandbox,
+                f"失敗を許容するジョブ（{label}）の make done を必須検査に数えない",
+                "ci-runs-make-done",
+                "make done",
+            )
 
-    with Sandbox() as sandbox:
-        repository(sandbox, ci=CI.replace("  done:\n", "  done:\n    continue-on-error: false\n"))
-        stub_external_tools(sandbox)
-        assert_success(sandbox, "ジョブの continue-on-error: false は従来どおり集計する")
+    for label, attribute in {
+        "false": "    continue-on-error: false\n",
+        "${{ false }}": "    continue-on-error: ${{ false }}\n",
+        "matrix": "    continue-on-error: ${{ matrix.allow_failure }}\n",
+        "inputs": "    continue-on-error: ${{ inputs.allow_failure }}\n",
+    }.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, ci=CI.replace("  done:\n", "  done:\n" + attribute))
+            stub_external_tools(sandbox)
+            assert_success(
+                sandbox,
+                f"ジョブの continue-on-error: {label} は従来どおり集計する",
+            )
 
 
 def test_ci_checkout_order_is_per_job() -> None:

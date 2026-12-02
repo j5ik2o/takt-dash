@@ -19,6 +19,25 @@ def _allows_failure(step):
     )
 
 
+def _job_allows_failure_statically(job):
+    """ジョブの continue-on-error が静的に有効と確定するときだけ True を返す。
+
+    ステップ用の _allows_failure は、実行時に決まる式も失敗許容とみなす。ジョブへ
+    そのまま適用すると、動的な設定まで必須検査の呼出しから外れて従来の判定が
+    変わるため、ジョブは静的に true と確定する値だけを対象にする。
+    """
+    value = job.get("continue-on-error", False)
+    if value is True:
+        return True
+    if not isinstance(value, str):
+        return False
+    expr = value.strip()
+    match = re.fullmatch(r"\$\{\{\s*(.*?)\s*\}\}", expr)
+    if match:
+        expr = match.group(1).strip()
+    return expr.lower() in ("true", "'true'", '"true"')
+
+
 def _is_statically_false_if(step):
     if "if" not in step:
         return False
@@ -47,10 +66,15 @@ def _scan_workflow(workflow):
     aislop_test_misordered_jobs = []
     aislop_test_ordered_jobs = []
     for job_id, job in (workflow.get("jobs") or {}).items():
-        # ジョブ全体が静的に偽なら実行されない。失敗を許容するジョブも、その中の
+        # ジョブ全体が静的に偽なら実行されない。静的に失敗許容と確定するジョブも、
         # 必須検査が失敗してもワークフローを失敗させない。どちらも必須検査の
-        # 呼出しには数えない（未指定と明示的な false は従来どおり数える）。
-        if not isinstance(job, dict) or _is_statically_false_if(job) or _allows_failure(job):
+        # 呼出しには数えない。実行時に決まるジョブ設定と、未指定・明示的な false は
+        # 従来どおり数える（ステップ側の _allows_failure の判定は変えない）。
+        if (
+            not isinstance(job, dict)
+            or _is_statically_false_if(job)
+            or _job_allows_failure_statically(job)
+        ):
             continue
         checkout_seen = False
         job_calls_aislop = False
