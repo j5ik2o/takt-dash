@@ -9,7 +9,8 @@ use chrono::{DateTime, Utc};
 
 use crate::{
   config::{ServerMeta, Thresholds},
-  domain::GoalId,
+  domain::{GoalId, ServerHost},
+  host_load::HostLoadSummary,
   model::{ConnectionState, PendingDecisionFilter, PendingDecisionType, ProjectSnapshot, TerminalReads},
   store::{ConfirmedPullRequest, StateStore},
   takt_dash::v1::WorkflowProgressPayload,
@@ -29,6 +30,8 @@ use crate::{
 pub(crate) struct StoreSignature {
   thresholds:        Thresholds,
   servers:           BTreeMap<String, ServerMeta>,
+  server_hosts:      BTreeMap<String, ServerHost>,
+  host_load:         Option<HostLoadSummary>,
   projects:          Vec<ProjectSignature>,
   pending_decisions: Vec<PendingDecisionSignature>,
 }
@@ -101,6 +104,13 @@ impl StoreSignature {
         stale:         decision.stale,
       })
       .collect();
-    StoreSignature { thresholds: store.thresholds(), servers: store.servers(), projects, pending_decisions }
+    StoreSignature {
+      thresholds: store.thresholds(),
+      servers: store.servers(),
+      server_hosts: store.server_hosts(),
+      host_load: store.host_load().as_ref().map(crate::host_load::HostLoadSample::summary),
+      projects,
+      pending_decisions,
+    }
   }
 }
