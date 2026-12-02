@@ -23,6 +23,8 @@ import {
   type GetTaskDetailResponse,
   type RejectGoalRegistrationRequest,
   type RejectGoalRegistrationResponse,
+  type WithdrawInquiryRequest,
+  type WithdrawInquiryResponse,
   WatchStateRequest,
 } from "../proto/taktdash";
 import type { TimingSink } from "../telemetry/timing";
@@ -118,6 +120,7 @@ export type BackendClient = {
   getTaskDetail(project: string, taskName: string, goalId?: string, timing?: TimingSink): Promise<GetTaskDetailResponse>;
   watchState(request?: Partial<WatchStateRequest>): ClientReadableStream<DashboardState>;
   answerInquiry(request: AnswerInquiryRequest): Promise<AnswerInquiryResponse>;
+  withdrawInquiry(request: WithdrawInquiryRequest): Promise<WithdrawInquiryResponse>;
   approveGoalMerge(request: ApproveGoalMergeRequest): Promise<ApproveGoalMergeResponse>;
   approveGoalRegistration(request: ApproveGoalRegistrationRequest): Promise<ApproveGoalRegistrationResponse>;
   rejectGoalRegistration(request: RejectGoalRegistrationRequest): Promise<RejectGoalRegistrationResponse>;
@@ -153,7 +156,7 @@ type DetailOperations = Pick<BackendClient, "getGoalDetail" | "getTaskDetail">;
 
 type WriteOperations = Pick<
   BackendClient,
-  "answerInquiry" | "approveGoalMerge" | "approveGoalRegistration" | "rejectGoalRegistration"
+  "answerInquiry" | "withdrawInquiry" | "approveGoalMerge" | "approveGoalRegistration" | "rejectGoalRegistration"
 >;
 
 // unary RPC に付ける既定の deadline。backend 側の取得上限より長く、かつ有限にする。
@@ -339,6 +342,12 @@ function createWriteOperations(client: TaktDashServiceClient, writeOptions: Call
     answerInquiry: (request) =>
       unary<AnswerInquiryRequest, AnswerInquiryResponse>(
         (req, metadata, callOptions, callback) => client.answerInquiry(req, metadata, callOptions, callback),
+        request,
+        writeOptions(),
+      ),
+    withdrawInquiry: (request) =>
+      unary<WithdrawInquiryRequest, WithdrawInquiryResponse>(
+        (req, metadata, callOptions, callback) => client.withdrawInquiry(req, metadata, callOptions, callback),
         request,
         writeOptions(),
       ),

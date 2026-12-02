@@ -51,8 +51,9 @@ fn proto_defines_the_read_and_write_rpcs() {
       "ListGoalRegistrationProposals".to_owned(),
       "RejectGoalRegistration".to_owned(),
       "WatchState".to_owned(),
+      "WithdrawInquiry".to_owned(),
     ],
-    "読み取りの11 RPC と WatchState と書き込みの5 RPC が定義されている必要があります: {names:?}"
+    "読み取りの11 RPC と WatchState と書き込みの6 RPC が定義されている必要があります: {names:?}"
   );
 }
 

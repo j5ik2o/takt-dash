@@ -9,6 +9,7 @@ import * as grpc from "@grpc/grpc-js";
 import { NextRequest } from "next/server";
 import { reserveClosedAddress, startTaktDashServer, type RunningServer } from "../support/grpc-server.ts";
 import { POST as postAnswer } from "../../app/api/decisions/answer/route.ts";
+import { POST as postWithdraw } from "../../app/api/decisions/withdraw/route.ts";
 import { POST as postMerge } from "../../app/api/decisions/merge/route.ts";
 import { POST as postApproveRegistration } from "../../app/api/decisions/goal-registration/approve/route.ts";
 import { POST as postRejectRegistration } from "../../app/api/decisions/goal-registration/reject/route.ts";
@@ -115,6 +116,68 @@ test("回答（自由記述）は text だけを gRPC の AnswerInquiry へ渡�
     assert.equal(request.inquiryId, "inquiry-text");
     assert.equal(request.text, "補足します");
     assert.equal(request.report, undefined);
+  });
+});
+
+test("問い合わせの取り下げはゴールあり・なしの両方を gRPC の WithdrawInquiry へ渡す", async () => {
+  await withServer({ withdrawInquiry: { inquiryId: "inquiry-standalone" } }, async (server) => {
+    const response = await postJson(postWithdraw, "/api/decisions/withdraw", {
+      serverId: "mini",
+      project: "fraktor-ng-rs",
+      inquiryId: "inquiry-standalone",
+      reason: " 不要になりました ",
+    });
+
+    assert.equal(response.status, 200);
+    assert.equal((await response.json()).ok, true);
+    assert.equal(server.requests.length, 1);
+    const call = server.requests[0]!;
+    assert.equal(call.method, "withdrawInquiry");
+    const request = call.request as {
+      serverId: string;
+      project: string;
+      goalId?: string;
+      inquiryId: string;
+      reason?: string;
+    };
+    assert.equal(request.serverId, "mini");
+    assert.equal(request.project, "fraktor-ng-rs");
+    assert.equal(request.goalId, undefined);
+    assert.equal(request.inquiryId, "inquiry-standalone");
+    assert.equal(request.reason, "不要になりました");
+  });
+
+  await withServer({ withdrawInquiry: { inquiryId: "inquiry-goal" } }, async (server) => {
+    const response = await postJson(postWithdraw, "/api/decisions/withdraw", {
+      serverId: "mini",
+      project: "takt",
+      goalId: "goal-1",
+      inquiryId: "inquiry-goal",
+    });
+
+    assert.equal(response.status, 200);
+    const request = server.requests[0]!.request as { goalId?: string; reason?: string };
+    assert.equal(request.goalId, "goal-1");
+    assert.equal(request.reason, undefined);
+  });
+});
+
+test("取り下げで inquiryId 欠落や非文字列の reason は 400 で gRPC を呼ばない", async () => {
+  await withServer({ withdrawInquiry: { inquiryId: "inquiry-standalone" } }, async (server) => {
+    const missingId = await postJson(postWithdraw, "/api/decisions/withdraw", {
+      serverId: "mini",
+      project: "esa",
+    });
+    assert.equal(missingId.status, 400);
+
+    const invalidReason = await postJson(postWithdraw, "/api/decisions/withdraw", {
+      serverId: "mini",
+      project: "esa",
+      inquiryId: "inquiry-1",
+      reason: 123,
+    });
+    assert.equal(invalidReason.status, 400);
+    assert.equal(server.requests.length, 0);
   });
 });
 
