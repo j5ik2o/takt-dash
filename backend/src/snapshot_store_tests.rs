@@ -6,8 +6,8 @@ use super::*;
 use crate::{
   config::{Config, Project, ServerMeta, Thresholds},
   domain::{
-    ConversationId, GoalId, InquiryId, PullRequestNumber, PullRequestState, RegistrationRevision, RunSlug,
-    ScreenReadLanes, ServerHost, SilentMinutes, StaleMinutes, TaskName,
+    ConversationId, GoalId, InquiryId, MergeablePrStaleMinutes, PullRequestNumber, PullRequestState,
+    RegistrationRevision, RunSlug, ScreenReadLanes, ServerHost, SilentMinutes, StaleMinutes, TaskName,
   },
   model::{
     ExecutionStatus, GoalEntry, GoalStatus, InquiryEntry, InquiryKind, InquiryRecipient, NotificationEntry,
@@ -46,6 +46,7 @@ fn sample_config(sqlite_path: PathBuf, host: ServerHost) -> Config {
     thresholds: Thresholds {
       pending_decision_stale_minutes: StaleMinutes::try_from(240).unwrap(),
       run_log_silent_minutes:         SilentMinutes::try_from(10).unwrap(),
+      mergeable_pr_stale_minutes:     MergeablePrStaleMinutes::try_from(120).unwrap(),
       connection_failure_count:       3,
       connection_delay_seconds:       120,
     },

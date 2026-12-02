@@ -199,6 +199,8 @@ const TOOL_ARGUMENTS = {
   takt_get_workflow: { required: ["cwd", "workflow"], optional: ["offset", "limit"] },
   // 書き込み系。実 takt-mcp（features/mcp/schemas.js ほか）の入力契約に合わせる。
   takt_answer_goal_question: { required: ["cwd", "goalId", "questionId", "answer"], optional: [] },
+  takt_withdraw_goal_question: { required: ["cwd", "goalId", "questionId"], optional: ["reason"] },
+  takt_withdraw_standalone_inquiry: { required: ["cwd", "id", "reason"], optional: [] },
   takt_list_goal_registration_proposals: { required: ["cwd"], optional: [] },
   takt_get_goal_registration_proposal: {
     required: ["cwd", "conversationId"],
@@ -238,8 +240,11 @@ const validateArguments = (name, args) => {
     }
   }
   // takt の入力契約では goalId は UUID（z.uuid()）。空文字や UUID 以外は拒否する。
-  if (name === "takt_answer_goal_question" && !UUID_PATTERN.test(args.goalId)) {
+  if ((name === "takt_answer_goal_question" || name === "takt_withdraw_goal_question") && !UUID_PATTERN.test(args.goalId)) {
     return "goalId は UUID で指定してください";
+  }
+  if (name === "takt_withdraw_standalone_inquiry" && (typeof args.reason !== "string" || args.reason.trim() === "")) {
+    return "reason は空でない文字列で指定してください";
   }
   return undefined;
 };
@@ -669,6 +674,10 @@ const handleToolCall = (name, args) => {
       );
     case "takt_answer_goal_question":
       return asText({ goalId: args.goalId, questionId: args.questionId, answer: args.answer });
+    case "takt_withdraw_goal_question":
+      return asText({ goalId: args.goalId, status: "created", questionId: args.questionId, questionStatus: "withdrawn" });
+    case "takt_withdraw_standalone_inquiry":
+      return asText({ inquiry: { id: args.id, status: "withdrawn", withdrawalReason: args.reason } });
     case "takt_list_goal_registration_proposals":
       // 実 takt-mcp と同じく、提案は最大1件の配列で返す。無ければ空配列。
       // `proposalsByCwd` があれば、道具は cwd でプロジェクトを選ぶ契約に合わせて

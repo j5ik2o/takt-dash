@@ -10,8 +10,8 @@ use takt_dash_backend::{
   config::{load_config, Config, Project, ServerMeta, Thresholds},
   conversation::{ConversationPaths, ConversationReader},
   domain::{
-    GoalId, PullRequestNumber, PullRequestState, RunSlug, ScreenReadLanes, ServerHost, SilentMinutes, StaleMinutes,
-    TaskName,
+    GoalId, MergeablePrStaleMinutes, PullRequestNumber, PullRequestState, RunSlug, ScreenReadLanes, ServerHost,
+    SilentMinutes, StaleMinutes, TaskName,
   },
   grpc::{ServiceDeps, TaktDashServiceImpl},
   mcp::McpClientRegistry,
@@ -50,6 +50,7 @@ fn test_config(sqlite_path: PathBuf, projects: Vec<Project>) -> Config {
     thresholds: Thresholds {
       pending_decision_stale_minutes: StaleMinutes::try_from(240).unwrap(),
       run_log_silent_minutes:         SilentMinutes::try_from(10).unwrap(),
+      mergeable_pr_stale_minutes:     MergeablePrStaleMinutes::try_from(120).unwrap(),
       connection_failure_count:       2,
       connection_delay_seconds:       60,
     },

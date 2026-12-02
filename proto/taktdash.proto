@@ -48,6 +48,9 @@ service TaktDashService {
   // 判断待ちの問い合わせへ回答する。回答の内容は問い合わせの種類に応じて text か report を使う。
   rpc AnswerInquiry(AnswerInquiryRequest) returns (AnswerInquiryResponse);
 
+  // 判断待ちの問い合わせを取り下げる。ゴールに属する質問と、ゴールに属さない問い合わせの両方に対応する。
+  rpc WithdrawInquiry(WithdrawInquiryRequest) returns (WithdrawInquiryResponse);
+
   // プルリクエストのマージを承認し、マージのタスクを依頼する。
   rpc ApproveGoalMerge(ApproveGoalMergeRequest) returns (ApproveGoalMergeResponse);
 
@@ -472,6 +475,20 @@ message PendingDecision {
 message AnomalyThresholds {
   int32 pending_decision_stale_minutes = 1;  // 判断待ちの滞留の基準（分）
   int32 run_log_silent_minutes = 2;          // ログの無音の基準（分）
+  // マージ可能 PR の滞留の基準（分）。旧 backend 互換のため optional とし、
+  // 新 backend は常に設定値を送出する。未設定時のみ frontend が後方互換の既定値（30 分）へ解決する（issue #135）。
+  optional int32 mergeable_pr_stale_minutes = 3;
+}
+
+// マージ可能な状態のまま滞留しているプルリクエストを表す（issue #135）。
+message StaleMergeablePullRequest {
+  string server_id = 1;                           // サーバー ID
+  string project = 2;                             // プロジェクト名
+  int64 number = 3;                               // プルリクエスト番号
+  string url = 4;                                 // プルリクエストの URL
+  string title = 5;                               // プルリクエストのタイトル
+  optional string goal_id = 6;                    // 紐づくゴール ID（ゴール非紐づけは省略）
+  google.protobuf.Timestamp mergeable_since = 7;  // 連続してマージ可能と確認した起点時刻
 }
 
 // ビルド元の情報を表す。
@@ -491,6 +508,8 @@ message DashboardState {
   AnomalyThresholds thresholds = 7;         // 異常判定の基準
   BuildInfo build_info = 8;                 // backend 自身のビルド元
   uint32 applied_refresh_interval_ms = 9;   // その送信で予定した間隔（0 は要求なし）
+  // マージ可能な状態のまま滞留しているプルリクエストの一覧（issue #135）。
+  repeated StaleMergeablePullRequest stale_mergeable_prs = 10;
 }
 
 // 概要の取得を要求する。
@@ -853,6 +872,25 @@ message AnswerInquiryRequest {
 // 問い合わせへの回答への応答を表す。
 message AnswerInquiryResponse {
   string inquiry_id = 1;                             // 受け付けた回答の対象の識別子
+}
+
+// 問い合わせの取り下げを要求する。
+//
+// 取り下げは、判断待ちの一覧（GetPendingDecisions、WatchState）にある問い合わせにだけ送る。一覧に無い
+// inquiry_id は NOT_FOUND で断る。goal_id を指定したときは、一覧の判断待ちが持つゴールと照合し、
+// 食い違えば takt へ送らずに FAILED_PRECONDITION で断る。
+message WithdrawInquiryRequest {
+  string server_id = 1;                              // サーバー
+  string project = 2;                                // プロジェクト
+  optional string goal_id = 3;                       // ゴール ID（省略すると判断待ちの一覧から引き当てる。指定するなら一覧のゴールと同じ値）
+  string inquiry_id = 4;                             // 問い合わせの識別子（判断待ちの inquiry_id）
+  optional string reason = 5;                        // 取り下げの理由（省略可。ゴールに属さない問い合わせで省略したときは既定の理由を使う）
+  optional string idempotency_key = 6;               // 重複を防ぐ鍵（省略可）
+}
+
+// 問い合わせの取り下げへの応答を表す。
+message WithdrawInquiryResponse {
+  string inquiry_id = 1;                             // 受け付けた取り下げの対象の識別子
 }
 
 // プルリクエストのマージの承認を要求する。

@@ -52,6 +52,7 @@ export type RunStatus = number & { readonly __brand: "RunStatus" };
 export type PendingDecisionType = number & { readonly __brand: "PendingDecisionType" };
 export type StaleMinutes = number & { readonly __brand: "StaleMinutes" };
 export type SilentMinutes = number & { readonly __brand: "SilentMinutes" };
+export type MergeablePrStaleMinutes = number & { readonly __brand: "MergeablePrStaleMinutes" };
 export type ReportFilename = string & { readonly __brand: "ReportFilename" };
 export type InstructionId = number & { readonly __brand: "InstructionId" };
 
@@ -59,6 +60,7 @@ export type InstructionId = number & { readonly __brand: "InstructionId" };
 export type ValidatedAnomalyThresholds = {
   pendingDecisionStaleMinutes: StaleMinutes;
   runLogSilentMinutes: SilentMinutes;
+  mergeablePrStaleMinutes: MergeablePrStaleMinutes;
 };
 
 const ASCII_CONTROL = /[\u0000-\u001f\u007f]/;
@@ -159,3 +161,6 @@ export const toStaleMinutes = (value: unknown): StaleMinutes =>
 
 export const toSilentMinutes = (value: unknown): SilentMinutes =>
   boundedInteger("無音の閾値", value, 0, I32_MAX) as SilentMinutes;
+
+export const toMergeablePrStaleMinutes = (value: unknown): MergeablePrStaleMinutes =>
+  boundedInteger("マージ可能 PR 滞留の閾値", value, 0, I32_MAX) as MergeablePrStaleMinutes;

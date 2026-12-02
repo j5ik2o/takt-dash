@@ -1,21 +1,24 @@
 import type {
   AnomalyThresholds,
   DashboardState,
-  ExecutionStatus,
-  Goal,
-  GoalStatus,
   PendingDecision,
   Server,
-  TaskStatus,
 } from "../proto/taktdash";
 import { projectKey, toRunView, type RunInput, type RunView } from "./run-view";
 import { goalSection } from "./goal-badge";
 import { isHighHostLoad } from "./host-load";
 import { summarizeRestoredCache, type RestoredCacheSummary } from "./restored-cache";
+import {
+  buildStaleMergeablePrViews,
+  LEGACY_DEFAULT_MERGEABLE_PR_STALE_MINUTES,
+  type StaleMergeablePrInput,
+  type StaleMergeablePrView,
+} from "./pull-request";
 import { readCoverage, partialReadSummary, type ReadCoverage } from "./read-coverage";
 import { summarizeOverviewProjects, type OverviewProjectInput, type OverviewProjectView } from "./overview-projects";
 import type { ProjectLike } from "./project-like";
 import {
+  toMergeablePrStaleMinutes,
   toRunCount,
   toSilentMinutes,
   toStaleMinutes,
@@ -23,21 +26,25 @@ import {
   type RunLimit,
   type ValidatedAnomalyThresholds,
 } from "./domain-primitives";
-import {
-  CONNECTION_STATE,
-  EXECUTION_STATUS,
-  GOAL_STATUS,
-  PENDING_DECISION_TYPE,
-  TASK_STATUS,
-} from "./proto-values";
+import { CONNECTION_STATE, PENDING_DECISION_TYPE } from "./proto-values";
 
 export { projectKey, toRunView, type RunInput } from "./run-view";
+export {
+  goalStatusLabel,
+  executionStatusLabel,
+  taskStatusLabel,
+  isHumanMergeWaiting,
+  mergeTaskFailureNote,
+  pendingDecisionMergeFailureNote,
+} from "./goal-labels";
 
-// 判断待ちの滞留とログの無音の既定値。要件定義 2.7 節の値で、backend が proto の
-// AnomalyThresholds を返さないときだけ使う。値を決める場所はここ1か所に閉じる。
+// 判断待ちの滞留・ログの無音・マージ可能 PR 滞留の互換既定値。backend が proto の
+// AnomalyThresholds を返さない（旧 backend 互換）ときだけ使う。新 backend では
+// backend の既定値・設定値が常に配信される。
 export const DEFAULT_ANOMALY_THRESHOLDS: ValidatedAnomalyThresholds = {
   pendingDecisionStaleMinutes: toStaleMinutes(240),
   runLogSilentMinutes: toSilentMinutes(10),
+  mergeablePrStaleMinutes: toMergeablePrStaleMinutes(LEGACY_DEFAULT_MERGEABLE_PR_STALE_MINUTES),
 };
 
 // proto の閾値があればそれを検証して使い、無い応答だけ既定値へ解決する。全画面がこの関数を
@@ -51,6 +58,9 @@ export function resolveThresholds(
   return {
     pendingDecisionStaleMinutes: toStaleMinutes(thresholds.pendingDecisionStaleMinutes),
     runLogSilentMinutes: toSilentMinutes(thresholds.runLogSilentMinutes),
+    mergeablePrStaleMinutes: toMergeablePrStaleMinutes(
+      thresholds.mergeablePrStaleMinutes ?? LEGACY_DEFAULT_MERGEABLE_PR_STALE_MINUTES,
+    ),
   };
 }
 
@@ -105,6 +115,7 @@ export type OverviewView = {
   pendingCounts: PendingCounts;
   pendingDecisions: PendingDecisionView[];
   restoredCache: RestoredCacheSummary;
+  staleMergeablePrs: StaleMergeablePrView[];
 };
 
 export type SortOptions = {
@@ -113,10 +124,14 @@ export type SortOptions = {
 
 // 概要と判断待ちの表示は、SSE の JSON 復元結果・RSC の proto 初期状態・proto の応答の
 // いずれも同じ関数へ渡せるようにする。未指定を許す runs / pendingDecisions だけを入力型で表す。
-export type OverviewStateInput = Omit<DashboardState, "runs" | "pendingDecisions" | "projects"> & {
+export type OverviewStateInput = Omit<
+  DashboardState,
+  "runs" | "pendingDecisions" | "projects" | "staleMergeablePrs"
+> & {
   projects: readonly OverviewProjectInput[];
   runs: readonly RunInput[];
   pendingDecisions: readonly PendingDecisionInput[];
+  staleMergeablePrs?: readonly StaleMergeablePrInput[];
 };
 
 export type DecisionsStateInput = {
@@ -287,6 +302,7 @@ export function buildOverviewView(state: OverviewStateInput, now: Date, snapshot
   const projectSummary = summarizeOverviewProjects(state.projects, runs);
   const silentRunCount = runs.filter((run) => run.state === "warn").length;
   const pendingCounts = summarizePendingDecisions(pendingDecisions);
+  const staleMergeablePrs = buildStaleMergeablePrViews(state.staleMergeablePrs, now);
   const readAt = state.readAt;
   return {
     snapshotLoaded,
@@ -307,99 +323,11 @@ export function buildOverviewView(state: OverviewStateInput, now: Date, snapshot
       unresponsiveServers.length > 0 ||
       unresponsiveProjects.length > 0 ||
       highLoadServers.length > 0 ||
-      silentRunCount > 0,
+      silentRunCount > 0 ||
+      staleMergeablePrs.length > 0,
     pendingCounts,
     pendingDecisions,
     restoredCache: summarizeRestoredCache(state.projects),
+    staleMergeablePrs,
   };
-}
-
-export const goalStatusLabel = (status: GoalStatus): string => {
-  switch (status) {
-    case GOAL_STATUS.CREATED:
-      return "作成済み";
-    case GOAL_STATUS.AWAITING_MERGE:
-      return "人のマージ待ち";
-    case GOAL_STATUS.COMPLETED:
-      return "完了";
-    default:
-      return "不明";
-  }
-};
-
-export const executionStatusLabel = (status: ExecutionStatus): string => {
-  switch (status) {
-    case EXECUTION_STATUS.ACTIVE:
-      return "稼働中";
-    case EXECUTION_STATUS.PAUSED:
-      return "一時停止中";
-    case EXECUTION_STATUS.ABORTED:
-      return "中止";
-    default:
-      return "不明";
-  }
-};
-
-export const taskStatusLabel = (status: TaskStatus): string => {
-  switch (status) {
-    case TASK_STATUS.PENDING:
-      return "未着手";
-    case TASK_STATUS.RUNNING:
-      return "実行中";
-    case TASK_STATUS.COMPLETED:
-      return "完了";
-    case TASK_STATUS.FAILED:
-      return "失敗";
-    case TASK_STATUS.EXCEEDED:
-      return "上限超過";
-    case TASK_STATUS.PR_FAILED:
-      return "PR 失敗";
-    default:
-      return "不明";
-  }
-};
-
-// 仕上げタスクの末尾状態だけで人のマージ待ちかどうかを判定する。通常タスクの pending/running は
-// 判定に影響しない。awaiting_merge で、末尾が未着手・実行中でなければ人のマージ待ちになる。
-// 失敗・上限超過・PR 作成失敗は、仕上げが止まって人の判断が要る状態として含める（issue #231）。
-export function isHumanMergeWaiting(goal: Goal): boolean {
-  if (goal.status !== GOAL_STATUS.AWAITING_MERGE) {
-    return false;
-  }
-  return goal.mergeTaskLast !== TASK_STATUS.PENDING && goal.mergeTaskLast !== TASK_STATUS.RUNNING;
-}
-
-// 仕上げタスクの末尾状態が失敗系のときに、仕上げが止まった理由を示す文面を返す。
-// ゴール一覧のカードと判断待ちのカードで同じ文面を使うため、末尾状態だけから決める。
-const mergeTaskFailureNoteForLast = (mergeTaskLast: TaskStatus | undefined): string | undefined => {
-  switch (mergeTaskLast) {
-    case TASK_STATUS.FAILED:
-      return "仕上げタスクが失敗しました。";
-    case TASK_STATUS.EXCEEDED:
-      return "仕上げタスクが上限超過で止まりました。";
-    case TASK_STATUS.PR_FAILED:
-      return "仕上げタスクのプルリクエスト作成が失敗しました。";
-    default:
-      return undefined;
-  }
-};
-
-// 仕上げタスクが失敗系の状態で終わったことを示す文面（issue #231）。人のマージ待ちとして
-// 出すときに、仕上げが止まった理由が分かるようにする。awaiting_merge でないゴールと、
-// 失敗系でない末尾状態では undefined を返す。
-export function mergeTaskFailureNote(goal: Goal): string | undefined {
-  if (goal.status !== GOAL_STATUS.AWAITING_MERGE) {
-    return undefined;
-  }
-  return mergeTaskFailureNoteForLast(goal.mergeTaskLast);
-}
-
-// 判断待ちのカードに出す、仕上げタスクの失敗を示す文面（issue #231）。マージ待ちの項目で、
-// 仕上げタスクが失敗系の状態で終わったときだけ返す。それ以外の種別と末尾状態では
-// undefined を返す。
-export function pendingDecisionMergeFailureNote(decision: PendingDecision): string | undefined {
-  if (decision.type !== PENDING_DECISION_TYPE.AWAITING_MERGE) {
-    return undefined;
-  }
-  return mergeTaskFailureNoteForLast(decision.mergeTaskLast);
 }

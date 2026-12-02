@@ -27,9 +27,12 @@ use crate::{
   takt_dash::v1::{
     AnswerInquiryRequest, AnswerInquiryResponse, ApproveGoalMergeRequest, ApproveGoalMergeResponse,
     ApproveGoalRegistrationRequest, ApproveGoalRegistrationResponse, OperationAnswerReport,
-    RejectGoalRegistrationRequest, RejectGoalRegistrationResponse,
+    RejectGoalRegistrationRequest, RejectGoalRegistrationResponse, WithdrawInquiryRequest, WithdrawInquiryResponse,
   },
 };
+
+/// ゴールに属さない問い合わせの取り下げで、理由が省略されたときに takt へ渡す既定の理由。
+const DEFAULT_WITHDRAW_REASON: &str = "ダッシュボードから取り下げました";
 
 impl TaktDashServiceImpl {
   /// AnswerInquiry の入力を検証し、takt_answer_goal_question を呼ぶ書き込みを組み立てる。
@@ -126,6 +129,99 @@ impl TaktDashServiceImpl {
       answered?;
       lane.record_write();
       Ok(AnswerInquiryResponse { inquiry_id: question_id.as_str().to_owned() })
+    })
+  }
+
+  /// WithdrawInquiry の入力を検証し、takt_withdraw_goal_question または
+  /// takt_withdraw_standalone_inquiry を呼ぶ書き込みを組み立てる。
+  pub(super) fn prepare_withdraw(
+    &self,
+    request: WithdrawInquiryRequest,
+  ) -> Result<impl Future<Output = Result<WithdrawInquiryResponse, WriteFailure>> + Send + 'static, Status> {
+    if request.inquiry_id.trim().is_empty() {
+      return Err(Status::invalid_argument("inquiry_id が空です。"));
+    }
+    if request.server_id.trim().is_empty() {
+      return Err(Status::invalid_argument("server_id が空です。"));
+    }
+    if request.project.trim().is_empty() {
+      return Err(Status::invalid_argument("project が空です。"));
+    }
+    let matches: Vec<model::PendingDecision> = self
+      .store
+      .pending_decisions(self.now(), model::PendingDecisionFilter::Inquiry)
+      .into_iter()
+      .filter(|decision| {
+        decision.server_id == request.server_id
+          && decision.project == request.project
+          && decision.inquiry_id.as_ref().map(InquiryId::as_str) == Some(request.inquiry_id.as_str())
+      })
+      .collect();
+    let pending = match matches.len() {
+      | 0 => {
+        return Err(Status::not_found(format!(
+          "問い合わせ {} はサーバー {} のプロジェクト {} にありません。",
+          request.inquiry_id, request.server_id, request.project
+        )));
+      },
+      | 1 => matches.into_iter().next().expect("1件の一致を取り出せます"),
+      | _ => {
+        return Err(Status::invalid_argument(format!(
+          "問い合わせ {} はサーバー {} のプロジェクト {} 内で一意に特定できません。",
+          request.inquiry_id, request.server_id, request.project
+        )));
+      },
+    };
+    let requested_goal_id = request
+      .goal_id
+      .as_deref()
+      .filter(|goal_id| !goal_id.trim().is_empty())
+      .map(GoalId::try_from)
+      .transpose()
+      .map_err(|error| Status::invalid_argument(format!("goal_id が不正です: {error}")))?;
+    let pending_goal_id = pending
+      .goal_id
+      .as_deref()
+      .filter(|goal_id| !goal_id.trim().is_empty())
+      .map(GoalId::try_from)
+      .transpose()
+      .map_err(|error| Status::internal(format!("状態ストアの goal_id が不正です: {error}")))?;
+    if requested_goal_id.as_ref().is_some_and(|requested| Some(requested) != pending_goal_id.as_ref()) {
+      return Err(Status::failed_precondition(format!(
+        "問い合わせ {} は、指定されたゴールの判断待ちではありません。画面を読み込み直してから、もう一度操作してください。",
+        request.inquiry_id
+      )));
+    }
+    let reason = request.reason.as_deref().map(str::trim).filter(|text| !text.is_empty()).map(str::to_owned);
+    let inquiry_id = InquiryId::try_from(request.inquiry_id.as_str())
+      .map_err(|error| Status::invalid_argument(format!("inquiry_id が不正です: {error}")))?;
+    let server_id = ServerId::try_from(request.server_id.as_str())
+      .map_err(|error| Status::invalid_argument(format!("server_id が不正です: {error}")))?;
+    let project = ProjectName::try_from(request.project.as_str())
+      .map_err(|error| Status::invalid_argument(format!("project が不正です: {error}")))?;
+    let lane = self.write_lane(self.resolve_write_target(&server_id, &project)?);
+    let store = self.store.clone();
+    Ok(async move {
+      let _write_gate = lane.gate().await;
+      let mut source = lane.connected_source().await?;
+      if let Some(goal_id) = pending_goal_id {
+        let withdrawn = source
+          .withdraw_goal_question(&lane.resolved.cwd, &goal_id, &inquiry_id, reason.as_deref())
+          .await
+          .map_err(write_failure);
+        if !matches!(withdrawn, Err(WriteFailure::Failed(_))) {
+          store.invalidate_goal_questions(lane.resolved.project.as_str(), goal_id);
+        }
+        withdrawn?;
+      } else {
+        let standalone_reason = reason.as_deref().unwrap_or(DEFAULT_WITHDRAW_REASON);
+        source
+          .withdraw_standalone_inquiry(&lane.resolved.cwd, &inquiry_id, standalone_reason)
+          .await
+          .map_err(write_failure)?;
+      }
+      lane.record_write();
+      Ok(WithdrawInquiryResponse { inquiry_id: inquiry_id.as_str().to_owned() })
     })
   }
 

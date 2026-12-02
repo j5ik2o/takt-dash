@@ -36,9 +36,14 @@ pub(super) fn sample_overview() -> DashboardState {
     goals: sample_overview_goals(),
     runs: sample_overview_runs(),
     pending_decisions: sample_overview_pending_decisions(),
-    thresholds: Some(v1::AnomalyThresholds { pending_decision_stale_minutes: 240, run_log_silent_minutes: 10 }),
+    thresholds: Some(v1::AnomalyThresholds {
+      pending_decision_stale_minutes: 240,
+      run_log_silent_minutes:         10,
+      mergeable_pr_stale_minutes:     Some(30),
+    }),
     build_info: None,
     applied_refresh_interval_ms: 0,
+    stale_mergeable_prs: Vec::new(),
   }
 }
 

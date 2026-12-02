@@ -16,6 +16,7 @@ use crate::{
   config::{Project, ServerMeta, Thresholds},
   domain::{GoalId, ProjectName, PullRequestNumber, PullRequestState, RunSlug, ServerHost, ServerId},
   host_load::HostLoadSample,
+  mergeable_pr::{OpenPullRequestCandidate, ProjectMergeablePrState, StaleMergeablePr},
   model::{
     ConnectionState, ConnectionTransition, GoalStatus, InquiryRecipient, PendingDecision, PendingDecisionFilter,
     PendingDecisionType, ProjectSnapshot, ProjectView, RegistrationProposalEntry, RunEntry, TaskEntry,
@@ -180,6 +181,8 @@ struct StoreInner {
   /// プロジェクトごとのリセット世代番号。所属や接続先が変わるたびに進み、
   /// `Local → Remote → Local` の往復でも gRPC 側の旧取っ手を破棄させる（issue #281）。
   project_generations: BTreeMap<String, u64>,
+  /// プロジェクトごとのマージ可能 PR 追跡状態（issue #135）。
+  mergeable_prs:       BTreeMap<String, ProjectMergeablePrState>,
 }
 
 impl StateStore {
@@ -201,6 +204,7 @@ impl StateStore {
         terminations: BTreeMap::new(),
         workflow_progress: BTreeMap::new(),
         project_generations: BTreeMap::new(),
+        mergeable_prs: BTreeMap::new(),
       })),
     }
   }
@@ -245,9 +249,23 @@ impl StateStore {
     slot.consecutive_failures = 0;
     slot.unresponsive_since = None;
     slot.last_read_at = Some(read_at);
+    let closed_prs: Vec<PullRequestNumber> = snapshot
+      .goals
+      .iter()
+      .filter_map(|goal| {
+        (goal.pull_request_state.is_some_and(PullRequestState::is_closed)).then_some(goal.pull_request_number).flatten()
+      })
+      .collect();
     slot.snapshot = Some(snapshot);
     slot.restored_saved_at = None;
     slot.restored_authority_scope = None;
+    if !closed_prs.is_empty() {
+      if let Some(state) = inner.mergeable_prs.get_mut(project) {
+        for number in closed_prs {
+          state.evict_closed(number);
+        }
+      }
+    }
     Some(transition)
   }
 
@@ -364,6 +382,9 @@ impl StateStore {
     inner.questions_to_reread.retain(|name, _| wanted.contains(&name.as_str()));
     inner.terminations.retain(|name, _| wanted.contains(&name.as_str()));
     inner.workflow_progress.retain(|(_, project, _), _| wanted.contains(&project.as_str()));
+    inner
+      .mergeable_prs
+      .retain(|name, _| projects.iter().any(|project| project.name == *name && project.host.is_local()));
     for project in &projects {
       inner.slots.entry(project.name.clone()).or_insert_with(ProjectSlot::unread);
     }
@@ -391,7 +412,86 @@ impl StateStore {
     let record = inner.terminations.entry(project.to_owned()).or_default().entry(goal_id).or_default();
     if let Some(confirmed) = pull_request {
       record.pull_request = Some(confirmed);
+      if confirmed.state.is_closed() {
+        if let Some(state) = inner.mergeable_prs.get_mut(project) {
+          state.evict_closed(confirmed.number);
+        }
+      }
     }
+  }
+
+  pub fn record_mergeable_pr_probe_success(
+    &self,
+    project: &str,
+    prs: &[OpenPullRequestCandidate],
+    observed_at: DateTime<Utc>,
+  ) {
+    let mut inner = self.inner.lock().expect("状態ストアのロックが壊れています");
+    inner.mergeable_prs.entry(project.to_owned()).or_default().apply_probe_success(prs, observed_at);
+  }
+
+  pub fn record_mergeable_pr_probe_failure(&self, project: &str) {
+    let mut inner = self.inner.lock().expect("状態ストアのロックが壊れています");
+    inner.mergeable_prs.entry(project.to_owned()).or_default().apply_probe_failure();
+  }
+
+  pub fn evict_expired_mergeable_prs(&self, now: DateTime<Utc>) {
+    let mut inner = self.inner.lock().expect("状態ストアのロックが壊れています");
+    for state in inner.mergeable_prs.values_mut() {
+      state.evict_expired_during_backoff(now);
+    }
+  }
+
+  pub fn clear_mergeable_prs(&self, project: &str) {
+    let mut inner = self.inner.lock().expect("状態ストアのロックが壊れています");
+    inner.mergeable_prs.remove(project);
+  }
+
+  pub fn has_tracked_mergeable_prs(&self) -> bool {
+    let inner = self.inner.lock().expect("状態ストアのロックが壊れています");
+    inner.mergeable_prs.values().any(|state| !state.tracked.is_empty())
+  }
+
+  pub fn stale_mergeable_prs_for_project(&self, project: &str, now: DateTime<Utc>) -> Vec<StaleMergeablePr> {
+    let inner = self.inner.lock().expect("状態ストアのロックが壊れています");
+    let Some(project_cfg) = inner.projects.iter().find(|entry| entry.name == project) else {
+      return Vec::new();
+    };
+    let Some(state) = inner.mergeable_prs.get(project) else {
+      return Vec::new();
+    };
+    let goals = inner
+      .slots
+      .get(project)
+      .and_then(|slot| slot.snapshot.as_ref())
+      .map(|snapshot| snapshot.goals.as_slice())
+      .unwrap_or(&[]);
+    state.stale_prs(&project_cfg.server, &project_cfg.name, goals, inner.thresholds.mergeable_pr_stale_minutes, now)
+  }
+
+  pub fn stale_mergeable_prs(&self, now: DateTime<Utc>) -> Vec<StaleMergeablePr> {
+    let inner = self.inner.lock().expect("状態ストアのロックが壊れています");
+    let threshold = inner.thresholds.mergeable_pr_stale_minutes;
+    let mut result = Vec::new();
+    for project_cfg in &inner.projects {
+      let Some(state) = inner.mergeable_prs.get(&project_cfg.name) else {
+        continue;
+      };
+      let goals = inner
+        .slots
+        .get(&project_cfg.name)
+        .and_then(|slot| slot.snapshot.as_ref())
+        .map(|snapshot| snapshot.goals.as_slice())
+        .unwrap_or(&[]);
+      result.extend(state.stale_prs(&project_cfg.server, &project_cfg.name, goals, threshold, now));
+    }
+    result.sort_by(|a, b| {
+      a.mergeable_since
+        .cmp(&b.mergeable_since)
+        .then_with(|| a.project.cmp(&b.project))
+        .then_with(|| a.number.cmp(&b.number))
+    });
+    result
   }
 
   /// プロジェクトの自動終了の記録を、渡した内容へ戻す。出来事の記録に失敗して

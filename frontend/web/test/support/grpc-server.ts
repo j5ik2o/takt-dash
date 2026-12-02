@@ -28,6 +28,8 @@ import {
   type RejectGoalRegistrationRequest,
   type RejectGoalRegistrationResponse,
   type WatchStateRequest,
+  type WithdrawInquiryRequest,
+  type WithdrawInquiryResponse,
 } from "../../src/proto/taktdash.ts";
 
 export type ServerError = { code: grpc.status; details: string; metadata?: grpc.Metadata };
@@ -35,6 +37,7 @@ export type ServerError = { code: grpc.status; details: string; metadata?: grpc.
 // 書き込み系 RPC の呼び出しを、メソッド名と送られたリクエストで記録する。
 export type WriteMethod =
   | "answerInquiry"
+  | "withdrawInquiry"
   | "approveGoalMerge"
   | "approveGoalRegistration"
   | "rejectGoalRegistration";
@@ -59,6 +62,7 @@ export type ServerBehavior = {
   onGetGoalDetail?: (request: GetGoalDetailRequest) => void;
   onGetTaskDetail?: (request: GetTaskDetailRequest) => void;
   answerInquiry?: AnswerInquiryResponse | ServerError;
+  withdrawInquiry?: WithdrawInquiryResponse | ServerError;
   approveGoalMerge?: ApproveGoalMergeResponse | ServerError;
   approveGoalRegistration?: ApproveGoalRegistrationResponse | ServerError;
   rejectGoalRegistration?: RejectGoalRegistrationResponse | ServerError;
@@ -349,6 +353,14 @@ export async function startTaktDashServer(behavior: ServerBehavior): Promise<Run
       behavior.calls?.push("AnswerInquiry");
       requests.push({ method: "answerInquiry", request: call.request });
       respondAfterDelay(behavior.writeDelayMs, call, () => respondUnary(behavior.answerInquiry, callback));
+    },
+    withdrawInquiry: (
+      call: grpc.ServerUnaryCall<WithdrawInquiryRequest, WithdrawInquiryResponse>,
+      callback: grpc.sendUnaryData<WithdrawInquiryResponse>,
+    ) => {
+      behavior.calls?.push("WithdrawInquiry");
+      requests.push({ method: "withdrawInquiry", request: call.request });
+      respondAfterDelay(behavior.writeDelayMs, call, () => respondUnary(behavior.withdrawInquiry, callback));
     },
     approveGoalMerge: (
       call: grpc.ServerUnaryCall<ApproveGoalMergeRequest, ApproveGoalMergeResponse>,

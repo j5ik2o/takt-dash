@@ -263,6 +263,13 @@ impl v1::takt_dash_service_server::TaktDashService for DummyService {
     Ok(Response::new(v1::AnswerInquiryResponse { inquiry_id: self.config.answer_inquiry_id.clone() }))
   }
 
+  async fn withdraw_inquiry(
+    &self,
+    _request: Request<v1::WithdrawInquiryRequest>,
+  ) -> Result<Response<v1::WithdrawInquiryResponse>, Status> {
+    Err(Status::unimplemented("このダミーサーバーは WithdrawInquiry を提供しません。"))
+  }
+
   async fn approve_goal_merge(
     &self,
     request: Request<v1::ApproveGoalMergeRequest>,
@@ -812,9 +819,14 @@ fn pending_state() -> v1::DashboardState {
         body_truncated:  false,
       },
     ],
-    thresholds: Some(v1::AnomalyThresholds { pending_decision_stale_minutes: 240, run_log_silent_minutes: 10 }),
+    thresholds: Some(v1::AnomalyThresholds {
+      pending_decision_stale_minutes: 240,
+      run_log_silent_minutes:         10,
+      mergeable_pr_stale_minutes:     Some(30),
+    }),
     build_info: None,
     applied_refresh_interval_ms: 0,
+    stale_mergeable_prs: Vec::new(),
   }
 }
 

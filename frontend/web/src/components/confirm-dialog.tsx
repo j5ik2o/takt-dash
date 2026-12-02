@@ -129,7 +129,7 @@ function useDialogFocusRecovery(
   }, [disconnected, dialogRef, headingRef]);
 }
 
-function ConfirmDialog({ dialog, title, message, details, confirmLabel, busy, disconnected, onAction }: ConfirmDialogProps): ReactElement {
+export function ConfirmDialog({ dialog, title, message, details, confirmLabel, busy, disconnected, onAction }: ConfirmDialogProps): ReactElement {
   const headingId = useId();
   const headingRef = useRef<HTMLHeadingElement>(null);
   const dialogRef = useRef<HTMLDivElement>(null);
@@ -308,10 +308,26 @@ export const DIALOG_TRIGGERS = {
   operation: [
     { dialog: "answer-report-completed", label: "実施した" },
     { dialog: "answer-report-unable", label: "対応できない" },
+    { dialog: "withdraw", label: "取り下げる" },
   ],
+  withdraw: [{ dialog: "withdraw", label: "取り下げる" }],
 } as const satisfies Record<string, DialogTrigger[]>;
 
-type DialogGroup = "merge" | "goal-registration" | "operation";
+type DialogGroup = "merge" | "goal-registration" | "operation" | "withdraw";
+
+export function withdrawConfirmDialog(decision: PendingDecision): ConfirmDialogConfig {
+  const details: ConfirmDialogDetail[] = [{ label: "プロジェクト", value: decision.project }];
+  if (decision.goalId) {
+    details.push({ label: "ゴール", value: decision.goalId });
+  }
+  return {
+    dialog: "withdraw",
+    title: "問い合わせの取り下げ",
+    details,
+    message: "この問い合わせを取り下げます。よろしいですか。",
+    confirmLabel: "取り下げる",
+  };
+}
 
 // ゴール登録の対象。登録案の名前は本文の最初の1文（goalHeading）で、本文が空なら行を出さない。
 function registrationDetails(decision: PendingDecision): ConfirmDialogDetail[] {
@@ -351,6 +367,9 @@ export function buildConfirmDialogs(
       },
     ];
   }
+  if (group === "withdraw") {
+    return [withdrawConfirmDialog(decision)];
+  }
   if (group === "operation") {
     return [
       {
@@ -367,6 +386,7 @@ export function buildConfirmDialogs(
         message: "作業の依頼に「対応できない」と回答します。よろしいですか。",
         confirmLabel: "対応できない",
       },
+      withdrawConfirmDialog(decision),
     ];
   }
   const revision =
@@ -408,6 +428,7 @@ type DialogActionSectionProps = {
   active: DialogKind | null;
   descriptionId: string;
   targetLabel: string;
+  note?: string;
   busy: boolean;
   disconnected: boolean;
   triggerRefs: RefObject<Record<DialogKind, HTMLButtonElement | null>>;
@@ -422,6 +443,7 @@ export function DialogActionSection({
   active,
   descriptionId,
   targetLabel,
+  note,
   busy,
   disconnected,
   triggerRefs,
@@ -431,6 +453,7 @@ export function DialogActionSection({
   return (
     <div className="actions">
       <DecisionTargetDescription id={descriptionId} targetLabel={targetLabel} />
+      {note === undefined ? null : <p className="note">{note}</p>}
       {triggers.map(({ dialog, label }) => (
         <button
           key={dialog}

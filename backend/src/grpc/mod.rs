@@ -66,7 +66,7 @@ use crate::{
     GetRunDetailRequest, GetRunDetailResponse, GetRunUpdatesRequest, GetRunUpdatesResponse, GetTaskDetailRequest,
     GetTaskDetailResponse, GoalRegistrationProposal, ListGoalRegistrationProposalsRequest,
     ListGoalRegistrationProposalsResponse, RejectGoalRegistrationRequest, RejectGoalRegistrationResponse, Run,
-    RunInstruction, WatchStateRequest,
+    RunInstruction, WatchStateRequest, WithdrawInquiryRequest, WithdrawInquiryResponse,
   },
 };
 
@@ -984,6 +984,15 @@ impl v1::takt_dash_service_server::TaktDashService for TaktDashServiceImpl {
     let request = request.into_inner();
     let key = idempotency_key(&request.idempotency_key)?;
     self.write_ledger.run("AnswerInquiry", key, &request, || self.prepare_answer(request.clone())).await
+  }
+
+  async fn withdraw_inquiry(
+    &self,
+    request: Request<WithdrawInquiryRequest>,
+  ) -> Result<Response<WithdrawInquiryResponse>, Status> {
+    let request = request.into_inner();
+    let key = idempotency_key(&request.idempotency_key)?;
+    self.write_ledger.run("WithdrawInquiry", key, &request, || self.prepare_withdraw(request.clone())).await
   }
 
   async fn approve_goal_merge(
