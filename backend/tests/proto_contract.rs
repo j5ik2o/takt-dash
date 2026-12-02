@@ -135,7 +135,11 @@ fn generated_dashboard_state_carries_the_read_state() {
       write_only:   false,
       host_load:    None,
     }],
-    thresholds: Some(v1::AnomalyThresholds { pending_decision_stale_minutes: 240, run_log_silent_minutes: 10 }),
+    thresholds: Some(v1::AnomalyThresholds {
+      pending_decision_stale_minutes: 240,
+      run_log_silent_minutes:         10,
+      mergeable_pr_stale_minutes:     Some(30),
+    }),
     ..Default::default()
   };
 
@@ -322,7 +326,8 @@ fn proto_declares_applied_refresh_interval_after_build_info_on_dashboard_state()
       "AnomalyThresholds thresholds = 7;",
       "BuildInfo build_info = 8;",
       "uint32 applied_refresh_interval_ms = 9;",
+      "repeated StaleMergeablePullRequest stale_mergeable_prs = 10;",
     ],
-    "DashboardState は既存の 1〜8 番を保ち、9 番に uint32 applied_refresh_interval_ms を持つ必要があります"
+    "DashboardState は既存の 1〜9 番を保ち、10 番に repeated StaleMergeablePullRequest stale_mergeable_prs を持つ必要があります"
   );
 }

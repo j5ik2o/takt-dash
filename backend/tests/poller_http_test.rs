@@ -89,6 +89,8 @@ impl Harness {
     let store = Arc::new(StateStore::new(servers, projects, Thresholds {
       pending_decision_stale_minutes: StaleMinutes::try_from(240).expect("テストの閾値は有効です"),
       run_log_silent_minutes:         SilentMinutes::try_from(10).expect("テストの閾値は有効です"),
+      mergeable_pr_stale_minutes:     takt_dash_backend::domain::MergeablePrStaleMinutes::try_from(30)
+        .expect("テストの閾値は有効です"),
       connection_failure_count:       3,
       connection_delay_seconds:       120,
     }));
@@ -144,6 +146,8 @@ impl Harness {
     let store = Arc::new(StateStore::new(servers, projects, Thresholds {
       pending_decision_stale_minutes: StaleMinutes::try_from(240).expect("テストの閾値は有効です"),
       run_log_silent_minutes:         SilentMinutes::try_from(10).expect("テストの閾値は有効です"),
+      mergeable_pr_stale_minutes:     takt_dash_backend::domain::MergeablePrStaleMinutes::try_from(30)
+        .expect("テストの閾値は有効です"),
       connection_failure_count:       3,
       connection_delay_seconds:       120,
     }));
@@ -204,6 +208,8 @@ impl Harness {
     let store = Arc::new(StateStore::new(servers, projects, Thresholds {
       pending_decision_stale_minutes: StaleMinutes::try_from(240).expect("テストの閾値は有効です"),
       run_log_silent_minutes:         SilentMinutes::try_from(10).expect("テストの閾値は有効です"),
+      mergeable_pr_stale_minutes:     takt_dash_backend::domain::MergeablePrStaleMinutes::try_from(30)
+        .expect("テストの閾値は有効です"),
       connection_failure_count:       3,
       connection_delay_seconds:       120,
     }));

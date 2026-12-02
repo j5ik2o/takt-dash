@@ -448,6 +448,7 @@ macro_rules! minutes_value {
 
 minutes_value!(StaleMinutes, "滞留の閾値", "判断待ちの滞留とみなす分数。");
 minutes_value!(SilentMinutes, "無音の閾値", "ログの無音とみなす分数。");
+minutes_value!(MergeablePrStaleMinutes, "マージ可能 PR 滞留の閾値", "マージ可能な PR の滞留とみなす分数。");
 
 /// タスクの件数。0 以上 [`i32::MAX`] 以下です。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]

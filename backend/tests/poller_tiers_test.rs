@@ -790,7 +790,11 @@ fn fake_gh(fixture: &Fixture, state: &str) -> std::path::PathBuf {
   use std::os::unix::fs::PermissionsExt;
   let program = fixture.cwd.join("gh");
   let response = json!({"state": state});
-  fs::write(&program, format!("#!/bin/bash\nset -euo pipefail\necho \"$*\" >> gh.calls\necho '{response}'\n")).unwrap();
+  fs::write(
+    &program,
+    format!("#!/bin/bash\nset -euo pipefail\nif [ \"${{1:-}}\" = \"api\" ]; then exit 1; fi\necho \"$*\" >> gh.calls\necho '{response}'\n"),
+  )
+  .unwrap();
   fs::set_permissions(&program, fs::Permissions::from_mode(0o755)).unwrap();
   program
 }

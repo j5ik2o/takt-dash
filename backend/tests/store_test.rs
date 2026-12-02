@@ -47,6 +47,8 @@ fn store_with_connection(
       u32::try_from(silent_minutes).expect("テストの閾値は u32 の範囲です"),
     )
     .expect("テストの閾値は有効です"),
+    mergeable_pr_stale_minutes:     takt_dash_backend::domain::MergeablePrStaleMinutes::try_from(30)
+      .expect("テストの閾値は有効です"),
     connection_failure_count:       failure_count,
     connection_delay_seconds:       delay_seconds,
   };

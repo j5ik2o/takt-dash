@@ -1321,6 +1321,31 @@ export interface AnomalyThresholds {
   pendingDecisionStaleMinutes: number;
   /** ログの無音の基準（分） */
   runLogSilentMinutes: number;
+  /**
+   * マージ可能 PR の滞留の基準（分）。旧 backend 互換のため optional とし、
+   * 新 backend は常に設定値を送出する。未設定時のみ frontend が後方互換の既定値（30 分）へ解決する（issue #135）。
+   */
+  mergeablePrStaleMinutes?: number | undefined;
+}
+
+/** マージ可能な状態のまま滞留しているプルリクエストを表す（issue #135）。 */
+export interface StaleMergeablePullRequest {
+  /** サーバー ID */
+  serverId: string;
+  /** プロジェクト名 */
+  project: string;
+  /** プルリクエスト番号 */
+  number: number;
+  /** プルリクエストの URL */
+  url: string;
+  /** プルリクエストのタイトル */
+  title: string;
+  /** 紐づくゴール ID（ゴール非紐づけは省略） */
+  goalId?:
+    | string
+    | undefined;
+  /** 連続してマージ可能と確認した起点時刻 */
+  mergeableSince: Date | undefined;
 }
 
 /** ビルド元の情報を表す。 */
@@ -1357,6 +1382,8 @@ export interface DashboardState {
     | undefined;
   /** その送信で予定した間隔（0 は要求なし） */
   appliedRefreshIntervalMs: number;
+  /** マージ可能な状態のまま滞留しているプルリクエストの一覧（issue #135）。 */
+  staleMergeablePrs: StaleMergeablePullRequest[];
 }
 
 /** 概要の取得を要求する。 */
@@ -6649,7 +6676,7 @@ export const PendingDecision: MessageFns<PendingDecision> = {
 };
 
 function createBaseAnomalyThresholds(): AnomalyThresholds {
-  return { pendingDecisionStaleMinutes: 0, runLogSilentMinutes: 0 };
+  return { pendingDecisionStaleMinutes: 0, runLogSilentMinutes: 0, mergeablePrStaleMinutes: undefined };
 }
 
 export const AnomalyThresholds: MessageFns<AnomalyThresholds> = {
@@ -6659,6 +6686,9 @@ export const AnomalyThresholds: MessageFns<AnomalyThresholds> = {
     }
     if (message.runLogSilentMinutes !== 0) {
       writer.uint32(16).int32(message.runLogSilentMinutes);
+    }
+    if (message.mergeablePrStaleMinutes !== undefined) {
+      writer.uint32(24).int32(message.mergeablePrStaleMinutes);
     }
     return writer;
   },
@@ -6692,6 +6722,14 @@ export const AnomalyThresholds: MessageFns<AnomalyThresholds> = {
             message.runLogSilentMinutes = reader.int32();
             continue;
           }
+          case 3: {
+            if (tag !== 24) {
+              break;
+            }
+
+            message.mergeablePrStaleMinutes = reader.int32();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -6716,6 +6754,11 @@ export const AnomalyThresholds: MessageFns<AnomalyThresholds> = {
         : isSet(object.run_log_silent_minutes)
         ? globalThis.Number(object.run_log_silent_minutes)
         : 0,
+      mergeablePrStaleMinutes: isSet(object.mergeablePrStaleMinutes)
+        ? globalThis.Number(object.mergeablePrStaleMinutes)
+        : isSet(object.mergeable_pr_stale_minutes)
+        ? globalThis.Number(object.mergeable_pr_stale_minutes)
+        : undefined,
     };
   },
 
@@ -6727,6 +6770,9 @@ export const AnomalyThresholds: MessageFns<AnomalyThresholds> = {
     if (message.runLogSilentMinutes !== 0) {
       obj.runLogSilentMinutes = Math.round(message.runLogSilentMinutes);
     }
+    if (message.mergeablePrStaleMinutes !== undefined) {
+      obj.mergeablePrStaleMinutes = Math.round(message.mergeablePrStaleMinutes);
+    }
     return obj;
   },
 
@@ -6737,6 +6783,184 @@ export const AnomalyThresholds: MessageFns<AnomalyThresholds> = {
     const message = createBaseAnomalyThresholds();
     message.pendingDecisionStaleMinutes = object.pendingDecisionStaleMinutes ?? 0;
     message.runLogSilentMinutes = object.runLogSilentMinutes ?? 0;
+    message.mergeablePrStaleMinutes = object.mergeablePrStaleMinutes ?? undefined;
+    return message;
+  },
+};
+
+function createBaseStaleMergeablePullRequest(): StaleMergeablePullRequest {
+  return { serverId: "", project: "", number: 0, url: "", title: "", goalId: undefined, mergeableSince: undefined };
+}
+
+export const StaleMergeablePullRequest: MessageFns<StaleMergeablePullRequest> = {
+  encode(message: StaleMergeablePullRequest, writer: BinaryWriter = new BinaryWriter()): BinaryWriter {
+    if (message.serverId !== "") {
+      writer.uint32(10).string(message.serverId);
+    }
+    if (message.project !== "") {
+      writer.uint32(18).string(message.project);
+    }
+    if (message.number !== 0) {
+      writer.uint32(24).int64(message.number);
+    }
+    if (message.url !== "") {
+      writer.uint32(34).string(message.url);
+    }
+    if (message.title !== "") {
+      writer.uint32(42).string(message.title);
+    }
+    if (message.goalId !== undefined) {
+      writer.uint32(50).string(message.goalId);
+    }
+    if (message.mergeableSince !== undefined) {
+      Timestamp.encode(toTimestamp(message.mergeableSince), writer.uint32(58).fork()).join();
+    }
+    return writer;
+  },
+
+  decode(input: BinaryReader | Uint8Array, length?: number): StaleMergeablePullRequest {
+    const reader = input instanceof BinaryReader ? input : new BinaryReader(input);
+    const previousRecursionDepth = (reader as any).__tsProtoDecodeDepth ?? 0;
+    if (previousRecursionDepth >= 100) {
+      throw new globalThis.Error("protobuf decode recursion limit exceeded");
+    }
+    (reader as any).__tsProtoDecodeDepth = previousRecursionDepth + 1;
+    try {
+      const end = length === undefined ? reader.len : reader.pos + length;
+      const message = createBaseStaleMergeablePullRequest();
+      while (reader.pos < end) {
+        const tag = reader.uint32();
+        switch (tag >>> 3) {
+          case 1: {
+            if (tag !== 10) {
+              break;
+            }
+
+            message.serverId = reader.string();
+            continue;
+          }
+          case 2: {
+            if (tag !== 18) {
+              break;
+            }
+
+            message.project = reader.string();
+            continue;
+          }
+          case 3: {
+            if (tag !== 24) {
+              break;
+            }
+
+            message.number = longToNumber(reader.int64());
+            continue;
+          }
+          case 4: {
+            if (tag !== 34) {
+              break;
+            }
+
+            message.url = reader.string();
+            continue;
+          }
+          case 5: {
+            if (tag !== 42) {
+              break;
+            }
+
+            message.title = reader.string();
+            continue;
+          }
+          case 6: {
+            if (tag !== 50) {
+              break;
+            }
+
+            message.goalId = reader.string();
+            continue;
+          }
+          case 7: {
+            if (tag !== 58) {
+              break;
+            }
+
+            message.mergeableSince = fromTimestamp(Timestamp.decode(reader, reader.uint32()));
+            continue;
+          }
+        }
+        if ((tag & 7) === 4 || tag === 0) {
+          break;
+        }
+        reader.skip(tag & 7);
+      }
+      return message;
+    } finally {
+      (reader as any).__tsProtoDecodeDepth = previousRecursionDepth;
+    }
+  },
+
+  fromJSON(object: any): StaleMergeablePullRequest {
+    return {
+      serverId: isSet(object.serverId)
+        ? globalThis.String(object.serverId)
+        : isSet(object.server_id)
+        ? globalThis.String(object.server_id)
+        : "",
+      project: isSet(object.project) ? globalThis.String(object.project) : "",
+      number: isSet(object.number) ? globalThis.Number(object.number) : 0,
+      url: isSet(object.url) ? globalThis.String(object.url) : "",
+      title: isSet(object.title) ? globalThis.String(object.title) : "",
+      goalId: isSet(object.goalId)
+        ? globalThis.String(object.goalId)
+        : isSet(object.goal_id)
+        ? globalThis.String(object.goal_id)
+        : undefined,
+      mergeableSince: isSet(object.mergeableSince)
+        ? fromJsonTimestamp(object.mergeableSince)
+        : isSet(object.mergeable_since)
+        ? fromJsonTimestamp(object.mergeable_since)
+        : undefined,
+    };
+  },
+
+  toJSON(message: StaleMergeablePullRequest): unknown {
+    const obj: any = {};
+    if (message.serverId !== "") {
+      obj.serverId = message.serverId;
+    }
+    if (message.project !== "") {
+      obj.project = message.project;
+    }
+    if (message.number !== 0) {
+      obj.number = Math.round(message.number);
+    }
+    if (message.url !== "") {
+      obj.url = message.url;
+    }
+    if (message.title !== "") {
+      obj.title = message.title;
+    }
+    if (message.goalId !== undefined) {
+      obj.goalId = message.goalId;
+    }
+    if (message.mergeableSince !== undefined) {
+      obj.mergeableSince = message.mergeableSince.toISOString();
+    }
+    return obj;
+  },
+
+  create<I extends Exact<DeepPartial<StaleMergeablePullRequest>, I>>(base?: I): StaleMergeablePullRequest {
+    return StaleMergeablePullRequest.fromPartial(base ?? ({} as any));
+  },
+  fromPartial<I extends Exact<DeepPartial<StaleMergeablePullRequest>, I>>(object: I): StaleMergeablePullRequest {
+    const message = createBaseStaleMergeablePullRequest();
+    message.serverId = object.serverId ?? "";
+    message.project = object.project ?? "";
+    message.number = object.number ?? 0;
+    message.url = object.url ?? "";
+    message.title = object.title ?? "";
+    message.goalId = object.goalId ?? undefined;
+    message.mergeableSince = object.mergeableSince ?? undefined;
     return message;
   },
 };
@@ -6837,6 +7061,7 @@ function createBaseDashboardState(): DashboardState {
     thresholds: undefined,
     buildInfo: undefined,
     appliedRefreshIntervalMs: 0,
+    staleMergeablePrs: [],
   };
 }
 
@@ -6868,6 +7093,9 @@ export const DashboardState: MessageFns<DashboardState> = {
     }
     if (message.appliedRefreshIntervalMs !== 0) {
       writer.uint32(72).uint32(message.appliedRefreshIntervalMs);
+    }
+    for (const v of message.staleMergeablePrs) {
+      StaleMergeablePullRequest.encode(v!, writer.uint32(82).fork()).join();
     }
     return writer;
   },
@@ -6957,6 +7185,14 @@ export const DashboardState: MessageFns<DashboardState> = {
             message.appliedRefreshIntervalMs = reader.uint32();
             continue;
           }
+          case 10: {
+            if (tag !== 82) {
+              break;
+            }
+
+            message.staleMergeablePrs.push(StaleMergeablePullRequest.decode(reader, reader.uint32()));
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -6996,6 +7232,11 @@ export const DashboardState: MessageFns<DashboardState> = {
         : isSet(object.applied_refresh_interval_ms)
         ? globalThis.Number(object.applied_refresh_interval_ms)
         : 0,
+      staleMergeablePrs: globalThis.Array.isArray(object?.staleMergeablePrs)
+        ? object.staleMergeablePrs.map((e: any) => StaleMergeablePullRequest.fromJSON(e))
+        : globalThis.Array.isArray(object?.stale_mergeable_prs)
+        ? object.stale_mergeable_prs.map((e: any) => StaleMergeablePullRequest.fromJSON(e))
+        : [],
     };
   },
 
@@ -7028,6 +7269,9 @@ export const DashboardState: MessageFns<DashboardState> = {
     if (message.appliedRefreshIntervalMs !== 0) {
       obj.appliedRefreshIntervalMs = Math.round(message.appliedRefreshIntervalMs);
     }
+    if (message.staleMergeablePrs?.length) {
+      obj.staleMergeablePrs = message.staleMergeablePrs.map((e) => StaleMergeablePullRequest.toJSON(e));
+    }
     return obj;
   },
 
@@ -7049,6 +7293,7 @@ export const DashboardState: MessageFns<DashboardState> = {
       ? BuildInfo.fromPartial(object.buildInfo)
       : undefined;
     message.appliedRefreshIntervalMs = object.appliedRefreshIntervalMs ?? 0;
+    message.staleMergeablePrs = object.staleMergeablePrs?.map((e) => StaleMergeablePullRequest.fromPartial(e)) || [];
     return message;
   },
 };
