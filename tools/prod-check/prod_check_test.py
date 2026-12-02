@@ -1,0 +1,303 @@
+#!/usr/bin/env python3
+"""prod_check.py の書き込み境界の検査と別オリジン生成を確かめる。
+
+使い方:
+    python3 tools/prod-check/prod_check_test.py
+    python3 -m unittest discover -s tools/prod-check -p '*_test.py'
+
+`foreign_origin` は、書き込みの境界の検査で「通ってはならないオリジン」を作る。
+受信側（`frontend/web/app/api/decisions/_shared.ts`）は Origin を `new URL()` で
+解析し、解析できない値・ホストが一致しない値を 403 にする。解析に失敗する値でも
+403 になるが、それはホスト比較に到達していないため、検査が求める「別ホストを
+拒否する」確認にはならない。
+
+そこで、以下を単体テストで確かめる。
+
+  1. Node の `new URL()` で解析でき、正規化後のホストが接続先と異なること
+  2. 接続先のスキーム・ポートを引き継ぎ、予約ホスト名 `.invalid` を使うこと
+  3. 予約ホストと同一の接続先や不正 URL を `ValueError` で拒否すること
+  4. 旧方式（IPv4 へ `other-` を前置）は Node の `new URL()` で解析に失敗すること
+  5. `check_write_boundary` が 4 経路で同じオリジン 400・別オリジン 403・
+     text/plain 415 を検証し、403/非 400/非 403/非 415/接続不能/不正 URL を
+     正しく判定すること
+"""
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from unittest import mock
+from urllib.parse import urlsplit
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+import prod_check  # noqa: E402
+from prod_check import (  # noqa: E402
+    FAIL,
+    PASS,
+    UNKNOWN,
+    WRITE_PATHS,
+    check_write_boundary,
+    foreign_origin,
+)
+from urlcheck.foreign_origin import FOREIGN_ORIGIN_HOST  # noqa: E402
+
+# 受信側と同じ URL 解釈で、生成値を解析できるかと正規化後のホストを Node で確かめる。
+# Node は Web の実行環境であり、`new URL()` の挙動が受信側と一致する。
+NODE_SCRIPT = """
+const origin = process.argv[1];
+try {
+  const url = new URL(origin);
+  process.stdout.write(JSON.stringify({ ok: true, hostname: url.hostname, port: url.port, protocol: url.protocol }));
+} catch (error) {
+  process.stdout.write(JSON.stringify({ ok: false, code: error.code || "ERR_INVALID_URL" }));
+}
+"""
+
+
+def node_parse(origin):
+    """Node の `new URL()` で Origin を解析した結果を返す。"""
+    result = subprocess.run(
+        ["node", "-e", NODE_SCRIPT, origin],
+        capture_output=True,
+        text=True,
+        check=True,
+    )
+    return json.loads(result.stdout)
+
+
+class ForeignOriginTest(unittest.TestCase):
+    def assert_valid_foreign_origin(self, base_url):
+        origin = foreign_origin(base_url)
+        parsed = node_parse(origin)
+        self.assertTrue(
+            parsed["ok"],
+            f"{base_url} の生成値 {origin} が URL として解析できません: {parsed}",
+        )
+        target = node_parse(base_url)
+        self.assertNotEqual(
+            parsed["hostname"],
+            target["hostname"],
+            f"{base_url} の生成値 {origin} のホストが接続先と同じです",
+        )
+        return origin, parsed
+
+    def test_documented_ipv4_lan_target(self):
+        origin, parsed = self.assert_valid_foreign_origin("http://10.0.1.143:3000")
+        self.assertEqual(parsed["protocol"], "http:")
+        self.assertEqual(parsed["port"], "3000")
+        self.assertNotEqual(origin, "http://10.0.1.143:3000")
+
+    def test_documented_ipv4_tailscale_target(self):
+        _, parsed = self.assert_valid_foreign_origin("http://100.106.166.1:3000")
+        self.assertEqual(parsed["protocol"], "http:")
+        self.assertEqual(parsed["port"], "3000")
+
+    def test_documented_ipv4_local_target(self):
+        _, parsed = self.assert_valid_foreign_origin("http://127.0.0.1:3000")
+        self.assertEqual(parsed["protocol"], "http:")
+        self.assertEqual(parsed["port"], "3000")
+
+    def test_ipv6_local_target(self):
+        _, parsed = self.assert_valid_foreign_origin("http://[::1]:3000")
+        self.assertEqual(parsed["protocol"], "http:")
+        self.assertEqual(parsed["port"], "3000")
+
+    def test_named_host_without_port_keeps_scheme_and_no_port(self):
+        _, parsed = self.assert_valid_foreign_origin("https://dash.example.com")
+        self.assertEqual(parsed["protocol"], "https:")
+        self.assertEqual(parsed["port"], "")
+
+    def test_origin_never_equals_the_target(self):
+        for base_url in (
+            "http://10.0.1.143:3000",
+            "http://100.106.166.1:3000",
+            "http://127.0.0.1:3000",
+            "https://dash.example.com",
+        ):
+            self.assertNotEqual(foreign_origin(base_url), base_url)
+
+    def test_reserved_host_is_used_and_never_resolves_to_the_target(self):
+        origin = foreign_origin("http://10.0.1.143:3000")
+        hostname = urlsplit(origin).hostname
+        self.assertEqual(hostname, FOREIGN_ORIGIN_HOST)
+        self.assertIsNotNone(hostname)
+        self.assertTrue(hostname.endswith(".invalid"))
+
+    def test_target_equal_to_reserved_host_is_refused(self):
+        for base_url in (
+            f"http://{FOREIGN_ORIGIN_HOST}:3000",
+            f"https://{FOREIGN_ORIGIN_HOST.upper()}",
+            f"http://{FOREIGN_ORIGIN_HOST}.:3000",
+        ):
+            with self.subTest(base_url=base_url):
+                with self.assertRaises(ValueError):
+                    foreign_origin(base_url)
+
+    def test_invalid_base_urls_are_refused(self):
+        for bad_url in (
+            "",
+            "   ",
+            "not-a-url",
+            "http://",
+            "ftp://127.0.0.1:3000",
+            "http://127.0.0.1:abc",
+            "http://127.0.0.1:99999",
+            "http://127.0.0.1:0",
+            "http://bad host:3000",
+        ):
+            with self.subTest(bad_url=bad_url):
+                with self.assertRaises(ValueError):
+                    foreign_origin(bad_url)
+
+    def test_old_prefix_style_would_fail_parsing(self):
+        """旧方式（IPv4 へ other- を前置）が解析に失敗することを固定する。"""
+        for base_url in (
+            "http://10.0.1.143:3000",
+            "http://100.106.166.1:3000",
+            "http://127.0.0.1:3000",
+        ):
+            parts = urlsplit(base_url)
+            port = f":{parts.port}" if parts.port else ""
+            old = f"http://other-{parts.hostname}{port}"
+            self.assertFalse(node_parse(old)["ok"], f"旧方式の {old} が解析できてしまいました")
+            self.assertTrue(
+                node_parse(foreign_origin(base_url))["ok"],
+                f"{base_url} の現行の生成値が解析できません",
+            )
+
+
+class CheckWriteBoundaryTest(unittest.TestCase):
+    def test_pass_when_all_four_paths_enforce_boundary(self):
+        base_url = "http://10.0.1.143:3000"
+        expected_foreign = foreign_origin(base_url)
+        calls = []
+
+        def fake_http(method, url, timeout=15, headers=None, data=None):
+            calls.append((method, url, headers, data))
+            self.assertEqual(method, "POST")
+            self.assertEqual(data, b"{}")
+            if headers["Content-Type"] == "text/plain":
+                self.assertEqual(headers["Origin"], base_url)
+                return 415, b""
+            if headers["Origin"] == base_url:
+                return 400, b""
+            if headers["Origin"] == expected_foreign:
+                return 403, b""
+            raise AssertionError(f"予期しない Origin: {headers['Origin']}")
+
+        with mock.patch.object(prod_check, "http", side_effect=fake_http):
+            result = check_write_boundary(base_url)
+
+        self.assertEqual(result.status, PASS)
+        self.assertEqual(len(calls), len(WRITE_PATHS) * 3)
+        seen_urls = {url for _, url, _, _ in calls}
+        self.assertEqual(seen_urls, {base_url + path for path in WRITE_PATHS})
+
+    def test_fail_when_same_origin_returns_403(self):
+        base_url = "http://127.0.0.1:3000"
+        expected_foreign = foreign_origin(base_url)
+
+        def fake_http(method, url, timeout=15, headers=None, data=None):
+            if headers["Content-Type"] == "text/plain":
+                return 415, b""
+            if headers["Origin"] == expected_foreign:
+                return 403, b""
+            return 403, b""
+
+        with mock.patch.object(prod_check, "http", side_effect=fake_http):
+            result = check_write_boundary(base_url)
+
+        self.assertEqual(result.status, FAIL)
+        self.assertIn("同じオリジンで 403", result.detail)
+
+    def test_fail_when_same_origin_returns_non_400(self):
+        base_url = "http://127.0.0.1:3000"
+        expected_foreign = foreign_origin(base_url)
+
+        def fake_http(method, url, timeout=15, headers=None, data=None):
+            if headers["Content-Type"] == "text/plain":
+                return 415, b""
+            if headers["Origin"] == expected_foreign:
+                return 403, b""
+            return 200, b""
+
+        with mock.patch.object(prod_check, "http", side_effect=fake_http):
+            result = check_write_boundary(base_url)
+
+        self.assertEqual(result.status, FAIL)
+        self.assertIn("同じオリジンで 200 です（期待は 400）", result.detail)
+
+    def test_fail_when_foreign_origin_is_not_403(self):
+        base_url = "http://127.0.0.1:3000"
+        expected_foreign = foreign_origin(base_url)
+
+        def fake_http(method, url, timeout=15, headers=None, data=None):
+            if headers["Content-Type"] == "text/plain":
+                return 415, b""
+            if headers["Origin"] == expected_foreign:
+                return 200, b""
+            return 400, b""
+
+        with mock.patch.object(prod_check, "http", side_effect=fake_http):
+            result = check_write_boundary(base_url)
+
+        self.assertEqual(result.status, FAIL)
+        self.assertIn("別オリジンで 200 です（期待は 403）", result.detail)
+
+    def test_fail_when_text_plain_is_not_415(self):
+        base_url = "http://127.0.0.1:3000"
+        expected_foreign = foreign_origin(base_url)
+
+        def fake_http(method, url, timeout=15, headers=None, data=None):
+            if headers["Content-Type"] == "text/plain":
+                return 400, b""
+            if headers["Origin"] == expected_foreign:
+                return 403, b""
+            return 400, b""
+
+        with mock.patch.object(prod_check, "http", side_effect=fake_http):
+            result = check_write_boundary(base_url)
+
+        self.assertEqual(result.status, FAIL)
+        self.assertIn("text/plain で 400 です（期待は 415）", result.detail)
+
+    def test_unknown_on_connection_error_without_prior_problems(self):
+        with mock.patch.object(prod_check, "http", side_effect=ConnectionError("refused")):
+            result = check_write_boundary("http://127.0.0.1:3000")
+
+        self.assertEqual(result.status, UNKNOWN)
+        self.assertIn("接続できません", result.detail)
+
+    def test_fail_on_connection_error_after_prior_problem(self):
+        base_url = "http://127.0.0.1:3000"
+        expected_foreign = foreign_origin(base_url)
+        first_path = WRITE_PATHS[0]
+
+        def fake_http(method, url, timeout=15, headers=None, data=None):
+            if not url.endswith(first_path):
+                raise ConnectionError("lost")
+            if headers["Content-Type"] == "text/plain":
+                return 415, b""
+            if headers["Origin"] == expected_foreign:
+                return 200, b""
+            return 400, b""
+
+        with mock.patch.object(prod_check, "http", side_effect=fake_http):
+            result = check_write_boundary(base_url)
+
+        self.assertEqual(result.status, FAIL)
+        self.assertIn("別オリジンで 200 です", result.detail)
+        self.assertIn("接続できませんでした", result.detail)
+
+    def test_fail_when_base_url_cannot_build_foreign_origin(self):
+        with mock.patch.object(prod_check, "http") as mock_http:
+            result = check_write_boundary(f"http://{FOREIGN_ORIGIN_HOST}:3000")
+
+        self.assertEqual(result.status, FAIL)
+        self.assertIn("別オリジンを組み立てられません", result.detail)
+        mock_http.assert_not_called()
+
+
+if __name__ == "__main__":
+    unittest.main()
