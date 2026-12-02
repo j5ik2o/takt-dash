@@ -12,6 +12,8 @@ import { projectWorkflowProgress, workflowProgressSource } from "../state/workfl
 import { isHighHostLoad } from "../state/host-load";
 import { BackendUnavailableNotice } from "./backend-unavailable-notice";
 import { HostLoadSummary } from "./host-load-summary";
+import { OverviewAnomalyBanner } from "./overview-anomaly-banner";
+import { StaleMergeablePrsSection } from "./stale-mergeable-prs-section";
 import { WorkflowProgressCard } from "./workflow-progress-card";
 
 type OverviewContentProps = {
@@ -108,23 +110,7 @@ export function OverviewContent({
           ) : null}
           {disconnected ? <p className="stale-note">{lastReadText}</p> : null}
         </div>
-        {view.hasAnomalies ? (
-          <div className="health attention" role="status">
-            {pendingCounts.total > 0 ? <p>判断待ちが {pendingCounts.total}件あります。</p> : null}
-            {view.unresponsiveServers.map((server) => (
-              <p key={`server-${server.serverId}`}>{server.name} から応答がありません。</p>
-            ))}
-            {view.unresponsiveProjects.map((project) => (
-              <p key={`project-${project.name}`}>{project.name} から応答がありません。</p>
-            ))}
-            {view.highLoadServers.map((server) => (
-              <p key={`host-load-${server.serverId}`}>{server.name} のホスト負荷が高水準です。</p>
-            ))}
-            {view.silentRunCount > 0 ? (
-              <p>ログが止まっている run が {view.silentRunCount}件あります。</p>
-            ) : null}
-          </div>
-        ) : null}
+        <OverviewAnomalyBanner view={view} />
       </header>
 
       <section className="tiles" aria-label="概要の集計">
@@ -219,6 +205,8 @@ export function OverviewContent({
           </ul>
         </section>
       ) : null}
+
+      <StaleMergeablePrsSection items={view.staleMergeablePrs} />
 
       <section className="l-section" aria-labelledby="h-servers">
         <div className="l-cluster server-strip">

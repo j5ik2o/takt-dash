@@ -257,6 +257,22 @@ pub(super) fn conversation_response(page: ConversationPage) -> GetConversationRe
   }
 }
 
+fn assemble_stale_mergeable_prs(store: &StateStore, now: DateTime<Utc>) -> Vec<v1::StaleMergeablePullRequest> {
+  store
+    .stale_mergeable_prs(now)
+    .into_iter()
+    .map(|pr| v1::StaleMergeablePullRequest {
+      server_id:       pr.server_id,
+      project:         pr.project,
+      number:          pr.number.get(),
+      url:             pr.url,
+      title:           pr.title,
+      goal_id:         pr.goal_id.map(|id| id.as_str().to_owned()),
+      mergeable_since: Some(timestamp(pr.mergeable_since)),
+    })
+    .collect()
+}
+
 /// サーバーの表示情報と閾値は呼び出しのたびに状態ストアから読むため、稼働中の設定変更が
 /// 次の組み立て（WatchState の変化通知後の再組み立てを含む）へ反映されます。
 pub(super) fn assemble_state_for(
@@ -280,9 +296,11 @@ pub(super) fn assemble_state_for(
     thresholds: Some(v1::AnomalyThresholds {
       pending_decision_stale_minutes: thresholds.pending_decision_stale_minutes.get(),
       run_log_silent_minutes:         thresholds.run_log_silent_minutes.get(),
+      mergeable_pr_stale_minutes:     Some(thresholds.mergeable_pr_stale_minutes.get()),
     }),
     build_info: Some(crate::build_info::current()),
     applied_refresh_interval_ms: 0,
+    stale_mergeable_prs: assemble_stale_mergeable_prs(store, now),
   }
 }
 

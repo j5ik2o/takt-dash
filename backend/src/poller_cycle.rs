@@ -29,7 +29,7 @@ impl Poller {
   /// [`CycleReport::interval`] で返します。
   pub async fn read_cycle_once(&mut self) -> Result<CycleReport, crate::config::ConfigError> {
     let now = Utc::now();
-    self.read_cycle_once_at(now).await
+    self.read_cycle_once_inner(now, Instant::now(), false).await
   }
 
   /// 指定した時刻を異常判定に使って1サイクル分を実行する。
@@ -42,7 +42,7 @@ impl Poller {
   /// 設定順に結果を回収します。回収した道具呼び出しの集計はマージし、サイクルの末尾で
   /// 1行のログに出します。
   pub async fn read_cycle_once_at(&mut self, now: DateTime<Utc>) -> Result<CycleReport, crate::config::ConfigError> {
-    self.read_cycle_once_on(now, Instant::now()).await
+    self.read_cycle_once_inner(now, Instant::now(), true).await
   }
 
   /// 周期の開始時刻（単調時計）を渡して1サイクル分を実行する（テスト用）。
@@ -53,6 +53,15 @@ impl Poller {
     &mut self,
     now: DateTime<Utc>,
     instant: Instant,
+  ) -> Result<CycleReport, crate::config::ConfigError> {
+    self.read_cycle_once_inner(now, instant, true).await
+  }
+
+  async fn read_cycle_once_inner(
+    &mut self,
+    now: DateTime<Utc>,
+    instant: Instant,
+    fixed_clock: bool,
   ) -> Result<CycleReport, crate::config::ConfigError> {
     let started = std::time::Instant::now();
     self.cycle_instant = instant;
@@ -465,6 +474,11 @@ impl Poller {
     // snapshot の反映の後に、PR が閉じていると確認できた中止済みゴールへ、manager 経由の
     // 終了依頼を投函します。表示補正のための PR 状態の確認は、反映の前に済ませています。
     self.auto_terminate_closed_goals(&config, &adopted_sequences, &verified_pr).await;
+    // 書き込みゲートの外側で、Local プロジェクトの開いている PR
+    // のマージ可能状態を直列照会します（issue #135）。
+    // 本番サイクルでは照会完了時の実時刻を起点にし、
+    // テストの固定時刻口では渡された固定時刻を保ちます。
+    self.probe_mergeable_prs(&config, || if fixed_clock { now } else { Utc::now() }).await;
     // ローカル所属のサーバーがあるサイクルだけ、プロジェクト読み取りの成否と独立して
     // ホスト負荷を 1 回採取します。失敗してもサイクル全体は失敗させません（issue #192）。
     if config.server_hosts.values().any(ServerHost::is_local) {
@@ -473,7 +487,7 @@ impl Poller {
     } else {
       self.store.set_host_load(None);
     }
-    let after = StoreSignature::capture(&self.store, now);
+    let after = StoreSignature::capture(&self.store, if fixed_clock { now } else { Utc::now() });
     let changed = after != before;
     self.last_signature = Some(after);
     if changed {
@@ -535,7 +549,11 @@ impl Poller {
     if report.projects_failed > 0 || report.tool_timeouts > 0 || report.projects_read != config.projects.len() {
       return false;
     }
-    if !self.seed_pending.is_empty() || !self.unrecorded_lost.is_empty() || self.pending_start.is_some() {
+    if !self.seed_pending.is_empty()
+      || !self.unrecorded_lost.is_empty()
+      || self.pending_start.is_some()
+      || self.store.has_tracked_mergeable_prs()
+    {
       return false;
     }
     config.projects.iter().all(|project| {

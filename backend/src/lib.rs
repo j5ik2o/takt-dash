@@ -18,6 +18,7 @@ pub mod events;
 pub mod grpc;
 pub mod host_load;
 pub mod mcp;
+pub mod mergeable_pr;
 pub mod model;
 pub mod poller;
 pub mod pull_request;
