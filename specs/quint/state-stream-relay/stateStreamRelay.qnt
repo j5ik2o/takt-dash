@@ -24,6 +24,9 @@ module stateStreamRelay {
   const CONFLATE: bool
   const FINISH_ONCE: bool
   const DROP_STALE_PENDING: bool
+  const SCREENS: Set[int]
+  const MAX_CONNS: int
+  const MAX_EMITS: int
 
   // Unused: まだ作っていない枠。InFlight: 画面が開いたがサーバーに届いていない。
   // Open: route.ts が開いて backend を購読している。Closed: route.ts が後始末を済ませた（または開かなかった）。
@@ -75,10 +78,7 @@ module stateStreamRelay {
   }
 
   pure val NONE: int = -1
-  pure val SCREENS: Set[int] = Set(0, 1)
-  pure val MAX_CONNS: int = 5
   pure val CONN_IDS: Set[int] = 0.to(MAX_CONNS - 1)
-  pure val MAX_EMITS: int = 3
   // ReadableStream の既定の highWaterMark（CountQueuingStrategy の 1）。
   pure val HIGH_WATER_MARK: int = 1
 
@@ -461,30 +461,42 @@ module stateStreamRelay {
 
 // 修正前の main。画面ごとの付け替えも、詰まったときの間引きも、cancel の守りもない。
 module current {
-  import stateStreamRelay(SUPERSEDE = false, REJECT_STALE = false, CONFLATE = false, FINISH_ONCE = false, DROP_STALE_PENDING = false).*
+  import stateStreamRelay(SUPERSEDE = false, REJECT_STALE = false, CONFLATE = false, FINISH_ONCE = false, DROP_STALE_PENDING = false,
+    SCREENS = Set(0, 1), MAX_CONNS = 5, MAX_EMITS = 3).*
 }
 
 // 付け替えはするが、遅れて届いた古い試行を開いてしまう変異。
 module noRejectStale {
-  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = false, CONFLATE = true, FINISH_ONCE = true, DROP_STALE_PENDING = true).*
+  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = false, CONFLATE = true, FINISH_ONCE = true, DROP_STALE_PENDING = true,
+    SCREENS = Set(0, 1), MAX_CONNS = 5, MAX_EMITS = 3).*
 }
 
 // 付け替えだけで、詰まったときに列へ積み続ける変異。
 module noConflate {
-  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = false, FINISH_ONCE = true, DROP_STALE_PENDING = true).*
+  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = false, FINISH_ONCE = true, DROP_STALE_PENDING = true,
+    SCREENS = Set(0, 1), MAX_CONNS = 5, MAX_EMITS = 3).*
 }
 
 // cancel が後始末の守りを通らない変異。
 module noFinishOnce {
-  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = true, FINISH_ONCE = false, DROP_STALE_PENDING = false).*
+  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = true, FINISH_ONCE = false, DROP_STALE_PENDING = false,
+    SCREENS = Set(0, 1), MAX_CONNS = 5, MAX_EMITS = 3).*
 }
 
 // 列へ直接入れるときに古い持ち分を残し、あとの pull で古い版を送ってしまう変異（PR #389 の Devin の指摘）。
 module keepStalePending {
-  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = true, FINISH_ONCE = true, DROP_STALE_PENDING = false).*
+  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = true, FINISH_ONCE = true, DROP_STALE_PENDING = false,
+    SCREENS = Set(0, 1), MAX_CONNS = 5, MAX_EMITS = 3).*
 }
 
 // 修正案。
 module fixed {
-  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = true, FINISH_ONCE = true, DROP_STALE_PENDING = true).*
+  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = true, FINISH_ONCE = true, DROP_STALE_PENDING = true,
+    SCREENS = Set(0, 1), MAX_CONNS = 5, MAX_EMITS = 3).*
+}
+
+// quint verify 用の小状態空間インスタンス（1 画面・2 接続・2 emit に縮小）。
+module fixedVerify {
+  import stateStreamRelay(SUPERSEDE = true, REJECT_STALE = true, CONFLATE = true, FINISH_ONCE = true, DROP_STALE_PENDING = true,
+    SCREENS = Set(0), MAX_CONNS = 2, MAX_EMITS = 2).*
 }
