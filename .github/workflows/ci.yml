@@ -15,7 +15,7 @@ concurrency:
         (github.event.action != 'edited' || github.event.changes.base) &&
         format('ci-pr-{0}', github.event.pull_request.number) ||
         format('ci-run-{0}-{1}', github.run_id, github.run_attempt) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && !(github.event.action == 'edited' && !github.event.changes.base) }}
 
 jobs:
   ci-revision:
