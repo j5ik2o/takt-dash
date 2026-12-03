@@ -35,4 +35,8 @@ jobs:
       wait_for_other_checks: ${{ format('{0}', inputs.wait_for_other_checks) }}
       base_branch: main
       required_context: Check unresolved comments
+      extra_ignored_auto_report_author_patterns: |
+        coderabbitai	Review limit reached
+        cursor	Bugbot couldn't run - usage limit reached
+        chatgpt-codex-connector	Codex Review Summary
       ci_ref: v2
