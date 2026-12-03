@@ -1,0 +1,75 @@
+name: Security
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    types: [opened, synchronize, reopened]
+  schedule:
+    - cron: '17 3 * * *'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.event_name == 'pull_request' && format('security-pr-{0}', github.event.pull_request.number) || format('security-run-{0}', github.run_id) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  trivy:
+    name: Trivy (${{ matrix.scan }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - scan: vulnerabilities
+            scanners: vuln,misconfig
+            severity: HIGH,CRITICAL
+          - scan: secrets
+            scanners: secret
+            severity: UNKNOWN,LOW,MEDIUM,HIGH,CRITICAL
+    steps:
+      - uses: actions/checkout@fbc6f3992d24b796d5a048ff273f7fcc4a7b6c09 # v5.1.0
+        with:
+          persist-credentials: false
+      - name: Scan repository
+        id: scan
+        uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
+        with:
+          version: v0.76.1
+          scan-type: fs
+          scan-ref: .
+          trivy-config: .trivy/config.yaml
+          scanners: ${{ matrix.scanners }}
+          severity: ${{ matrix.severity }}
+          format: json
+          output: ${{ runner.temp }}/trivy-report.json
+          cache: ${{ matrix.scan == 'vulnerabilities' }}
+          cache-dir: ${{ runner.temp }}/trivy-cache
+          hide-progress: 'true'
+          exit-code: '0'
+      - name: Summarize scan
+        if: ${{ always() }}
+        shell: bash
+        env:
+          SCAN: ${{ matrix.scan }}
+          SCAN_OUTCOME: ${{ steps.scan.outcome }}
+        run: |
+          report="$RUNNER_TEMP/trivy-report.json"
+          trap 'rm -f -- "$report"' EXIT
+          if [[ "$SCAN_OUTCOME" != success ]]; then
+            echo 'Trivy did not complete the scan.' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+
+          if ! summary=$(jq -cse --arg scan "$SCAN" -f .trivy/summary.jq "$report" 2>/dev/null); then
+            echo 'Could not validate the Trivy report or confirm scan coverage.' | tee -a "$GITHUB_STEP_SUMMARY"
+            exit 1
+          fi
+          jq -r '(.manifests[] | "Scanned manifest: <code>\(@json | .[1:-1] | @html)</code>"),
+            "Trivy findings: \([.counts[].count] | add // 0)",
+            (.counts[] | "- `\(.id)` (\(.count))")' <<< "$summary" | tee -a "$GITHUB_STEP_SUMMARY"
+          jq -e '.counts | length == 0' <<< "$summary" >/dev/null
