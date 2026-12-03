@@ -2,11 +2,21 @@
   "name": "takt-dash",
   "private": true,
   "scripts": {
+    "postinstall": "node scripts/patch-quint-apalache.mjs",
     "check:aislop": "node scripts/aislop-check-bootstrap.mjs check",
     "test:aislop": "node scripts/aislop-check-bootstrap.mjs test"
   },
   "devDependencies": {
     "@informalsystems/quint": "0.32.0",
     "aislop": "0.22.2"
+  },
+  "overrides": {
+    "@informalsystems/quint@0.32.0": {
+      "adm-zip": "0.6.1",
+      "tar": "8.0.2"
+    },
+    "aislop@0.22.2": {
+      "tar": "8.0.2"
+    }
   }
 }
