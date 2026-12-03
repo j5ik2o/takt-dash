@@ -6,17 +6,20 @@ on:
   pull_request:
     types: [opened, synchronize, reopened, edited]
 
-# One run per PR. A new head, a reopen, or a base change cancels the older run.
-# A title or body edit does not cancel: it waits behind the running run, and a
-# burst of edits collapses into one pending run. It still runs the full CI
-# because a skipped required job would count as passing. Pushes to main and
-# manual re-runs get their own group and are never cancelled.
+# Only events that need CI share the PR queue. An edit without a base change
+# skips every job and uses its own group so it cannot replace pending CI.
+# Pushes to main and manual re-runs also use their own groups.
 concurrency:
-  group: ${{ github.event_name == 'pull_request' && github.run_attempt == '1' && format('ci-pr-{0}', github.event.pull_request.number) || format('ci-run-{0}-{1}', github.run_id, github.run_attempt) }}
-  cancel-in-progress: ${{ github.event_name == 'pull_request' && !(github.event.action == 'edited' && !github.event.changes.base) }}
+  group: >-
+    ${{ github.event_name == 'pull_request' && github.run_attempt == '1' &&
+        (github.event.action != 'edited' || github.event.changes.base) &&
+        format('ci-pr-{0}', github.event.pull_request.number) ||
+        format('ci-run-{0}-{1}', github.run_id, github.run_attempt) }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' && (github.event.action != 'edited' || github.event.changes.base) }}
 
 jobs:
   ci-revision:
+    if: ${{ github.event.action != 'edited' || github.event.changes.base }}
     runs-on: ubuntu-latest
     permissions:
       contents: read
@@ -181,9 +184,10 @@ jobs:
         run: make quint-mbt
 
   required-ci:
-    name: takt-dash required CI
+    # A skipped job with the required name could satisfy the ruleset.
+    name: ${{ (github.event.action != 'edited' || github.event.changes.base) && 'takt-dash required CI' || 'CI skipped for PR edit without base change' }}
     needs: [ci-revision, done, e2e, quint, quint-mbt]
-    if: ${{ always() }}
+    if: ${{ always() && (github.event.action != 'edited' || github.event.changes.base) }}
     runs-on: ubuntu-latest
     permissions: {}
     steps:
@@ -204,6 +208,7 @@ jobs:
           fi
 
   coverage:
+    if: ${{ github.event.action != 'edited' || github.event.changes.base }}
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
