@@ -21,6 +21,8 @@ jobs:
     name: Trivy (${{ matrix.scan }})
     runs-on: ubuntu-latest
     timeout-minutes: 10
+    env:
+      TRIVY_RELEASE: v0.76.1
     strategy:
       fail-fast: false
       matrix:
@@ -39,7 +41,7 @@ jobs:
         id: scan
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
-          version: v0.76.1
+          version: ${{ env.TRIVY_RELEASE }}
           scan-type: fs
           scan-ref: .
           trivy-config: .trivy/config.yaml
@@ -65,7 +67,7 @@ jobs:
             exit 1
           fi
 
-          if ! summary=$(jq -cse --arg scan "$SCAN" -f .trivy/summary.jq "$report" 2>/dev/null); then
+          if ! summary=$(jq -cse --arg scan "$SCAN" --arg version "${TRIVY_RELEASE#v}" -f .trivy/summary.jq "$report" 2>/dev/null); then
             echo 'Could not validate the Trivy report or confirm scan coverage.' | tee -a "$GITHUB_STEP_SUMMARY"
             exit 1
           fi

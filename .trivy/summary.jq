@@ -22,9 +22,11 @@ def manifests:
   | unique | require(($required - .) == []);
 
 require(length == 1) | .[0]
-| require(.SchemaVersion == 2 and (.Trivy.Version | nonempty_string)
+| require(.SchemaVersion == 2 and .Trivy.Version == $version and (.ArtifactName | nonempty_string)
           and (.ArtifactType == "repository" or .ArtifactType == "filesystem"))
-| .Results | require(type == "array")
+# Trivy v0.76.1 omits Results when a scan has no result rows.
+| if $scan == "secrets" and (has("Results") | not) then [] else .Results end
+| require(type == "array")
 | map(require(valid_result))
 | {
     manifests: (if $scan == "vulnerabilities" then manifests else [] end),
