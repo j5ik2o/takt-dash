@@ -42,6 +42,8 @@ const renderProjects = (goals: Goal[], state: Partial<DashboardState> = {}): str
   );
 };
 
+const runFor = (goalId: string) => ({ ...createDashboardState().runs[0]!, goalId });
+
 // 1枚のプロジェクトカードを取り出す。カードは入れ子の article を持たない。
 const cardFor = (html: string, project = PROJECT): string => {
   const idIndex = html.indexOf(`id="project-${project}"`);
@@ -173,8 +175,8 @@ test("ゴールごとに状態のバッジを1つだけ出し、完了に稼働�
       name: "進行中の目的です。",
       status: GoalStatus.GOAL_STATUS_CREATED,
       executionStatus: ExecutionStatus.EXECUTION_STATUS_ACTIVE,
-      label: "進行中",
-      tone: "live",
+      label: "登録されたタスクはすべて完了しています。",
+      tone: "idle",
     },
     {
       name: "マージ待ちの目的です。",
@@ -208,7 +210,7 @@ test("ゴールごとに状態のバッジを1つだけ出し、完了に稼働�
   const goals = cases.map((item, index) =>
     goal({ goalId: `goal-${index}`, name: item.name, status: item.status, executionStatus: item.executionStatus }),
   );
-  const card = cardFor(renderProjects(goals));
+  const card = cardFor(renderProjects(goals, { runs: [] }));
 
   assert.doesNotMatch(card, /稼働中/, "完了の組み合わせを含め、稼働中と出さない");
   for (const item of cases) {
@@ -230,9 +232,9 @@ test("一時停止のゴールのバッジには一時停止の理由を添え�
     ]),
   );
 
-  const row = goalRowFor(inProgressSection(card), "公開を待つ目的です。");
+  const row = goalRowFor(detailsBlock(card, "goal-paused")!, "公開を待つ目的です。");
   const why = /<p class="goal-why">([\s\S]*?)<\/p>/.exec(row);
-  assert.ok(why !== null, "一時停止の理由を進行中区画の行に出す");
+  assert.ok(why !== null, "一時停止の理由を一時停止区画の行に出す");
   assert.match(why[1] ?? "", /公開の日取りが決まるまで止めています。/, "理由の本文を省略せず出す");
 });
 
@@ -258,7 +260,7 @@ test("既定では進行中のゴールだけを出し、完了と中止は進�
     name: "一時停止した目的です。",
     executionStatus: ExecutionStatus.EXECUTION_STATUS_PAUSED,
   });
-  const card = cardFor(renderProjects([active, completed, aborted, awaitingMerge, paused]));
+  const card = cardFor(renderProjects([active, completed, aborted, awaitingMerge, paused], { runs: [runFor(active.goalId)] }));
 
   const visible = inProgressSection(card);
   assert.ok(visible.includes("進行中の目的です。"), "進行中のゴールは既定で出す");
@@ -267,7 +269,7 @@ test("既定では進行中のゴールだけを出し、完了と中止は進�
 
   const done = completedSection(card);
   for (const name of ["マージ待ちの目的です。", "一時停止した目的です。"]) {
-    assert.ok(visible.includes(name), `${name} を進行中の一覧に残す`);
+    assert.equal(visible.includes(name), false, `${name} を進行中に数えない`);
     assert.equal(done.includes(name), false, `${name} を完了区画に入れない`);
   }
 });
@@ -277,6 +279,7 @@ test("質問のある進行中のゴールも既定の一覧に残す", () => {
     renderProjects(
       [goal({ goalId: "goal-question", name: "質問待ちの目的です。" })],
       {
+        runs: [runFor("goal-question")],
         pendingDecisions: [
           {
             type: PendingDecisionType.PENDING_DECISION_TYPE_INQUIRY,
@@ -338,7 +341,7 @@ test("完了と中止は別の折りたたみに分け、完了の件数に中�
 });
 
 test("完了と中止が0件なら折りたたみを描画しない", () => {
-  const card = cardFor(renderProjects([goal({ name: "進行中の目的です。" })]));
+  const card = cardFor(renderProjects([goal({ name: "進行中の目的です。" })], { runs: [runFor("goal-active")] }));
 
   assert.equal(detailsTag(card, "goal-done"), undefined);
   assert.equal(detailsBlock(card, "goal-done"), undefined, "0件なら完了の折りたたみを描画しない");
@@ -402,7 +405,7 @@ test("タスクが0件のゴールは、タスクがまだ登録されていな�
   assert.equal(progressText(goalRowFor(card, "タスクの無い目的です。")), "タスクはまだ登録されていません。");
 });
 
-test("ゴールのバッジは、タスクの登録と実行中の有無で未着手・実行中・進行中を区別する", () => {
+test("ゴールのバッジは、登録と対応する run の有無で未着手・実行中・待機を区別する", () => {
   const untouched = goal({ goalId: "goal-untouched", name: "未着手の目的です。", taskCounts: undefined });
   const running = goal({
     goalId: "goal-running",
@@ -414,11 +417,11 @@ test("ゴールのバッジは、タスクの登録と実行中の有無で未�
     name: "進行中の目的です。",
     taskCounts: { pending: 1, running: 0, completed: 2, failed: 0, exceeded: 0, prFailed: 0 },
   });
-  const card = cardFor(renderProjects([untouched, running, active]));
+  const card = cardFor(renderProjects([untouched, running, active], { runs: [runFor(running.goalId)] }));
   const visible = inProgressSection(card);
 
   assert.deepEqual(badgeTexts(goalRowFor(visible, "実行中の目的です。")), ["実行中"]);
-  assert.deepEqual(badgeTexts(goalRowFor(visible, "進行中の目的です。")), ["進行中"]);
+  assert.deepEqual(badgeTexts(goalRowFor(detailsBlock(card, "goal-waiting")!, "進行中の目的です。")), ["実行中の run を確認できていません。"]);
   assert.equal(visible.includes("未着手の目的です。"), false, "未着手のゴールは進行中の一覧に出さない");
 
   const untouchedBlock = detailsBlock(card, "goal-untouched");
@@ -429,7 +432,7 @@ test("ゴールのバッジは、タスクの登録と実行中の有無で未�
 test("未着手のゴールは進行中の件数へ入れず、未着手の折りたたみに分ける（issue #242）", () => {
   const active = goal({ goalId: "goal-active", name: "進行中の目的です。" });
   const untouched = goal({ goalId: "goal-untouched", name: "未着手の目的です。", taskCounts: undefined });
-  const card = cardFor(renderProjects([active, untouched]));
+  const card = cardFor(renderProjects([active, untouched], { runs: [runFor(active.goalId)] }));
 
   const text = card.replace(/<!-- -->/g, "");
   assert.match(text, /進行中のゴール（1件）/, "進行中の件数に未着手を含めない");

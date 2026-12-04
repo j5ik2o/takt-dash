@@ -1,8 +1,10 @@
 import type { ReactElement } from "react";
 import type { DashboardState, Goal } from "../proto/taktdash";
 import { projectAnchorId } from "../state/anchors";
-import { goalBadge, goalSection, type GoalSection } from "../state/goal-badge";
+import { goalIdentity, runningGoals, unassignedRunText } from "../state/running-goals";
+import { goalBadge, goalSection, type GoalBadge, type GoalSection } from "../state/goal-badge";
 import { goalDisplayName, goalListHeading, goalTaskProgress } from "../state/goal-summary";
+import { RUN_STATUS } from "../state/proto-values";
 import { pullRequestStateLabel } from "../state/pull-request";
 import { readCountText, readCoverage } from "../state/read-coverage";
 import { FAILED_TASK_KINDS_LABEL, projectKey, resolveThresholds, sortPendingDecisions, toRunView } from "../state/dashboard";
@@ -12,15 +14,9 @@ type ProjectsContentProps = {
   now: Date;
 };
 
-// 既定では進行中のゴールだけを出し、未着手・完了・中止は区画ごとに件数付きの
-// 折りたたみへ回す。区画分けは goal-badge の対応表（goalSection）に従い、タスクが
-// 登録されていないゴールを進行中へ入れず（issue #242）、中止したゴールを完了へ
-// 含めない（issue #243）。
-const goalsInSection = (goals: Goal[], section: GoalSection): Goal[] =>
-  goals.filter((goal) => goalSection(goal) === section);
+type GoalRowProps = { goal: Goal; badge: GoalBadge };
 
-function GoalRow({ goal }: { goal: Goal }): ReactElement {
-  const badge = goalBadge(goal);
+function GoalRow({ goal, badge }: GoalRowProps): ReactElement {
   const progress = goalTaskProgress(goal);
   const pullRequest = goal.pullRequest;
   return (
@@ -64,7 +60,7 @@ function GoalFold({
 }: {
   className: string;
   title: string;
-  goals: Goal[];
+  goals: GoalRowProps[];
 }): ReactElement | null {
   if (goals.length === 0) {
     return null;
@@ -75,8 +71,8 @@ function GoalFold({
         {title} {goals.length}件を表示します。
       </summary>
       <ul className="goals">
-        {goals.map((goal) => (
-          <GoalRow goal={goal} key={goal.goalId} />
+        {goals.map(({ goal, badge }) => (
+          <GoalRow goal={goal} badge={badge} key={goal.goalId} />
         ))}
       </ul>
     </details>
@@ -103,12 +99,19 @@ export function ProjectsContent({ state, now }: ProjectsContentProps): ReactElem
       </header>
       <div className="cards">
         {state.projects.map((project) => {
-          const goals = state.goals.filter((goal) => goal.project === project.name);
-          const activeGoals = goalsInSection(goals, "inProgress");
-          const completedGoals = goalsInSection(goals, "completed");
-          const abortedGoals = goalsInSection(goals, "aborted");
-          const untouchedGoals = goalsInSection(goals, "untouched");
-          const runs = state.runs.filter((run) => run.project === project.name);
+          const runs = state.runs.filter((run) =>
+            run.serverId === project.serverId && run.project === project.name && run.status === RUN_STATUS.RUNNING,
+          );
+          const activeGoals = runningGoals(runs);
+          const sections: Record<GoalSection, GoalRowProps[]> = {
+            inProgress: [], needs_attention: [], waiting: [], tasks_done: [], paused: [], completed: [], aborted: [], untouched: [],
+          };
+          for (const goal of state.goals) {
+            if (goal.serverId === project.serverId && goal.project === project.name) {
+              const badge = goalBadge(goal, activeGoals.includes(goalIdentity(goal)));
+              sections[goalSection(badge.kind)].push({ goal, badge });
+            }
+          }
           const projectPending = pending.filter((decision) => decision.project === project.name);
           const coverage = readCoverage([project]);
           return (
@@ -138,19 +141,24 @@ export function ProjectsContent({ state, now }: ProjectsContentProps): ReactElem
                 </ul>
               </div>
               <div>
-                <p className="k">進行中のゴール{activeGoals.length > 0 ? `（${readCountText(activeGoals.length, coverage)}）` : ""}</p>
+                <p className="k">進行中のゴール{sections.inProgress.length > 0 ? `（${readCountText(sections.inProgress.length, coverage)}）` : ""}</p>
                 <ul className="goals">
-                  {activeGoals.map((goal) => (
-                    <GoalRow goal={goal} key={goal.goalId} />
+                  {sections.inProgress.map(({ goal, badge }) => (
+                    <GoalRow goal={goal} badge={badge} key={goal.goalId} />
                   ))}
-                  {activeGoals.length === 0 ? (
+                  {sections.inProgress.length === 0 && activeGoals.unassigned === 0 ? (
                     <li className="empty">{coverage === "unread" ? "まだ読めていないため、ゴールの件数は不明です。" : "進行中のゴールはありません。"}</li>
                   ) : null}
                 </ul>
+                {activeGoals.unassigned > 0 ? <p>{unassignedRunText(activeGoals.unassigned)}</p> : null}
               </div>
-              <GoalFold className="goal-done" title="完了したゴール" goals={completedGoals} />
-              <GoalFold className="goal-done goal-aborted" title="中止したゴール" goals={abortedGoals} />
-              <GoalFold className="goal-done goal-untouched" title="未着手のゴール" goals={untouchedGoals} />
+              <GoalFold className="goal-done goal-attention" title="対応が必要なゴール" goals={sections.needs_attention} />
+              <GoalFold className="goal-done goal-paused" title="一時停止中のゴール" goals={sections.paused} />
+              <GoalFold className="goal-done goal-waiting" title="待機中のゴール" goals={sections.waiting} />
+              <GoalFold className="goal-done goal-tasks-done" title="全タスクが完了した未完了のゴール" goals={sections.tasks_done} />
+              <GoalFold className="goal-done" title="完了したゴール" goals={sections.completed} />
+              <GoalFold className="goal-done goal-aborted" title="中止したゴール" goals={sections.aborted} />
+              <GoalFold className="goal-done goal-untouched" title="未着手のゴール" goals={sections.untouched} />
             </article>
           );
         })}
