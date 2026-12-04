@@ -424,7 +424,7 @@ test("ゴール一覧の各行は状態と実行状態が矛盾しない文面�
   assert.doesNotMatch(untouchedRow, /稼働中/);
 
   const runningRow = rowFor(html, "実行中のタスクがあるゴール");
-  assert.match(runningRow, /ゴールは作成済みで、実行中のタスクが 3 件あります/);
+  assert.match(runningRow, /実行中として記録されたタスクが 3 件あります/);
   assert.doesNotMatch(runningRow, /稼働中/);
 
   const pausedRow = rowFor(html, "一時停止のゴール");

@@ -5,7 +5,7 @@ import type {
   Server,
 } from "../proto/taktdash";
 import { projectKey, toRunView, type RunInput, type RunView } from "./run-view";
-import { goalSection } from "./goal-badge";
+import { goalBadge, hasRunningGoalRun } from "./goal-badge";
 import { isHighHostLoad } from "./host-load";
 import { summarizeRestoredCache, type RestoredCacheSummary } from "./restored-cache";
 import {
@@ -307,7 +307,7 @@ export function buildOverviewView(state: OverviewStateInput, now: Date, snapshot
   return {
     snapshotLoaded,
     coverage: readCoverage(state.projects, snapshotLoaded),
-    inProgressGoalCount: state.goals.filter((goal) => goalSection(goal) === "inProgress").length,
+    inProgressGoalCount: state.goals.filter((goal) => goalBadge(goal, hasRunningGoalRun(goal, state.runs)).kind === "running").length,
     readAt,
     servers,
     ...projectSummary,

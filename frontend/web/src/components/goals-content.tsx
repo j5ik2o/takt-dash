@@ -5,7 +5,7 @@ import {
   mergeTaskFailureNote,
   taskStatusLabel,
 } from "../state/dashboard";
-import { goalStateSentence } from "../state/goal-badge";
+import { goalStateSentence, hasRunningGoalRun } from "../state/goal-badge";
 import { readCoverage } from "../state/read-coverage";
 import { goalDisplayName, goalListHeading } from "../state/goal-summary";
 import { pullRequestStateLabel } from "../state/pull-request";
@@ -94,7 +94,7 @@ export function GoalsContent({ state, snapshotLoaded, project, disconnected, una
                     <p className="goal-text">{fullName}</p>
                   </details>
                 ) : null}
-                <p>{goalStateSentence(goal)}</p>
+                <p>{goalStateSentence(goal, hasRunningGoalRun(goal, state.runs))}</p>
                 {isHumanMergeWaiting(goal) ? <p>マージの承認待ちです。</p> : null}
                 {mergeTaskFailureNote(goal) !== undefined ? <p>{mergeTaskFailureNote(goal)}</p> : null}
                 {counts.length > 0 ? (

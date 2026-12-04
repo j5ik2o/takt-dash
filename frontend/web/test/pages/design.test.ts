@@ -314,7 +314,7 @@ test("一時停止のゴールは待機の色のバッジを付け、進行中�
   const paused = goalBadgeFor(html, "一時停止");
   assert.match(paused, /class="[^"]*\bidle\b[^"]*"/, "一時停止のバッジは待機の色クラスを持つ");
 
-  const active = goalBadgeFor(html, "進行中");
+  const active = goalBadgeFor(html, "実行中");
   assert.match(active, /class="[^"]*\blive\b[^"]*"/, "進行中のバッジは実行中の色クラスを持つ");
   assert.doesNotMatch(active, /class="[^"]*\bidle\b[^"]*"/, "進行中を待機の色にしない");
 });

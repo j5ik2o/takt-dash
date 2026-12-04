@@ -1,11 +1,3 @@
-// ゴールの状態バッジの契約（issue #78、issue #189）。
-//
-// ゴールの状態は Goal.status と execution_status の組み合わせで決まる。実行状態を
-// 先に評価すると、完了していても実行状態が ACTIVE のゴールに「稼働中」と出す。
-// バッジは終端（中止・完了）を先に確定し、残りを一時停止・マージ待ちへ分ける。
-// 最後に残る作成済みのゴールは、タスクが登録されていなければ「未着手」、実行中の
-// タスクがあれば「実行中」、どちらでもなければ「進行中」とし、実際に run が
-// 動いているかどうかを文言で区別する（issue #189）。
 import test from "node:test";
 import assert from "node:assert/strict";
 import {
@@ -28,8 +20,8 @@ const counts = (overrides: Partial<TaskStatusCounts> = {}): TaskStatusCounts => 
   ...overrides,
 });
 
-const badgeFor = (status: number, executionStatus: number, taskCounts?: TaskStatusCounts) =>
-  goalBadge({ status, executionStatus, taskCounts });
+const badgeFor = (status: number, executionStatus: number, taskCounts?: TaskStatusCounts, hasRun = false) =>
+  goalBadge({ status, executionStatus, taskCounts }, hasRun);
 
 test("完了したゴールは実行状態が ACTIVE でも完了のバッジにし、稼働中と出さない", () => {
   const badge = badgeFor(GOAL_STATUS.COMPLETED, EXECUTION_STATUS.ACTIVE);
@@ -72,16 +64,16 @@ test("人のマージ待ちのゴールはマージ待ちのバッジにする",
   });
 });
 
-test("タスクがあり実行中のタスクが無いゴールは進行中のバッジにする", () => {
+test("待機タスクがあっても run がなければ実行中にしない", () => {
   assert.deepEqual(badgeFor(GOAL_STATUS.CREATED, EXECUTION_STATUS.ACTIVE, counts({ pending: 1, completed: 2 })), {
-    kind: "active",
-    label: "進行中",
-    tone: "live",
+    kind: "waiting",
+    label: "実行中の run は未確認",
+    tone: "idle",
   });
 });
 
-test("実行中のタスクがあるゴールは実行中のバッジにする", () => {
-  assert.deepEqual(badgeFor(GOAL_STATUS.CREATED, EXECUTION_STATUS.ACTIVE, counts({ running: 1, completed: 2 })), {
+test("対応する run があるゴールは実行中のバッジにする", () => {
+  assert.deepEqual(badgeFor(GOAL_STATUS.CREATED, EXECUTION_STATUS.ACTIVE, counts({ running: 1, completed: 2 }), true), {
     kind: "running",
     label: "実行中",
     tone: "live",
@@ -127,7 +119,8 @@ test("Goal.status と execution_status の全組み合わせで決まったラ�
     EXECUTION_STATUS.ABORTED,
   ];
   const kinds = new Set<GoalBadgeKind>([
-    "active",
+    "waiting",
+    "tasks_done",
     "running",
     "untouched",
     "awaiting_merge",
@@ -148,7 +141,7 @@ test("Goal.status と execution_status の全組み合わせで決まったラ�
 });
 
 const sectionFor = (status: number, executionStatus: number, taskCounts?: TaskStatusCounts) =>
-  goalSection({ status, executionStatus, taskCounts });
+  goalSection(badgeFor(status, executionStatus, taskCounts).kind);
 
 test("区画分けは完了と中止を分け、中止を完了へ含めない（issue #243）", () => {
   assert.equal(sectionFor(GOAL_STATUS.COMPLETED, EXECUTION_STATUS.ACTIVE), "completed");
@@ -162,17 +155,11 @@ test("区画分けはタスクが登録されていないゴールを作成済�
   assert.equal(sectionFor(GOAL_STATUS.CREATED, EXECUTION_STATUS.ACTIVE, counts()), "untouched");
 });
 
-test("区画分けはタスクのある作成済み・マージ待ち・一時停止を進行中へ分ける", () => {
-  assert.equal(
-    sectionFor(GOAL_STATUS.CREATED, EXECUTION_STATUS.ACTIVE, counts({ pending: 1, completed: 2 })),
-    "inProgress",
-  );
-  assert.equal(
-    sectionFor(GOAL_STATUS.CREATED, EXECUTION_STATUS.ACTIVE, counts({ running: 1 })),
-    "inProgress",
-  );
-  assert.equal(sectionFor(GOAL_STATUS.AWAITING_MERGE, EXECUTION_STATUS.ACTIVE), "inProgress");
-  assert.equal(sectionFor(GOAL_STATUS.CREATED, EXECUTION_STATUS.PAUSED, undefined), "inProgress");
+test("保存されたタスクの状態だけで実行中にせず、一時停止と待機を区別する", () => {
+  assert.equal(sectionFor(GOAL_STATUS.CREATED, EXECUTION_STATUS.ACTIVE, counts({ running: 1 })), "waiting");
+  assert.equal(sectionFor(GOAL_STATUS.AWAITING_MERGE, EXECUTION_STATUS.ACTIVE), "waiting");
+  assert.equal(sectionFor(GOAL_STATUS.CREATED, EXECUTION_STATUS.PAUSED), "paused");
+  assert.equal(goalSection(badgeFor(GOAL_STATUS.CREATED, EXECUTION_STATUS.ACTIVE, counts(), true).kind), "inProgress");
 });
 
 const sentenceFor = (status: number, executionStatus: number, taskCounts?: TaskStatusCounts) =>
@@ -213,11 +200,11 @@ test("作成済みの文面はタスクの実態で述べ、実行状態が ACTI
   );
   assert.equal(
     sentenceFor(GOAL_STATUS.CREATED, EXECUTION_STATUS.ACTIVE, counts({ running: 3, pending: 1 })),
-    "ゴールは作成済みで、実行中のタスクが 3 件あります。",
+    "実行中として記録されたタスクが 3 件あります。",
   );
   assert.equal(
     sentenceFor(GOAL_STATUS.CREATED, EXECUTION_STATUS.ACTIVE, counts({ pending: 1, completed: 2 })),
-    "ゴールは作成済みで、タスクは進行中です。",
+    "ゴールは未完了です。",
   );
 });
 

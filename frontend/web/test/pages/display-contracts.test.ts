@@ -51,18 +51,26 @@ test("概要が数えるゴールの ID 集合はプロジェクトの進行中�
     createGoal({ goalId: "finishing-running", status: GoalStatus.GOAL_STATUS_AWAITING_MERGE, mergeTaskLast: TaskStatus.TASK_STATUS_RUNNING }),
   ].map((goal, index) => ({ ...goal, name: goal.goalId, project: `project-${index}` }));
   const state = DashboardState.create({
-    ...base, goals, runs: [], pendingDecisions: [],
+    ...base, goals, pendingDecisions: [],
+    runs: [
+      ...[goals[0]!, goals[7]!].map((goal) => ({ ...base.runs[0]!, goalId: goal.goalId, project: goal.project })),
+      { ...base.runs[0]!, goalId: goals[1]!.goalId, project: "other-project" },
+      { ...base.runs[0]!, goalId: goals[3]!.goalId, project: goals[3]!.project },
+      { ...base.runs[0]!, goalId: goals[4]!.goalId, project: goals[4]!.project, serverId: "other-server" },
+      { ...base.runs[0]!, goalId: goals[2]!.goalId, project: goals[2]!.project, status: RunStatus.RUN_STATUS_COMPLETED },
+    ],
     projects: goals.map((goal) => ({ ...base.projects[0], name: goal.project })),
   });
-  const expected = ["finishing-pending", "finishing-running", "human-merge", "ordinary", "paused"];
+  const expected = ["finishing-running", "ordinary"];
   const page = projects(state);
+  assert.match(text(required(page, "#project-project-2 .mini-runs")), /走っている run はありません/);
   const visibleIds = goals.filter((goal) => {
     const card = required(page, `#project-${goal.project}`);
     return Array.from(card.querySelectorAll("h4")).some((heading) =>
       text(heading) === goal.goalId && heading.closest("details") === null);
   }).map((goal) => goal.goalId).sort();
   assert.deepEqual(visibleIds, expected);
-  for (const [id, fold] of [["untouched", "goal-untouched"], ["completed", "goal-done"], ["aborted", "goal-aborted"]]) {
+  for (const [id, fold] of [["human-merge", "goal-waiting"], ["paused", "goal-paused"], ["untouched", "goal-untouched"], ["completed", "goal-done"], ["aborted", "goal-aborted"]]) {
     const heading = Array.from(page.querySelectorAll("h4")).find((item) => text(item) === id);
     assert.ok(heading?.closest(`details.${fold}`), `${id} を従来の折りたたみで閲覧できる`);
   }
@@ -78,6 +86,22 @@ test("概要が数えるゴールの ID 集合はプロジェクトの進行中�
   assert.ok(summary.querySelector('a[href="/projects#project-project-0"]'));
   assert.ok(summary.querySelector('a[href="/goals?project=project-0"]'));
   assert.ok(summary.querySelector('a[href="/projects"]'));
+});
+
+test("run が0件のとき、一時停止4件と全タスク完了1件を進行中に数えない", () => {
+  const base = createHealthyDashboardState();
+  const paused = Array.from({ length: 4 }, (_, i) => createGoal({
+    goalId: `paused-${i}`, executionStatus: ExecutionStatus.EXECUTION_STATUS_PAUSED,
+  }));
+  const finishedTasks = createGoal({
+    goalId: "all-tasks-done", name: "通知を確認する",
+    taskCounts: { pending: 0, running: 0, completed: 1, failed: 0, exceeded: 0, prFailed: 0 },
+  });
+  const state = DashboardState.create({ ...base, goals: [...paused, finishedTasks], runs: [] });
+  assert.equal(activeCount(overview(state)), 0);
+  const card = required(projects(state), `#project-${finishedTasks.project}`);
+  assert.match(text(required(card, ".goal-paused summary")), /一時停止.*4件/);
+  assert.deepEqual(Array.from(card.querySelectorAll(".goal-tasks-done .goal-badge"), text), ["全タスク完了"]);
 });
 
 for (const registered of [true, false]) {
