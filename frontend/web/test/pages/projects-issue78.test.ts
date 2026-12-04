@@ -175,7 +175,7 @@ test("ゴールごとに状態のバッジを1つだけ出し、完了に稼働�
       name: "進行中の目的です。",
       status: GoalStatus.GOAL_STATUS_CREATED,
       executionStatus: ExecutionStatus.EXECUTION_STATUS_ACTIVE,
-      label: "全タスク完了",
+      label: "登録されたタスクはすべて完了しています。",
       tone: "idle",
     },
     {
@@ -421,7 +421,7 @@ test("ゴールのバッジは、登録と対応する run の有無で未着手
   const visible = inProgressSection(card);
 
   assert.deepEqual(badgeTexts(goalRowFor(visible, "実行中の目的です。")), ["実行中"]);
-  assert.deepEqual(badgeTexts(goalRowFor(detailsBlock(card, "goal-waiting")!, "進行中の目的です。")), ["実行中の run は未確認"]);
+  assert.deepEqual(badgeTexts(goalRowFor(detailsBlock(card, "goal-waiting")!, "進行中の目的です。")), ["実行中の run を確認できていません。"]);
   assert.equal(visible.includes("未着手の目的です。"), false, "未着手のゴールは進行中の一覧に出さない");
 
   const untouchedBlock = detailsBlock(card, "goal-untouched");

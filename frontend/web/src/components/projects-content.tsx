@@ -1,7 +1,8 @@
 import type { ReactElement } from "react";
 import type { DashboardState, Goal } from "../proto/taktdash";
 import { projectAnchorId } from "../state/anchors";
-import { goalBadge, goalSection, hasRunningGoalRun, type GoalBadge, type GoalSection } from "../state/goal-badge";
+import { goalIdentity, runningGoals, unassignedRunText } from "../state/running-goals";
+import { goalBadge, goalSection, type GoalBadge, type GoalSection } from "../state/goal-badge";
 import { goalDisplayName, goalListHeading, goalTaskProgress } from "../state/goal-summary";
 import { RUN_STATUS } from "../state/proto-values";
 import { pullRequestStateLabel } from "../state/pull-request";
@@ -101,12 +102,13 @@ export function ProjectsContent({ state, now }: ProjectsContentProps): ReactElem
           const runs = state.runs.filter((run) =>
             run.serverId === project.serverId && run.project === project.name && run.status === RUN_STATUS.RUNNING,
           );
+          const activeGoals = runningGoals(runs);
           const sections: Record<GoalSection, GoalRowProps[]> = {
             inProgress: [], needs_attention: [], waiting: [], tasks_done: [], paused: [], completed: [], aborted: [], untouched: [],
           };
           for (const goal of state.goals) {
             if (goal.serverId === project.serverId && goal.project === project.name) {
-              const badge = goalBadge(goal, hasRunningGoalRun(goal, runs));
+              const badge = goalBadge(goal, activeGoals.includes(goalIdentity(goal)));
               sections[goalSection(badge.kind)].push({ goal, badge });
             }
           }
@@ -144,10 +146,11 @@ export function ProjectsContent({ state, now }: ProjectsContentProps): ReactElem
                   {sections.inProgress.map(({ goal, badge }) => (
                     <GoalRow goal={goal} badge={badge} key={goal.goalId} />
                   ))}
-                  {sections.inProgress.length === 0 ? (
+                  {sections.inProgress.length === 0 && activeGoals.unassigned === 0 ? (
                     <li className="empty">{coverage === "unread" ? "まだ読めていないため、ゴールの件数は不明です。" : "進行中のゴールはありません。"}</li>
                   ) : null}
                 </ul>
+                {activeGoals.unassigned > 0 ? <p>{unassignedRunText(activeGoals.unassigned)}</p> : null}
               </div>
               <GoalFold className="goal-done goal-attention" title="対応が必要なゴール" goals={sections.needs_attention} />
               <GoalFold className="goal-done goal-paused" title="一時停止中のゴール" goals={sections.paused} />

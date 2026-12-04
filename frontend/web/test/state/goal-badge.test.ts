@@ -67,7 +67,7 @@ test("人のマージ待ちのゴールはマージ待ちのバッジにする",
 test("待機タスクがあっても run がなければ実行中にしない", () => {
   assert.deepEqual(badgeFor(GOAL_STATUS.CREATED, EXECUTION_STATUS.ACTIVE, counts({ pending: 1, completed: 2 })), {
     kind: "waiting",
-    label: "実行中の run は未確認",
+    label: "実行中の run を確認できていません。",
     tone: "idle",
   });
 });

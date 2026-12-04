@@ -101,7 +101,22 @@ test("run が0件のとき、一時停止4件と全タスク完了1件を進行�
   assert.equal(activeCount(overview(state)), 0);
   const card = required(projects(state), `#project-${finishedTasks.project}`);
   assert.match(text(required(card, ".goal-paused summary")), /一時停止.*4件/);
-  assert.deepEqual(Array.from(card.querySelectorAll(".goal-tasks-done .goal-badge"), text), ["全タスク完了"]);
+  assert.deepEqual(Array.from(card.querySelectorAll(".goal-tasks-done .goal-badge"), text), ["登録されたタスクはすべて完了しています。"]);
+});
+
+test("実行中の run の所属が不明なら、その件数を示し、どのゴールも推測で実行中にしない", () => {
+  const base = createHealthyDashboardState();
+  const goal = createGoal({ goalId: "candidate", taskCounts: { pending: 0, running: 1, completed: 0, failed: 0, exceeded: 0, prFailed: 0 } });
+  const run = { ...base.runs[0]!, serverId: goal.serverId, project: goal.project, goalId: "" };
+  const state = DashboardState.create({ ...base, goals: [goal], runs: [run, { ...run, status: RunStatus.RUN_STATUS_COMPLETED }] });
+  const page = projects(state);
+  const card = required(page, `#project-${goal.project}`);
+  const notice = "所属ゴールを確認できていない実行中の run が 1 件あります。";
+  assert.ok(text(card).includes(notice));
+  assert.ok(!text(card).includes("進行中のゴールはありません。"));
+  assert.ok(text(projectSection(overview(state))).includes(notice));
+  assert.equal(buildOverviewView(state, NOW, true).inProgressGoalCount, 0);
+  assert.equal(card.querySelectorAll("div > ul.goals .goal-head").length, 0);
 });
 
 test("失敗したタスクだけが残るゴールは要対応になり、待機タスクや実行中の run と区別できる", () => {

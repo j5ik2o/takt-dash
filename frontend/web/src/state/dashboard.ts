@@ -5,7 +5,8 @@ import type {
   Server,
 } from "../proto/taktdash";
 import { projectKey, toRunView, type RunInput, type RunView } from "./run-view";
-import { goalBadge, hasRunningGoalRun } from "./goal-badge";
+import { goalBadge } from "./goal-badge";
+import { goalIdentity, runningGoals } from "./running-goals";
 import { isHighHostLoad } from "./host-load";
 import { summarizeRestoredCache, type RestoredCacheSummary } from "./restored-cache";
 import {
@@ -95,6 +96,7 @@ export type OverviewView = {
   snapshotLoaded: boolean;
   coverage: ReadCoverage;
   inProgressGoalCount: number;
+  unassignedRunningCount: number;
   // 最後に実際に読めた時刻。1件も読めていない場合は実在しない時刻を作らず undefined にする。
   readAt?: Date;
   servers: OverviewServerView[];
@@ -299,6 +301,7 @@ export function buildOverviewView(state: OverviewStateInput, now: Date, snapshot
       ),
     };
   });
+  const activeGoals = runningGoals(state.runs);
   const projectSummary = summarizeOverviewProjects(state.projects, runs);
   const silentRunCount = runs.filter((run) => run.state === "warn").length;
   const pendingCounts = summarizePendingDecisions(pendingDecisions);
@@ -307,7 +310,8 @@ export function buildOverviewView(state: OverviewStateInput, now: Date, snapshot
   return {
     snapshotLoaded,
     coverage: readCoverage(state.projects, snapshotLoaded),
-    inProgressGoalCount: state.goals.filter((goal) => goalBadge(goal, hasRunningGoalRun(goal, state.runs)).kind === "running").length,
+    unassignedRunningCount: activeGoals.unassigned,
+    inProgressGoalCount: state.goals.filter((goal) => goalBadge(goal, activeGoals.includes(goalIdentity(goal))).kind === "running").length,
     readAt,
     servers,
     ...projectSummary,

@@ -1,7 +1,6 @@
 import type { Goal } from "../proto/taktdash";
-import type { RunInput } from "./run-view";
 import { goalTaskProgress } from "./goal-summary";
-import { EXECUTION_STATUS, GOAL_STATUS, RUN_STATUS } from "./proto-values";
+import { EXECUTION_STATUS, GOAL_STATUS } from "./proto-values";
 
 export type GoalBadgeKind =
   | "needs_attention"
@@ -23,13 +22,6 @@ export type GoalBadge = {
 
 type GoalState = Pick<Goal, "status" | "executionStatus" | "taskCounts">;
 export type GoalSection = "inProgress" | "needs_attention" | "waiting" | "tasks_done" | "paused" | "untouched" | "completed" | "aborted";
-
-export function hasRunningGoalRun(goal: Pick<Goal, "serverId" | "project" | "goalId">, runs: readonly RunInput[]): boolean {
-  return goal.goalId !== "" && runs.some((run) =>
-    run.status === RUN_STATUS.RUNNING && run.serverId === goal.serverId &&
-    run.project === goal.project && run.goalId === goal.goalId,
-  );
-}
 
 export function goalSection(kind: GoalBadgeKind): GoalSection {
   switch (kind) {
@@ -63,12 +55,12 @@ export function goalBadge(goal: GoalState, hasRunningRun: boolean): GoalBadge {
     return { kind: "untouched", label: "未着手", tone: "idle" };
   }
   if (progress.completed === progress.total) {
-    return { kind: "tasks_done", label: "全タスク完了", tone: "idle" };
+    return { kind: "tasks_done", label: "登録されたタスクはすべて完了しています。", tone: "idle" };
   }
   if (progress.failed > 0 && progress.completed + progress.failed === progress.total) {
     return { kind: "needs_attention", label: "要対応", tone: "warn" };
   }
-  return { kind: "waiting", label: "実行中の run は未確認", tone: "idle" };
+  return { kind: "waiting", label: "実行中の run を確認できていません。", tone: "idle" };
 }
 
 // 詳細の応答には run 一覧がない。タスクの保存状態から現在の実行を推定しない。
