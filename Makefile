@@ -33,6 +33,7 @@ test:
 	python3 tools/prod-check/prod_log_test.py
 	python3 tools/prod-check/prod_check_test.py
 	python3 tools/measure-refresh/measure_refresh_test.py
+	node --test --test-reporter=tap backend/tests/mock_mcp_http_server.test.mjs
 
 typecheck:
 	npm --prefix frontend/web run typecheck

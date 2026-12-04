@@ -11,6 +11,8 @@
 //   - body は JSON-RPC（initialize・notifications/initialized・tools/call）
 //
 // 状態ファイル（--state）は mock_mcp_server.mjs と同じ形式を使い、読み取り道具の応答を返す。
+// 選択したプロジェクトの状態に applyRegistrationDecisions: true がある場合、承認・却下は保留案の
+// revision を照合して一致した案を消費する。承認は goals に登録結果を追加する。
 // --port を省略した場合は OS が空きポートを採番する。採番した実際のポートと URL は
 // --ready-file に JSON で書き出す（テストが接続先を組み立てるため）。
 // --behavior で `deny`（常に 401）・`drop-session`（常に 404）・`fail-initialized`
@@ -391,15 +393,34 @@ const handleToolCall = (name, args) => {
     case "takt_answer_goal_question":
       return asText({ goalId: args.goalId, questionId: args.questionId, answer: args.answer });
     case "takt_approve_goal_registration":
-      return (
-        registrationOwnerError(name, args, withOwner(state.proposals ?? [])) ??
-        asText({ revision: args.revision, goal: { id: `approved-${args.revision}` } })
-      );
-    case "takt_reject_goal_registration":
-      return (
-        registrationOwnerError(name, args, withOwner(state.proposals ?? [])) ??
-        asText({ revision: args.revision, notice: "却下しました" })
-      );
+    case "takt_reject_goal_registration": {
+      const proposals = state.proposals ?? [];
+      const ownerError = registrationOwnerError(name, args, proposals);
+      if (ownerError !== undefined) {
+        return ownerError;
+      }
+      const approving = name === "takt_approve_goal_registration";
+      const { revision } = args;
+      const applyDecision = state.applyRegistrationDecisions === true;
+      if (applyDecision && (revision === undefined || proposals[0]?.revision !== revision)) {
+        const label = approving ? "approval" : "rejection";
+        return {
+          content: [{ type: "text", text: `Goal registration ${label} failed: stale_summary: The displayed proposal has changed` }],
+          isError: true,
+        };
+      }
+      const result = approving ? { revision, goal: { id: `approved-${revision}` } } : { revision, notice: "却下しました" };
+      if (applyDecision) {
+        state.proposals = proposals.slice(1);
+        if (approving) {
+          state.goals = [...(state.goals ?? []), { ...result.goal, status: "created", executionStatus: "active" }];
+        }
+        const partial = `${statePath}.${process.pid}.partial`;
+        writeFileSync(partial, JSON.stringify(all));
+        renameSync(partial, statePath);
+      }
+      return asText(result);
+    }
     case "takt_merge_goal_pr":
       return asText({
         taskName: "merge",
