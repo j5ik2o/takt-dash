@@ -4,6 +4,7 @@ import { goalTaskProgress } from "./goal-summary";
 import { EXECUTION_STATUS, GOAL_STATUS, RUN_STATUS } from "./proto-values";
 
 export type GoalBadgeKind =
+  | "needs_attention"
   | "waiting"
   | "tasks_done"
   | "running"
@@ -21,7 +22,7 @@ export type GoalBadge = {
 };
 
 type GoalState = Pick<Goal, "status" | "executionStatus" | "taskCounts">;
-export type GoalSection = "inProgress" | "waiting" | "tasks_done" | "paused" | "untouched" | "completed" | "aborted";
+export type GoalSection = "inProgress" | "needs_attention" | "waiting" | "tasks_done" | "paused" | "untouched" | "completed" | "aborted";
 
 export function hasRunningGoalRun(goal: Pick<Goal, "serverId" | "project" | "goalId">, runs: readonly RunInput[]): boolean {
   return goal.goalId !== "" && runs.some((run) =>
@@ -64,6 +65,9 @@ export function goalBadge(goal: GoalState, hasRunningRun: boolean): GoalBadge {
   if (progress.completed === progress.total) {
     return { kind: "tasks_done", label: "全タスク完了", tone: "idle" };
   }
+  if (progress.failed > 0 && progress.completed + progress.failed === progress.total) {
+    return { kind: "needs_attention", label: "要対応", tone: "warn" };
+  }
   return { kind: "waiting", label: "実行中の run は未確認", tone: "idle" };
 }
 
@@ -87,6 +91,8 @@ export function goalStateSentence(goal: GoalState, hasRunningRun = false): strin
       return "ゴールは人のマージ待ちです。";
     case "untouched":
       return "ゴールは作成済みで、タスクはまだ登録されていません。";
+    case "needs_attention":
+      return "成功していないタスクが残っており、対応が必要です。";
     case "tasks_done":
       return "登録されたタスクはすべて完了しています。ゴールは未完了です。";
     case "waiting":

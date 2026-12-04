@@ -102,7 +102,7 @@ export function ProjectsContent({ state, now }: ProjectsContentProps): ReactElem
             run.serverId === project.serverId && run.project === project.name && run.status === RUN_STATUS.RUNNING,
           );
           const sections: Record<GoalSection, GoalRowProps[]> = {
-            inProgress: [], waiting: [], tasks_done: [], paused: [], completed: [], aborted: [], untouched: [],
+            inProgress: [], needs_attention: [], waiting: [], tasks_done: [], paused: [], completed: [], aborted: [], untouched: [],
           };
           for (const goal of state.goals) {
             if (goal.serverId === project.serverId && goal.project === project.name) {
@@ -149,6 +149,7 @@ export function ProjectsContent({ state, now }: ProjectsContentProps): ReactElem
                   ) : null}
                 </ul>
               </div>
+              <GoalFold className="goal-done goal-attention" title="対応が必要なゴール" goals={sections.needs_attention} />
               <GoalFold className="goal-done goal-paused" title="一時停止中のゴール" goals={sections.paused} />
               <GoalFold className="goal-done goal-waiting" title="待機中のゴール" goals={sections.waiting} />
               <GoalFold className="goal-done goal-tasks-done" title="全タスクが完了した未完了のゴール" goals={sections.tasks_done} />

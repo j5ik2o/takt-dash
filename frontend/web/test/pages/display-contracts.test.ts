@@ -104,6 +104,24 @@ test("run が0件のとき、一時停止4件と全タスク完了1件を進行�
   assert.deepEqual(Array.from(card.querySelectorAll(".goal-tasks-done .goal-badge"), text), ["全タスク完了"]);
 });
 
+test("失敗したタスクだけが残るゴールは要対応になり、待機タスクや実行中の run と区別できる", () => {
+  const base = createHealthyDashboardState();
+  const counts = { pending: 0, running: 0, completed: 1, failed: 0, exceeded: 0, prFailed: 0 };
+  const failed = (["failed", "exceeded", "prFailed"] as const).map((status) =>
+    createGoal({ goalId: status, name: status, taskCounts: { ...counts, [status]: 1 } }));
+  const waiting = createGoal({ goalId: "waiting", name: "待機が残る", taskCounts: { ...counts, failed: 1, pending: 1 } });
+  const running = createGoal({ goalId: "running", name: "再実行中", taskCounts: { ...counts, failed: 1 } });
+  const state = DashboardState.create({
+    ...base, goals: [...failed, waiting, running], runs: [{ ...base.runs[0]!, goalId: running.goalId }],
+  });
+  const card = required(projects(state), `#project-${running.project}`);
+  assert.equal(activeCount(overview(state)), 1);
+  assert.deepEqual(Array.from(card.querySelectorAll(".goal-attention .goal-head"), text), failed.map(g => g.name));
+  assert.deepEqual(Array.from(card.querySelectorAll(".goal-attention .goal-badge.warn"), text), ["要対応", "要対応", "要対応"]);
+  assert.equal(text(required(card, ".goal-waiting .goal-head")), waiting.name);
+  assert.equal(text(required(card, "div > ul.goals .goal-head")), running.name);
+});
+
 for (const registered of [true, false]) {
   test(registered ? "登録済みで接続済みの run は両画面で実行中になる" : "起動設定だけにある接続先の run は両画面で接続未確認と分かり、詳細を閲覧できる", () => {
     const base = createHealthyDashboardState();

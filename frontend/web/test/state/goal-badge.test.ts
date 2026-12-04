@@ -121,6 +121,7 @@ test("Goal.status と execution_status の全組み合わせで決まったラ�
   const kinds = new Set<GoalBadgeKind>([
     "waiting",
     "tasks_done",
+    "needs_attention",
     "running",
     "untouched",
     "awaiting_merge",
@@ -187,6 +188,14 @@ test("一時停止の文面は状態と、実行が一時停止しているこ�
     sentenceFor(GOAL_STATUS.AWAITING_MERGE, EXECUTION_STATUS.PAUSED),
     "ゴールは人のマージ待ちで、実行は一時停止しています。",
   );
+});
+
+test("失敗が残り作業が止まっているとき、一覧と詳細は要対応と伝える", () => {
+  for (const failed of ["failed", "exceeded", "prFailed"] as const) {
+    const taskCounts = counts({ [failed]: 1 });
+    assert.equal(sentenceFor(GOAL_STATUS.CREATED, EXECUTION_STATUS.ACTIVE, taskCounts),
+      "成功していないタスクが残っており、対応が必要です。");
+  }
 });
 
 test("人のマージ待ちの文面はマージ待ちだけを述べ、稼働中と出さない", () => {
