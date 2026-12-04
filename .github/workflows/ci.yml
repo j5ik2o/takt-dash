@@ -60,10 +60,59 @@ jobs:
     needs: ci-revision
     if: needs.ci-revision.outputs.sha != ''
     runs-on: ubuntu-latest
+    permissions:
+      contents: read
     steps:
       - uses: actions/checkout@v5
         with:
           ref: ${{ needs.ci-revision.outputs.sha }}
+      - name: Install Buf
+        uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
+        with:
+          version: "1.50.0"
+          setup_only: true
+      - name: Check proto compatibility
+        shell: bash
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.before }}
+          CI_SHA: ${{ needs.ci-revision.outputs.sha }}
+        run: |
+          if [[ ! "$BASE_SHA" =~ ^[0-9a-f]{40}$ || "$BASE_SHA" =~ ^0+$ ]]; then
+            echo '::error::The proto comparison base SHA is missing or invalid.'
+            exit 1
+          fi
+          if [[ "$(git rev-parse HEAD)" != "$CI_SHA" ]]; then
+            echo '::error::The checkout does not match the verified CI revision.'
+            exit 1
+          fi
+          printf 'Workflow %s\nComparing proto schemas at %s and %s\n' "$GITHUB_WORKFLOW_SHA" "$BASE_SHA" "$CI_SHA"
+          git fetch --no-tags --depth=1 origin "$BASE_SHA"
+          if [[ "$(git cat-file -t "$BASE_SHA")" != commit ]]; then
+            echo '::error::The proto comparison base SHA does not name a commit.'
+            exit 1
+          fi
+
+          # The initial base predates the policy files. Only the reviewed blobs
+          # are eligible when comparing against that commit.
+          bootstrap_base=475234b4e85234e7ea7d185c0eca69e743ebfab3
+          policy_revision="$BASE_SHA"
+          if [[ "$BASE_SHA" == "$bootstrap_base" ]]; then
+            policy_revision="$CI_SHA"
+          fi
+          config_blob=$(git rev-parse --verify "${policy_revision}:buf.yaml")
+          entry_blob=$(git rev-parse --verify "${policy_revision}:scripts/check-proto-compatibility.sh")
+          if [[ "$BASE_SHA" == "$bootstrap_base" ]] &&
+             [[ "$config_blob" != 4aaa95e05ee3231bcb7e696c6bff95dc9a88fb0e ||
+                "$entry_blob" != 2ef7e5848b27402d8c59ccb6a590f23078dfc936 ]]; then
+            echo '::error::The initial proto policy does not match the reviewed blobs.'
+            exit 1
+          fi
+          printf 'Proto policy %s config=%s entry=%s\n' "$policy_revision" "$config_blob" "$entry_blob"
+          policy_dir=$(mktemp -d)
+          trap 'rm -rf -- "$policy_dir"' EXIT
+          git cat-file blob "$config_blob" > "$policy_dir/buf.yaml"
+          git cat-file blob "$entry_blob" > "$policy_dir/check-proto-compatibility.sh"
+          bash "$policy_dir/check-proto-compatibility.sh" "$BASE_SHA" "$policy_dir/buf.yaml"
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
