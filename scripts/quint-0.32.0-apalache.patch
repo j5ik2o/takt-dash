@@ -1,0 +1,38 @@
+--- a/dist/src/apalache.js
++++ b/dist/src/apalache.js
+@@ -287,13 +287,29 @@
+         .map(protoDef => loadGrpcClient(serverEndpoint, protoDef))
+         .map(apalache);
+ }
+-function downloadAndUnpackApalache(apalacheVersion) {
++async function downloadAndUnpackApalache(apalacheVersion) {
+     const url = `https://github.com/apalache-mc/apalache/releases/download/v${apalacheVersion}/apalache.tgz`;
+-    return fetch(url)
+-        .then(
+-    // unpack response body
+-    res => (0, promises_1.pipeline)(res.body, tar.extract({ cwd: (0, config_1.apalacheDistDir)(apalacheVersion), strict: true })), error => err(`Error fetching ${url}: ${error}`))
+-        .then(_ => (0, either_1.right)(null), error => err(`Error unpacking .tgz: ${error}`));
++    let response;
++    try {
++        response = await fetch(url);
++        if (!response.ok) return err(`Error fetching ${url}: HTTP ${response.status}`);
++    } catch (error) {
++        return err(`Error fetching ${url}: ${error}`);
++    }
++    const cwd = (0, config_1.apalacheDistDir)(apalacheVersion);
++    try {
++        const temp = await fs_1.default.promises.mkdtemp(path_1.default.join(require("node:os").tmpdir(), "quint-apalache-"));
++        try {
++            const archive = path_1.default.join(temp, "apalache.tgz");
++            await (0, promises_1.pipeline)(response.body, fs_1.default.createWriteStream(archive, { flags: "wx", mode: 0o600 }));
++            await tar.extract({ file: archive, cwd, strict: true });
++        } finally {
++            await fs_1.default.promises.rm(temp, { recursive: true, force: true });
++        }
++        return (0, either_1.right)(null);
++    } catch (error) {
++        return err(`Error unpacking .tgz: ${error}`);
++    }
+ }
+ /**
+  * Fetch the latest Apalache release pinned by `APALACHE_VERSION_TAG` from Github.

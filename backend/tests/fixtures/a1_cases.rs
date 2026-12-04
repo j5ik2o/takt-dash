@@ -26,11 +26,11 @@ const SHAPES: &[(&str, &str)] = &[
   ("ghp", "ghp_{a}{v}"),
   ("gho", "gho_{a}{v}"),
   ("github-pat", "github_pat_{a}_{b}{v}"),
-  ("slack-bot", "xoxb-123456789012-123456789012-{a}{v}"),
-  ("slack-user", "xoxp-123456789012-123456789012-123456789012-{a}{v}"),
-  ("slack-app", "xoxa-123456789012-{a}{v}"),
-  ("slack-refresh", "xoxr-123456789012-{a}{v}"),
-  ("slack-session", "xoxs-123456789012-{a}{v}"),
+  ("slack-bot", "xoxb-{slack_id}-{slack_id}-{a}{v}"),
+  ("slack-user", "xoxp-{slack_id}-{slack_id}-{slack_id}-{a}{v}"),
+  ("slack-app", "xoxa-{slack_id}-{a}{v}"),
+  ("slack-refresh", "xoxr-{slack_id}-{a}{v}"),
+  ("slack-session", "xoxs-{slack_id}-{a}{v}"),
   ("aws", "AKIA{a}"),
   ("jwt", "eyJ{a}.eyJ{b}.{c}"),
   ("pem", "-----BEGIN RSA PRIVATE KEY-----\n{a}\n{b}\n-----END RSA PRIVATE KEY-----"),
@@ -64,7 +64,7 @@ pub fn cases(round: usize) -> Vec<Case> {
     .enumerate()
     .map(|(i, &(label, template))| {
       let mut state = SEED + ((i as u64) << 16) + round as u64;
-      let mut text = template.to_owned();
+      let mut text = template.replace("{slack_id}", "000000000000");
       let mut marks = Vec::new();
       for placeholder in ["{a}", "{b}", "{c}"] {
         if text.contains(placeholder) {

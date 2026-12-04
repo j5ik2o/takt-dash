@@ -1,0 +1,14 @@
+timeout: 5m
+list-all-pkgs: true
+pkg:
+  include-dev-deps: true
+secret:
+  config: .trivy/secret.yaml
+scan:
+  offline: true
+  disable-telemetry: true
+  skip-version-check: true
+  skip-dirs:
+    - '**/target'
+    - '**/node_modules'
+    - '**/.git'
