@@ -47,21 +47,36 @@
 
 ---
 
-## 2. 独立レビュー指摘 6 件への対応（本改訂の骨子）
+## 2. 独立レビュー指摘への対応（本改訂の骨子）
 
-別系統レビュー（一次資料と `mutants.sh`・Quint 11 テスト・`registry` の停止 proptest・`seed=0x364` の 1000 トレース ITF 集計を実測）が、本設計書の初版に 6 件の指摘を付した。いずれも一次資料で再確認のうえ **正当** と判定し、本改訂で反映した。対応の対応表を先に示す（詳細は各節）。
+### 2.1 第 1 回レビュー（指摘 1〜6 ＋ CI 時間）
+
+別系統レビュー（一次資料と `mutants.sh`・Quint 11 テスト・`registry` の停止 proptest・`seed=0x364` の 1000 トレース ITF 集計を実測）が、本設計書の初版に 6 件の指摘を付した。いずれも一次資料で再確認のうえ **正当** と判定し、反映した。
 
 | # | 指摘（要約） | 判定 | 反映先 |
 | --- | --- | --- | --- |
 | 1 | stdio の `elapsed` を「Closing 起点」とする投影は誤り（.qnt L117-L120 は全 tick 加算） | 反映 | §4.2（item 種別別の `elapsed`） |
 | 2 | `busy` と `cycleHeld` は独立に選ばれ同一 stdio 上に両立しうるのに、単一 `AsyncMutex` 写像では表せない | 反映 | §3.3（2 フラグの独立ゲート） |
-| 3 | `shutdown_within` は全 close を 1 つの `JoinSet` へ同時 spawn し item 別結果を返さないため、`complete(i)`／`finishStop` の item 別再生に gate・完了通知・poll 分離が要る | 反映 | §3.4・§4.1 |
+| 3 | `shutdown_within` は全 close を 1 つの `JoinSet` へ同時 spawn し item 別結果を返さないため、`complete(i)`／`finishStop` の item 別再生に gate・完了通知・poll 分離が要る | 反映 | §3.5・§4.1 |
 | 4 | `establishing` hook だけでは、`session_id` が無いと DELETE なしで返り 10 秒を保証できない | 反映 | §3.3（確立済み session の準備と close 継続時間の抽象化） |
 | 5 | `process: None` では `McpClient::shutdown` が kill せず、`idleChildrenKilled` を観測できない | 反映 | §3.3（kill を記録する stdio fake） |
 | 6 | 変異 V1・V3・V5 の期待する不変条件が誤り | 反映 | §8（変異ごとの正しい観測条件） |
 | — | 「約 27 秒」は仕様のみの計測で Rust ドライバの CI 時間の根拠にならない（Explain the Number） | 反映 | §5 |
 
 `.qnt` の変更要否は §9 にまとめた（**変更しない**方針。理由も同節に記載）。
+
+### 2.2 第 2 回レビュー（周期境界の action 写像、指摘 1〜6）
+
+第 2 回レビュー（kimi-k3.1-pro）は第 1 回の指摘と CI 時間の訂正を「概ね妥当」と認めつつ、周期境界の action 写像に残る 6 件を指摘した。いずれも一次資料（`shutdownDeadline.qnt` 特に L203-L208・`mutants.sh`・`poller_stop.rs`・`mcp/{registry,http,client}.rs`）で再確認のうえ **正当** と判定し、本改訂で反映した。
+
+| # | 指摘（要約） | 判定 | 反映先 |
+| --- | --- | --- | --- |
+| 1 | `.qnt` L203-L208 は cycleLength 到達 tick で `cycleHeld` を解放するのに、設計 §4.1/§4.2 は `cycleEnds` で future 完了・鍵解放としており完全一致が崩れる（Draining のまま `cycleHeld` true→false の ITF を実測確認） | 反映 | §3.1・§3.3・§3.4・§4.1・§4.2 |
+| 2 | `cancelCycle` は時計を再進行させず、grace 到達 tick 後の timeout/abort 確定だけ | 反映 | §4.1 |
+| 3 | §8 V2 を外側の `STOP_DEADLINE` が残る M02/`closesWithinDeadline` 相当へ直す | 反映 | §8 |
+| 4 | V3 を fixed トレース上の `cancelCycle` 時点の状態不一致として記す | 反映 | §8 |
+| 5 | §9 の fallback を「busy 初期状態制約」「CLOSE_BOUND」「cycle seam」ごとに分ける | 反映 | §9 |
+| 6 | kill/CLOSE_BOUND の fake 抽象は、実 I/O を既存テストへ残す「明示された blind spot」として許容 | 反映 | §6 |
 
 ---
 
@@ -77,8 +92,10 @@
                       ▼
    ┌─ Draining（周期の途中なら周期を待つ）──────────────┐
    │  cycleElapsed < CYCLE_GRACE(=2)                   │  ← 層1: cycle_until_grace
-   │    cycleEnds   : cycleElapsed == cycleLength      │
-   │    cancelCycle : cycleElapsed == CYCLE_GRACE      │
+   │    tick（cycleLength 到達）: 周期の読み取りが終わり│
+   │       releaseCycleHeld で cycleHeld を解放（phase は Draining のまま）│
+   │    cycleEnds   : cycleElapsed == cycleLength で close 開始（startClosing）│
+   │    cancelCycle : cycleElapsed == CYCLE_GRACE で abort 確定＋close 開始│
    └──────────────────────────┬───────────────────────┘
                               ▼  phase: Stopping（startClosing = 全 item 同時に Closing）
    ┌─ 閉じる段（clock を 1 秒刻みで進める）──────────────┐
@@ -114,7 +131,8 @@ trait ShutdownItem {
   /// 要求が道具を呼んでいる間 true（モデルの busy）。operationEnds(i) で false になる。
   fn busy(&self) -> bool;
   /// 周期の読み取りタスクがこの item の鍵を持っている間 true（モデルの cycleHeld）。
-  /// 周期の完了（cycleEnds）または打ち切り（cancelCycle の abort）で false になる。
+  /// 周期の読み取りが終わる tick（cycleLength 到達）または打ち切り（cancelCycle の abort）で
+  /// false になる（cycleEnds は鍵を解放しない。§4.1 参照）。
   fn cycle_held(&self) -> bool;
   /// 閉じる。busy || cycle_held の間は鍵を待ち、空いたら kill（stdio）または DELETE（HTTP）する。
   /// 完了を item 単位で通知する（models の complete(i) / finishStop を分離するため）。
@@ -130,7 +148,7 @@ trait ShutdownItem {
 #### 3.3.1 stdio：`busy` と `cycleHeld` の独立ゲートと kill の記録
 
 - 実コードでは `busy`（要求が道具を呼んでいる間 `client.lock()` を握る）と `cycleHeld`（周期の読み取りタスクが `client.lock()` を握る）は**同一の鍵**であり、現実には同時に成立しない。しかし仕様の `init` はこれらを独立に選ぶため、`busy && cycleHeld` が初期状態の一部として現れる（レビュアー実測で 1000 本中 427 本）。仕様は「可能な状態を過大に見積もる」安全側の抽象であり、`mutants.sh` はこの下で `safety` を確認済み。
-- したがって seam の stdio test 実装は、`busy` と `cycle_held` を**2 つの独立フラグ**として持ち、`close()` は `busy || cycle_held` の間だけ待つ（モデルの `canCompleteNow`＝「`!cycleHeld` かつ `!busy`」に一致）。`operationEnds(i)` が `busy` を、`cancelCycle`/`cycleEnds`（`ABORT_CYCLE_TASKS`）が `cycle_held` を解放する。これにより `.qnt` を変えずに二重所有を忠実に再生できる（§9 参照）。
+- したがって seam の stdio test 実装は、`busy` と `cycle_held` を**2 つの独立フラグ**として持ち、`close()` は `busy || cycle_held` の間だけ待つ（モデルの `canCompleteNow`＝「`!cycleHeld` かつ `!busy`」に一致）。`operationEnds(i)` が `busy` を、周期の読み取りが終わる `tick`（`cycleLength` 到達）または `cancelCycle` の abort（いずれも `ABORT_CYCLE_TASKS`）が `cycle_held` を解放する。これにより `.qnt` を変えずに二重所有を忠実に再生できる（§9 参照）。
 - **kill の記録**：`idleChildrenKilled`（「合図時に鍵が空いていた子プロセスは kill される」）を観測するため、test 実装は `close()` が「鍵を取って kill した」事実を `ItemOutcome::Closed(killed: true)` として返す。実 OS 子プロセスの `child.kill()` そのものは既存テスト（`backend/tests/http_read_test.rs`・`poller_rebuild_tests.rs`）と `client.rs` の単体テストの責務とし、MBT は「空いた stdio が kill に至る」遷移を記録 fake で検証する。
 
 #### 3.3.2 HTTP：確立済み session の準備と `CLOSE_BOUND` への抽象化
@@ -146,8 +164,8 @@ trait ShutdownItem {
 - 本番の `run_until_stopped`（`poller_stop.rs` L131-L185）と `cycle_until_grace`（L189-L202）は `&mut Poller` を取り、`poller.read_cycle_once()`（`poller_cycle.rs` L30）を駆動する。`read_cycle_once` は設定の再読込・SQLite・子プロセス起動を伴い、そのまま MBT で駆動するのは重く非決定的。
 - **seam の方針**：`cycle_until_grace` の「周期」を、`&mut Poller` の具体型から**注入可能な future とその中断ハンドル**へ切り出す。すなわち `cycle_until_grace`（および `run_until_stopped` の周期実行部）を、`Future`（周期本体）＋「周期が spawn した読み取りタスクの集合（`cycleHeld` に対応）を abort する」操作、の組へ一般化する。本番は従来どおり `poller.read_cycle_once()` と `ReadTask` を渡し、MBT ドライバは
   - `cycleLength`（残りの長さ）と `cycleHeld`（どの item の鍵を持つか）を `init` の nondet pick から設定し、
-  - 周期 future を「ドライバが指示するまで完了しない」（＝ `cycleEnds` をドライバが発火）または「`CYCLE_GRACE` 経過まで完了しない」（＝ `cancelCycle` が発火）ように制御する。
-- この一般化は `poller_stop.rs` のローカルな関数シグネチャ変更に留まり、本番の挙動は不変（既存の `poller_rebuild_tests.rs`・`stop_deadline_tests` が回帰を担保）。具体的な型（trait かジェネリクスか）は実装 PR で確定するが、設計上は「周期を future ＋中断ハンドルとして注入する」ことを seam の契約とする。
+  - 周期 future を「ドライバが指示するまで完了しない」よう制御する。周期の読み取りの完了（＝ `cycleHeld` の解放）は `tick` が `cycleLength` に達した時点で起こり、`cycleEnds` はその後の close 開始（`startClosing`）だけを担う。打ち切りは「`CYCLE_GRACE` に達する `tick` まで完了しない」ことで `cancelCycle`（timeout 確定＋abort）を発火させる。
+- この一般化は `poller_stop.rs` のローカルな関数シグネチャ変更に留まり、本番の挙動は不変（既存の `poller_rebuild_tests.rs`・`stop_deadline_tests` が回帰を担保）。具体的な型（trait かジェネリクスか）は実装 PR で確定するが、設計上は「周期を future ＋中断ハンドルとして注入する」ことを seam の契約とする。seam の周期 future は、`tick` の進行と `cycleEnds`／`cancelCycle` の確定を仕様の順序どおりに観測できるよう、「完了（`cycleLength` 到達）」「打ち切り（`CYCLE_GRACE` 到達で未完了）」の 2 点をドライバが明示的に制御する（§4.1 参照）。
 
 ### 3.5 item 別 close gate と完了通知、`complete(i)`／`finishStop` の poll 分離
 
@@ -180,11 +198,11 @@ MBT テスト本体は `backend/src/poller_stop.rs` 末尾の既存パターン�
 | --- | --- | --- |
 | `init` | `responsive`（HTTP の powerset）、`busy`（STDIO の powerset）、`cycle`（0..=30）、`held`（全 item の powerset） | 仮想時計ランタイムを初期化し、環境を設定する。`responsive` に応じて各 HTTP item の応答性を、`busy` に応じて各 stdio item の `busy` フラグを、`cycle` を `cycleLength`、`held`（`cycle > 0` のとき）を各 item の `cycleHeld` として設定する |
 | `signal` | — | 停止の watch へ `send(true)`（`main.rs` L122 相当）。`cycleLength > 0` なら `Draining`、`0` なら `Stopping`（`startClosing`＝全 item の `close()` を起動し `Closing` に）を観測 |
-| `cycleEnds` | — | 注入した周期 future をドライバが完了させ（`cycle_until_grace` の `Some(result)` 分岐）、`Draining → Stopping`＋`startClosing` を観測。周期タスクの鍵（`cycleHeld`）が放たれることを検証 |
-| `cancelCycle` | — | `cycleElapsed == CYCLE_GRACE` まで仮想時計を進め、周期 future を完了させない（`timeout(CYCLE_GRACE, cycle)` が `None` を返す分岐）。周期タスクの abort（`releaseCycleHeld`）により `cycleHeld` が放たれることを検証 |
+| `cycleEnds` | — | `cycleElapsed == cycleLength` に達した `tick` の後、周期 future の完了（`read_cycle_once` が返る）を観測して `Draining → Stopping`＋`startClosing`（全 item の `close()` を起動）を観測する。**`cycleEnds` 自身は `cycleHeld` を解放しない**（解放は直前の `tick` が `releaseCycleHeld` で済ませる。`.qnt` L167 は `startClosing` のみ） |
+| `cancelCycle` | — | `cycleElapsed == CYCLE_GRACE` に達した `tick` の後、周期 future を完了させない（`timeout(CYCLE_GRACE, cycle)` が `None` を返す分岐）。**時計は進めず**、周期タスクの abort（`releaseCycleHeld`）と `startClosing` を確定して `cycleCancelled` を立てる。`cycleHeld` の解放と `Draining → Stopping` を観測する |
 | `complete(i)` | `i: int` | item `i` の close gate を開けて `close()` を完了させ、完了通知を観測する。応答する HTTP は DELETE 応答、空いた stdio は kill 記録により `Closed`。item 単位で観測し、phase は `Stopping` のまま |
 | `operationEnds(i)` | `i: int` | busy だった stdio item `i` の `busy` フラグをドライバが解放し（道具の呼び出し終了に相当）、`busy = false` に遷移することを観測 |
-| `tick` | — | `tokio::time::advance(Duration::from_secs(1))`。応答しない HTTP は `CLOSE_BOUND`（10 単位）で `GaveUp`、busy な stdio は `OP_BOUND`（30 単位）で `busy` が解放される。`overDeadline`（`clock >= SHUTDOWN_DEADLINE` または `sinceSignal >= STOP_DEADLINE`）なら残りを `Abandoned` にして `Exited` を観測 |
+| `tick` | — | `tokio::time::advance(Duration::from_secs(1))`。**Draining 中は** `cycleElapsed` を 1 進め、`cycleLength` に達した tick で `releaseCycleHeld`（周期の読み取り完了＝ `cycleHeld` 解放）を観測する。**Stopping 中は** 応答しない HTTP が `CLOSE_BOUND`（10 単位）で `GaveUp`、busy な stdio が `OP_BOUND`（30 単位）で `busy` を解放する。`overDeadline`（`clock >= SHUTDOWN_DEADLINE` または `sinceSignal >= STOP_DEADLINE`）なら残りを `Abandoned` にして `Exited` を観測 |
 | `finishStop` | — | 全 item の完了通知を観測して（`ITEMS.forall(finished)`）、`Stopping → Exited` を観測。直前の `complete` とは別の poll 段階として処理する |
 
 ### 4.2 State 投影
@@ -201,7 +219,7 @@ MBT テスト本体は `backend/src/poller_stop.rs` 末尾の既存パターン�
 | `cycleCancelled` | `cancelCycle` が発火したか |
 | `items` の `status` | item ごとに観測：`Closed`＝DELETE 応答/kill 記録、`GaveUp`＝`CLOSE_BOUND` 到達（HTTP のみ）、`Abandoned`＝`SHUTDOWN_DEADLINE`/`STOP_DEADLINE` 打ち切り、`Closing`＝閉じる処理中、`Waiting`＝未開始 |
 | `items` の `elapsed` | **item 種別ごとに異なる**（指摘 1 の反映）。下記 4.2.1 に詳述 |
-| `items` の `responsive`/`busy`/`wasBusy`/`cycleHeld` | `init` の環境選択を保持。`busy` は `operationEnds`/`OP_BOUND` 到達で、`cycleHeld` は `cycleEnds`/`cancelCycle` で更新される（`wasBusy` は不変） |
+| `items` の `responsive`/`busy`/`wasBusy`/`cycleHeld` | `init` の環境選択を保持。`busy` は `operationEnds`/`OP_BOUND` 到達で、`cycleHeld` は `cycleLength` 到達の `tick`（`releaseCycleHeld`）または `cancelCycle`（abort）で解放される（`cycleEnds` は解放しない。`wasBusy` は不変） |
 
 #### 4.2.1 `elapsed` の item 種別別投影（指摘 1 の訂正）
 
@@ -252,6 +270,8 @@ rm -rf "$work"
 - **実 takt-mcp の TCP 挙動（接続リセット・半開き・遅延）と実 `HttpSession::close` の DELETE／確立待ちの分離**：`backend/tests/http_read_test.rs`・`registry_mbt_tests.rs` の責務。MBT は「応答する／しない」を fake サーバーの応答有無で抽象化し、close の継続時間は seam で `CLOSE_BOUND` に合わせる。
 - **実 OS 子プロセスの `child.kill()`**：`client.rs` の単体テストと `poller_rebuild_tests.rs` の責務。MBT は kill を記録する fake で「空いた stdio が kill に至る」遷移を検証する。
 
+これら 2 点（kill の記録 fake・close 継続時間の `CLOSE_BOUND` 抽象）は、実 I/O そのものを MBT から外して既存テストへ残す**明示された blind spot** であり、許容できる。理由は、仕様が検証するのは「どの item をいつ閉じ・いつ打ち切るか」という停止の編成（順序・上限・状態遷移）であって、DELETE や `child.kill()` の実送信の成否ではないためである。この切れ目を踏まえ、MBT の責務を「応答しない item が `SHUTDOWN_DEADLINE` ではなく `CLOSE_BOUND` で個別に打ち切られる／空いた stdio が kill に至る」という遷移の照合に絞り、実 I/O の成否は既存の実 HTTP テスト・単体テストが担保する。この盲点は本節の他の限界（gRPC の穏やかな停止の中身など）と同様、設計書上で明示する限界であって隠れた仮定ではない。
+
 ---
 
 ## 7. `Makefile` と CI（`ci.yml`）への組み込み位置
@@ -271,8 +291,8 @@ rm -rf "$work"
 | # | 一時的に壊す本番コード | 再現する不具合（対応する仕様不変条件 / `mutants.sh`） | MBT で期待される失敗内容 |
 | --- | --- | --- | --- |
 | V1 | `registry.rs` L498-L507 の close を並列（`JoinSet`/`spawn`）から直列（1 件ずつ逐次 `await`）に戻す | 順次閉じ（`startClosing` を `startNext` にした変異 M03/M06 に相当）。**`respondingSessionsClosed` と `idleChildrenKilled`** | 応答しない item を順に待つうち `SHUTDOWN_DEADLINE` に達し、後ろの応答する HTTP・空いていた stdio が `Abandoned` のまま残って状態不一致で失敗する |
-| V2 | `registry.rs` L508 の `timeout(deadline, ...)` を外して無限待ちにする | 上限なし（`overDeadline` を無効化する M01 に相当）。**`stopBeforeExitTimeout`**（および `closesWithinDeadline`） | 鍵を持たれた item を待ち続けて停止が返らず、`sinceSignal`/`clock` が上限を超え `stopBeforeExitTimeout` で失敗する |
-| V3 | `poller_stop.rs` L200 の `timeout(CYCLE_GRACE, cycle)` を外し周期を最後まで待つ | 周期の打ち切りなし（`withoutCycleCancel`・`Draining` のまま進める M05 に相当）。**`respondingSessionsClosed`**（および `idleChildrenKilled`） | 周期を待つうち `STOP_DEADLINE` に達して閉じ始める前に残りを `Abandoned` にし、応答する HTTP・空いていた stdio が閉じられずに失敗する |
+| V2 | `registry.rs` L508 の `timeout(deadline, ...)` を外す（内側の `SHUTDOWN_DEADLINE` だけ失われ、外側の `STOP_DEADLINE` は残る） | 閉じる段の上限なし（`overDeadline` から閉じる段の上限 `SHUTDOWN_DEADLINE` だけを外した M02 に相当）。**`closesWithinDeadline`** | 鍵を持たれた item を内側上限（15 秒）を超えて待ち続け、外側の `STOP_DEADLINE`（18 秒）で打ち切られるまで `clock` が `SHUTDOWN_DEADLINE` を超えて進み、`closesWithinDeadline`（`clock <= SHUTDOWN_DEADLINE`）で失敗する |
+| V3 | `poller_stop.rs` L200 の `timeout(CYCLE_GRACE, cycle)` を外し周期を最後まで待つ | 周期の打ち切りが起きない（`CANCEL_CYCLE=false` の `withoutCycleCancel` に相当し、`cancelCycle` が決して発火しない）。**`respondingSessionsClosed`**（および `idleChildrenKilled`） | fixed トレース上で `cycleLength > CYCLE_GRACE` の初期状態を引いたとき、モデルは `cancelCycle` 時点で `cycleCancelled=true`・`cycleHeld` 解放・item を `Closing` に進めるが、実装は周期を待ち続け `cycleHeld` を持ったまま item が `Waiting` に残る。この `cancelCycle` 時点の状態不一致で失敗する |
 | V4 | `poller_stop.rs` L60 の `ReadTask` の `self.0.abort()` を外す | 周期を打ち切っても読み取りタスクが鍵を持ったまま残る（`cancelCycle` で鍵を解放しない M04/M07 に相当）。**`respondingSessionsClosed` と `idleChildrenKilled`** | `cycleHeld` が解放されず、その item の close が鍵待ちのまま `Abandoned` になり、`respondingSessionsClosed`/`idleChildrenKilled` で失敗する |
 | V5 | `http.rs` L47-L52 の `CLOSE_TIMEOUT`／`CLOSE_WAIT_FOR_ESTABLISH` を広げる | `SESSION_CLOSE_BOUND`（＝ seam が `CLOSE_BOUND` として参照する値）がモデルの `CLOSE_BOUND = 10` からずれる | **`closesWithinDeadline` ではなく**、応答しない HTTP の `GaveUp` が 10 秒時点で起きない（seam の close 継続時間が 10 単位を超える）ことで、`tick` 10 回目の状態比較で item の `status`（モデル `GaveUp` 対 実装 `Closing`）が不一致になり失敗する |
 | V6 | `poller_stop.rs` L15 の `CYCLE_GRACE` を 0 にする | 短い周期も即打ち切り（`cancelCycle` を `CYCLE_GRACE` 待たずに行う M10 に相当）。**`shortCyclesComplete`** | `cycleLength <= SHORT_CYCLE` でも `cycleCancelled` が立ち、`shortCyclesComplete` で失敗する |
@@ -297,9 +317,24 @@ make done
 
 ## 9. `.qnt` 仕様の変更要否
 
-**変更しない**。全 7 action は名前付き `mbt::actionTaken` として到達し（`mutants.sh` が確認済み）、状態変数・`nondetPicks` の写像も本設計で完結する。変更が要りそうな 2 点を以下で検討し、いずれも seam 側で吸収する方針とした。
+**変更しない**。全 7 action は名前付き `mbt::actionTaken` として到達し（`mutants.sh` が確認済み）、状態変数・`nondetPicks` の写像も本設計で完結する。ただし、仕様を変えずに seam 側で吸収する前提が実装時に崩れた場合に備え、次の 3 つの独立した fallback を分けて記す。いずれも現時点の設計判断は「`.qnt` 変更なし、seam で吸収」である。
 
-1. **`busy && cycleHeld` の二重所有（指摘 2）**：`init` が `busy` と `held` を独立に選ぶため、同一 stdio item に両フラグが立つ初期状態が存在する。これは「単一の `client.lock()` を要求と周期タスクの 2 者が同時に持てない」という現実に対する仕様の安全側の過大近似であり、`mutants.sh` はこの下で `safety` を確認済み。`init` に `busy ∩ held = ∅` の制約を足す選択もあるが、それには `shutdownDeadline.qnt` と `mutants.sh`（初期状態の生成・11 変異・到達条件）の再検証が要る。本設計は仕様を温存し、**seam の stdio test 実装が `busy` と `cycleHeld` を独立ゲートとして持つ**ことで二重所有を忠実に再生する（§3.3.1）。
-2. **`CLOSE_BOUND = 10` と実 `close`（5 秒）のずれ（指摘 4）**：モデルは「確立待ち 5 ＋ DELETE 5」の和を item の打ち切り境界として単純化しているが、実コードの 1 回の `close` は 5 秒以下で返る。これも仕様の単純化として温存し、**seam が close 継続時間を `CLOSE_BOUND` に抽象化**する（§3.3.2）。仕様定数と `SESSION_CLOSE_BOUND` の対応は §8 V5 でドリフト検出する。
+### 9.1 busy 初期状態制約（`busy && cycleHeld` の二重所有）
 
-万一、実装時に seam の `ShutdownItem` 抽象（§3.3）や周期の future 注入（§3.4）が本番構造上避けられないと判明した場合は、初期状態制約（上記 1）を採る可能性がある。その場合は本節を改めて `.qnt` 変更の内容（`init` への制約追加）と、`mutants.sh`（11 変異・8 到達条件）・`--mbt` の全 7 action 到達を `seed=0x364` ほか複数 seed で再実測した結果を明記する。ただし現時点の設計判断は「`.qnt` 変更なし、seam で吸収」である。
+`init` が `busy` と `held` を独立に選ぶため、同一 stdio item に両フラグが立つ初期状態が存在する。これは「単一の `client.lock()` を要求と周期タスクの 2 者が同時に持てない」という現実に対する仕様の安全側の過大近似であり、`mutants.sh` はこの下で `safety` を確認済み。本設計は仕様を温存し、**seam の stdio test 実装が `busy` と `cycleHeld` を独立ゲートとして持つ**ことで二重所有を忠実に再生する（§3.3.1）。
+
+fallback（§3.3 の `ShutdownItem` 抽象が本番構造上避けられない場合）: `init` に `busy ∩ held = ∅` の制約を足す。その場合 `.qnt` 変更の内容（`init` への制約追加）と、`mutants.sh`（11 変異・8 到達条件）・`--mbt` の全 7 action 到達を `seed=0x364` ほか複数 seed で再実測した結果を明記する。
+
+### 9.2 `CLOSE_BOUND = 10` と実 `close`（5 秒）のずれ
+
+モデルは「確立待ち 5 ＋ DELETE 5」の和を item の打ち切り境界として単純化しているが、実コードの 1 回の `close` は 5 秒以下で返る。これも仕様の単純化として温存し、**seam が close 継続時間を `CLOSE_BOUND` に抽象化**する（§3.3.2）。仕様定数と `SESSION_CLOSE_BOUND` の対応は §8 V5 でドリフト検出する。
+
+fallback（seam 側の close 継続時間の抽象化が本番構造上避けられない場合）: ドライバ側で「実クローズ 5 秒」をモデルの `CLOSE_BOUND = 10` に読み替える補正を置く。この場合 `.qnt` は変更しないが、`elapsed`／`GaveUp` の境界が仕様と 1 対 1 で対応しなくなるため、投影の補正を明記する。
+
+### 9.3 cycle seam（周期 future の注入）
+
+`cycle_until_grace`／`run_until_stopped` の周期を future ＋中断ハンドルへ一般化する（§3.4）。本番挙動は不変で、「`tick` が `cycleLength` 到達で `cycleHeld` を解放し、`cycleEnds` が close 開始を、`cancelCycle` が abort 確定を担う」という写像は seam 側の制御で完結する（§4.1）。
+
+fallback（周期 future の注入が本番構造上避けられない場合）: 周期を注入するのではなく、`read_cycle_once` の完了と `ReadTask` の abort をテストから直接観測する方式へ切り替える。この場合も `.qnt` は変更しない。
+
+現時点の設計判断は「`.qnt` 変更なし、seam で吸収」であり、上記 fallback はいずれも実装時に seam が本番構造上避けられないと判明した場合の代替経路として留保する。
