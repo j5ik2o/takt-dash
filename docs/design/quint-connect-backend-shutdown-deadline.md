@@ -86,6 +86,21 @@
 | --- | --- | --- | --- |
 | 1 | §8 V2 の期待失敗が成立しない（fixed モデルは `clock=15` の `tick` で `Exited` になるため、「実装だけを 18 秒まで進めて検査」は不可）。正しくは `clock=15` 時点の状態不一致 | 反映 | §8 V2 |
 
+### 2.4 CodeRabbit レビュー（PR #547、指摘 6 件）
+
+CodeRabbit のレビューが 6 件付き、いずれも一次資料（`shutdownDeadline.qnt`・`poller_stop.rs`・`mcp/{http,client}.rs`・設計書本文）で再確認のうえ **正当** と判定して反映した。
+
+| # | 指摘（要約） | 判定 | 反映先 |
+| --- | --- | --- | --- |
+| 1 | 検証手順の `git checkout -- backend/src/` が検証前からある未ステージ変更まで上書きする | 反映 | §8 検証実行手順（隔離 worktree／変異ファイル限定の復元） |
+| 2 | V4 検証でテスト周期が実 `ReadTask` を使うかが未定義 | 反映 | §3.4・§8 V4（周期 future が実 `ReadTask` を生成し、`cancelCycle` の drop/abort で `cycleHeld` 解放） |
+| 3 | const assert が plist `ExitTimeOut` との一致まで保証するように読める | 反映 | §6（assert は定数間の順序のみ保証し plist 値は検査しない） |
+| 4 | `HttpSession::close` に「確立中の鍵解放を待った後、同一呼び出しで DELETE」のケース（≈9〜10 秒）が無い | 反映 | §3.3.2・§9.2（確立待ち＋DELETE の最悪 10 秒を明記し「5 秒以下」前提を訂正） |
+| 5 | テスト名 `mbt_shutdown_deadline_matches_spec` がフィルター `shutdown_deadline_mbt` に一致せず 0 件でも成功する | 反映 | §8（フィルターを `mbt_shutdown_deadline` へ更新し件数確認を追記） |
+| 6 | stdio 表行の `busy \|\| cycle_held` のパイプが Markdown 列区切りと誤認される | 反映 | §3.3 表（`\|\|` へエスケープし 4 列表示を維持） |
+
+`.qnt` は変更しない。
+
 ---
 
 ## 3. 実時間タイムアウトを抽象化する seam の設計
@@ -151,7 +166,7 @@ trait ShutdownItem {
 | item 種別 | 本番実装 | MBT 用 test 実装（fake） | 対応する仕様要素 |
 | --- | --- | --- | --- |
 | HTTP セッション（`HTTP_ITEMS` = 0..=2） | `HttpSession`（`registry.rs` の `http_sessions`）＋ `HttpReadHandle`（`poller.rs` の `reads`）。`close` は `HttpSession::close`（`http.rs` L139-L144） | インプロセス fake HTTP サーバーへ向けた `HttpSession` を**確立済み**（`initialize` まで済ませて `session_id = Some`）にした上で、`responsive=true` は DELETE に即応（`2xx`/`404`）、`responsive=false` は応答を返さない。`close` の継続時間を後述のとおり `CLOSE_BOUND` に合わせる | `responsive`・`CLOSE_BOUND` |
-| stdio 子プロセス（`STDIO_ITEMS` = 3..=4） | `McpClient`（`registry.rs` の `clients`）。`close` は `client.lock().await.shutdown()` | `busy` と `cycle_held` を**独立した 2 つのフラグ**で持ち、`close` は `busy || cycle_held` の間だけ待つ。空いたら **kill を記録する fake**（実 OS 子プロセスは起動しないが `kill()` 呼び出しを観測して `ItemOutcome::Closed` を返す） | `busy`・`cycleHeld`・`OP_BOUND` |
+| stdio 子プロセス（`STDIO_ITEMS` = 3..=4） | `McpClient`（`registry.rs` の `clients`）。`close` は `client.lock().await.shutdown()` | `busy` と `cycle_held` を**独立した 2 つのフラグ**で持ち、`close` は `busy \|\| cycle_held` の間だけ待つ。空いたら **kill を記録する fake**（実 OS 子プロセスは起動しないが `kill()` 呼び出しを観測して `ItemOutcome::Closed` を返す） | `busy`・`cycleHeld`・`OP_BOUND` |
 
 #### 3.3.1 stdio：`busy` と `cycleHeld` の独立ゲートと kill の記録
 
@@ -162,7 +177,7 @@ trait ShutdownItem {
 #### 3.3.2 HTTP：確立済み session の準備と `CLOSE_BOUND` への抽象化
 
 - **確立済み session の準備（指摘 4 への直接対応）**：`session_id` が `None` のままだと `HttpSession::close` は `take_and_close`（`http.rs` L227-L230）が `None` を返して DELETE を送らない。そのため fake サーバーへ向けた `HttpSession` は **`initialize` を済ませて `session_id = Some`** にした状態で `close` に臨ませる。
-- **`CLOSE_BOUND` への抽象化（指摘 4 の深い含意）**：仕様の `CLOSE_BOUND = 10` は「確立の待ち 5 秒 ＋ DELETE 5 秒」の和（`SESSION_CLOSE_BOUND`）で、`tickItem`（L114-L116）は応答しない HTTP を `elapsed + 1 >= CLOSE_BOUND`（＝ 10 単位）で `GaveUp` にする。一方、実コードの `HttpSession::close` は、確立済みなら確立待ちが即返るため **DELETE の `CLOSE_TIMEOUT`（5 秒）だけで返り、10 秒には届かない**（確立待ちと DELETE は 1 回の `close` で同時に起きない）。すなわち `CLOSE_BOUND = 10` は「1 回の close の実測時間」ではなく**宣言された上限**（`registry.rs` L38-L41 の順序 assert の根拠）であり、モデルはそれを item の打ち切り境界として単純化している。
+- **`CLOSE_BOUND` への抽象化（指摘 4 の深い含意）**：仕様の `CLOSE_BOUND = 10` は「確立の待ち 5 秒 ＋ DELETE 5 秒」の和（`SESSION_CLOSE_BOUND`）で、`tickItem`（L114-L116）は応答しない HTTP を `elapsed + 1 >= CLOSE_BOUND`（＝ 10 単位）で `GaveUp` にする。実コードの `HttpSession::close`（`http.rs` L139-L144）は、まず `timeout(CLOSE_WAIT_FOR_ESTABLISH, establishing.lock())` で**確立の鍵の解放を待ち**、その後に `take_and_close` の DELETE（`CLOSE_TIMEOUT`）を**同じ呼び出しで**実行する。したがって 1 回の `close` は、(a) 確立済みなら確立待ちが即返り **DELETE の `CLOSE_TIMEOUT`（5 秒）だけで返る**が、(b) **確立の途中なら確立待ち（`CLOSE_WAIT_FOR_ESTABLISH`、5 秒）＋ DELETE（`CLOSE_TIMEOUT`、5 秒）で最大約 10 秒 ＝ `SESSION_CLOSE_BOUND` までかかる**。すなわち `CLOSE_BOUND = 10` は「1 回の close の最悪時間」に対応する**宣言された上限**（`registry.rs` L38-L41 の順序 assert の根拠）であり、モデルはそれを item の打ち切り境界として単純化している。確立待ちと DELETE が同時に起きるのではなく、**確立中の場合は同一 `close` 呼び出し内で順に起きる**点が、§9.2 の「5 秒以下」前提を訂正する根拠である。
 - **seam の方針**：MBT の HTTP test 実装は、`responsive=false` のとき `close()` を**仮想時計上でちょうど `CLOSE_BOUND`（10 秒）待って `GaveUp` を返す**ものとして実装する（`responsive=true` は 1 単位未満で `Closed`）。実コードの DELETE と確立待ちの分離・実際の 5 秒は `http_read_test.rs`・`registry_mbt_tests.rs` が担い、MBT の責務は「応答しない item が `SHUTDOWN_DEADLINE` ではなく `CLOSE_BOUND` で個別に打ち切られ、応答する item が上限前に閉じる」という**停止の編成**の照合に絞る。これは指摘 4 の「10 秒を保証する」要求を、実 `close` を無理に 10 秒化するのではなく seam 側の抽象で満たす設計判断である。
 
 ### 3.4 周期（cycle）seam
@@ -174,6 +189,7 @@ trait ShutdownItem {
   - `cycleLength`（残りの長さ）と `cycleHeld`（どの item の鍵を持つか）を `init` の nondet pick から設定し、
   - 周期 future を「ドライバが指示するまで完了しない」よう制御する。周期の読み取りの完了（＝ `cycleHeld` の解放）は `tick` が `cycleLength` に達した時点で起こり、`cycleEnds` はその後の close 開始（`startClosing`）だけを担う。打ち切りは「`CYCLE_GRACE` に達する `tick` まで完了しない」ことで `cancelCycle`（timeout 確定＋abort）を発火させる。
 - この一般化は `poller_stop.rs` のローカルな関数シグネチャ変更に留まり、本番の挙動は不変（既存の `poller_rebuild_tests.rs`・`stop_deadline_tests` が回帰を担保）。具体的な型（trait かジェネリクスか）は実装 PR で確定するが、設計上は「周期を future ＋中断ハンドルとして注入する」ことを seam の契約とする。seam の周期 future は、`tick` の進行と `cycleEnds`／`cancelCycle` の確定を仕様の順序どおりに観測できるよう、「完了（`cycleLength` 到達）」「打ち切り（`CYCLE_GRACE` 到達で未完了）」の 2 点をドライバが明示的に制御する（§4.1 参照）。
+- **周期 future は実 `ReadTask` を生成する（指摘 2 への直接対応）**：注入する周期 future は「ドライバが指示するまで完了しない」ダミーではなく、**本番と同様に `ReadTask::spawn`（`poller_stop.rs` L41-L47）で実 `ReadTask` を生成し、そのタスクが `client.lock()` を握る（＝ `cycleHeld`）** ものとする。これにより `cycleHeld` の解放は、周期 future が捨てられたときに `ReadTask` の `Drop`（L57-L62）が `self.0.abort()` を呼んで読み取りタスクを中断し、タスクが保持していた鍵（`cycleHeld`）が放たれる、という**実コードの接続そのもの**で起こる。つまり seam の「中断ハンドル」は `ReadTask` の drop/abort に写像し、合成フラグの書き換えでは置き換えない。この接続が V4 の変異対象（`self.0.abort()` の除去）が MBT で実際に観測可能であることの根拠になる。
 
 ### 3.5 item 別 close gate と完了通知、`complete(i)`／`finishStop` の poll 分離
 
@@ -271,7 +287,7 @@ rm -rf "$work"
 - **gRPC サーバーの穏やかな停止の中身**：`STOP_DEADLINE` が外から打ち切るだけで、サーバー内部の停止手順はモデル化していない。
 - **閉じる段の途中に届いた要求が置き場を作り直すこと**：モデルには要求の到着が無い。
 - **打ち切った周期の中の個々の処理**：周期は `await` の境目で止まり、出来事の記録とメモリ更新の間の半端な状態はモデル化していない（`poller_rebuild_tests.rs` の既存テストが担保）。
-- **launchd の plist との実機整合**：`LAUNCHD_EXIT_TIMEOUT`（20 秒）と plist の `ExitTimeOut` の一致は `const` assert（`poller_stop.rs` L30-L34）で担保するが、plist ファイル自体の実体はリポジトリ外のため MBT では検証しない。
+- **launchd の plist との実機整合**：`poller_stop.rs` L30-L34 の `const` assert は、**定数間の順序のみ**（`CYCLE_GRACE + SHUTDOWN_DEADLINE < STOP_DEADLINE` かつ `STOP_DEADLINE + RUNTIME_SHUTDOWN_TIMEOUT < LAUNCHD_EXIT_TIMEOUT`）をコンパイル時に保証する。plist の `ExitTimeOut` の実値（`LAUNCHD_EXIT_TIMEOUT` = 20 秒と一致すべき値）は **検査も保証もしていない**。plist ファイル自体がリポジトリ外（`~/Library/LaunchAgents/com.ideoplus.taktdash-backend.plist`）にあり、assert はそれを参照しないためである。MBT でも検証しない。
 
 加えて、§3.3 の seam により、以下の実体は MBT の対象外で、既存の実 I/O テストが担う。
 
@@ -301,7 +317,7 @@ rm -rf "$work"
 | V1 | `registry.rs` L498-L507 の close を並列（`JoinSet`/`spawn`）から直列（1 件ずつ逐次 `await`）に戻す | 順次閉じ（`startClosing` を `startNext` にした変異 M03/M06 に相当）。**`respondingSessionsClosed` と `idleChildrenKilled`** | 応答しない item を順に待つうち `SHUTDOWN_DEADLINE` に達し、後ろの応答する HTTP・空いていた stdio が `Abandoned` のまま残って状態不一致で失敗する |
 | V2 | `registry.rs` L508 の `timeout(deadline, ...)` を外す（内側の `SHUTDOWN_DEADLINE` だけ失われ、外側の `STOP_DEADLINE` は残る） | 閉じる段の上限なし（`overDeadline` から閉じる段の上限 `SHUTDOWN_DEADLINE` だけを外した M02 に相当）。**`closesWithinDeadline`** | `clock=15` の `tick` で、fixed モデルは `overDeadline`（`nextClock >= SHUTDOWN_DEADLINE`）により `Exited` に遷移し残りを `Abandoned` にするが、実装（`timeout` を外した）は内側上限で打ち切らないため `Stopping` のまま item が `Closing` に残る。この `clock=15` 時点の状態不一致（モデル `Exited`/`Abandoned` 対 実装 `Stopping`/`Closing`）で失敗する |
 | V3 | `poller_stop.rs` L200 の `timeout(CYCLE_GRACE, cycle)` を外し周期を最後まで待つ | 周期の打ち切りが起きない（`CANCEL_CYCLE=false` の `withoutCycleCancel` に相当し、`cancelCycle` が決して発火しない）。**`respondingSessionsClosed`**（および `idleChildrenKilled`） | fixed トレース上で `cycleLength > CYCLE_GRACE` の初期状態を引いたとき、モデルは `cancelCycle` 時点で `cycleCancelled=true`・`cycleHeld` 解放・item を `Closing` に進めるが、実装は周期を待ち続け `cycleHeld` を持ったまま item が `Waiting` に残る。この `cancelCycle` 時点の状態不一致で失敗する |
-| V4 | `poller_stop.rs` L60 の `ReadTask` の `self.0.abort()` を外す | 周期を打ち切っても読み取りタスクが鍵を持ったまま残る（`cancelCycle` で鍵を解放しない M04/M07 に相当）。**`respondingSessionsClosed` と `idleChildrenKilled`** | `cycleHeld` が解放されず、その item の close が鍵待ちのまま `Abandoned` になり、`respondingSessionsClosed`/`idleChildrenKilled` で失敗する |
+| V4 | `poller_stop.rs` L60 の `ReadTask` の `self.0.abort()` を外す | 周期を打ち切っても読み取りタスクが鍵を持ったまま残る（`cancelCycle` で鍵を解放しない M04/M07 に相当）。**`respondingSessionsClosed` と `idleChildrenKilled`** | 注入した周期 future は実 `ReadTask` を生成し、その `Drop` の `self.0.abort()` が `cycleHeld` を解放する（§3.4）。この `abort()` を外すと、`cancelCycle` で周期 future が捨てられても読み取りタスクが走り続けて鍵を持ったまま残り、その item の close が鍵待ちのまま `Abandoned` になって `respondingSessionsClosed`/`idleChildrenKilled` で失敗する |
 | V5 | `http.rs` L47-L52 の `CLOSE_TIMEOUT`／`CLOSE_WAIT_FOR_ESTABLISH` を広げる | `SESSION_CLOSE_BOUND`（＝ seam が `CLOSE_BOUND` として参照する値）がモデルの `CLOSE_BOUND = 10` からずれる | **`closesWithinDeadline` ではなく**、応答しない HTTP の `GaveUp` が 10 秒時点で起きない（seam の close 継続時間が 10 単位を超える）ことで、`tick` 10 回目の状態比較で item の `status`（モデル `GaveUp` 対 実装 `Closing`）が不一致になり失敗する |
 | V6 | `poller_stop.rs` L15 の `CYCLE_GRACE` を 0 にする | 短い周期も即打ち切り（`cancelCycle` を `CYCLE_GRACE` 待たずに行う M10 に相当）。**`shortCyclesComplete`** | `cycleLength <= SHORT_CYCLE` でも `cycleCancelled` が立ち、`shortCyclesComplete` で失敗する |
 
@@ -309,13 +325,19 @@ rm -rf "$work"
 
 ```sh
 # 1. 正常系：新規 MBT テストおよび全 quint-mbt スイートの通過確認
-PATH="$PWD/node_modules/.bin:$PATH" cargo test -p takt-dash-backend --locked --features quint-mbt -- shutdown_deadline_mbt
+#    ※ テスト名は §3.6 の命名規則に従い mbt_shutdown_deadline_matches_spec とする。
+#       フィルターは対象テスト名に一致させる（接頭辞 mbt_ で始まるため shutdown_deadline_mbt では一致しない）。
+#       実行対象件数が想定どおり（この新規テスト 1 件）であることを -- --list 等で確認する。
+PATH="$PWD/node_modules/.bin:$PATH" cargo test -p takt-dash-backend --locked --features quint-mbt -- mbt_shutdown_deadline
 make quint-mbt
 
 # 2. V1〜V6 の各変異を 1 件ずつ適用し、上記コマンドがすべて非 0 で失敗することを実測確認する
 #    ※ 1000 トレース・seed="0x364" で未到達の変異がある場合は、全変異が失敗するまで
 #       max_samples / seed を引き上げて再確認する
-#    ※ 確認後は git checkout -- backend/src/ で必ず元に戻す
+#    ※ 変異は隔離した作業ツリー（git worktree add した清潔なツリー）で行う。
+#       隔離しない場合は、検証開始前に git status で未ステージ変更が無いことを確認し、
+#       変異を戻すときは git checkout -- backend/src/ ではなく、変異を適用したファイルだけを
+#       git checkout -- <そのファイル> で戻す（既存の未ステージ変更を上書きしないため）。
 
 # 3. 通常ビルド・テスト・カバレッジへの非干渉確認
 make done
@@ -333,11 +355,11 @@ make done
 
 fallback（§3.3 の `ShutdownItem` 抽象が本番構造上避けられない場合）: `init` に `busy ∩ held = ∅` の制約を足す。その場合 `.qnt` 変更の内容（`init` への制約追加）と、`mutants.sh`（11 変異・8 到達条件）・`--mbt` の全 7 action 到達を `seed=0x364` ほか複数 seed で再実測した結果を明記する。
 
-### 9.2 `CLOSE_BOUND = 10` と実 `close`（5 秒）のずれ
+### 9.2 `CLOSE_BOUND = 10` と実 `close`（最悪 5〜10 秒）のずれ
 
-モデルは「確立待ち 5 ＋ DELETE 5」の和を item の打ち切り境界として単純化しているが、実コードの 1 回の `close` は 5 秒以下で返る。これも仕様の単純化として温存し、**seam が close 継続時間を `CLOSE_BOUND` に抽象化**する（§3.3.2）。仕様定数と `SESSION_CLOSE_BOUND` の対応は §8 V5 でドリフト検出する。
+モデルは「確立待ち 5 ＋ DELETE 5」の和を item の打ち切り境界として単純化している。実コードの 1 回の `close` は、確立済みなら 5 秒以下で返るが、**確立の途中なら確立待ち（`CLOSE_WAIT_FOR_ESTABLISH`、5 秒）＋ DELETE（`CLOSE_TIMEOUT`、5 秒）で最大約 10 秒 ＝ `SESSION_CLOSE_BOUND` までかかる**（§3.3.2）。これも仕様の単純化として温存し、**seam が close 継続時間を `CLOSE_BOUND` に抽象化**する（§3.3.2）。仕様定数と `SESSION_CLOSE_BOUND` の対応は §8 V5 でドリフト検出する。
 
-fallback（seam 側の close 継続時間の抽象化が本番構造上避けられない場合）: ドライバ側で「実クローズ 5 秒」をモデルの `CLOSE_BOUND = 10` に読み替える補正を置く。この場合 `.qnt` は変更しないが、`elapsed`／`GaveUp` の境界が仕様と 1 対 1 で対応しなくなるため、投影の補正を明記する。
+fallback（seam 側の close 継続時間の抽象化が本番構造上避けられない場合）: ドライバ側で「実クローズ（確立済み 5 秒／確立中 最悪 10 秒）」をモデルの `CLOSE_BOUND = 10` に読み替える補正を置く。この場合 `.qnt` は変更しないが、`elapsed`／`GaveUp` の境界が仕様と 1 対 1 で対応しなくなるため、投影の補正を明記する。
 
 ### 9.3 cycle seam（周期 future の注入）
 
