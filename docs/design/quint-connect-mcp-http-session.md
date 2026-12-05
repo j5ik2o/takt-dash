@@ -184,8 +184,8 @@ struct CallFlow {
   session: Option<String>,      // acquire が返したセッション ID の控え。Retrying 中も最後の sid を保つ
   resent: bool,                 // 接続失敗で同じセッションへ送り直したか
   retried: bool,                // 404 でセッションを作り直したか
-  recovered: bool,              // 作り直したあとの送信か
   retry_on_io_error: bool,      // 読み取り用なら true、書き込み用なら false
+  stage: CallStep,              // 次に実行する段
   failure: Option<CallFailure>,
   success: Option<JsonRpcIncoming>,
 }
@@ -210,15 +210,24 @@ enum SendFailure {
 }
 ```
 
-`CallFlow::next()` は、現在の状態から次の段を返す純粋な関数です。`next()` の判断は現在の `tools_call` の順序をそのまま写します。
+`CallFlow::next()` は `self.stage` を返すだけの純粋な関数です。`stage` は `Establish` から始まり、`Establish` と `Send` の実行結果でだけ変わります。`resent` と `retried` も、`Send` が失敗を分類した時点でだけ立ちます。`next()` はフラグを書き換えません。
 
-- セッションが無く、失敗も無いなら `Establish`。
-- セッションがあり、成功も失敗も無いなら `Send`。
-- 失敗が `Send(NotSent)` または `Send(Lost)` で、`retry_on_io_error` が真で、まだ `resent` が立っておらず、`recovered` でないなら `Send`。`resent` を立てる。実装の `connection_failed()` は `Io` と `NotSent` だけを含むため、`Timeout` はここに入りません（L836-L838）。
-- 失敗が `Send(Expired)` で、まだ `retried` が立っていないなら `Establish`。`retried` を立てる。`forget` は `Send` の中で済ませる。
-- それ以外は `Finish`。
+| 実行 | 結果 | `resent` / `retried` の更新 | 次の `stage` |
+| --- | --- | --- | --- |
+| `Establish` | 成功 | なし | `Send` |
+| `Establish` | 失敗 | なし | `Finish` |
+| `Send` | 成功 | なし | `Finish` |
+| `Send` | `NotSent` または `Lost` で、読み取り用かつ `resent` と `retried` がどちらも false | `resent=true` | `Send` |
+| `Send` | `NotSent` または `Lost` で、上記以外 | なし | `Finish` |
+| `Send` | `Expired` で `retried` が false | `retried=true`、`forget` | `Establish` |
+| `Send` | `Expired` で `retried` が true | `forget` | `Finish` |
+| `Send` | `Timeout` または `Other` | なし | `Finish` |
 
-`Send` は実行のたびに直前の `failure` と `success` を新しい結果で置き換えます。`Establish` も成功時に `failure` を消します。`Send` は実コードの `call_once`（L570-L578）を 1 回だけ呼び、`ExchangeError` を `SendFailure` に分類します。分類は現在の `ExchangeError` の判定をそのまま使います（L826-L863）。
+仕様の `call` の down 枝と 404 枝、`lostResponse` は、失敗した action の中で `resent` と `retried` を更新します（`httpSession.qnt` L98-L109, L125-L128）。既存の `registry_mbt_tests.rs` は `Driver::step` の後に `State::from_driver` で全状態を組み、quint-connect に完全一致で比べさせます（L401-L474）。フラグを次の `next()` まで遅らせると、失敗 action の直後の比較で 1 action ずれます。この表はフラグを `Send` の失敗分類で立て、`next()` を `stage` の読み出しだけにします。
+
+`Expired` の作り直しで `retried` が立つため、そのあとの 3 回目の送信が `NotSent` や `Lost` になっても再送しません。実装の 3 回目が失敗を直接返す動作と同じです。
+
+`Send` は実行のたびに直前の `failure` と `success` を新しい結果で置き換えます。`Establish` は成功時に `session` を更新し、`failure` を消します。`failure` は終端の結果を返すためと、投影の分類のために残します。再送のために `stage` を `Send` に戻した場合も、`failure` は最後の分類を保持します。`next()` は `stage` だけを見ます。`Send` は実コードの `call_once`（L570-L578）を 1 回だけ呼び、`ExchangeError` を `SendFailure` に分類します。分類は現在の `ExchangeError` の判定をそのまま使います（L826-L863）。
 
 - `SessionExpired` は `Expired`。このとき `forget(&session)` を呼びます（L154-L159）。
 - `Transport(NotSent(_))` は `NotSent`。
@@ -298,7 +307,7 @@ mod http_session_mbt_tests;
 | `stop` | `up` が true で `stops < 2` であることを確かめる。fake の待ち受けを閉じ、`sessions` を空にし、`up=false`、`stops+=1` にする。`HttpSession` の `current` は触らない |
 | `start` | `up` が false であることを確かめる。fake を同じポートで待ち受け直し、`up=true` にする。`sessions` は空のまま |
 
-`call` と `lostResponse` はどちらも `Send` ですが、fake のモードと結果の分類で区別します。`call` が `Lost` を返すのは、fake が応答を落としたときだけです。ドライバはモードを action に合わせて設定するため、この食い違いは実装の分類ミスとして現れます。
+`call` と `lostResponse` はどちらも `Send` ですが、fake のモードと結果の分類で区別します。`call` が `Lost` を返すのは、fake が応答を落としたときだけです。ドライバはモードを action に合わせて設定するため、この食い違いは実装の分類ミスとして現れます。`resent` と `retried` は `call` と `lostResponse` の `Send` が失敗を分類した時点で立ちます。`next()` は立てません。
 
 ### 4.3 state 投影
 
@@ -306,11 +315,11 @@ mod http_session_mbt_tests;
 
 | 仕様の状態変数 | 投影元 | 備考 |
 | --- | --- | --- |
-| `requests` の `phase` | ドライバの要求表と `CallFlow::next()`、`SendFailure` の分類 | `Arrived` は要求表の `arrived` フラグが立っていて、`session`・`failure`・`success` がすべて `None` のとき。`Ready` は `arrived` が立っていて `next()==Send`。`Retrying` は `next()==Establish` かつ `retried`。`Succeeded` は `success`。`Rejected` と `Unknown` は `Finish` の分類で決める（§4.4） |
+| `requests` の `phase` | ドライバの要求表と `CallFlow::stage`、`SendFailure` の分類 | `Arrived` は要求表の `arrived` フラグが立っていて、`session`・`failure`・`success` がすべて `None` のとき。`Ready` は `arrived` が立っていて `stage==Send`。`Retrying` は `stage==Establish` かつ `retried`。`Succeeded` は `success`。`Rejected` と `Unknown` は `Finish` の分類で決める（§4.4） |
 | `requests` の `sid` | `CallFlow::session` を整数へ写す。未確立は `-1` | fake が `s<sid>` を採番し、ドライバが文字列から整数へ写す |
 | `requests` の `write` | `arrive` の `write` | 読み取り用と書き込み用のハンドルの別 |
-| `requests` の `resent` | `CallFlow::resent` | 接続失敗で同じセッションへ送り直したか |
-| `requests` の `retried` | `CallFlow::retried` | 404 でセッションを作り直したか |
+| `requests` の `resent` | `CallFlow::resent` | `Send` が接続失敗を分類した時点で立つ。接続失敗で同じセッションへ送り直したか |
+| `requests` の `retried` | `CallFlow::retried` | `Send` が `Expired` を分類した時点で立つ。404 でセッションを作り直したか |
 | `requests` の `delivered` | fake の `_mbt_request` ごとの処理回数 | 生きたセッションで `tools/call` を処理した回数。404 と接続失敗は数えない |
 | `up` | ドライバの fake の状態 | `stop` で false、`start` で true |
 | `live` | fake の `sessions` のうち `live=true` の ID 集合 | `stop` で空、`initialize` で追加、`DELETE` で削除 |
@@ -318,7 +327,7 @@ mod http_session_mbt_tests;
 | `nextSid` | fake の `next_sid` | `initialize` の採番回数。`stop` でも保持する |
 | `stops` | ドライバの `stop` 回数 | 最大 2 |
 
-`requests` の表そのものはドライバが持ちます。ただし、`phase` と `sid` と `resent` と `retried` は `CallFlow` の実状態から写し、`delivered` は fake の実処理回数から写します。ドライバが仕様に合わせて値を選ぶのではありません。
+`requests` の表そのものはドライバが持ちます。ただし、`phase` と `sid` と `resent` と `retried` は `CallFlow` の実状態から写し、`delivered` は fake の実処理回数から写します。ドライバが仕様に合わせて値を選ぶのではありません。`resent` と `retried` は失敗した action の分類時に立つため、失敗 action の直後の比較でも仕様と一致します。`next()` はフラグを変えません。
 
 ### 4.4 投影の規則と保証範囲
 
@@ -449,11 +458,11 @@ rm -rf "$work"
 | V1 | `http.rs` L485-L487 の `current()` の再利用を外し、`acquire` のたびに新しいセッションを作る | 共有 slot を使わない（M01）。`sessionsDoNotGrowWithRequests` | fake の生きたセッションが要求の数だけ増え、`live.size() <= 1` と一致しない。`nextSid` も要求の数だけ増える |
 | V2 | `http.rs` L213 の `session_id` の保存を外す、または保存した ID を `current()` で返さない | 新規セッションを slot に記録しない（M02）。`onlySlotSessionLives` | fake に生きたセッションがあるのに `slot` が `-1` のままになり、`live ⊆ {slot}` と一致しない |
 | V3 | `http.rs` L154-L159 の `forget` を、失効した ID と `current` の一致を見ずに無条件で消す | 404 で自分の使ったセッション以外でも slot を空ける（M03）。`onlySlotSessionLives` | §5.2 の 50 本のトレースで、古い要求の 404 が新しい `slot` を消し、`slot` が `-1` になって一致しない |
-| V4 | `CallFlow::next()` で、書き込みの `Lost` でも `Send` を返して送り直す（`retry_on_io_error` の判定を外す） | 応答を失った書き込みを送り直す（M04）。`writeDeliveredAtMostOnce` | fake の処理回数が 2 になり、`delivered <= 1` と一致しない |
+| V4 | `CallFlow::send()` の失敗分類で、書き込みの `Lost` でも `resent=true` と `stage=Send` にして送り直す（`retry_on_io_error` の判定を外す） | 応答を失った書き込みを送り直す（M04）。`writeDeliveredAtMostOnce` | fake の処理回数が 2 になり、`delivered <= 1` と一致しない |
 | V5 | `write_transport_is_unknown` を、`NotSent` も `true` にする（届いていない書き込みを Unknown にする） | 停止中で届いていない書き込みを結果不明にする（M05）。`unknownMeansDelivered` | `delivered=0` で `phase=Unknown` になり、一致しない |
 | V6 | `CallFlow` の `Establish` の失敗を、書き込みで `Unknown` にする（`not_sent` を通さない） | 404 後の作り直し失敗で書き込みを結果不明にする（M06）。`unknownMeansDelivered` | `Retrying` からの `acquire` の失敗で `delivered=0` の `Unknown` になり、一致しない |
 | V7 | `write_transport_is_unknown` を、`Io` も `false` にする（応答を失った書き込みを Rejected にする） | 応答を失った書き込みを失敗として返す（M07）。`rejectedWriteNotDelivered` | `delivered=1` で `phase=Rejected` になり、一致しない |
-| V8 | `CallFlow::next()` で、読み取りの `Lost` を `retried` の後でも送り直す、または再送の上限を外す | 応答を失った読み取りの再送上限を外す（M08）。`readDeliveredAtMostThreeTimes` | 1 件の読み取りの処理回数が 3 を超え、`delivered <= 3` と一致しない |
+| V8 | `CallFlow::send()` の失敗分類で、読み取りの `Lost` を `retried` の後でも `resent=true` と `stage=Send` にして送り直す、または再送の上限を外す | 応答を失った読み取りの再送上限を外す（M08）。`readDeliveredAtMostThreeTimes` | 1 件の読み取りの処理回数が 3 を超え、`delivered <= 3` と一致しない |
 
 検証実行手順（実装 PR 時）：
 
