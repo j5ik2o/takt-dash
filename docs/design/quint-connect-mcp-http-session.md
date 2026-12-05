@@ -142,12 +142,13 @@ quint-connect  --mbt トレース（fixed, seed=0x310）
 
 | 部品 | 契約 | 本番コードへの影響 |
 | --- | --- | --- |
-| `initialize` | 新しい `sid` を採番し、`Mcp-Session-Id: s<sid>` を付けて成功の JSON-RPC 応答を返す。`next_sid` を 1 進める | なし（テスト資産） |
+| `initialize` | 新しい `sid` を採番し、`Mcp-Session-Id: g<generation>-s<sid>` を付けて成功の JSON-RPC 応答を返す。`next_sid` を 1 進める | なし（テスト資産） |
 | `notifications/initialized` | 202 を返す | なし |
 | `tools/call`（生きたセッション） | 要求の `_mbt_request` ごとに処理回数を 1 進める。モードが `respond` なら結果を返す。`drop` なら応答を書かずに接続を閉じる | なし |
 | `tools/call`（未知のセッション） | HTTP 404 と `{"error":{"code":-32002}}` を返す。処理回数は進めない | なし |
-| `DELETE` | `sessions[sid].live = false` にし、204 を返す | なし。reset の `Drop` が送る DELETE の受け皿 |
-| `stop` | 待ち受けを閉じ、接続中のタスクを止め、`sessions` を空にする。`next_sid` は保持する | なし |
+| `DELETE` | ヘッダの generation が現在の generation と一致するときだけ `sessions[sid].live = false` にし、204 を返す。前のトレースの DELETE は無視する。待ち手を `Notify` で起こす | なし。reset の `Drop` が送る DELETE の受け皿 |
+| `generation` | `reset` ごとに 1 進める。session ID と DELETE の照合に使う | なし |
+| `stop` | 待ち受けを閉じ、接続中のタスクを止め、`sessions` を空にする。`next_sid` と `generation` は保持する | なし |
 | `start` | 同じポートを `SO_REUSEADDR` で再 bind する。`sessions` は空のまま | なし |
 | `_mbt_request` | `params.arguments` にドライバが入れる要求 ID。fake は処理回数の集計にだけ使う | なし。実 takt-mcp は未知の引数を無視する |
 | モード | `_mbt_request` ごとに `respond` または `drop` を持つ。ドライバが action に合わせて設定する | なし |
@@ -163,6 +164,7 @@ quint-connect  --mbt トレース（fixed, seed=0x310）
 - takt-mcp が止まっているときは、`initialize` の接続が張れず `NotSent` になります。`ensure_session` は `NotSent` をそのまま返します（L490-L497）。仕様の `acquire` の失敗（`Rejected`）に対応します。
 - 2 つの要求が同じ 404 のあとに作り直す場合、1 つ目の `establish` が ID を保存し、2 つ目の `current()` がその ID を返します。仕様の `concurrentRecoveryCreatesOneSessionTest` と同じ結果になります。ただし、ドライバは action を順に実行するため、`establishing` の鍵の待ちは再生しません（§8）。
 - 書き込みの `acquire` は、`connected_source`（`lanes.rs` L84-L88）と同じ順で `handle.connect()` を先に呼び、そのあと `CallFlow::Establish` を呼びます。2 回とも同じ `HttpSession` の `ensure_session` で、2 回目は既存の slot を使います。実装の 2 段の ensure を写します。読み取りは `CallFlow::Establish` だけです。
+- `handle.connect()` が失敗した場合、ドライバはそのエラーを `CallFlow::fail_establish(error)` に渡します。`CallFlow` は `failure=Some(CallFailure::Establish(error))`、`stage=Finish` にします。`next()` は `stage` を返すだけなので、投影は `Rejected` になります。slot が空のときの down-server の書き込みも、この経路で `Rejected` になります。
 
 `acquire` の失敗は、書き込みでは `lanes.rs` の `connected_source`（L84-L88）がすべて `WriteFailure::Failed` にします。読み取りでも失敗は `Rejected` です。仕様の `acquire` の失敗は、`Arrived` でも `Retrying` でも `Rejected` です（`CLASSIFY=true`）。対応は完全です。
 
@@ -208,12 +210,21 @@ enum SendFailure {
   Expired,                 // 404 -32002、または読み取りの素の 404。forget 済み
   Other(TransportError),   // 書き込みの素の 404、HTTP ステータスなど
 }
+
+impl CallFlow {
+  /// `Establish` の失敗と、書き込みの事前 `connect` の失敗を記録する。
+  fn fail_establish(&mut self, error: TransportError) {
+    self.failure = Some(CallFailure::Establish(error));
+    self.stage = CallStep::Finish;
+  }
+}
 ```
 
-`CallFlow::next()` は `self.stage` を返すだけの純粋な関数です。`stage` は `Establish` から始まり、`Establish` と `Send` の実行結果でだけ変わります。`resent` と `retried` も、`Send` が失敗を分類した時点でだけ立ちます。`next()` はフラグを書き換えません。
+`CallFlow::next()` は `self.stage` を返すだけの純粋な関数です。`stage` は `Establish` から始まり、`Establish`、`Send`、書き込みの事前 `connect` の結果でだけ変わります。`resent` と `retried` も、`Send` が失敗を分類した時点でだけ立ちます。`next()` はフラグを書き換えません。
 
 | 実行 | 結果 | `resent` / `retried` の更新 | 次の `stage` |
 | --- | --- | --- | --- |
+| 書き込みの事前 `connect` | 失敗 | なし（`failure=Establish`） | `Finish` |
 | `Establish` | 成功 | なし | `Send` |
 | `Establish` | 失敗 | なし | `Finish` |
 | `Send` | 成功 | なし | `Finish` |
@@ -236,7 +247,7 @@ enum SendFailure {
 - `Status(404)` は、読み取り用なら `Expired` として `forget` し、書き込み用なら `Other` として `forget` します（L541-L548）。読み取りの素の 404 だけが失効と同じ扱いです。
 - それ以外は `Other`。これには HTTP ステータス、`InvalidJson`、`Protocol` を含みます。MBT はこの経路を生成しません（§4.4）。
 
-`Establish` は `ensure_session` を呼び、失敗を `not_sent`（L586-L591）で包みます。失敗は `CallFailure::Establish` として `Finish` へ進みます。読み取りでも書き込みでも `Rejected` です。`Send` の成功は `unwrap_result`（L593-L598）で `Value` にします。JSON-RPC のエラーは `TransportError::Rpc` になり、このモデルの外です（§4.4）。
+`Establish` は `ensure_session` を呼び、失敗を `not_sent`（L586-L591）で包みます。失敗は `fail_establish` で `CallFailure::Establish` として `Finish` へ進みます。読み取りでも書き込みでも `Rejected` です。`Send` の成功は `unwrap_result`（L593-L598）で `Value` にします。JSON-RPC のエラーは `TransportError::Rpc` になり、このモデルの外です（§4.4）。
 
 本番の `tools_call` は `CallFlow` の `Finish` まで段を実行し、成功なら値を返し、失敗なら `TransportError` を返します。`aux_budget_exhausted` の確認（L522, L530, L555, L561）は本番のループに残します。MBT のハンドルは予算を持たないため、この分岐は踏みません。
 
@@ -293,7 +304,7 @@ mod http_session_mbt_tests;
 - 実行基盤：`tokio::runtime::Builder::new_current_thread().enable_all().build()`。`tokio::time::pause()` は使いません。
 - ドライバは `McpClientRegistry::new()` を作り、`http_session("resident", &server)` で 1 つの `HttpSession` を得ます。要求ごとに `HttpReadHandle::with_session`（読み取り）または `with_session_for_write`（書き込み）を作ります。ハンドルは `request_timeout = 30s` で作ります。
 - 各トレースの `init` と、Quint 0.32.0 が有限トレースの先頭に残す初期 `step` の両方を `reset()` として扱います（既存の `write_ledger_mbt_tests.rs` と同じ）。
-- fake サーバーは `TcpSocket` で `127.0.0.1:0` に bind し、ポートを固定します。`reset()` でサーバーを起動し、`next_sid = 0`、`sessions = {}`、`up = true` にします。
+- fake サーバーは `TcpSocket` で `127.0.0.1:0` に bind し、ポートを固定します。`reset()` は古いセッションの DELETE を待ったあと `generation` を 1 進め、`next_sid = 0`、`sessions = {}`、`up = true` にします。session ID は `g<generation>-s<sid>` です。
 
 ### 4.2 action の写像（全 6 action と `init`）
 
@@ -303,7 +314,7 @@ mod http_session_mbt_tests;
 | --- | --- |
 | `init` / 初期 `step` | ランタイム、レジストリ、`HttpSession`、fake サーバー、要求表を初期化する。前のトレースのハンドルを落とし、fake のセッションと処理回数を消す |
 | `arrive(id, write)` | 要求表に `id` が無いことを確かめ、`arrived` フラグを立て、`sid=-1`、`delivered=0`、`resent=false`、`retried=false` にする。`write` に応じて読み取り用または書き込み用のハンドルを作る。実コードは呼ばない |
-| `acquire(id)` | `CallFlow::next()` が `Establish` であることを確かめる。書き込みなら `handle.connect()` を先に実行し、そのあと `CallFlow::Establish` を実行する。読み取りは `Establish` だけを実行する。成功なら返った `sid` を `flow.session` に記録する。`next_sid` が 1 増えた場合は新しいセッション、増えない場合は既存の slot の再利用として検証する。失敗なら `Rejected` にする。`ensure_session` の失敗は `not_sent` を通す |
+| `acquire(id)` | `CallFlow::next()` が `Establish` であることを確かめる。書き込みなら `handle.connect()` を先に実行し、そのあと `CallFlow::Establish` を実行する。読み取りは `Establish` だけを実行する。`handle.connect()` が失敗したら `CallFlow::fail_establish(error)` に渡し、`failure=Establish`、`stage=Finish` にする。成功なら返った `sid` を `flow.session` に記録する。`next_sid` が 1 増えた場合は新しいセッション、増えない場合は既存の slot の再利用として検証する。失敗なら `Rejected` にする。`ensure_session` の失敗は `not_sent` を通す |
 | `call(id)` | `next()` が `Send` であることを確かめ、`_mbt_request=id` とモード `respond` で `call_once` を 1 回実行する。結果が `Delivered`・`Expired`・`NotSent` のいずれかであることを確かめる。`Lost`・`Timeout`・`Other` は action と実装の分類が食い違うため、範囲外として明示的に失敗させる |
 | `lostResponse(id)` | fake が `up` かつ要求の `sid` が生きていることを確かめる。モード `drop` で `call_once` を 1 回実行し、結果が `Lost` であることを確かめる。`Delivered`・`Expired`・`NotSent`・`Timeout`・`Other` なら明示的に失敗させる |
 | `stop` | `up` が true で `stops < 2` であることを確かめる。fake の待ち受けを閉じ、`sessions` を空にし、`up=false`、`stops+=1` にする。`HttpSession` の `current` は触らない |
@@ -318,7 +329,7 @@ mod http_session_mbt_tests;
 | 仕様の状態変数 | 投影元 | 備考 |
 | --- | --- | --- |
 | `requests` の `phase` | ドライバの要求表と `CallFlow::stage`、`SendFailure` の分類 | `Arrived` は要求表の `arrived` フラグが立っていて、`session`・`failure`・`success` がすべて `None` のとき。`Ready` は `arrived` が立っていて `stage==Send`。`Retrying` は `stage==Establish` かつ `retried`。`Succeeded` は `success`。`Rejected` と `Unknown` は `Finish` の分類で決める（§4.4） |
-| `requests` の `sid` | `CallFlow::session` を整数へ写す。未確立は `-1` | fake が `s<sid>` を採番し、ドライバが文字列から整数へ写す |
+| `requests` の `sid` | `CallFlow::session` を整数へ写す。未確立は `-1` | fake が `g<generation>-s<sid>` を採番し、ドライバが `s<sid>` の部分を整数へ写す |
 | `requests` の `write` | `arrive` の `write` | 読み取り用と書き込み用のハンドルの別 |
 | `requests` の `resent` | `CallFlow::resent` | `Send` が接続失敗を分類した時点で立つ。接続失敗で同じセッションへ送り直したか |
 | `requests` の `retried` | `CallFlow::retried` | `Send` が `Expired` を分類した時点で立つ。404 でセッションを作り直したか |
@@ -349,6 +360,8 @@ mod http_session_mbt_tests;
 | 書き込み | `Expired` | `Rejected`（要求は処理されていない） |
 | 書き込み | `Other` | `write_transport_is_unknown` に従う。`Http` は `Rejected`、`InvalidJson`・`Protocol` は `Unknown`。MBT は `Other` を生成しない |
 
+書き込みの事前 `connect` の失敗は `CallFailure::Establish` として記録するため、`Establish` の失敗と同じ行で `Rejected` になります。slot が空のときの down-server の書き込みも、この行で扱います。
+
 書き込みの `NotSent` と `Lost` の区別は、`failure.rs` の `write_failure` と同じ分類を使います。`backend/src/mcp/mod.rs` へ `pub(crate) fn write_transport_is_unknown(&TransportError) -> bool` を切り出し、`write_failure` と MBT の両方がそれを使います。`TransportError::Io`・`Timeout`・`ProcessExited`・`InvalidJson`・`Protocol` は `Unknown`、`NotSent`・`NotSentTimeout`・`Rpc`・`Http`・`Spawn`・`Backoff` は `Failed` です（`failure.rs` L142-L180）。
 
 次の 4 点は、MBT の保証範囲を外れます。外れた入力を観測した場合は、汎用の状態不一致ではなく、範囲外であることを名指しして失敗させます。
@@ -362,9 +375,13 @@ mod http_session_mbt_tests;
 
 ### 4.5 リセットと後始末
 
-- `reset()` は全要求のハンドルと `CallFlow` を落とし、レジストリと `HttpSession` を新しいものにします。最後の持ち主が消えると `SessionInner::drop` が DELETE を送ります（L372-L380）。fake が受け取れる状態で 1 回 `yield_now().await` し、そのあと fake を初期化します。
-- fake の待ち受けタスクと接続タスクを abort し、`sessions` と処理回数を消します。前のトレースのセッション ID を次のトレースへ持ち越しません。
+- `reset()` は、まず待つ対象の `sid` を `current()` から控え、次に全要求のハンドルと `CallFlow`、レジストリと `HttpSession` を落とします。最後の持ち主が消えると `SessionInner::drop` が `spawn_close` で DELETE を背後に送ります（L372-L387）。この DELETE は待たずに spawn されるため、1 回の `yield_now` では完了を保証できません。
+- fake の待ち受けが動いていて、古いセッションが生きている間は、その `live` が false になるまで最大 2 秒待ちます。`Notify` を使い、`registry_mbt_tests.rs` の `wait_until_closed`（L241-L259）と同じ方式にします。前のトレースが `stop` で終わっていれば待ち受けが無いので、この待ちは省きます。古いセッションが無い場合も待ちません。
+- 待ちが終わったら、時間切れでも、`generation` を 1 進め、以後の session ID を `g<generation>-s<sid>` にします。遅れて届いた前のトレースの DELETE は generation 不一致で無視されます。次のトレースの `s0` は消えません。
+- そのあと fake の待ち受けタスクと接続タスクを abort し、`sessions` と処理回数を消し、`next_sid=0`、`up=true` にします。待ち受けが閉じていれば同じポートで起動し直します。
 - 1 トレースの途中で失敗した場合も、次の `init` で同じ後始末を通します。待ち受けの再 bind に失敗した場合は、テストの失敗として報告します。
+
+この generation 付き ID と DELETE の照合は、endpoint の `registry_mbt_tests.rs`（L522-L589）と同じ方式です。前のトレースの DELETE が次のトレースへ漏れないことを、既存の実装パターンで担保します。
 
 ---
 
@@ -412,13 +429,14 @@ fn mbt_http_session_matches_mcp_http_session_spec() -> impl Driver {
 | --- | ---: |
 | `Retrying` を含む | 57 / 200 |
 | `Retrying` の要求があり、その `sid` と異なる `slot` が生きている | 50 / 200 |
+| `up=false` かつ書き込みの `Arrived` を含む | 136 / 200 |
 | 2 つ以上の異なる要求 `sid` を含む | 53 / 200 |
 | `Unknown` を含む | 158 / 200 |
 | `Rejected` を含む | 145 / 200 |
 | `resent=true` を含む | 148 / 200 |
 | `delivered>=2` を含む | 142 / 200 |
 
-`Retrying` の要求と異なる `slot` が同時に生きるトレースが 50 本あります。これは、古いセッションの 404 が新しい slot を消さないこと（`forget` の一致条件）を MBT で検出できる経路です。M03 の変異はこの経路で `slot` の不一致になります。
+`Retrying` の要求と異なる `slot` が同時に生きるトレースが 50 本あります。これは、古いセッションの 404 が新しい slot を消さないこと（`forget` の一致条件）を MBT で検出できる経路です。M03 の変異はこの経路で `slot` の不一致になります。`up=false` かつ書き込みの `Arrived` を含むトレースは 136 本あり、V6 の down-server の書き込み `acquire` を検出できます。
 
 ### 5.3 seed の再探索手順
 
@@ -462,7 +480,7 @@ rm -rf "$work"
 | V3 | `http.rs` L154-L159 の `forget` を、失効した ID と `current` の一致を見ずに無条件で消す | 404 で自分の使ったセッション以外でも slot を空ける（M03）。`onlySlotSessionLives` | §5.2 の 50 本のトレースで、古い要求の 404 が新しい `slot` を消し、`slot` が `-1` になって一致しない |
 | V4 | `CallFlow::send()` の失敗分類で、書き込みの `Lost` でも `resent=true` と `stage=Send` にして送り直す（`retry_on_io_error` の判定を外す） | 応答を失った書き込みを送り直す（M04）。`writeDeliveredAtMostOnce` | fake の処理回数が 2 になり、`delivered <= 1` と一致しない |
 | V5 | `write_transport_is_unknown` を、`NotSent` も `true` にする（届いていない書き込みを Unknown にする） | 停止中で届いていない書き込みを結果不明にする（M05）。`unknownMeansDelivered` | `delivered=0` で `phase=Unknown` になり、一致しない |
-| V6 | `CallFlow` の `Establish` の失敗を、書き込みで `Unknown` にする（`not_sent` を通さない） | 404 後の作り直し失敗で書き込みを結果不明にする（M06）。`unknownMeansDelivered` | `Retrying` からの `acquire` の失敗で `delivered=0` の `Unknown` になり、一致しない |
+| V6 | `CallFlow` の `Establish` の失敗を、書き込みで `Unknown` にする（`not_sent` を通さない）。書き込みの事前 `connect` の失敗も同じ扱いにする | 404 後の作り直し失敗で書き込みを結果不明にする（M06）。`unknownMeansDelivered` | down-server の書き込み `acquire`（`Arrived`、slot 空）でも `delivered=0` の `Unknown` になり、一致しない。`Retrying` からの作り直し失敗も同じ |
 | V7 | `write_transport_is_unknown` を、`Io` も `false` にする（応答を失った書き込みを Rejected にする） | 応答を失った書き込みを失敗として返す（M07）。`rejectedWriteNotDelivered` | `delivered=1` で `phase=Rejected` になり、一致しない |
 | V8 | `CallFlow::send()` の失敗分類で、読み取りの `Lost` を `retried` の後でも `resent=true` と `stage=Send` にして送り直す、または再送の上限を外す | 応答を失った読み取りの再送上限を外す（M08）。`readDeliveredAtMostThreeTimes` | 1 件の読み取りの処理回数が 3 を超え、`delivered <= 3` と一致しない |
 
