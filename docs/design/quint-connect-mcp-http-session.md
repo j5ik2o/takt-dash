@@ -266,10 +266,12 @@ enum SendFailure {
 | seam | 置き場所 | 本番改変 |
 | --- | --- | --- |
 | HTTP の境界（セッション ID、停止、404、応答喪失） | `backend/src/mcp/http_session_mbt_tests.rs` のインプロセス fake サーバー | なし（テスト資産のみ） |
-| `CallFlow`（確立・送信・失効・再送の判断列） | `backend/src/mcp/http.rs` の `tools_call` の近く | **中**：`tools_call` を `CallFlow` のループへ置き換える。本番の挙動は変えない |
+| `CallFlow`（確立・送信・失効・再送の判断列） | `backend/src/mcp/http.rs` の `tools_call` の近く | **中**：`tools_call` を `CallFlow` のループへ置き換える。本番の挙動はほぼ変えない（下の注記） |
 | 書き込みの Unknown / Rejected の分類 | `backend/src/mcp/mod.rs` の `pub(crate) fn write_transport_is_unknown(&TransportError)` へ切り出し、`failure.rs` の `write_failure` が使う | **小**：分類の 1 箇所を共有する。本番の挙動は変えない |
 | slot と要求の観測 | `http.rs` の子モジュール（`SessionInner::current` などを直接見る） | なし（`#[cfg(all(test, feature = "quint-mbt"))]` の内側） |
 | fake の停止と再開 | ドライバ内の `TcpSocket`（`SO_REUSEADDR`） | なし |
+
+注記：`CallFlow` 化により、二度目の 404（`Expired` で `retried` が true）のときに `forget` する設計は、仕様の「404 のたびに slot を空ける」に一致します。ただし、現行の `tools_call` の 3 回目送信は `forget` しません（`http.rs` L564-L567 は直接返します）。この 1 点だけ、ごく小さく挙動が変わります。これは潜在的な仕様乖離を塞ぐ良性の修正です。
 
 `CallFlow` の取り出しは、`tools_call` の判断を 1 箇所に保つための変更です。`CallFlow` と `CallStep` は `http.rs` の内部に置き、クレート外へ公開しません。`write_transport_is_unknown` は `failure.rs` の分類を 1 箇所に保つための変更です。`failure_tests.rs` が既存の分類を固定します。
 
