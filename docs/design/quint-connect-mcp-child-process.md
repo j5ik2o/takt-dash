@@ -34,10 +34,10 @@
 | `startBlockedByBackoff` | `client.rs` L400-L405 | `next_spawn_at` 未満なら `TransportError::Backoff` を返し、起動しない |
 | `failSpawnImmediate` / `beginSpawn` / `completeSpawn` / `failSpawnInit` | `client.rs` L406-L422（`start` の `match self.spawn()`）、L425-L461（`spawn`） | `spawn` は `kill_on_drop(true)`（L439）と `command.spawn()`（L440）を持ち、初期化完了まで `self.process` に入れずローカル変数が所有する。失敗時はローカルの `process` が `kill_on_drop` で破棄される |
 | `beginRequest` / `completeExchange` / `failExchange` | `client.rs` L468-L483（`request`）、L494-L502（`exchange`）、L504-L536（`exchange_until_reply`） | `request` は `self.process.take()` で子プロセスを外して往復し、成功時だけ `self.process = Some(process)` に戻す。失敗時は戻さず drop して `kill_on_drop` で終了させる |
-| `completeExchangeToolError` / `writeRecorded` | `client.rs` L553-L575（`extract_tool_text` の `isError`）、`writes.rs` L110-L123（`answered?` の後だけ `lane.record_write()`） | 輸送成功でも `isError` は道具エラーであり、子プロセスは破棄せず返し、書き込みは記録しない |
+| `completeExchangeToolError` / `writeRecorded` | `client.rs` L553-L576（`extract_tool_text` の `isError`）、`writes.rs` L110-L123（`answered?` の後だけ `lane.record_write()`） | 輸送成功でも `isError` は道具エラーであり、子プロセスは破棄せず返し、書き込みは記録しない |
 | `shutdownClient` | `client.rs` L376-L380、`registry.rs` L488-L508（`shutdown_within`）、L500（`client.lock().await.shutdown()`） | `process.take()` で取り出せたときだけ `child.kill()` する。空なら何もしない |
 | `cancelCaller`（切り離しなし） | `client.rs` L439（`kill_on_drop`）、L470（`take`） | future の drop で所有中の `process` が drop され、1 回だけ終了する |
-| `OpKind::{UnkeyedWrite, KeyedWrite}` の切り離し | `write_ledger.rs` L141-L146（鍵なしの `tokio::spawn`）、L164-L182（鍵ありの `tokio::spawn` と `wait(receiver)`） | 呼び出し側の future が落ちても、spawn 済みの書き込みタスクは最後まで進む |
+| `OpKind::{UnkeyedWrite, KeyedWrite}` の切り離し | `write_ledger.rs` L141-L146（`UnkeyedWrite` の `key = None` 経路の `tokio::spawn`）、L164-L182（`KeyedWrite` の `key = Some` 経路の `tokio::spawn` と `wait(receiver)`） | 呼び出し側の future が落ちても、spawn 済みの書き込みタスクは最後まで進む |
 
 ### 1.3 タスク指定の写像訂正
 
@@ -224,7 +224,16 @@ pub struct McpClient {
 
 - `arrive` の直後に外側の `WriteLedger::run` タスクを 1 度 poll し、内側の `tokio::spawn` を確定させる。これにより、`WaitingLock` の段階で `cancelCaller` されても、内側の書き込みタスクは存在し続ける。
 - 書き込み future は次の順で進み、各段で driver の gate を待つ：`lock_owned()` → `ensure_started()`（または `warm_up()`）→ 送信 gate → `call_tool` → 応答 gate → 成功なら記録カウンタを +1。
-- `WriteLedger::run` には op ごとに一意な鍵を渡す（例：`k{op_id}`）。同じ鍵の重複排除・保持期限は `decision-write-retry` の対象であり、このモデルでは踏まない。
+- **`WriteLedger::run` へ渡す鍵は `OpKind` で分ける**。`KeyedWrite` は `k{op_id}` を `IdempotencyKey` にした `Some(...)`（op ごとに一意）を渡し、`UnkeyedWrite` は `None` を渡す。`None` が `write_ledger.rs` L141-L146 の `let Some(key) = key else { tokio::spawn(prepare()?).await }` に入り、本番の鍵なし切り離し経路をそのまま踏む。`Some` は L164-L182 の `Begin::Fresh` の `tokio::spawn` を通る。
+
+| `kind` | `WriteLedger::run` の `key` | 通る本番経路 | 主に検証する条件 |
+| --- | --- | --- | --- |
+| `UnkeyedWrite` | `None` | L141-L146（台帳を引かず `tokio::spawn`） | `unkeyedWriteSurvivesCallerCancel`、`unkeyedWriteCompletesAfterCallerCancel` |
+| `KeyedWrite` | `Some(k{op_id})` | L164-L182（`Begin::Fresh` の `tokio::spawn`） | `keyedWriteSurvivesCallerCancel`、`keyedWriteCompletesAfterCallerCancel` |
+
+本番の呼び出し元は、`idempotency_key(&request.idempotency_key)?`（`grpc/mod.rs` L372-L374）が返す `Option` をそのまま `WriteLedger::run` に渡す（L981 など）。鍵なしの要求は `None` になるため、driver の `UnkeyedWrite -> None` は本番の分岐と一致する。
+
+- `UnkeyedWrite` は `key = None` なので `WriteLedger::begin`（L192-L207）を呼ばず、台帳のエントリを作らない。したがって冪等キーの重複排除・保持期限は `KeyedWrite` の鍵についてだけ踏む。`UnkeyedWrite` の切り離しは L141-L146 の `tokio::spawn` が実際に走ることで検証され、V13（L141-L146 の spawn を外す）は、鍵なしの `cancelCaller` で子が Aborted になる不一致として検出される。
 - `Err(CallError::Tool)` は実 `write_failure`（`backend/src/grpc/failure.rs` L140-L182）で `WriteFailure` に変換し、成功時だけ記録カウンタを進める。これは `writes.rs` の `answered?; lane.record_write();`（L122-L123）の順序の写像である。
 - `cancelCaller`（切り離しあり）は、`WriteLedger::run` を実行している**外側のタスク**を abort する。内側の `tokio::spawn` された書き込みタスクは残り、gate を開ければ最後まで進む。`completeExchange` / `failExchange` は内側のタスクの gate を開け、台帳の決着と記録カウンタを観測する。
 - `cancelCaller`（切り離しなし）は、read / warmup の adapter タスク自体を abort する。future の drop で `process` が drop され、`kill_on_drop` で終了する。
@@ -272,7 +281,7 @@ mod mcp_child_process_mbt_tests;
 | `mbt::actionTaken` | 引数 | driver が実行する実コードと観測 |
 | --- | --- | --- |
 | `init` / 初期 `step` | — | ランタイム、`Arc<Mutex<McpClient>>`、`WriteLedger`、`ManualSpawnClock`、gate ディレクトリを初期化する。前のトレースのタスクを abort し、PID を消してから作り直す |
-| `arrive(id, kind)` | `id`, `kind` | op 表に `WaitingLock` を登録する。書き込みなら `WriteLedger::run` の外側タスクを起動し、内側の書き込み future を lock gate で止める。読み取り・温めなら adapter タスクを起動し、同じく lock gate で止める |
+| `arrive(id, kind)` | `id`, `kind` | op 表に `WaitingLock` を登録する。書き込みなら `WriteLedger::run` の外側タスクを起動し、内側の書き込み future を lock gate で止める。このとき `KeyedWrite` は `key = Some(k{id})`、`UnkeyedWrite` は `key = None` を渡す（§3.9 の表）。読み取り・温めなら adapter タスクを起動し、同じく lock gate で止める |
 | `acquireLock(id)` | `id` | lock gate を開け、adapter が `lock_owned()` を取るまで待つ。`try_lock()` が失敗することを確かめ、`Starting` / `lockedBy = id` にする |
 | `startAlreadyRunning(id)` | `id` | start gate を開け、`ensure_started()`（WarmUp は `warm_up()`）を実行させる。`process.is_some()` で即 `Ok` になり、PID が増えないことを spawn log で確かめる。WarmUp は `Done`・ロック解放、それ以外は `ReadyToCall`・ロック保持 |
 | `startBlockedByBackoff(id)` | `id` | start gate を開け、`ensure_started()` が `TransportError::Backoff` を返すことを観測する。`Failed`、ロック解放、子なし |
@@ -418,7 +427,7 @@ rm -rf "$work"
 | V10 | `client.rs` L392-L394 の `ensure_started` を `start(Retry)` に変える | 呼び出し経路の失敗で `nextSpawnAt` が設定されず、モデルと不一致 |
 | V11 | `client.rs` L408-L409 の成功時の `consecutive_spawn_failures = 0` / `next_spawn_at = None` を外す | `completeSpawn` 後も `nextSpawnAt` が残り、モデルと不一致 |
 | V12 | `client.rs` L554 の `isError` 判定を外す | `completeExchangeToolError` が `Ok` になり、`phase` と `writeRecorded` がモデルと不一致 |
-| V13 | `write_ledger.rs` L141-L146 の鍵なしの `tokio::spawn` を外す | 鍵なし書き込みの `cancelCaller` で子が Aborted になり、`unkeyedWriteSurvivesCallerCancel` 相当の不一致 |
+| V13 | `write_ledger.rs` L141-L146 の鍵なしの `tokio::spawn` を外す | 鍵なし書き込みの `cancelCaller` で子が Aborted になり、`unkeyedWriteSurvivesCallerCancel`（および witness `unkeyedWriteCompletesAfterCallerCancel`）の不一致 |
 | V14 | `write_ledger.rs` L164-L182 の鍵ありの `tokio::spawn` を外す | 鍵あり書き込みの `cancelCaller` で子が Aborted になり、`keyedWriteSurvivesCallerCancel` 相当の不一致 |
 
 `writes.rs` の `answered?; lane.record_write();` の順序は、本 MBT の書き込み future が写すだけで、本番の `writes.rs` を呼ばない。この 1 行の回帰は `write_grpc_test.rs` が担う（§8 の blind spot）。実装側の変異は、本番コードを壊す V1〜V14 に限る。
@@ -452,7 +461,7 @@ make done
 - **`spawn_permits()` の同時起動数（上限 3）**：単一クライアントの所有・開閉には影響しないため、モデルも README も省略している（README L63）。
 - **実時間の期限値**：`INITIALIZE_TIMEOUT = 60s`、`SPAWN_BACKOFF_BASE = 5s`、`SPAWN_BACKOFF_MAX = 300s`、道具別タイムアウト。モデルは論理時刻で代替し、MBT は手動時計で 1 単位 = 5 秒だけを写す。実時間の期限切れは `mcp_client_test.rs` の責務。
 - **JSON-RPC の行分割・サーバー通知・`extract_tool_text` の解析詳細**：`extract_tool_text` の `isError` と本文抽出は通るが、行の分割や通知の順序はモデル化しない。`mcp_client_test.rs` が担う。
-- **`WriteLedger` の冪等キー重複排除・不一致検出・保持期限**：`decision-write-retry` の MBT と `write_ledger_tests.rs` が担う。本 MBT は op ごとに一意な鍵を使い、この経路を踏まない。
+- **`WriteLedger` の冪等キー重複排除・不一致検出・保持期限**：`decision-write-retry` の MBT と `write_ledger_tests.rs` が担う。本 MBT の `KeyedWrite` は op ごとに一意な鍵を使うため重複排除・保持期限は踏まず、`UnkeyedWrite` は `key = None` で `WriteLedger::begin` を呼ばない鍵なし経路（台帳を引かない）を通る。この `None` 経路が L141-L146 の切り離し実行を実際に走らせ、`unkeyedWriteSurvivesCallerCancel` を検証する。
 - **実 `writes.rs` の入力検証と `record_write()` の順序**：MBT の書き込み future は `answered?; record_write();` の順序を写すが、RPC ごとの入力検証（`prepare_answer` など）は呼ばない。`write_grpc_test.rs` が担う。
 - **レジストリのレーン振り分け・HTTP セッション・設定の再読込**：`mcp-http-session` / `mcp-http-session-endpoint` の MBT と `registry.rs` の proptest が担う。
 
