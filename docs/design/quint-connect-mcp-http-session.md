@@ -375,7 +375,7 @@ mod http_session_mbt_tests;
 
 ### 4.5 リセットと後始末
 
-- `reset()` は、まず待つ対象の `sid` を `current()` から控え、次に全要求のハンドルと `CallFlow`、レジストリと `HttpSession` を落とします。最後の持ち主が消えると `SessionInner::drop` が `spawn_close` で DELETE を背後に送ります（L372-L387）。この DELETE は待たずに spawn されるため、1 回の `yield_now` では完了を保証できません。
+- `reset()` は、まず待つ対象の `sid` を `current()` から控えます。次に、全要求のハンドルと `CallFlow`、レジストリ、`HttpSession` を `runtime.block_on` の内側で落とし、`tokio::task::yield_now().await` を挟んでから待機まで進めます。`SessionInner::drop` は `Handle::try_current()` でランタイムを探すため（L383-L387）、ランタイム外で最後の所有者を落とすと DELETE が送られず、次の待機が毎回タイムアウトします。`registry_mbt_tests.rs` の `reset`（L205-L217）と同じ方式です。この DELETE は待たずに spawn されるため、1 回の `yield_now` では完了を保証できません。
 - fake の待ち受けが動いていて、古いセッションが生きている間は、その `live` が false になるまで最大 2 秒待ちます。`Notify` を使い、`registry_mbt_tests.rs` の `wait_until_closed`（L241-L259）と同じ方式にします。前のトレースが `stop` で終わっていれば待ち受けが無いので、この待ちは省きます。古いセッションが無い場合も待ちません。
 - 待ちが終わったら、時間切れでも、`generation` を 1 進め、以後の session ID を `g<generation>-s<sid>` にします。遅れて届いた前のトレースの DELETE は generation 不一致で無視されます。次のトレースの `s0` は消えません。
 - そのあと fake の待ち受けタスクと接続タスクを abort し、`sessions` と処理回数を消し、`next_sid=0`、`up=true` にします。待ち受けが閉じていれば同じポートで起動し直します。
@@ -423,20 +423,20 @@ fn mbt_http_session_matches_mcp_http_session_spec() -> impl Driver {
 
 ### 5.2 経路の到達
 
-同じ 200 トレースで、状態の現れ方を数えました。
+同じ 200 トレースで、連続する 2 状態の差分を見て、各変異を発火する action の遷移を数えました。表のうち M03/V3 と V6 は遷移で数え、それ以外は状態の出現で数えました。
 
 | 経路 | 到達したトレース |
 | --- | ---: |
 | `Retrying` を含む | 57 / 200 |
-| `Retrying` の要求があり、その `sid` と異なる `slot` が生きている | 50 / 200 |
-| `up=false` かつ書き込みの `Arrived` を含む | 136 / 200 |
+| M03/V3 が発火する 404 遷移（404 の直前の slot が NONE でも対象 sid でもない `call`） | 42 / 200 |
+| V6 が発火する失敗する書き込み `acquire`（`up=false`、slot 空、`Arrived` または `Retrying`、結果 `Rejected`） | 33 / 200 |
 | 2 つ以上の異なる要求 `sid` を含む | 53 / 200 |
 | `Unknown` を含む | 158 / 200 |
 | `Rejected` を含む | 145 / 200 |
 | `resent=true` を含む | 148 / 200 |
 | `delivered>=2` を含む | 142 / 200 |
 
-`Retrying` の要求と異なる `slot` が同時に生きるトレースが 50 本あります。これは、古いセッションの 404 が新しい slot を消さないこと（`forget` の一致条件）を MBT で検出できる経路です。M03 の変異はこの経路で `slot` の不一致になります。`up=false` かつ書き込みの `Arrived` を含むトレースは 136 本あり、V6 の down-server の書き込み `acquire` を検出できます。
+`Retrying` の要求と異なる `slot` が同時に生きる状態は 50 本ありますが、その状態は 404 の後に別の要求が新しい `slot` を作っただけでも成り立ちます。M03 が発火するのは、404 の時点で `slot` が NONE でなく、対象の `sid` とも異なる遷移だけです。その遷移を含むトレースは 42 本あります。M03 の変異はこの遷移で `slot` の不一致になります。`up=false` かつ書き込みの `Arrived` を含むトレースは 136 本ありますが、`acquire` が実行されるか、slot が空かを見ていません。V6 が発火するのは、`up=false`、slot 空、書き込みの `Arrived` または `Retrying` で `acquire` が失敗する遷移です。その遷移を含むトレースは 33 本あります。
 
 ### 5.3 seed の再探索手順
 
@@ -452,6 +452,8 @@ rm -rf "$work"
 ```
 
 全 6 action と `init` が 1 回以上出ることを必須とします。出ない action があれば、`max_samples` を増やす、`max_steps` を増やす、複数 seed を試す、の順で調整します。`stop` と `start` は 1 トレースあたり最大 2 回で、200 トレースでは各 400 回です。
+
+§5.2 の遷移は、ITF の連続する `states` の `mbt::actionTaken` と `mbt::nondetPicks.id`、`requests` の前後の値を見て数えます。M03/V3 は `call` の直前に `requests[id].phase == "Ready"`、`up == true`、`live` が対象 `sid` を含まない、`slot` が `-1` でも `sid` でもない遷移です。V6 は `acquire` の直前に `write == true`、`up == false`、`slot == -1`、`phase` が `Arrived` または `Retrying` で、直後の `phase` が `Rejected` の遷移です。
 
 ### 5.4 CI 実行時間の見積もり（Explain the Number）
 
@@ -477,10 +479,10 @@ rm -rf "$work"
 | --- | --- | --- | --- |
 | V1 | `http.rs` L485-L487 の `current()` の再利用を外し、`acquire` のたびに新しいセッションを作る | 共有 slot を使わない（M01）。`sessionsDoNotGrowWithRequests` | fake の生きたセッションが要求の数だけ増え、`live.size() <= 1` と一致しない。`nextSid` も要求の数だけ増える |
 | V2 | `http.rs` L213 の `session_id` の保存を外す、または保存した ID を `current()` で返さない | 新規セッションを slot に記録しない（M02）。`onlySlotSessionLives` | fake に生きたセッションがあるのに `slot` が `-1` のままになり、`live ⊆ {slot}` と一致しない |
-| V3 | `http.rs` L154-L159 の `forget` を、失効した ID と `current` の一致を見ずに無条件で消す | 404 で自分の使ったセッション以外でも slot を空ける（M03）。`onlySlotSessionLives` | §5.2 の 50 本のトレースで、古い要求の 404 が新しい `slot` を消し、`slot` が `-1` になって一致しない |
+| V3 | `http.rs` L154-L159 の `forget` を、失効した ID と `current` の一致を見ずに無条件で消す | 404 で自分の使ったセッション以外でも slot を空ける（M03）。`onlySlotSessionLives` | §5.2 の 42 本のトレースで、404 の時点の slot が NONE でなく対象 sid と異なるため、古い要求の 404 が新しい `slot` を消し、`slot` が `-1` になって一致しない |
 | V4 | `CallFlow::send()` の失敗分類で、書き込みの `Lost` でも `resent=true` と `stage=Send` にして送り直す（`retry_on_io_error` の判定を外す） | 応答を失った書き込みを送り直す（M04）。`writeDeliveredAtMostOnce` | fake の処理回数が 2 になり、`delivered <= 1` と一致しない |
 | V5 | `write_transport_is_unknown` を、`NotSent` も `true` にする（届いていない書き込みを Unknown にする） | 停止中で届いていない書き込みを結果不明にする（M05）。`unknownMeansDelivered` | `delivered=0` で `phase=Unknown` になり、一致しない |
-| V6 | `CallFlow` の `Establish` の失敗を、書き込みで `Unknown` にする（`not_sent` を通さない）。書き込みの事前 `connect` の失敗も同じ扱いにする | 404 後の作り直し失敗で書き込みを結果不明にする（M06）。`unknownMeansDelivered` | down-server の書き込み `acquire`（`Arrived`、slot 空）でも `delivered=0` の `Unknown` になり、一致しない。`Retrying` からの作り直し失敗も同じ |
+| V6 | `CallFlow` の `Establish` の失敗を、書き込みで `Unknown` にする（`not_sent` を通さない）。書き込みの事前 `connect` の失敗も同じ扱いにする | 404 後の作り直し失敗で書き込みを結果不明にする（M06）。`unknownMeansDelivered` | §5.2 の 33 本のトレースで、down-server の書き込み `acquire`（`Arrived` または `Retrying`、slot 空）が `delivered=0` の `Unknown` になり、一致しない |
 | V7 | `write_transport_is_unknown` を、`Io` も `false` にする（応答を失った書き込みを Rejected にする） | 応答を失った書き込みを失敗として返す（M07）。`rejectedWriteNotDelivered` | `delivered=1` で `phase=Rejected` になり、一致しない |
 | V8 | `CallFlow::send()` の失敗分類で、読み取りの `Lost` を `retried` の後でも `resent=true` と `stage=Send` にして送り直す、または再送の上限を外す | 応答を失った読み取りの再送上限を外す（M08）。`readDeliveredAtMostThreeTimes` | 1 件の読み取りの処理回数が 3 を超え、`delivered <= 3` と一致しない |
 
@@ -491,12 +493,20 @@ rm -rf "$work"
 PATH="$PWD/node_modules/.bin:$PATH" cargo test -p takt-dash-backend --locked --features quint-mbt -- mbt_http_session
 make quint-mbt
 
-# 2. V1〜V8 を 1 件ずつ適用し、すべて非 0 で失敗することを実測する
-#    確認後は git checkout -- backend/src/ で戻す
+# 2. 変異前の実装をコミットして基準を作る（未コミットの実装変更があれば）
+git add backend/src && git commit -m "test(mcp): mcp-http-session MBT 実装"
 
-# 3. 通常ビルド・テスト・カバレッジへの非干渉
+# 3. V1〜V8 を 1 件ずつ適用する
+#    変異ごとに差分を保存し、MBT の成否にかかわらず逆適用で戻す
+git diff -- backend/src > /tmp/mcp-http-session-vN.patch
+PATH="$PWD/node_modules/.bin:$PATH" cargo test -p takt-dash-backend --locked --features quint-mbt -- mbt_http_session
+git apply -R /tmp/mcp-http-session-vN.patch
+
+# 4. 通常ビルド・テスト・カバレッジへの非干渉
 make done
 ```
+
+変異検査では `git checkout -- backend/src/` を使いません。変異前の実装をコミットし、変異の差分だけを逆適用して戻します。各変異の前後で `git status --short` が空であることを確かめます。
 
 変異を当てたときに MBT が失敗しない場合は、その変異が選定 seed のトレースで踏まれていない可能性があります。§5.3 の action 到達と §5.2 の経路到達を測り直し、必要なら `max_samples` を増やします。
 
