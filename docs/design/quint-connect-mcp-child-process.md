@@ -12,7 +12,7 @@
 
 ### 1.1 仕様の構造
 
-`childProcess.qnt`（852 行）は、1 つの `McpClient` に対する最大 5 件の操作（`OP_IDS = 0.to(4)`）、最大 2 回の `shutdownClient`、論理時刻 `0..7` を扱う。モジュールは 3 つで、`current`（`TAKE_DURING_REQUEST=true`, `WARMUP_RETRY=true`, `DETACH_UNKEYED_WRITE=true`）が現在のコードに対応する（L826-L833）。
+`childProcess.qnt`（852 行）は、1 つの `McpClient` に対する最大 5 件の操作（`OP_IDS = 0.to(4)`）、最大 2 回の `shutdownClient`、論理時刻 `0..7` を扱う。モジュールは 3 つで、`current`（`TAKE_DURING_REQUEST=true`, `WARMUP_RETRY=true`, `DETACH_UNKEYED_WRITE=true`）が現在のコードに対応する（L827-L833）。
 
 - 状態変数：`client`（`slot`, `lockedBy`, `consecutiveFailures`, `nextSpawnAt`）、`children`、`nextChildId`、`ops`、`now`、`shutdownCalls`、`audit`（L95-L101）。
 - action は 15 個と `init`：`arrive(id, kind)`、`acquireLock(id)`、`startAlreadyRunning(id)`、`startBlockedByBackoff(id)`、`failSpawnImmediate(id)`、`beginSpawn(id)`、`completeSpawn(id)`、`failSpawnInit(id)`、`beginRequest(id)`、`completeExchange(id)`、`completeExchangeToolError(id)`、`failExchange(id)`、`cancelCaller(id)`、`shutdownClient`、`advanceTime`（L274-L635）。
@@ -21,21 +21,21 @@
 
 ### 1.2 仕様 README と現在のコードの対応
 
-仕様 README（`specs/quint/mcp-child-process/README.md` L23-L51）の対応表は基準コミットより前の行番号を含むため、現在の `client.rs` / `write_ledger.rs` の行番号で要点を引き直す。
+仕様 README（`specs/quint/mcp-child-process/README.md` L29-L51）の対応表は基準コミットより前の行番号を含むため、現在の `client.rs` / `write_ledger.rs` の行番号で要点を引き直す。
 
 | 仕様の要素 | 現在のコード（行番号） | 整合性の要点 |
 | --- | --- | --- |
 | `ClientState`（`slot`, `consecutiveFailures`, `nextSpawnAt`） | `client.rs` L275-L291（`McpClient` の `process`, `consecutive_spawn_failures`, `next_spawn_at`） | `slot` は `process.is_some()` と子プロセス ID、`lockedBy` は `registry.rs` L102 の `ClientHandle = Arc<AsyncMutex<McpClient>>` の排他取得に対応する |
-| `OnSpawnFailure` / `shouldBackoffOnFailure` | `client.rs` L293-L300、L395-L423（`start`） | `BackOff` のときだけ `consecutive_spawn_failures` を増やし `next_spawn_at` を設定する |
-| `backoffDelay` | `client.rs` L251-L252、L261-L268（`spawn_backoff`） | 連続失敗ごとに 5 秒を倍にし上限 300 秒で止める。モデルは 1, 2, 4 単位で表す |
-| `warm_up` / `WARMUP_RETRY` | `client.rs` L345-L355（`warm_up` → `start(Retry)`） | 温めの起動失敗は `next_spawn_at` を設定しない。呼び出し元は `poller.rs` L626 |
-| `ensure_started` / 呼び出し経路の `BackOff` | `client.rs` L388-L394、L357-L368（`call_tool`） | 呼び出し経路の起動失敗は抑制を始める。`WriteSource::connect` も `ensure_started` を通る |
+| `OnSpawnFailure` / `shouldBackoffOnFailure` | `client.rs` L293-L300、L396-L423（`start`） | `BackOff` のときだけ `consecutive_spawn_failures` を増やし `next_spawn_at` を設定する |
+| `backoffDelay` | `client.rs` L251-L252、L262-L268（`spawn_backoff`） | 1〜3 回は 5/10/20 秒（1/2/4 単位）でモデルと一致する。4 回目は実装 40 秒（8 単位）に対しモデル 4 単位で食い違う（§3.7）。モデルは 1, 2, 4 単位で頭打ちする |
+| `warm_up` / `WARMUP_RETRY` | `client.rs` L353-L355（`warm_up` → `start(Retry)`） | 温めの起動失敗は `next_spawn_at` を設定しない。呼び出し元は `poller.rs` L626 |
+| `ensure_started` / 呼び出し経路の `BackOff` | `client.rs` L392-L394、L362-L368（`call_tool`） | 呼び出し経路の起動失敗は抑制を始める。`WriteSource::connect` も `ensure_started` を通る |
 | `startAlreadyRunning` | `client.rs` L397-L399 | `process.is_some()` なら即 `Ok(())` |
 | `startBlockedByBackoff` | `client.rs` L400-L405 | `next_spawn_at` 未満なら `TransportError::Backoff` を返し、起動しない |
 | `failSpawnImmediate` / `beginSpawn` / `completeSpawn` / `failSpawnInit` | `client.rs` L406-L422（`start` の `match self.spawn()`）、L425-L461（`spawn`） | `spawn` は `kill_on_drop(true)`（L439）と `command.spawn()`（L440）を持ち、初期化完了まで `self.process` に入れずローカル変数が所有する。失敗時はローカルの `process` が `kill_on_drop` で破棄される |
 | `beginRequest` / `completeExchange` / `failExchange` | `client.rs` L468-L483（`request`）、L494-L502（`exchange`）、L504-L536（`exchange_until_reply`） | `request` は `self.process.take()` で子プロセスを外して往復し、成功時だけ `self.process = Some(process)` に戻す。失敗時は戻さず drop して `kill_on_drop` で終了させる |
-| `completeExchangeToolError` / `writeRecorded` | `client.rs` L551-L575（`extract_tool_text` の `isError`）、`writes.rs` L110-L123（`answered?` の後だけ `lane.record_write()`） | 輸送成功でも `isError` は道具エラーであり、子プロセスは破棄せず返し、書き込みは記録しない |
-| `shutdownClient` | `client.rs` L375-L380、`registry.rs` L488-L508（`shutdown_within`）、L500（`client.lock().await.shutdown()`） | `process.take()` で取り出せたときだけ `child.kill()` する。空なら何もしない |
+| `completeExchangeToolError` / `writeRecorded` | `client.rs` L553-L575（`extract_tool_text` の `isError`）、`writes.rs` L110-L123（`answered?` の後だけ `lane.record_write()`） | 輸送成功でも `isError` は道具エラーであり、子プロセスは破棄せず返し、書き込みは記録しない |
+| `shutdownClient` | `client.rs` L376-L380、`registry.rs` L488-L508（`shutdown_within`）、L500（`client.lock().await.shutdown()`） | `process.take()` で取り出せたときだけ `child.kill()` する。空なら何もしない |
 | `cancelCaller`（切り離しなし） | `client.rs` L439（`kill_on_drop`）、L470（`take`） | future の drop で所有中の `process` が drop され、1 回だけ終了する |
 | `OpKind::{UnkeyedWrite, KeyedWrite}` の切り離し | `write_ledger.rs` L141-L146（鍵なしの `tokio::spawn`）、L164-L182（鍵ありの `tokio::spawn` と `wait(receiver)`） | 呼び出し側の future が落ちても、spawn 済みの書き込みタスクは最後まで進む |
 
@@ -52,7 +52,7 @@
 
 - `backend/tests/mcp_client_test.rs` は実 `node` の mock MCP サーバ（`backend/tests/mock_mcp_server.mjs`）を使い、起動失敗・初期化失敗・タイムアウト・不正応答・打ち切り・プロセス死亡・再起動を結合的に検証する。`--spawn-log`、`--pid-file`、`--behavior`、`--initialize-delay-ms` などで観測点を持つ（L188-L214、L216-L230、L304-L320）。
 - `backend/tests/write_retry_test.rs` と `backend/src/grpc/write_ledger_tests.rs` は `WriteLedger` の重複排除・打ち切り・結果不明を検証する。
-- `backend/src/mcp/registry.rs` L881-L959 は `shutdown_within` を停止した時計で proptest 検証する。
+- `backend/src/mcp/registry.rs` L881-L961 は `shutdown_within` を停止した時計で proptest 検証する。
 
 不足しているのは、**15 action の順序を Quint のトレースどおりに再生し、各ステップの状態を完全一致で比べる検査**である。既存テストは個別の筋書きを固定するが、仕様のガード（`process.is_some()`、`next_spawn_at`、`take()`、`dirty`、`closeCount`）が同時に成り立つかは、たまたまその経路を踏まなければ分からない。
 
@@ -206,7 +206,10 @@ pub struct McpClient {
 - MBT の `ManualSpawnClock` は `base: Instant` と `offset: Duration` を持ち、`now() = base + offset` を返す。`advanceTime` は `offset += 5s` とする。
 - `SpawnClock` と `ManualSpawnClock` は `pub(crate)` とし、`mcp/mod.rs` から `pub(crate) use` する。MBT ドライバは `Arc<ManualSpawnClock>` を `McpClient::with_clock` に渡し、同じ Arc を保持して `advance` と論理時刻の投影に使う。クレート外へは公開しない。
 - 1 論理単位 = 5 秒 = `SPAWN_BACKOFF_BASE`（`client.rs` L251）。モデルの `backoffDelay` の 1, 2, 4 は、実コードの 5 秒、10 秒、20 秒に対応する。`MAX_TIME = 7` は 35 秒で、`SPAWN_BACKOFF_MAX = 300` 秒には達しない。
-- `nextSpawnAt` の投影は `(next_spawn_at.duration_since(base).as_secs() / 5)` で行う。`None` は `-1`。
+- **cf≧4 の頭打ち不整合**：モデルの `backoffDelay` は failures が 3 以上で 4 単位に頭打ちする（`childProcess.qnt` L120-L121）。実 `spawn_backoff` は `SPAWN_BACKOFF_BASE` を失敗のたびに倍にし、`SPAWN_BACKOFF_MAX = 300s` まで続ける（`client.rs` L262-L268）。1〜3 回は 5/10/20 秒（1/2/4 単位）で一致するが、4 回目は実装 40 秒（8 単位）に対しモデル 4 単位で、`now=7` の 4 回目失敗ではモデル `nextSpawnAt=11`、投影 `15` となる。`MAX_TIME=7` では 4 回目が `now=7` の上限で、5 回目はモデルの `nextSpawnAt=11` に届かないため、到達可能な不整合は cf=4 だけである（4 回失敗の並びを一時的な Quint テストで実行し、`now=7`, cf=4, `nextSpawnAt=11` を確認した）。
+- **cf≦3 の保証と cf≧4 の明示失敗**：MBT ドライバは各 action の実行後、状態比較の前に `consecutiveFailures <= 3` を表明する。選定 seed `0x379`・200 トレースで観測した最大は 2 であり、この範囲では `(next_spawn_at.duration_since(base).as_secs() / 5)` の投影はモデルと一致する。cf≧4 のトレースが来た場合は、状態比較の前に「モデルの `backoffDelay` は 4 単位で頭打ち、実装の `spawn_backoff` は 8 単位」と明示して失敗させる。汎用の状態不一致にしないのは、投影のずれを実装バグと取り違えないためである。
+- **cf=4 を含むトレースを採る場合**：投影側で実装の 8 単位をモデルの 4 単位へ読み替える補正を入れるか、`.qnt` の `backoffDelay` を実装に合わせて 8 単位まで延ばす（§9 の fallback。本設計では `.qnt` を変更しない）。前者を選ぶ場合は、補正が効く範囲と、`noSpawnDuringBackoff` をモデルの 4 単位で判定することを doc に明記する。
+- `nextSpawnAt` の投影は `(next_spawn_at.duration_since(base).as_secs() / 5)` で行う。`None` は `-1`。この式は cf≦3 の範囲でだけ使う。
 - `request_timeout` は MBT では十分大きく（例：3600 秒）設定し、実時間の `timeout` がトレースの途中で発火しないようにする。通信失敗は exit gate で作る。
 
 ### 3.8 ロック seam
@@ -222,7 +225,7 @@ pub struct McpClient {
 - `arrive` の直後に外側の `WriteLedger::run` タスクを 1 度 poll し、内側の `tokio::spawn` を確定させる。これにより、`WaitingLock` の段階で `cancelCaller` されても、内側の書き込みタスクは存在し続ける。
 - 書き込み future は次の順で進み、各段で driver の gate を待つ：`lock_owned()` → `ensure_started()`（または `warm_up()`）→ 送信 gate → `call_tool` → 応答 gate → 成功なら記録カウンタを +1。
 - `WriteLedger::run` には op ごとに一意な鍵を渡す（例：`k{op_id}`）。同じ鍵の重複排除・保持期限は `decision-write-retry` の対象であり、このモデルでは踏まない。
-- `Err(CallError::Tool)` は実 `write_failure`（`backend/src/grpc/failure.rs` L140-L158）で `WriteFailure` に変換し、成功時だけ記録カウンタを進める。これは `writes.rs` の `answered?; lane.record_write();`（L122-L123）の順序の写像である。
+- `Err(CallError::Tool)` は実 `write_failure`（`backend/src/grpc/failure.rs` L140-L182）で `WriteFailure` に変換し、成功時だけ記録カウンタを進める。これは `writes.rs` の `answered?; lane.record_write();`（L122-L123）の順序の写像である。
 - `cancelCaller`（切り離しあり）は、`WriteLedger::run` を実行している**外側のタスク**を abort する。内側の `tokio::spawn` された書き込みタスクは残り、gate を開ければ最後まで進む。`completeExchange` / `failExchange` は内側のタスクの gate を開け、台帳の決着と記録カウンタを観測する。
 - `cancelCaller`（切り離しなし）は、read / warmup の adapter タスク自体を abort する。future の drop で `process` が drop され、`kill_on_drop` で終了する。
 
@@ -294,7 +297,7 @@ mod mcp_child_process_mbt_tests;
 | `client.slot` | `mbt_observe().pid` を cid に逆引き。`None` は `-1` | ロックが空いているステップで `client.process` を直接見る。`beginRequest` / `beginSpawn` の間は adapter がロックを持つため、`cancelCaller` / `failExchange` / `failSpawnInit` の後に `None` であることが `take()` とローカル所有の検証になる |
 | `client.lockedBy` | `try_lock()` が成功なら `-1`、失敗なら guard を持つ op の id | `acquireLock` / `cancelCaller` / `completeExchange` の前後で確かめる |
 | `client.consecutiveFailures` | `mbt_observe().consecutive_spawn_failures` | 実コードの値をそのまま投影 |
-| `client.nextSpawnAt` | `mbt_observe().next_spawn_at` を `(next - base) / 5s` で整数化。`None` は `-1` | 手動時計の論理時刻に対応 |
+| `client.nextSpawnAt` | `mbt_observe().next_spawn_at` を `(next - base) / 5s` で整数化。`None` は `-1` | 手動時計の論理時刻に対応。cf≦3 の範囲でだけ有効で、cf≧4 は §3.7 の明示失敗で止める |
 | `children` | driver の `BTreeMap<cid, ChildView>` | `status` は PID と `ready` の観測、`dirty` は往復中の `heldChild`、`closeCount` は観測した終了回数、`usedWhileDirty` は dirty 中の `beginRequest`、`cancelledWhileActive` は**切り離しなし**の active 中の `cancelCaller`（切り離しありでは子を触らない） |
 | `nextChildId` | driver の cid 採番 | `beginSpawn` のたびに +1 |
 | `ops` | driver の op 表 | `kind` は `arrive`、`phase` は §4.2 の観測結果、`callerCancelled` / `heldChild` / `sentToTakt` / `writeRecorded` は対応する観測 |
@@ -317,7 +320,7 @@ mod mcp_child_process_mbt_tests;
 
 ### 5.1 選定 seed と実測
 
-- 選定：`seed = "0x379"`、`max_samples = 200`、`max_steps = 35`。`0x379` は仕様 README の検査（L151-L179）と同じ seed であり、witness の既知値と比較しやすい。
+- 選定：`seed = "0x379"`、`max_samples = 200`、`max_steps = 35`。`0x379` は仕様 README の検査（L151-L178）と同じ seed であり、witness の既知値と比較しやすい。
 - 実測（`quint run childProcess.qnt --main=current --max-steps=35 --max-samples=200 --n-traces=200 --mbt --out-itf=... --seed=0x379`、200 トレース）:
 
 | action | 回数 |
@@ -360,7 +363,7 @@ mod mcp_child_process_mbt_tests;
 | `shutdownClosedLiveChild` | 2 / 200 |
 | `shutdownSkippedWhenAlreadyClosed` | 16 / 200 |
 
-`cancelledReadDisposedAndRebuilt` は 1000 トレースでも 0 だった（README の 50,000 サンプルでは 8 件、0.02%）。この組み合わせは MBT の seed では踏まない。ただし、この witness が要求する「往復中の打ち切りで子プロセスを破棄する」部分は `cancelCaller` と `noChildRemainsAfterCancel` の投影で検証でき、「その後に別の要求が再起動して成功する」部分は `childProcess_test.qnt` の `cancelledReadDisposesChildAndRebuildsAfterFixTest`（L50-L72）と、仕様側の 50,000 サンプル `quint run --witnesses` が担う。MBT の目的は action の順序と状態一致であり、witness の全件到達ではない。
+`cancelledReadDisposedAndRebuilt` は 1000 トレースでも 0 だった（README の 50,000 サンプルでは 8 件、0.02%）。この組み合わせは MBT の seed では踏まない。ただし、この witness が要求する「往復中の打ち切りで子プロセスを破棄する」部分は `cancelCaller` と `noChildRemainsAfterCancel` の投影で検証でき、「その後に別の要求が再起動して成功する」部分は `childProcess_test.qnt` の `cancelledReadDisposesChildAndRebuildsAfterFixTest`（L50-L70）と、仕様側の 50,000 サンプル `quint run --witnesses` が担う。MBT の目的は action の順序と状態一致であり、witness の全件到達ではない。
 
 ### 5.3 seed の再探索手順
 
@@ -372,10 +375,14 @@ work=$(mktemp -d)
   --main=current --max-steps=35 --max-samples=200 --n-traces=200 \
   --mbt --out-itf="$work/t_{seq}.itf.json" --seed=0x379
 jq -r '.states[]."mbt::actionTaken"' "$work"/t_*.itf.json | sort | uniq -c
+jq -r '.states[]."current::childProcess::client".consecutiveFailures."#bigint" // "0"' \
+  "$work"/t_*.itf.json | sort -n | tail -1
 rm -rf "$work"
 ```
 
 全 15 action と `init` が 1 回以上出ることを必須とする。出ない action があれば、`max_samples` を増やす、`max_steps` を増やす、複数 seed を試す、の順で調整する。`completeExchangeToolError` と `failExchange` は最少なので、この 2 つを基準にする。
+
+同じ ITF で `consecutiveFailures` の最大値も測り、**3 以下であることを必須**とする。選定 seed `0x379`・200 トレースの実測最大は 2 である。4 以上が出た seed は採らない（§3.7 の頭打ち不整合）。やむを得ず cf=4 を含むトレースを採る場合は、先に §3.7 の補正か §9 の fallback を決める。
 
 ### 5.4 CI 実行時間の見積もり（Explain the Number）
 
@@ -407,8 +414,8 @@ rm -rf "$work"
 | V6 | `client.rs` L377-L379 の `self.process.take()` を外し、kill しても slot に残す | `shutdownClient` の `slot` が `NONE` にならず、`noDoubleClose` 相当の不一致 |
 | V7 | `client.rs` L397-L399 の `process.is_some()` の早期 return を外す | `startAlreadyRunning` で新しい PID が増え、`atMostOneLiveChild` 相当の不一致 |
 | V8 | `client.rs` L400-L405 の `next_spawn_at` 判定を外す | `startBlockedByBackoff` で子が起動し、`noSpawnDuringBackoff` 相当の不一致 |
-| V9 | `client.rs` L345-L355 の `warm_up` を `start(BackOff)` に変える | `failSpawnInit`（WarmUp）で `nextSpawnAt` が設定され、モデルと不一致 |
-| V10 | `client.rs` L388-L394 の `ensure_started` を `start(Retry)` に変える | 呼び出し経路の失敗で `nextSpawnAt` が設定されず、モデルと不一致 |
+| V9 | `client.rs` L353-L355 の `warm_up` を `start(BackOff)` に変える | `failSpawnInit`（WarmUp）で `nextSpawnAt` が設定され、モデルと不一致 |
+| V10 | `client.rs` L392-L394 の `ensure_started` を `start(Retry)` に変える | 呼び出し経路の失敗で `nextSpawnAt` が設定されず、モデルと不一致 |
 | V11 | `client.rs` L408-L409 の成功時の `consecutive_spawn_failures = 0` / `next_spawn_at = None` を外す | `completeSpawn` 後も `nextSpawnAt` が残り、モデルと不一致 |
 | V12 | `client.rs` L554 の `isError` 判定を外す | `completeExchangeToolError` が `Ok` になり、`phase` と `writeRecorded` がモデルと不一致 |
 | V13 | `write_ledger.rs` L141-L146 の鍵なしの `tokio::spawn` を外す | 鍵なし書き込みの `cancelCaller` で子が Aborted になり、`unkeyedWriteSurvivesCallerCancel` 相当の不一致 |
@@ -455,7 +462,7 @@ make done
 
 ## 9. `.qnt` 仕様の変更要否
 
-**変更しない**。全 15 action は名前付き `mbt::actionTaken` として到達し（§5.1）、状態変数と `nondetPicks` の写像は本設計で完結する。`audit` はゴーストとして投影から外し、`children` の `dirty` / `usedWhileDirty` / `closeCount` / `cancelledWhileActive` は driver の観測で表す。仕様を変えずに seam 側で吸収する前提が実装時に崩れた場合に備え、次の 3 つの独立した fallback を分けて記す。
+**変更しない**。全 15 action は名前付き `mbt::actionTaken` として到達し（§5.1）、状態変数と `nondetPicks` の写像は本設計で完結する。`audit` はゴーストとして投影から外し、`children` の `dirty` / `usedWhileDirty` / `closeCount` / `cancelledWhileActive` は driver の観測で表す。仕様を変えずに seam 側で吸収する前提が実装時に崩れた場合に備え、次の 4 つの独立した fallback を分けて記す。
 
 ### 9.1 送信前の切り離し書き込み
 
@@ -475,6 +482,10 @@ PID の消失を `process_exists` で待つ方式は、OS の回収が遅いと 
 
 fallback（PID 観測が不安定な場合）：`McpProcess` の `Drop` に `#[cfg(all(test, feature = "quint-mbt"))]` の観測フックを足し、`kill_on_drop` が効いたことをカウンタで記録する。この場合も本番挙動は変えず、`.qnt` も変更しない。フックを足した場合は、V1（`kill_on_drop` を外す）でカウンタが増えないことを確かめる。
 
+### 9.4 cf=4 の頭打ち
+
+モデルの `backoffDelay` は cf≧3 で 4 単位に頭打ちし、実装の `spawn_backoff` は cf=4 で 8 単位になる（§3.7）。本設計は選定 seed で cf≦3 を保証し、cf≧4 は明示失敗する。fallback（cf=4 を含むトレースを採る必要が出た場合）：(a) 投影で実装の 8 単位をモデルの 4 単位へ読み替える、(b) `.qnt` の `backoffDelay` を 8 単位まで延ばす、のどちらかを選ぶ。後者は `.qnt` 変更になるため、`check_mutations.py` の 19 変異・`childProcess_test.qnt` の 15 件・`--mbt` の全 action 到達を再実測し、結果を実装 PR に記す。
+
 いずれの fallback も、現時点の設計判断は「`.qnt` 変更なし、seam で吸収」である。
 
 ---
@@ -482,7 +493,7 @@ fallback（PID 観測が不安定な場合）：`McpProcess` の `Drop` に `#[c
 ## 10. 実装 PR の完了条件
 
 1. `backend/src/grpc/mcp_child_process_mbt_tests.rs` が `#[quint_run(spec = "../specs/quint/mcp-child-process/childProcess.qnt", main = "current", max_samples = 200, max_steps = 35, seed = "0x379")]` で動く。
-2. `make quint-mbt` が通り、選定 seed で全 15 action と `init` が到達する（§5.1 を再実測）。
+2. `make quint-mbt` が通り、選定 seed で全 15 action と `init` が到達する（§5.1 を再実測）。あわせて、選定 seed の全状態で `consecutiveFailures <= 3`（実測最大 2）を確かめ、cf≧4 は §3.7 の明示失敗で止める。
 3. §7 の V1〜V14 を 1 件ずつ当てて、すべて MBT が非 0 で失敗する。
 4. `make done`（`RUST_TEST_THREADS=1 make done`）が通り、`cargo clippy --workspace --all-targets --all-features -- -D warnings` が通る。`SpawnClock` と `mbt_observe()` は feature 無効時に存在しないか未使用警告を出さない。
 5. `docs/design/quint-connect.md` L250 と `specs/quint/mcp-child-process/README.md` L5 を「導入済み」に更新する。
