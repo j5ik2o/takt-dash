@@ -78,6 +78,14 @@
 | 5 | §9 の fallback を「busy 初期状態制約」「CLOSE_BOUND」「cycle seam」ごとに分ける | 反映 | §9 |
 | 6 | kill/CLOSE_BOUND の fake 抽象は、実 I/O を既存テストへ残す「明示された blind spot」として許容 | 反映 | §6 |
 
+### 2.3 第 3 回レビュー（最終、指摘 1 件）
+
+第 3 回レビュー（kimi-k3.1-pro）は第 2 回の修正を認めつつ、残る指摘を 1 件だけ付した（レビュアー明記：その他の残指摘はない）。一次資料（`shutdownDeadline.qnt` の `overDeadline` L212-L213・`SHUTDOWN_DEADLINE = 15`・`mutants.sh` の M02）で再確認し、**正当** と判定して反映した。
+
+| # | 指摘（要約） | 判定 | 反映先 |
+| --- | --- | --- | --- |
+| 1 | §8 V2 の期待失敗が成立しない（fixed モデルは `clock=15` の `tick` で `Exited` になるため、「実装だけを 18 秒まで進めて検査」は不可）。正しくは `clock=15` 時点の状態不一致 | 反映 | §8 V2 |
+
 ---
 
 ## 3. 実時間タイムアウトを抽象化する seam の設計
@@ -291,7 +299,7 @@ rm -rf "$work"
 | # | 一時的に壊す本番コード | 再現する不具合（対応する仕様不変条件 / `mutants.sh`） | MBT で期待される失敗内容 |
 | --- | --- | --- | --- |
 | V1 | `registry.rs` L498-L507 の close を並列（`JoinSet`/`spawn`）から直列（1 件ずつ逐次 `await`）に戻す | 順次閉じ（`startClosing` を `startNext` にした変異 M03/M06 に相当）。**`respondingSessionsClosed` と `idleChildrenKilled`** | 応答しない item を順に待つうち `SHUTDOWN_DEADLINE` に達し、後ろの応答する HTTP・空いていた stdio が `Abandoned` のまま残って状態不一致で失敗する |
-| V2 | `registry.rs` L508 の `timeout(deadline, ...)` を外す（内側の `SHUTDOWN_DEADLINE` だけ失われ、外側の `STOP_DEADLINE` は残る） | 閉じる段の上限なし（`overDeadline` から閉じる段の上限 `SHUTDOWN_DEADLINE` だけを外した M02 に相当）。**`closesWithinDeadline`** | 鍵を持たれた item を内側上限（15 秒）を超えて待ち続け、外側の `STOP_DEADLINE`（18 秒）で打ち切られるまで `clock` が `SHUTDOWN_DEADLINE` を超えて進み、`closesWithinDeadline`（`clock <= SHUTDOWN_DEADLINE`）で失敗する |
+| V2 | `registry.rs` L508 の `timeout(deadline, ...)` を外す（内側の `SHUTDOWN_DEADLINE` だけ失われ、外側の `STOP_DEADLINE` は残る） | 閉じる段の上限なし（`overDeadline` から閉じる段の上限 `SHUTDOWN_DEADLINE` だけを外した M02 に相当）。**`closesWithinDeadline`** | `clock=15` の `tick` で、fixed モデルは `overDeadline`（`nextClock >= SHUTDOWN_DEADLINE`）により `Exited` に遷移し残りを `Abandoned` にするが、実装（`timeout` を外した）は内側上限で打ち切らないため `Stopping` のまま item が `Closing` に残る。この `clock=15` 時点の状態不一致（モデル `Exited`/`Abandoned` 対 実装 `Stopping`/`Closing`）で失敗する |
 | V3 | `poller_stop.rs` L200 の `timeout(CYCLE_GRACE, cycle)` を外し周期を最後まで待つ | 周期の打ち切りが起きない（`CANCEL_CYCLE=false` の `withoutCycleCancel` に相当し、`cancelCycle` が決して発火しない）。**`respondingSessionsClosed`**（および `idleChildrenKilled`） | fixed トレース上で `cycleLength > CYCLE_GRACE` の初期状態を引いたとき、モデルは `cancelCycle` 時点で `cycleCancelled=true`・`cycleHeld` 解放・item を `Closing` に進めるが、実装は周期を待ち続け `cycleHeld` を持ったまま item が `Waiting` に残る。この `cancelCycle` 時点の状態不一致で失敗する |
 | V4 | `poller_stop.rs` L60 の `ReadTask` の `self.0.abort()` を外す | 周期を打ち切っても読み取りタスクが鍵を持ったまま残る（`cancelCycle` で鍵を解放しない M04/M07 に相当）。**`respondingSessionsClosed` と `idleChildrenKilled`** | `cycleHeld` が解放されず、その item の close が鍵待ちのまま `Abandoned` になり、`respondingSessionsClosed`/`idleChildrenKilled` で失敗する |
 | V5 | `http.rs` L47-L52 の `CLOSE_TIMEOUT`／`CLOSE_WAIT_FOR_ESTABLISH` を広げる | `SESSION_CLOSE_BOUND`（＝ seam が `CLOSE_BOUND` として参照する値）がモデルの `CLOSE_BOUND = 10` からずれる | **`closesWithinDeadline` ではなく**、応答しない HTTP の `GaveUp` が 10 秒時点で起きない（seam の close 継続時間が 10 単位を超える）ことで、`tick` 10 回目の状態比較で item の `status`（モデル `GaveUp` 対 実装 `Closing`）が不一致になり失敗する |
