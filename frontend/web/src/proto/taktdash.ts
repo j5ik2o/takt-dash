@@ -907,12 +907,10 @@ export interface HostLoad {
 export interface Server {
   /** 識別子 */
   serverId: string;
-  /** 名前 */
-  name: string;
-  /** 表示用の機種ラベル（"Mac mini" など） */
-  kind: string;
-  /** 応答の有無 */
-  connected: boolean;
+  /** 検証用: 番号 3 の再利用 */
+  cores: number;
+  /** 検証用: 型の変更 */
+  connected: string;
   /** 最後に読めた時刻 */
   lastReadAt:
     | Date
@@ -2403,15 +2401,7 @@ export const HostLoad: MessageFns<HostLoad> = {
 };
 
 function createBaseServer(): Server {
-  return {
-    serverId: "",
-    name: "",
-    kind: "",
-    connected: false,
-    lastReadAt: undefined,
-    writeOnly: false,
-    hostLoad: undefined,
-  };
+  return { serverId: "", cores: 0, connected: "", lastReadAt: undefined, writeOnly: false, hostLoad: undefined };
 }
 
 export const Server: MessageFns<Server> = {
@@ -2419,14 +2409,11 @@ export const Server: MessageFns<Server> = {
     if (message.serverId !== "") {
       writer.uint32(10).string(message.serverId);
     }
-    if (message.name !== "") {
-      writer.uint32(18).string(message.name);
+    if (message.cores !== 0) {
+      writer.uint32(24).int32(message.cores);
     }
-    if (message.kind !== "") {
-      writer.uint32(26).string(message.kind);
-    }
-    if (message.connected !== false) {
-      writer.uint32(32).bool(message.connected);
+    if (message.connected !== "") {
+      writer.uint32(34).string(message.connected);
     }
     if (message.lastReadAt !== undefined) {
       Timestamp.encode(toTimestamp(message.lastReadAt), writer.uint32(42).fork()).join();
@@ -2461,28 +2448,20 @@ export const Server: MessageFns<Server> = {
             message.serverId = reader.string();
             continue;
           }
-          case 2: {
-            if (tag !== 18) {
-              break;
-            }
-
-            message.name = reader.string();
-            continue;
-          }
           case 3: {
-            if (tag !== 26) {
+            if (tag !== 24) {
               break;
             }
 
-            message.kind = reader.string();
+            message.cores = reader.int32();
             continue;
           }
           case 4: {
-            if (tag !== 32) {
+            if (tag !== 34) {
               break;
             }
 
-            message.connected = reader.bool();
+            message.connected = reader.string();
             continue;
           }
           case 5: {
@@ -2528,9 +2507,8 @@ export const Server: MessageFns<Server> = {
         : isSet(object.server_id)
         ? globalThis.String(object.server_id)
         : "",
-      name: isSet(object.name) ? globalThis.String(object.name) : "",
-      kind: isSet(object.kind) ? globalThis.String(object.kind) : "",
-      connected: isSet(object.connected) ? globalThis.Boolean(object.connected) : false,
+      cores: isSet(object.cores) ? globalThis.Number(object.cores) : 0,
+      connected: isSet(object.connected) ? globalThis.String(object.connected) : "",
       lastReadAt: isSet(object.lastReadAt)
         ? fromJsonTimestamp(object.lastReadAt)
         : isSet(object.last_read_at)
@@ -2554,13 +2532,10 @@ export const Server: MessageFns<Server> = {
     if (message.serverId !== "") {
       obj.serverId = message.serverId;
     }
-    if (message.name !== "") {
-      obj.name = message.name;
+    if (message.cores !== 0) {
+      obj.cores = Math.round(message.cores);
     }
-    if (message.kind !== "") {
-      obj.kind = message.kind;
-    }
-    if (message.connected !== false) {
+    if (message.connected !== "") {
       obj.connected = message.connected;
     }
     if (message.lastReadAt !== undefined) {
@@ -2581,9 +2556,8 @@ export const Server: MessageFns<Server> = {
   fromPartial<I extends Exact<DeepPartial<Server>, I>>(object: I): Server {
     const message = createBaseServer();
     message.serverId = object.serverId ?? "";
-    message.name = object.name ?? "";
-    message.kind = object.kind ?? "";
-    message.connected = object.connected ?? false;
+    message.cores = object.cores ?? 0;
+    message.connected = object.connected ?? "";
     message.lastReadAt = object.lastReadAt ?? undefined;
     message.writeOnly = object.writeOnly ?? false;
     message.hostLoad = (object.hostLoad !== undefined && object.hostLoad !== null)
@@ -14405,20 +14379,6 @@ export const TaktDashServiceService = {
     responseDeserialize: (value: Buffer): RejectGoalRegistrationResponse =>
       RejectGoalRegistrationResponse.decode(value),
   },
-  /** ゴール登録の承認待ちを、判断待ちの一覧へ表示できる形で返す。 */
-  listGoalRegistrationProposals: {
-    path: "/takt_dash.v1.TaktDashService/ListGoalRegistrationProposals" as const,
-    requestStream: false as const,
-    responseStream: false as const,
-    requestSerialize: (value: ListGoalRegistrationProposalsRequest): Buffer =>
-      Buffer.from(ListGoalRegistrationProposalsRequest.encode(value).finish()),
-    requestDeserialize: (value: Buffer): ListGoalRegistrationProposalsRequest =>
-      ListGoalRegistrationProposalsRequest.decode(value),
-    responseSerialize: (value: ListGoalRegistrationProposalsResponse): Buffer =>
-      Buffer.from(ListGoalRegistrationProposalsResponse.encode(value).finish()),
-    responseDeserialize: (value: Buffer): ListGoalRegistrationProposalsResponse =>
-      ListGoalRegistrationProposalsResponse.decode(value),
-  },
 } as const;
 
 export interface TaktDashServiceServer extends UntypedServiceImplementation {
@@ -14462,11 +14422,6 @@ export interface TaktDashServiceServer extends UntypedServiceImplementation {
   approveGoalRegistration: handleUnaryCall<ApproveGoalRegistrationRequest, ApproveGoalRegistrationResponse>;
   /** ゴール登録の承認待ちを却下する。 */
   rejectGoalRegistration: handleUnaryCall<RejectGoalRegistrationRequest, RejectGoalRegistrationResponse>;
-  /** ゴール登録の承認待ちを、判断待ちの一覧へ表示できる形で返す。 */
-  listGoalRegistrationProposals: handleUnaryCall<
-    ListGoalRegistrationProposalsRequest,
-    ListGoalRegistrationProposalsResponse
-  >;
 }
 
 export interface TaktDashServiceClient extends Client {
@@ -14738,22 +14693,6 @@ export interface TaktDashServiceClient extends Client {
     metadata: Metadata,
     options: Partial<CallOptions>,
     callback: (error: ServiceError | null, response: RejectGoalRegistrationResponse) => void,
-  ): ClientUnaryCall;
-  /** ゴール登録の承認待ちを、判断待ちの一覧へ表示できる形で返す。 */
-  listGoalRegistrationProposals(
-    request: ListGoalRegistrationProposalsRequest,
-    callback: (error: ServiceError | null, response: ListGoalRegistrationProposalsResponse) => void,
-  ): ClientUnaryCall;
-  listGoalRegistrationProposals(
-    request: ListGoalRegistrationProposalsRequest,
-    metadata: Metadata,
-    callback: (error: ServiceError | null, response: ListGoalRegistrationProposalsResponse) => void,
-  ): ClientUnaryCall;
-  listGoalRegistrationProposals(
-    request: ListGoalRegistrationProposalsRequest,
-    metadata: Metadata,
-    options: Partial<CallOptions>,
-    callback: (error: ServiceError | null, response: ListGoalRegistrationProposalsResponse) => void,
   ): ClientUnaryCall;
 }
 
