@@ -104,20 +104,20 @@ issue が挙げる4種類は、いまの `FILE` 方針ですべて失敗しま�
 
 ### 2.5 §3.3 の手順の手元での実測
 
-§3.3 の手順（作業ツリーのコミット・試験マージ・proto の外の衝突の扱い）を、一時リポジトリで次の場合について実測します。スクリプトは buf 1.50.0 と git 2.56.1 で流し、重い処理の順番待ち（`heavy-queue`）を通します。
+§3.3 の手順（作業ツリーのコミット・試験マージ・proto の外の衝突の扱い）を、2026-12-07 に一時リポジトリで実測しました。buf は npm の `@bufbuild/buf@1.50.0`、git は 2.56.1 です。比べる proto は `main` `2d9b882` の `proto/taktdash.proto` で、方針は同じコミットの `buf.yaml` と `scripts/check-proto-compatibility.sh` です。proto ファイル1つの一時リポジトリで数秒で終わる確認なので、`heavy-queue` は通していません（中将の判断）。
 
-| 番号 | 場合 | 期待 |
-| --- | --- | --- |
-| 1 | §2.2 の6つの場合を、作業ツリーのコミット経由で比べる | §2.2 と同じ規則と終了コード |
-| 1b | §6.1 の4つの変更を1つのコミットに入れる | フィールドごとに §6.1 の表の規則 |
-| 2a | `main` と proto の外で衝突する枝に、未コミットの番号の再利用を置き、`HEAD` だけを試験マージする（直す前の手順） | 0 で通ってしまう（穴の再現） |
-| 2b | 2a と同じ状態で、作業ツリーのコミットを試験マージする（直した手順） | `merge-tree` は 1 で、衝突は `other.txt` だけ。buf は 100 |
-| 2c | 2b から破壊的変更を除く（`main` は分岐のあとに `Server.label = 9` を足している） | 0 |
-| 2d | 2c と同じ状態で、作業ツリーの `proto/` を `main` の先端と比べる（レビューの代案） | `main` が足した `label` を削除と見て 100 |
-| 2e | 枝も `Server` に番号 9 を別の型で足し、proto の中で衝突させる | `NG:` |
-| 3 | 流したあとのリポジトリ | index・作業ツリー・参照が変わっていない |
+| 番号 | 場合 | 期待 | 結果 |
+| --- | --- | --- | --- |
+| 1 | §2.2 の6つの場合を、作業ツリーのコミット経由で比べる | §2.2 と同じ規則と終了コード | 一致。削除と予約した削除は 100 で `FIELD_NO_DELETE`、再利用は 100 で `FIELD_SAME_NAME`・`FIELD_SAME_JSON_NAME`・`FIELD_SAME_TYPE`、型の変更は 100 で `FIELD_SAME_TYPE`、RPC の削除は 100 で `RPC_NO_DELETE`、追加は 0 |
+| 1b | §6.1 の4つの変更を1つのコミットに入れる | フィールドごとに §6.1 の表の規則 | 一致。`Server` の番号 2 に `FIELD_NO_DELETE`、番号 3 に `FIELD_SAME_NAME`・`FIELD_SAME_JSON_NAME`・`FIELD_SAME_TYPE`（`string` → `int32`）、番号 4 に `FIELD_SAME_TYPE`（`bool` → `string`）、`TaktDashService.ListGoalRegistrationProposals` に `RPC_NO_DELETE` |
+| 2a | `main` と proto の外で衝突する枝に、未コミットの番号の再利用を置き、`HEAD` だけを試験マージする（直す前の手順） | 0 で通ってしまう（穴の再現） | `merge-tree` は 1（衝突は `other.txt` だけ）、buf は 0。未コミットの番号の再利用を見逃すことを再現した |
+| 2b | 2a と同じ状態で、作業ツリーのコミットを試験マージする（直した手順） | `merge-tree` は 1 で、衝突は `other.txt` だけ。buf は 100 | 一致。buf は 100 で `FIELD_SAME_NAME`・`FIELD_SAME_JSON_NAME`・`FIELD_SAME_TYPE` |
+| 2c | 2b から破壊的変更を除く（`main` は分岐のあとに `Server.label = 9` を足している） | 0 | 一致。`merge-tree` は 1（衝突は `other.txt` だけ）、buf は 0 |
+| 2d | 2c と同じ状態で、作業ツリーの `proto/` を `main` の先端と比べる（レビューの代案） | `main` が足した `label` を削除と見て 100 | 一致。buf は 100 で `FIELD_NO_DELETE`（誤った失敗） |
+| 2e | 枝も `Server` に番号 9 を別の型で足し、proto の中で衝突させる | `NG:` | 一致。衝突は `other.txt` と `proto/taktdash.proto` で、`NG` |
+| 3 | 流したあとのリポジトリ | index・作業ツリー・参照が変わっていない | 一致。`git status --porcelain` は空、参照は `main` と `topic` だけ |
 
-実測の状況：2026-12-07 の時点で、`heavy-queue` の順番待ち（21 番目）にあり、結果はまだ出ていません。§2.2 の6つの場合（`HEAD` との比較の形）は、最初の版の設計のときに実測済みです。結果が出たら、この節に結果の列を足します。
+2a と 2b の差が、レビューの致命的 1 の穴とその直しです。2c と 2d の差が、proto の外の衝突のときに試験マージの `proto/` を使う理由です。
 
 ---
 
