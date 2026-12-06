@@ -19,6 +19,15 @@
       "full_timeout_sec": 120
     },
     {
+      "spec": "specs/quint/caccia-stall/cacciaStall.qnt",
+      "main": "fixed",
+      "invariant": "safety",
+      "max_steps": 7,
+      "timeout_sec": 60,
+      "full_max_steps": 7,
+      "full_timeout_sec": 90
+    },
+    {
       "spec": "specs/quint/decision-offline-actions/offlineActions.qnt",
       "main": "fixed",
       "invariant": "safety",
@@ -116,6 +125,15 @@
       "timeout_sec": 60,
       "full_max_steps": 10,
       "full_timeout_sec": 90
+    },
+    {
+      "spec": "specs/quint/run-target-exclusion/runTargetExclusion.qnt",
+      "main": "fixed",
+      "invariant": "safety",
+      "max_steps": 3,
+      "timeout_sec": 90,
+      "full_max_steps": 4,
+      "full_timeout_sec": 300
     },
     {
       "spec": "specs/quint/state-stream-relay/stateStreamRelay.qnt",
