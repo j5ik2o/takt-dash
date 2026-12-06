@@ -33,12 +33,13 @@
 - 値：判定の結果（中断か失敗か）ではなく、生の種類を渡す。フォークの `workflowTerminalStatus.ts` は `step_transition` を `failed` に分ける。一方 takt-dash は、ワークフローが ABORT へ進んだことを「中断」として Orca へ知らせる。種類を中断と失敗のどちらに読むかは、受ける側が決める。
 - 値の並び：`WorkflowAbortKind` の11種（`interrupt`・`iteration_limit`・`loop_detected`・`blocked`・`step_error`・`rate_limited`・`user_input_required`・`user_input_cancelled`・`step_transition`・`runtime_error`・`rule_no_match`）に、ゴールの側の `goal_aborted` と `goal_paused` を足す。
 - 保存：種類を tasks.yaml のタスクの失敗の記録（`failure`）に保存し、出口はそこから読む。今の `TAKT_FINISH_FAILURE_REASON` と同じ経路である。
+- 版の戻し：`TaskFailureSchema` は知らないキーを拒むので、種類を保存した tasks.yaml は、それより古い TAKT（今の PATH の 0.77.0 など）では読めない。出口の設定（`task_finish_hook`）を外すだけでは戻らない。フォークは、古い版へ戻す前に tasks.yaml の `failure` から種類を外す変換（コマンドか手順）を用意し、`docs/shared-takt-switch.md` の「戻し方」に入れる。takt-dash は、そのとき `.takt/README.md` の「古い TAKT へ戻すとき」に、この変換の段を足す。
 
 ## フォークが渡すようになったら、takt-dash で変えること
 
 - `notify_orca.py`：`ABORT_REASON` を消す。`finish_label` は、`TAKT_FINISH_INTERRUPTED=true` か `TAKT_FINISH_ABORT_KIND` が中断の種類（`step_transition`・`goal_aborted`・`goal_paused`・`interrupt`・`user_input_cancelled`）のときに「中断」とする。どれを中断とみなすかは、その時点で今の振る舞い（ABORT・ゴールの中止・一時停止・停止が中断）に合わせて決め直す。
 - 本文の「結果」の行に種類を足す（例：「中断の種類: step_transition」）。
-- `notify_orca_test.py`：中断の場合分けを、文言ではなく `TAKT_FINISH_ABORT_KIND` で作る。同じ文言でも種類が無ければ「失敗」になることと、種類が中断に当たらないもの（`step_error` など）が「失敗」になることを確かめる。
+- `notify_orca_test.py`：中断の場合分けを、文言ではなく `TAKT_FINISH_ABORT_KIND` で作る。種類による判定と停止の記録による判定を分けて確かめるため、どのケースでも `TAKT_FINISH_INTERRUPTED` を明示する。`INTERRUPTED=false` では、同じ文言でも種類が無ければ「失敗」になることと、種類が中断に当たらないもの（`step_error` など）が「失敗」になることを確かめる。`INTERRUPTED=true` では、種類が無くても、中断に当たらない種類でも「中断」になることを確かめる。
 - 冒頭の説明文の「終わり方」の表を、文言から種類に書き換える。
 
 状態遷移にはかかわらず、出口の1回の呼び出しの入出力で決まるので、Quint のモデルは作らない。
