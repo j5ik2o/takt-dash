@@ -1,8 +1,8 @@
 """taktdash-change の develop → machine_gate → 公開 → aislop_gate の配線を検査する。"""
 from gate_aislop import AISLOP_FAILURE_NOTE, runs_aislop_gate
 from gate_aislop_accepted import check_aislop_accepted
-from gate_common import GATE_TARGETS, GateError, read_workflow
-from gate_machine_gate_rules import check_machine_gate_five_checks
+from gate_common import MACHINE_GATE_TARGETS, GateError, read_workflow
+from gate_machine_gate_rules import check_machine_gate_checks, check_machine_gate_loop_monitor
 from gate_publish import (
     check_publish_retry_rule,
     check_publish_success_rule,
@@ -44,7 +44,8 @@ def check_workflow_machine_gate(root):
         publisher, publish_name = None, None
 
     machine_success_next = publish_name or aislop_name
-    fix_names = check_machine_gate_five_checks(named, machine_success_next)
+    fix_names = check_machine_gate_checks(named, machine_success_next)
+    loop_ignore_steps = check_machine_gate_loop_monitor(workflow)
 
     order = [step.get("name") for step in steps if isinstance(step, dict)]
     if order.index("develop") > order.index("machine_gate"):
@@ -67,7 +68,8 @@ def check_workflow_machine_gate(root):
 
     return {
         "gates": ["machine_gate", aislop_name],
-        "checks": list(GATE_TARGETS),
+        "checks": list(MACHINE_GATE_TARGETS),
+        "loop_ignore_steps": loop_ignore_steps,
         "failure_steps": fix_names + [aislop_fix],
         "develop_complete": complete_next,
         "publish": publish_name,

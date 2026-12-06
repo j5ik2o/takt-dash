@@ -15,11 +15,12 @@ make は呼ばない。
      それぞれ別の違反として報告する。
   3. make done が検査を省略する、clippy を -- -D warnings なしで呼ぶ、依存の導入手順を
      持たない、検査が失敗する、のそれぞれで失敗する。
-  4. machine_gate が mode: system で、proto-check・fmt・clippy・test・typecheck・lint の
-     6つの system_input を過不足なく持ち、各 command が対応する make ターゲットを起動する。
+  4. machine_gate が mode: system で、fmt・clippy・test・typecheck・lint・proto-check・
+     proto-breaking・e2e の system_input を過不足なく持ち、各 command が対応する make
+     ターゲットを起動する。
      検査の欠落・重複・別ターゲットの起動は失敗させる。検査を実行させない制御演算子
      （例: `true || make fmt`）を含む command も、正規形との照合で失敗させる。
-  5. machine_gate の成功条件が6つの exit_code == 0 の同時成立で次のステップへ進み、
+  5. machine_gate の成功条件が全検査の exit_code == 0 の同時成立で次のステップへ進み、
      失敗条件が検査ごとの修正ステップへ分岐する。公開ステップを置く場合は公開へ、
      置かない場合は aislop_gate へ進む。1検査の抜け、別の遷移先、単一キーの条件は
      失敗させる。
@@ -38,7 +39,12 @@ make は呼ばない。
      （fix_publish）へ遷移しない、公開の修正が公開の出力を参照しない、修正から公開へ
      戻らない、修正が ABORT へ遷移する、のそれぞれで失敗する。status だけを実行する
      ステップは公開とみなさない。
-  9. CI が make done を呼ばない、nightly と rustfmt をセットアップしない、Node を
+  9. loop_monitors の cycle: [machine_gate] の ignore_steps が、すべての修正ステップを含む。
+     ci-compat 検査（gate_ci_compat.py）が、CI の proto の互換性の検査（比較元から取り出した
+     check-proto-compatibility.sh を make done より前に必ず流す）、buf-action と package.json の
+     buf の版の一致、e2e ジョブの make e2e、required-ci の always() と done・e2e の success の
+     要求のどれかが外れた CI を失敗させる。
+  9b. CI が make done を呼ばない、nightly と rustfmt をセットアップしない、Node を
      セットアップしない、のそれぞれで失敗する。
   10. .gitignore に生成物の除外が無い、rust-toolchain.toml のチャネルが stable でない、
      のそれぞれで失敗する。
@@ -140,6 +146,11 @@ BACKEND_MANIFEST = (
 
 CLI_MANIFEST = '[package]\nname = "takt-dash-cli"\nversion = "0.1.0"\nedition = "2021"\n'
 
+ROOT_MANIFEST = json.dumps(
+    {"name": "takt-dash", "private": True, "devDependencies": {"@bufbuild/buf": "1.50.0"}},
+    indent=2,
+)
+
 WEB_MANIFEST = json.dumps(
     {
         "name": "web",
@@ -196,6 +207,47 @@ done:
 	$(MAKE) aislop
 """
 
+CI_PROTO_STEPS = """\
+      - name: Install Buf
+        uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0
+        with:
+          version: "1.50.0"
+          setup_only: true
+      - name: Check proto compatibility
+        shell: bash
+        run: |
+          config_blob=$(git rev-parse --verify "${policy_revision}:buf.yaml")
+          entry_blob=$(git rev-parse --verify "${policy_revision}:scripts/check-proto-compatibility.sh")
+          git cat-file blob "$config_blob" > "$policy_dir/buf.yaml"
+          git cat-file blob "$entry_blob" > "$policy_dir/check-proto-compatibility.sh"
+          bash "$policy_dir/check-proto-compatibility.sh" "$BASE_SHA" "$policy_dir/buf.yaml"
+"""
+
+CI_E2E_JOB = """\
+  e2e:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v5
+      - run: make e2e
+"""
+
+CI_REQUIRED_JOB = """\
+  required-ci:
+    name: takt-dash required CI
+    needs: [done, e2e]
+    if: ${{ always() }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Require all blocking jobs to succeed
+        env:
+          DONE_RESULT: ${{ needs.done.result }}
+          E2E_RESULT: ${{ needs.e2e.result }}
+        run: |
+          if [[ "$DONE_RESULT" != success || "$E2E_RESULT" != success ]]; then
+            exit 1
+          fi
+"""
+
 CI = """\
 name: CI
 on:
@@ -205,6 +257,7 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v5
+""" + CI_PROTO_STEPS + """\
       - uses: dtolnay/rust-toolchain@stable
         with:
           components: clippy
@@ -218,7 +271,7 @@ jobs:
       - run: npm ci
       - run: npm run test:aislop
       - run: node scripts/aislop-check-bootstrap.mjs check
-"""
+""" + CI_E2E_JOB + CI_REQUIRED_JOB
 
 DEVELOP_STEP = """\
   - name: develop
@@ -275,6 +328,20 @@ PROTO_CHECK_INPUT = """\
         timeout_ms: 1800000
 """
 
+PROTO_BREAKING_INPUT = """\
+      - type: command
+        as: proto_breaking
+        command: "bash -o pipefail -c 'make proto-breaking 2>&1 | tail -c 60000'"
+        timeout_ms: 600000
+"""
+
+E2E_INPUT = """\
+      - type: command
+        as: e2e
+        command: "bash -o pipefail -c 'make e2e 2>&1 | tail -c 60000'"
+        timeout_ms: 2700000
+"""
+
 EXTRA_INPUT = """\
       - type: command
         as: coverage
@@ -315,10 +382,14 @@ MACHINE_GATE_FAILURE_RULES = """\
         next: fix_machine_gate_lint
       - condition: when(context.machine_gate.proto_check.exit_code != 0)
         next: fix_machine_gate_proto_check
+      - condition: when(context.machine_gate.proto_breaking.exit_code != 0)
+        next: fix_machine_gate_proto_breaking
+      - condition: when(context.machine_gate.e2e.exit_code != 0)
+        next: fix_machine_gate_e2e
 """
 
 MACHINE_GATE_SUCCESS_RULE = """\
-      - condition: when(context.machine_gate.proto_check.exit_code == 0 && context.machine_gate.fmt.exit_code == 0 && context.machine_gate.clippy.exit_code == 0 && context.machine_gate.test.exit_code == 0 && context.machine_gate.typecheck.exit_code == 0 && context.machine_gate.lint.exit_code == 0)
+      - condition: when(context.machine_gate.proto_check.exit_code == 0 && context.machine_gate.fmt.exit_code == 0 && context.machine_gate.clippy.exit_code == 0 && context.machine_gate.test.exit_code == 0 && context.machine_gate.typecheck.exit_code == 0 && context.machine_gate.lint.exit_code == 0 && context.machine_gate.proto_breaking.exit_code == 0 && context.machine_gate.e2e.exit_code == 0)
         next: aislop_gate
 """
 
@@ -338,6 +409,8 @@ MACHINE_GATE_STEP = (
     + TYPECHECK_INPUT
     + LINT_INPUT
     + PROTO_CHECK_INPUT
+    + PROTO_BREAKING_INPUT
+    + E2E_INPUT
     + "    rules:\n"
     + MACHINE_GATE_FAILURE_RULES
     + MACHINE_GATE_SUCCESS_RULE
@@ -401,6 +474,13 @@ FIX_MACHINE_GATE_PROTO_CHECK_STEP = fix_machine_gate_step(
     "生成物と proto の不一致",
     alias="proto_check",
 )
+FIX_MACHINE_GATE_PROTO_BREAKING_STEP = fix_machine_gate_step(
+    "fix_machine_gate_proto_breaking",
+    "proto-breaking",
+    "proto の破壊的変更",
+    alias="proto_breaking",
+)
+FIX_MACHINE_GATE_E2E_STEP = fix_machine_gate_step("fix_machine_gate_e2e", "e2e", "e2e の失敗")
 FIX_MACHINE_GATE_STEPS = [
     FIX_MACHINE_GATE_FMT_STEP,
     FIX_MACHINE_GATE_CLIPPY_STEP,
@@ -408,6 +488,8 @@ FIX_MACHINE_GATE_STEPS = [
     FIX_MACHINE_GATE_TYPECHECK_STEP,
     FIX_MACHINE_GATE_LINT_STEP,
     FIX_MACHINE_GATE_PROTO_CHECK_STEP,
+    FIX_MACHINE_GATE_PROTO_BREAKING_STEP,
+    FIX_MACHINE_GATE_E2E_STEP,
 ]
 
 FIX_AISLOP_GATE_STEP = """\
@@ -427,10 +509,28 @@ FIX_AISLOP_GATE_STEP = """\
         next: ABORT
 """
 
+LOOP_MONITORS = """\
+loop_monitors:
+  - cycle: [machine_gate]
+    ignore_steps:
+      - fix_machine_gate_fmt
+      - fix_machine_gate_clippy
+      - fix_machine_gate_test
+      - fix_machine_gate_typecheck
+      - fix_machine_gate_lint
+      - fix_machine_gate_proto_check
+      - fix_machine_gate_proto_breaking
+      - fix_machine_gate_e2e
+      - aislop_gate
+      - fix_aislop_gate
+    threshold: 3
+"""
+
 WORKFLOW_HEADER = """\
 name: taktdash-change
 max_steps: 70
 initial_step: develop
+""" + LOOP_MONITORS + """\
 steps:
 """
 
@@ -573,6 +673,7 @@ def repository(
     sandbox.write("frontend/web/package.json", WEB_MANIFEST)
     sandbox.write("frontend/web/app/globals.css", REAL_GLOBALS_CSS.read_text(encoding="utf-8"))
     sandbox.write("proto/README.md", "protobuf\n")
+    sandbox.write("package.json", ROOT_MANIFEST)
     sandbox.write(
         ACCEPTED_PATH,
         json.dumps({"engines": [], "missingToolsAllowed": {}, "accepted": []}, ensure_ascii=False),
@@ -681,6 +782,7 @@ def assert_success(sandbox, label):
         "workspace-layout",
         "machine-gate",
         "ci-runs-make-done",
+        "ci-compat",
         "workflow-machine-gate",
         "gitignore-rules",
         "stable-toolchain",
@@ -1074,8 +1176,16 @@ def test_machine_gate_develop_complete_and_mode() -> None:
             assert_failure(sandbox, label, "workflow-machine-gate", snippet)
 
 
-def test_machine_gate_requires_six_system_inputs() -> None:
+def test_machine_gate_requires_every_system_input() -> None:
     cases = {
+        "proto_breaking の system_input が無い": (
+            MACHINE_GATE_STEP.replace(PROTO_BREAKING_INPUT, ""),
+            "system_inputs",
+        ),
+        "e2e の system_input が無い": (
+            MACHINE_GATE_STEP.replace(E2E_INPUT, ""),
+            "system_inputs",
+        ),
         "lint の system_input が無い": (
             MACHINE_GATE_STEP.replace(LINT_INPUT, ""),
             "system_inputs",
@@ -1084,7 +1194,7 @@ def test_machine_gate_requires_six_system_inputs() -> None:
             MACHINE_GATE_STEP.replace(PROTO_CHECK_INPUT, ""),
             "system_inputs",
         ),
-        "7 個目の system_input がある": (
+        "一覧に無い system_input がある": (
             MACHINE_GATE_STEP.replace(LINT_INPUT, LINT_INPUT + EXTRA_INPUT),
             "system_inputs",
         ),
@@ -1120,6 +1230,27 @@ def test_machine_gate_requires_six_system_inputs() -> None:
 def test_machine_gate_commands_invoke_their_make_targets() -> None:
     fmt_command = 'command: "bash -o pipefail -c \'make fmt 2>&1 | tail -c 60000\'"'
     cases = {
+        "proto_breaking が make proto-breaking を呼ばない": (
+            MACHINE_GATE_STEP.replace(
+                PROTO_BREAKING_INPUT, PROTO_BREAKING_INPUT.replace("make proto-breaking", "make proto-check")
+            ),
+            "make proto-breaking を呼んでいません",
+        ),
+        "proto_breaking が失敗を潰す": (
+            MACHINE_GATE_STEP.replace(
+                PROTO_BREAKING_INPUT,
+                PROTO_BREAKING_INPUT.replace("make proto-breaking 2>&1", "make proto-breaking || true 2>&1"),
+            ),
+            "正規形",
+        ),
+        "e2e が make e2e を呼ばない": (
+            MACHINE_GATE_STEP.replace(E2E_INPUT, E2E_INPUT.replace("make e2e", "make e2e-build")),
+            "make e2e を呼んでいません",
+        ),
+        "e2e が失敗を潰す": (
+            MACHINE_GATE_STEP.replace(E2E_INPUT, E2E_INPUT.replace("make e2e 2>&1", "true || make e2e 2>&1")),
+            "正規形",
+        ),
         "fmt が別の検査を呼ぶ": (
             MACHINE_GATE_STEP.replace(FMT_INPUT, FMT_INPUT.replace("make fmt 2>&1", "make lint 2>&1")),
             "make fmt を呼んでいません",
@@ -1206,7 +1337,7 @@ def test_machine_gate_commands_invoke_their_make_targets() -> None:
             assert_failure(sandbox, label, "workflow-machine-gate", snippet)
 
 
-def test_machine_gate_success_requires_all_six_exit_codes() -> None:
+def test_machine_gate_success_requires_every_exit_code() -> None:
     four_check_success = """\
       - condition: when(context.machine_gate.fmt.exit_code == 0 && context.machine_gate.clippy.exit_code == 0 && context.machine_gate.test.exit_code == 0 && context.machine_gate.typecheck.exit_code == 0)
         next: aislop_gate
@@ -1234,11 +1365,21 @@ def test_machine_gate_success_requires_all_six_exit_codes() -> None:
     cases = {
         "成功条件から lint の検査が抜けている": (
             MACHINE_GATE_STEP.replace(MACHINE_GATE_SUCCESS_RULE, four_check_success),
-            "6検査",
+            "全検査",
         ),
         "成功条件から proto_check の検査が抜けている": (
             MACHINE_GATE_STEP.replace(MACHINE_GATE_SUCCESS_RULE, five_check_success),
-            "6検査",
+            "全検査",
+        ),
+        "成功条件から proto_breaking の検査が抜けている": (
+            MACHINE_GATE_STEP.replace(
+                " && context.machine_gate.proto_breaking.exit_code == 0", ""
+            ),
+            "全検査",
+        ),
+        "成功条件から e2e の検査が抜けている": (
+            MACHINE_GATE_STEP.replace(" && context.machine_gate.e2e.exit_code == 0", ""),
+            "全検査",
         ),
         "成功の遷移先が aislop_gate でない": (
             MACHINE_GATE_STEP.replace(
@@ -1343,6 +1484,22 @@ def test_machine_gate_failure_routes_to_matching_fix_step() -> None:
                 CLIPPY_FAILURE_RULE.replace("!= 0", "== 0"),
             ),
             "clippy",
+        ),
+        "proto_breaking の失敗条件が無い": (
+            MACHINE_GATE_STEP.replace(
+                "      - condition: when(context.machine_gate.proto_breaking.exit_code != 0)\n"
+                "        next: fix_machine_gate_proto_breaking\n",
+                "",
+            ),
+            "fix_machine_gate_proto_breaking",
+        ),
+        "e2e の失敗条件が無い": (
+            MACHINE_GATE_STEP.replace(
+                "      - condition: when(context.machine_gate.e2e.exit_code != 0)\n"
+                "        next: fix_machine_gate_e2e\n",
+                "",
+            ),
+            "fix_machine_gate_e2e",
         ),
     }
     for label, (machine_step, snippet) in cases.items():
@@ -3528,6 +3685,144 @@ def test_aislop_accepted_issue_link_in_message_only_fails() -> None:
         assert_failure(sandbox, "同じ URL が message にだけある登録", "workflow-machine-gate", "reason")
 
 
+def test_machine_gate_loop_monitor_must_ignore_every_fix_step() -> None:
+    cases = {
+        "ignore_steps から e2e の修正ステップが抜けている": (
+            WORKFLOW.replace("      - fix_machine_gate_e2e\n      - aislop_gate\n", "      - aislop_gate\n"),
+            "fix_machine_gate_e2e",
+        ),
+        "ignore_steps から proto_breaking の修正ステップが抜けている": (
+            WORKFLOW.replace("      - fix_machine_gate_proto_breaking\n", ""),
+            "fix_machine_gate_proto_breaking",
+        ),
+        "ignore_steps が無い": (
+            WORKFLOW.replace(LOOP_MONITORS, "loop_monitors:\n  - cycle: [machine_gate]\n    threshold: 3\n"),
+            "ignore_steps がありません",
+        ),
+        "machine_gate の監視が無い": (
+            WORKFLOW.replace(LOOP_MONITORS, "loop_monitors:\n  - cycle: [aislop_gate]\n    threshold: 3\n"),
+            "1 つだけありません",
+        ),
+        "loop_monitors が無い": (
+            WORKFLOW.replace(LOOP_MONITORS, ""),
+            "loop_monitors がありません",
+        ),
+    }
+    for label, (workflow, snippet) in cases.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, workflow=workflow)
+            stub_external_tools(sandbox)
+            assert_failure(sandbox, label, "workflow-machine-gate", snippet)
+
+
+def test_ci_compat_must_keep_the_compatibility_gates_wired() -> None:
+    proto_run = 'bash "$policy_dir/check-proto-compatibility.sh" "$BASE_SHA" "$policy_dir/buf.yaml"'
+    check_name = "      - name: Check proto compatibility\n"
+    install_buf = (
+        "      - name: Install Buf\n"
+        "        uses: bufbuild/buf-action@37ac33d8960807670a6e9719080e885197b09cc6 # v1.7.0\n"
+        "        with:\n"
+        '          version: "1.50.0"\n'
+        "          setup_only: true\n"
+    )
+    cases = {
+        "proto の互換性の検査の手順が無い": (
+            CI.replace(CI_PROTO_STEPS, install_buf),
+            "check-proto-compatibility.sh を実行する",
+        ),
+        "proto の検査の実行がコメントになっている": (
+            CI.replace(proto_run, "# " + proto_run),
+            "check-proto-compatibility.sh を実行する",
+        ),
+        "proto の検査の失敗を潰す": (
+            CI.replace(proto_run, proto_run + " || true"),
+            "check-proto-compatibility.sh を実行する",
+        ),
+        "proto の検査が continue-on-error": (
+            CI.replace(check_name, check_name + "        continue-on-error: true\n"),
+            "continue-on-error",
+        ),
+        "proto の検査の if が常に偽": (
+            CI.replace(check_name, check_name + "        if: false\n"),
+            "常に偽",
+        ),
+        "proto の検査に if がある": (
+            CI.replace(check_name, check_name + "        if: github.event_name == 'push'\n"),
+            "if があり",
+        ),
+        "proto の検査が方針を比較元から取り出さない": (
+            CI.replace('          git cat-file blob "$config_blob" > "$policy_dir/buf.yaml"\n', ""),
+            "git cat-file blob",
+        ),
+        "proto の検査が set +e で失敗を潰す": (
+            CI.replace("          " + proto_run, "          set +e\n          " + proto_run),
+            "set +e",
+        ),
+        "proto の検査が make done より後にある": (
+            CI.replace(CI_PROTO_STEPS, "").replace(
+                "      - run: make done\n", "      - run: make done\n" + CI_PROTO_STEPS
+            ),
+            "make done より後",
+        ),
+        "buf を入れる手順が無い": (
+            CI.replace(install_buf, ""),
+            "buf を入れていません",
+        ),
+        "buf の版が package.json と違う": (
+            CI.replace('version: "1.50.0"', 'version: "1.51.0"'),
+            "版",
+        ),
+        "e2e ジョブが無い": (
+            CI.replace(CI_E2E_JOB, ""),
+            "e2e ジョブがありません",
+        ),
+        "e2e ジョブが make e2e を流さない": (
+            CI.replace("      - run: make e2e\n", "      - run: make e2e-build\n"),
+            "make e2e を流していません",
+        ),
+        "e2e ジョブが失敗を許す": (
+            CI.replace(CI_E2E_JOB, CI_E2E_JOB.replace("    runs-on: ubuntu-latest\n", "    continue-on-error: true\n    runs-on: ubuntu-latest\n", 1)),
+            "失敗を許しています",
+        ),
+        "required-ci が無い": (
+            CI.replace(CI_REQUIRED_JOB, ""),
+            "required-ci ジョブがありません",
+        ),
+        "required-ci の needs から e2e を外す": (
+            CI.replace("needs: [done, e2e]", "needs: [done]"),
+            "needs",
+        ),
+        "required-ci に always() が無い": (
+            CI.replace("    if: ${{ always() }}\n", ""),
+            "always()",
+        ),
+        "required-ci が e2e の結果を見ない": (
+            CI.replace(' || "$E2E_RESULT" != success', ""),
+            "needs.e2e.result",
+        ),
+        "required-ci が done の結果を見ない": (
+            CI.replace("          DONE_RESULT: ${{ needs.done.result }}\n", ""),
+            "needs.done.result",
+        ),
+    }
+    for label, (ci, snippet) in cases.items():
+        with Sandbox() as sandbox:
+            repository(sandbox, ci=ci)
+            stub_external_tools(sandbox)
+            assert_failure(sandbox, label, "ci-compat", snippet)
+
+    with Sandbox() as sandbox:
+        repository(sandbox)
+        sandbox.write("package.json", json.dumps({"name": "takt-dash", "devDependencies": {}}))
+        stub_external_tools(sandbox)
+        assert_failure(sandbox, "package.json に buf が無い", "ci-compat", "@bufbuild/buf がありません")
+
+    with Sandbox() as sandbox:
+        repository(sandbox, ci="name: CI\non:\n  pull_request:\n")
+        stub_external_tools(sandbox)
+        assert_failure(sandbox, "jobs が無い", "ci-compat", "jobs がありません")
+
+
 def main() -> int:
     tests = [
         test_aislop_accepted_entry_requires_issue_link,
@@ -3564,6 +3859,8 @@ def main() -> int:
         test_aislop_check_rejects_heredoc_before_check,
         test_aislop_check_accepts_quoted_heredoc_operator,
         test_correct_repository_passes,
+        test_machine_gate_loop_monitor_must_ignore_every_fix_step,
+        test_ci_compat_must_keep_the_compatibility_gates_wired,
         test_workspace_members_must_be_backend_and_cli,
         test_backend_must_have_lib_and_cli_must_have_bin,
         test_web_manifest_requires_scripts_and_next,
@@ -3581,9 +3878,9 @@ def main() -> int:
         test_publish_workflow_rejects_noncanonical_forms,
         test_publish_commands_must_use_canonical_form,
         test_publish_success_rule_must_precede_unconditional_rule,
-        test_machine_gate_requires_six_system_inputs,
+        test_machine_gate_requires_every_system_input,
         test_machine_gate_commands_invoke_their_make_targets,
-        test_machine_gate_success_requires_all_six_exit_codes,
+        test_machine_gate_success_requires_every_exit_code,
         test_machine_gate_requires_single_success_rule,
         test_machine_gate_failure_routes_to_matching_fix_step,
         test_machine_gate_fix_steps_only_use_their_own_output,

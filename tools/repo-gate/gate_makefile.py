@@ -3,7 +3,7 @@ import re
 import shlex
 
 from gate_aislop import AISLOP_FAILURE_NOTE, invokes_aislop_check_script, invokes_aislop_test
-from gate_common import GATE_TARGETS, GateError, gate_make_target, read_text
+from gate_common import DONE_TARGETS, GateError, gate_make_target, read_text
 from gate_shell import shell_tokens, simple_commands
 
 
@@ -186,7 +186,7 @@ def check_machine_gate_declarations(root):
     targets = parse_makefile(makefile)
     gate = gate_commands(targets)
 
-    missing = [name for name in GATE_TARGETS if gate_make_target(name) not in gate]
+    missing = [name for name in DONE_TARGETS if gate_make_target(name) not in gate]
     if missing:
         raise GateError(f"Makefile の done が実行しない検査があります: {missing}")
 

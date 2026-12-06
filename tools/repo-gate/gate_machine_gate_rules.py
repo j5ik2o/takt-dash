@@ -1,7 +1,7 @@
-"""ワークフローの machine_gate ステップが6検査を実行し、失敗を検査ごとの修正へ回すかを検査する。"""
+"""ワークフローの machine_gate ステップが全検査を実行し、失敗を検査ごとの修正へ回すかを検査する。"""
 import re
 
-from gate_common import GATE_TARGETS, GateError, gate_make_target
+from gate_common import MACHINE_GATE_TARGETS, GateError, gate_make_target
 from gate_shell import invoked_make_targets
 from gate_workflow_steps import check_fix_step_transitions, instruction_text, rules_of
 
@@ -20,6 +20,8 @@ MACHINE_GATE_COMMANDS = {
     "typecheck": "bash -o pipefail -c 'make typecheck 2>&1 | tail -c 60000'",
     "lint": "bash -o pipefail -c 'make lint 2>&1 | tail -c 60000'",
     "proto_check": "bash -o pipefail -c 'make proto-check 2>&1 | tail -c 60000'",
+    "proto_breaking": "bash -o pipefail -c 'make proto-breaking 2>&1 | tail -c 60000'",
+    "e2e": "bash -o pipefail -c 'make e2e 2>&1 | tail -c 60000'",
 }
 MACHINE_GATE_SUCCESS_TERM = re.compile(
     r"context\.machine_gate\.([A-Za-z0-9_]+)\.exit_code\s*==\s*0"
@@ -31,7 +33,7 @@ CONTEXT_REFERENCE = re.compile(r"\{context:([^}]+)\}")
 
 
 def machine_gate_success_checks(condition):
-    """成功条件が6検査の exit_code == 0 の同時成立なら、その検査名を返す。
+    """成功条件が全検査の exit_code == 0 の同時成立なら、その検査名を返す。
 
     when(...) 全体を && で区切った各節が、machine_gate の検査の exit_code == 0 に
     完全一致する場合だけ受理する。|| や単一キーの result、別ゲートの参照、重複した
@@ -53,7 +55,7 @@ def machine_gate_success_checks(condition):
 
 
 def check_machine_gate_inputs(gate):
-    """machine_gate が mode: system で6検査を command として実行するかを検査する。"""
+    """machine_gate が mode: system で全検査を command として実行するかを検査する。"""
     if gate.get("mode") != "system":
         raise GateError(f"machine_gate は mode: system でなければなりません: {gate.get('mode')!r}")
 
@@ -72,13 +74,14 @@ def check_machine_gate_inputs(gate):
         if alias in by_name:
             raise GateError(f"machine_gate の system_inputs に同じ as が重複しています: {alias!r}")
         by_name[alias] = item
-    missing = [name for name in GATE_TARGETS if name not in by_name]
-    extra = sorted(name for name in by_name if name not in GATE_TARGETS)
+    missing = [name for name in MACHINE_GATE_TARGETS if name not in by_name]
+    extra = sorted(name for name in by_name if name not in MACHINE_GATE_TARGETS)
     if missing or extra:
         raise GateError(
-            f"machine_gate の system_inputs の as が6検査と一致しません: missing={missing}, extra={extra}"
+            f"machine_gate の system_inputs の as が検査の一覧（{MACHINE_GATE_TARGETS}）と一致しません: "
+            f"missing={missing}, extra={extra}"
         )
-    for name in GATE_TARGETS:
+    for name in MACHINE_GATE_TARGETS:
         item = by_name[name]
         if item.get("type") != "command":
             raise GateError(
@@ -91,7 +94,7 @@ def check_machine_gate_inputs(gate):
             raise GateError(
                 f"{name} の command が make {make_target} を呼んでいません: {item.get('command')!r}"
             )
-        other_targets = {gate_make_target(other) for other in GATE_TARGETS if other != name}
+        other_targets = {gate_make_target(other) for other in MACHINE_GATE_TARGETS if other != name}
         others = sorted(targets & other_targets)
         if others:
             raise GateError(
@@ -108,24 +111,23 @@ def check_machine_gate_inputs(gate):
 
 
 def check_machine_gate_success_rule(gate_rules, next_name):
-    """成功規則が6検査の exit_code == 0 の同時成立で next_name へ進むかを検査する。"""
+    """成功規則が全検査の exit_code == 0 の同時成立で next_name へ進むかを検査する。"""
     success_rules = [rule for rule in gate_rules if rule.get("next") == next_name]
     if len(success_rules) != 1:
         raise GateError(
             f"machine_gate に {next_name} へ進む成功規則が 1 つだけありません: {len(success_rules)}"
         )
     success_checks = machine_gate_success_checks(success_rules[0].get("condition"))
-    if sorted(success_checks) != sorted(GATE_TARGETS):
+    if sorted(success_checks) != sorted(MACHINE_GATE_TARGETS):
         raise GateError(
-            "machine_gate の成功条件が6検査"
-            "（proto_check・fmt・clippy・test・typecheck・lint）の "
+            f"machine_gate の成功条件が全検査（{'・'.join(MACHINE_GATE_TARGETS)}）の "
             f"exit_code == 0 の同時成立になっていません: {success_rules[0].get('condition')!r}"
         )
 
 
 def check_machine_gate_failure_rules(gate_rules):
     """失敗規則が検査ごとに対応する修正ステップへ1件ずつ分岐するかを検査する。"""
-    for name in GATE_TARGETS:
+    for name in MACHINE_GATE_TARGETS:
         fix_name = f"fix_machine_gate_{name}"
         failure_rules = [rule for rule in gate_rules if rule.get("next") == fix_name]
         if len(failure_rules) != 1:
@@ -144,7 +146,7 @@ def check_machine_gate_failure_rules(gate_rules):
 
 def check_machine_gate_fix_steps(named):
     """各修正ステップが当該検査の出力だけを参照し、machine_gate へ戻るかを検査する。"""
-    for name in GATE_TARGETS:
+    for name in MACHINE_GATE_TARGETS:
         fix_name = f"fix_machine_gate_{name}"
         fix = named.get(fix_name)
         if fix is None:
@@ -167,7 +169,7 @@ def check_machine_gate_fix_steps(named):
 
 def check_machine_gate_transitions(gate_rules, next_name):
     """machine_gate の遷移先が既知のものだけで、ABORT が最後の when(true) かを検査する。"""
-    allowed = {f"fix_machine_gate_{name}" for name in GATE_TARGETS} | {next_name, "ABORT"}
+    allowed = {f"fix_machine_gate_{name}" for name in MACHINE_GATE_TARGETS} | {next_name, "ABORT"}
     for rule in gate_rules:
         next_value = rule.get("next")
         if next_value not in allowed:
@@ -184,10 +186,43 @@ def check_machine_gate_transitions(gate_rules, next_name):
             raise GateError("machine_gate の when(true) -> ABORT が規則列の最後にありません")
 
 
-def check_machine_gate_five_checks(named, next_name):
-    """machine_gate が6検査を実行し、検査ごとに失敗を振り分けるかを検査する。
+def check_machine_gate_loop_monitor(workflow):
+    """machine_gate の周回を数える loop_monitors が、全検査の修正ステップを ignore_steps に持つかを検査する。
 
-    6検査の成功は next_name へ進む。公開ステップを置く場合はそのステップ名、
+    修正ステップが ignore_steps から外れると、修正のステップを挟んだ周回が machine_gate の周回として
+    数えられず、周回の上限の判定が効かなくなる。
+    """
+    monitors = workflow.get("loop_monitors")
+    if not isinstance(monitors, list):
+        raise GateError("taktdash-change に loop_monitors がありません")
+    cycles = [
+        monitor
+        for monitor in monitors
+        if isinstance(monitor, dict) and monitor.get("cycle") == ["machine_gate"]
+    ]
+    if len(cycles) != 1:
+        raise GateError(
+            f"loop_monitors に cycle: [machine_gate] の監視が 1 つだけありません: {len(cycles)}"
+        )
+    ignore_steps = cycles[0].get("ignore_steps")
+    if not isinstance(ignore_steps, list):
+        raise GateError("loop_monitors の cycle: [machine_gate] に ignore_steps がありません")
+    missing = [
+        f"fix_machine_gate_{name}"
+        for name in MACHINE_GATE_TARGETS
+        if f"fix_machine_gate_{name}" not in ignore_steps
+    ]
+    if missing:
+        raise GateError(
+            f"loop_monitors の cycle: [machine_gate] の ignore_steps に修正ステップがありません: {missing}"
+        )
+    return list(ignore_steps)
+
+
+def check_machine_gate_checks(named, next_name):
+    """machine_gate が全検査を実行し、検査ごとに失敗を振り分けるかを検査する。
+
+    全検査の成功は next_name へ進む。公開ステップを置く場合はそのステップ名、
     置かない場合は aislop_gate を渡す。
     """
     gate = named["machine_gate"]
@@ -197,4 +232,4 @@ def check_machine_gate_five_checks(named, next_name):
     check_machine_gate_failure_rules(gate_rules)
     check_machine_gate_fix_steps(named)
     check_machine_gate_transitions(gate_rules, next_name)
-    return [f"fix_machine_gate_{name}" for name in GATE_TARGETS]
+    return [f"fix_machine_gate_{name}" for name in MACHINE_GATE_TARGETS]
