@@ -57,7 +57,7 @@ module fixedTest {
   // --pipeline は、別のチェックアウトの run が持つ同じ PR のロックで拒否される。
   run pipelineRefusedTest =
     initWith(run3(Queue, "A", "pr42", Pipeline, "B", "pr42"))
-      .then(start(1))
+      .then(claim(1)).then(markRunning(1))
       .expect(not(canStart(FIXED, runs, targetLock, 2)))
       .then(refusePipeline(2))
       .expect(pipelineRefused and safety)
@@ -65,29 +65,53 @@ module fixedTest {
   // 別のチェックアウトのキューは、同じ PR のロックが空くまで待ち、空いたら動く。
   run secondCheckoutWaitsTest =
     initWith(run3(Queue, "A", "pr42", Queue, "B", "pr42"))
-      .then(start(1))
+      .then(claim(1)).then(markRunning(1))
       .expect(not(canStart(FIXED, runs, targetLock, 2)))
       .expect(queueWaitsForTarget and safety)
-      .then(finish(1)).then(start(2))
+      .then(finish(1)).then(claim(2)).then(markRunning(2))
       .expect(safety)
 
   // 持ち主が死んだロックは、取り戻すまで取れず、取り戻したあとは別の run が取れる。
   run crashRecoveryTest =
     initWith(run3(Queue, "A", "pr42", Queue, "B", "pr42"))
-      .then(start(1)).then(crash(1))
+      .then(claim(1)).then(markRunning(1)).then(crash(1))
       .expect(not(canStart(FIXED, runs, targetLock, 2)))
-      .then(recover("pr42")).then(start(2))
+      .then(recover("pr42")).then(claim(2)).then(markRunning(2))
       .expect(reacquiredAfterCrash and safety)
 
   // 持ち主が生きているロックは取り戻せない。
   run noRecoverWhileAliveTest =
     initWith(run3(Queue, "A", "pr42", Queue, "B", "pr42"))
-      .then(start(1))
+      .then(claim(1)).then(markRunning(1))
       .expect(lockHolderValid and not(holderDead(runs, targetLock, "pr42")))
 
   // 別々の PR なら、同じチェックアウトのキューで同時に動ける（concurrency: 2）。
   run twoTargetsInOneCheckoutTest =
     initWith(run3(Queue, "A", "pr42", Queue, "A", "pr43"))
-      .then(start(1)).then(start(2))
+      .then(claim(1)).then(markRunning(1)).then(claim(2)).then(markRunning(2))
       .expect(twoTargetsInOneCheckout and safety)
+
+  // 取り出しの途中（ロックを取り、タスクはまだ pending、記録は starting）の持ち主は、(b) で取り戻さない。
+  run startingOwnerNotStaleTest =
+    initWith(run3(Queue, "A", "pr42", Queue, "B", "pr42"))
+      .then(claim(1))
+      .expect(claimInProgressBlocksOthers and safety)
+      .expect(not(staleRecoverable(runs, targetLock, lockState, "pr42")) and not(canStart(FIXED, runs, targetLock, 2)))
+      .then(markRunning(1))
+      .expect(safety)
+
+  // 返し忘れのロック（記録が running のまま実行が終わった）は、(b) で取り戻してから別の run が取れる。
+  run leakedLockRecoveredTest =
+    initWith(run3(Queue, "A", "pr42", Queue, "B", "pr42"))
+      .then(claim(1)).then(markRunning(1)).then(finishLeaked(1))
+      .expect(not(canStart(FIXED, runs, targetLock, 2)) and safety)
+      .then(recoverStale("pr42")).then(claim(2)).then(markRunning(2))
+      .expect(staleLockRecovered and safety)
+
+  // 取り出しを途中でやめたら、その場でロックを返し、別の run が取れる。
+  run abandonClaimReleasesTest =
+    initWith(run3(Queue, "A", "pr42", Queue, "B", "pr42"))
+      .then(claim(1)).then(abandonClaim(1))
+      .then(claim(2)).then(markRunning(2))
+      .expect(claimAbandonedReleased and safety)
 }

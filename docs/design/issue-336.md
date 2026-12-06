@@ -4,7 +4,7 @@
 
 ## 結論
 
-- **run 間の排他**：TAKT のフォークに「対象のロック」を足す。鍵は PR の head ブランチ（head のリポジトリと組にする）で、置き場所はチェックアウトの外の、利用者ごとの状態ディレクトリにする。持ち主は1回のタスクの実行か1回の `--pipeline` で、キューの取り出しと `--pipeline` の始まりに取り、その実行の終わりまで持つ。取れないとき、キューのタスクは pending のまま待ち、`--pipeline` は拒否して終わる。持ち主が死んだロックは、PID と起動時刻、または持ち主のタスクがもう running でないことで確かめて取り戻す。
+- **run 間の排他**：TAKT のフォークに「対象のロック」を足す。鍵は PR の head ブランチ（head のリポジトリと組にする）で、置き場所はチェックアウトの外の、利用者のアカウントのホームディレクトリの下にする（環境変数には依存しない）。持ち主は1回のタスクの実行か1回の `--pipeline` で、キューの取り出しと `--pipeline` の始まりに取り、その実行の終わりまで持つ。取れないとき、キューのタスクは pending のまま待ち、`--pipeline` は拒否して終わる。持ち主のプロセスが死んだロック（PID と起動時刻で確かめる）と、記録が running の持ち主のタスクがもう running でないロック（返し忘れ）を取り戻す。キューの取り出しの途中（記録が starting）の持ち主からは、後者の条件では取り戻さない。
 - **一工程の中の反復**：Caccia に停滞の判定を足す。push のあとのレビューで、前の周に対応した指摘が指紋ごとの件数で1件も減っていなければ、その周で止める。一部でも減っていれば次の周へ進む。止まったときの `outcome` は `limit` のままにし、理由（`stopReason: stalled`）を足す。
 - **takt-dash は今は何も変えない**。`.takt/config.yaml` の `concurrency: 1` と `caccia.max_iterations: 1`、README の運用の決まり（PR ブランチの作業はキュー経由、キューを処理するチェックアウトは1つ）を、フォークに上の2つが入るまで続ける。入ったあとに緩めるものは「フォークに入ったあと takt-dash で変えること」に書く。実装は共有の TAKT の再開後に行う。
 
@@ -54,7 +54,7 @@ specs/takt-fixtures/issue-336/run.sh 46a13f26e571b85850e9bacba79064084981c324
 specs/takt-fixtures/issue-336/run.sh f7bb769239cec051f2eca20dc275e76f79c4082b
 ```
 
-`f7bb769` の結果は、最初の版の `run.sh` で、配った TAKT の node_modules（`~/local/takt-custom/node_modules`）を借りて流した。そのとき vitest が、そこへキャッシュ（`.vite/vitest/…/results.json` と `.vite-temp`）を書いた。TAKT の実行には使わないファイルだが、配った物に書き込んだので、`run.sh` は node_modules を借りず、一時ディレクトリで `npm ci` を流す形に直した。書かれたファイルは消していない。
+`f7bb769` の結果は、最初の版の `run.sh` で、配った TAKT の node_modules（`~/local/takt-custom/node_modules`）を借りて流した。そのとき vitest が、そこへキャッシュ（`.vite/vitest/…/results.json` と `.vite-temp`）を書いた。TAKT の実行には使わないファイルだが、配った物に書き込んだので、`run.sh` は node_modules を借りず、一時ディレクトリで `npm ci` を流す形に直した。直した `run.sh`（一時ディレクトリで `npm ci`）でも、`f7bb769` で 8 件すべて通った。書かれたファイルは消していない。
 
 結果は `46a13f26` と `f7bb769` のどちらも 8 件すべて通った。通ることは、下の表の「今の振る舞い」がそのとおりであることを意味する。
 
@@ -139,7 +139,7 @@ TAKT 46a13f26e571b85850e9bacba79064084981c324
 - どれかの指紋で件数が減った（一部が消えた）ときは止めずに次の周へ進む。進んだ周で、残りの指摘が次も減らなければ止まる。
 - Quint のモデルは、1つの指紋が1件までの場合（集合）だけを写している（「(d) 検査の大きさと、見えないもの」）。
 - 前の指摘がすべて残り、新しい指摘が足されたときも止める。何も直っていないからである。
-- N が空なら成功、P ⊆ N でなく周が上限に届いたら今のとおり `limit`、という順は変えない。停滞の判定は上限の判定より先に行う（上限の周でも、停滞なら停滞と分かるようにする）。
+- N が空なら成功、どれかの指紋で件数が減っていて周が上限に届いたら今のとおり `limit`、という順は変えない。停滞の判定は上限の判定より先に行う（上限の周でも、停滞なら停滞と分かるようにする）。
 - 新しいコミットが無いとき（すべて無効の判断・有効なのにコミットが無い）は今の扱いのままで、停滞の判定はしない。
 
 ### 止まったときの結果
@@ -158,8 +158,10 @@ TAKT 46a13f26e571b85850e9bacba79064084981c324
 
 | モデル | 修正前の違反 | I 変異（狙った不変条件に違反） | W 変異（`safety` は通り、到達条件が 0 本） |
 | --- | --- | --- | --- |
-| run-target-exclusion | `current`（`concurrency: 1`）が `noOverlapViaPipeline`・`noOverlapAcrossCheckouts` に、`currentConcurrent`（`concurrency: 2`）が `noOverlapInOneCheckout` に違反する。`current` は `noOverlapInOneCheckout` には違反しない（今の `concurrency: 1` が効いている） | 5/5（`--pipeline` がロックを見ない・キューがロックを見ない・生きている持ち主から取り戻す・ロックを返さない・ロックを取らない） | 2/2（ロックを PR ごとでなく1つにする→別々の PR が並行しない、死んだ持ち主から取り戻さない→取り直しが起きない） |
+| run-target-exclusion | `current`（`concurrency: 1`）が `noOverlapViaPipeline`・`noOverlapAcrossCheckouts` に、`currentConcurrent`（`concurrency: 2`）が `noOverlapInOneCheckout` に違反する。`current` は `noOverlapInOneCheckout` には違反しない（今の `concurrency: 1` が効いている） | 7/7（`--pipeline` がロックを見ない・キューがロックを見ない・(a) が生きている持ち主から取り戻す・(b) が動いている持ち主から取り戻す・ロックを取らない・(b) が取り出しの途中の持ち主から取り戻す・取り出しをやめてもロックを返さない） | 3/3（ロックを PR ごとでなく1つにする→別々の PR が並行しない、死んだ持ち主から取り戻さない→取り直しが起きない、返し忘れを取り戻さない→(b) が起きない） |
 | caccia-stall | `current` が `noRoundOnRepeatedFindings` に違反する（同じ指摘のまま次の周を始める） | 5/5（停滞の判定を外す・1つでも残れば止める・上限の比較のずれ・指摘が残るのに成功・上限の1周前で止める） | 2/2（push しない→停滞に届かない、前の周の指紋を持ち越さない→一部が直った周で進まない） |
+
+PR のレビューで指摘された競合（キューの取り出しの途中のタスクは pending なので、返し忘れの取り戻し (b) を当てるとロックを奪える）は、最初のモデルでは見えなかった。最初のモデルは、ロックを取ることとタスクを running にすることを1手にしていたからである。取り出しを `claim`（記録は starting）と `markRunning`（記録は running）の2手に分け、返し忘れ（`finishLeaked`）と (b) の取り戻し（`recoverStale`）を足した。(b) を running の記録に限る条件を外した変異（I06）は `noTargetOverlap` に違反する。
 
 到達条件は飾りではなかった。最初の版では、観測用の変数の更新を `x' = a or b` と書いていた。Quint はこれを `(x' = a) or b` と読むので、`reacquiredAfterCrash` と `partialProgressContinues` が 0 本になり、`mutants.sh` が NG を出した。括弧で直したあと、どちらも届くようになった。
 
@@ -169,10 +171,10 @@ TAKT 46a13f26e571b85850e9bacba79064084981c324
 
 | モデル | action と回数 |
 | --- | --- |
-| run-target-exclusion（20 手） | `start` 2,668・`refusePipeline` 332・`finish` 1,338・`crash` 1,330・`recover` 1,330 |
+| run-target-exclusion（20 手） | `start` 1,165・`claim` 2,142・`markRunning` 702・`abandonClaim` 702・`refusePipeline` 395・`finish` 604・`finishLeaked` 610・`crash` 1,388・`recover` 1,388・`recoverStale` 610 |
 | caccia-stall（12 手） | `review` 1,356・`fixAndPush` 356・`dismissAll` 350・`validButNoCommit` 338 |
 
-到達条件の数（20,000 本中）：run-target-exclusion は `twoTargetsConcurrently` 10,192・`twoTargetsInOneCheckout` 1,534・`reacquiredAfterCrash` 8,624・`pipelineRefused` 6,234・`queueWaitsForTarget` 11,256。caccia-stall は `stalledStop` 2,482・`limitStop` 83・`successStop` 2,164・`failedStop` 7,002・`partialProgressContinues` 1,915・`limitWithChangingFindings` 83。
+到達条件の数（20,000 本中）：run-target-exclusion は `twoTargetsConcurrently` 4,254・`twoTargetsInOneCheckout` 194・`reacquiredAfterCrash` 8,092・`pipelineRefused` 7,005・`queueWaitsForTarget` 11,671・`staleLockRecovered` 10,090・`claimAbandonedReleased` 8,415・`claimInProgressBlocksOthers` 10,830。caccia-stall は `stalledStop` 2,482・`limitStop` 83・`successStop` 2,164・`failedStop` 7,002・`partialProgressContinues` 1,915・`limitWithChangingFindings` 83。
 
 CI（`quint` ジョブ）には、修正後の `safety` と、修正前の違反（`expect: violation`、seed `0x336`）を `ci-specs.json` に入れた。I 変異・W 変異・action の到達は `mutants.sh` で手元から流す（他のモデルと同じ）。
 
@@ -186,13 +188,18 @@ CI（`quint` ジョブ）には、修正後の `safety` と、修正前の違反
 | --- | --- | --- |
 | `runs`（入口・チェックアウト・対象・状態） | タスクストアの `TaskRecord`（`status`・`pr_number`・`branch`）と、`--pipeline` のプロセス | 同じ |
 | `projectAllows` | `project-execution-lock.ts` の実行のロック（チェックアウトごと）と、`claimNextTasks` の `count`（`concurrency`） | 同じ |
-| `start(s)`（`Queue`） | `TaskLifecycleService.claimNextTasks`（照合なし） | 取り出しの中で対象のロックを試す |
-| `start(s)`（`Pipeline`） | `pipeline/execute.ts` の `runPipeline`（ロックなし） | ブランチが決まった直後に対象のロックを取る |
+| `start(s)`（`Queue`、修正前だけ） | `TaskLifecycleService.claimNextTasks`（照合なし） | — |
+| `start(s)`（`Pipeline`） | `pipeline/execute.ts` の `runPipeline`（ロックなし） | ブランチが決まった直後に対象のロックを取り、記録を running にする |
+| `claim(s)` | なし | ストアのロックの前に、pending の候補の対象のロックを待たずに試す（記録は starting、タスクは pending のまま） |
+| `markRunning(s)` | なし | ストアのロックの中でタスクを running にし、記録を running に書き換える |
+| `abandonClaim(s)` | なし | running にしなかった候補のロックをすぐ返す |
 | `refusePipeline(s)` | なし | 対象のロックが取れない `--pipeline` の終了 |
 | `finish(s)` | タスクの終わりの遷移（`completeTask`・`failTask` など）か `--pipeline` の終わり | 同じ所で、その実行の対象のロックを返す |
-| `crash(s)` | 実行のプロセスの異常終了（ロックの記録が残る） | 同じ |
-| `recover(t)` | `recoverOwner`（実行のロック） | 対象のロックの取り戻し（PID と起動時刻、または持ち主のタスクがもう running でない） |
-| `targetLock` | なし | 状態ディレクトリの `target-locks/<鍵>/` |
+| `finishLeaked(s)` | なし | 終わりの遷移でロックを返し忘れる（実装の誤りか、返す前の例外） |
+| `crash(s)` | 実行のプロセスの異常終了（ロックの記録が残る。取り出しの途中でも起きる） | 同じ |
+| `recover(t)` | `recoverOwner`（実行のロック） | (a) 持ち主のプロセスが死んだロックの取り戻し（PID と起動時刻、記録の状態は問わない） |
+| `recoverStale(t)` | なし | (b) 記録が running の持ち主のタスクが、ストアでもう running でないロックの取り戻し |
+| `targetLock`・`lockState` | なし | ホームディレクトリの `.local/state/takt/target-locks/<鍵>/` と、持ち主の記録の状態（starting・running） |
 | `TARGETS` の1つ | PR 番号と head ブランチ | 正規化した head のリポジトリと head ブランチの組 |
 
 **caccia-stall**
@@ -217,7 +224,7 @@ CI（`quint` ジョブ）には、修正後の `safety` と、修正前の違反
   - ロックの取得と公開の細かい競合（`rename` の失敗と再試行）。今の実行のロックの作りを使い、そのテスト（`project-execution-lock.test.ts`・`it-project-execution-lock.test.ts`）に任せる。
   - キューのタスクが待つ間の公平さ（いつか動くこと）。持ち主の run が終わるか死ねば空くので、モデルでは「空いたら取れる」（筋書きテスト `secondCheckoutWaitsTest`・`crashRecoveryTest`）までを見る。
   - Caccia のモデルは、指紋を集合で持つ（1つの指紋は1件まで）。同じ指紋の指摘が複数あり、その件数だけが減る場合（設計の件数の比較が要る場合）は写していない。
-  - 対象のロックの取り戻しの (b)（`running` の持ち主のタスクがもう running でない）と、`starting` の持ち主を (b) で取り戻さないことは、モデルに無い。モデルの `recover` は、持ち主が `Crashed` のとき（(a)）だけを写している。
+  - (b) の「タスクがもう running でない」は、モデルでは持ち主の run の状態で見ている。本番では持ち主の記録にあるタスクストアを読む。ストアが読めない・消えた場合は入れていない。
   - モデルの1つの run は1回の実行で、異常終了も実行ごとに起きる。本番の異常終了はプロセスごとで、`takt watch` の1つのプロセスが持つ複数の実行のロックが同時に残る。取り戻しはロックごとに行うので結果は変わらないが、同時に残ることはモデルに無い。
   - CodeRabbit が言い回しを変えて同じ指摘を出し直すこと（指紋が一致しない）。このときは今のとおり上限で止まる。指紋の正規化が実物で効くかは、「指紋」の節の仮定のとおり、まだ確かめていない。
   - Caccia のレビューの待ちのタイムアウトとレート制限（[TAKT #71](https://github.com/j5ik2o/takt/issues/71) と今の `skipped`）。

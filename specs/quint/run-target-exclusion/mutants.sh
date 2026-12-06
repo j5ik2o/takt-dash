@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # runTargetExclusion.qnt の不変条件と到達条件が恒真でないことと、各 action に届くことを確かめる（issue #336）。
-# (a) 原本の `fixed` が `safety` に違反せず、5 つの到達条件がどれも 1 本以上の跡で起きること、
-#     筋書きテスト（currentTest 3 件・currentConcurrentTest 1 件・fixedTest 5 件）がすべて通ること、
+# (a) 原本の `fixed` が `safety` に違反せず、8 つの到達条件がどれも 1 本以上の跡で起きること、
+#     筋書きテスト（currentTest 3 件・currentConcurrentTest 1 件・fixedTest 8 件）がすべて通ること、
 #     修正前の `current`・`currentConcurrent` が経路ごとの重なりの不変条件に違反し、
 #     `current`（concurrency: 1）が同じチェックアウトの重なりには違反しないことを確かめる。
 # (b) 1 行だけを置き換えた変異を `fixed` で流し、狙った不変条件で `[violation]` が出ること（I 変異）と、
 #     `safety` は通るのに狙った到達条件が 0 本になること（W 変異。何でも止める版でも安全は満たせるため）を確かめる。
-# (c) `fixed` の跡を `--mbt --out-itf` で書き出し、5 個の action すべてが 1 回以上起きることを確かめる。
+# (c) `fixed` の跡を `--mbt --out-itf` で書き出し、10 個の action すべてが 1 回以上起きることを確かめる。
 # リポジトリの根から実行する: specs/quint/run-target-exclusion/mutants.sh
 # 手数・サンプル数・seed・跡の本数は STEPS・SAMPLES・SEED・TRACES で変えられる（既定は README の値）。
 set -euo pipefail
@@ -32,9 +32,9 @@ trap cleanup EXIT
 mkdir "${T:?}/w"
 work="${T:?}/w"
 
-witnesses=(twoTargetsConcurrently twoTargetsInOneCheckout reacquiredAfterCrash pipelineRefused queueWaitsForTarget)
-actions=(start refusePipeline finish crash recover)
-tests=("currentTest:3" "currentConcurrentTest:1" "fixedTest:5")
+witnesses=(twoTargetsConcurrently twoTargetsInOneCheckout reacquiredAfterCrash pipelineRefused queueWaitsForTarget staleLockRecovered claimAbandonedReleased claimInProgressBlocksOthers)
+actions=(start claim markRunning abandonClaim refusePipeline finish finishLeaked crash recover recoverStale)
+tests=("currentTest:3" "currentConcurrentTest:1" "fixedTest:8")
 current_violations=("current:noOverlapViaPipeline" "current:noOverlapAcrossCheckouts" "currentConcurrent:noOverlapInOneCheckout")
 # 修正前でも違反しないはずの組（concurrency: 1 は同じチェックアウトの重なりを防ぐ）。
 current_holds=("current:noOverlapInOneCheckout")
@@ -44,14 +44,17 @@ invariant_mutants=(
   "I01 --pipeline が対象のロックを見ない|    rs.get(s).status == Pending and projectAllows(rs, s) and targetAllows(fixed, lock, rs.get(s).target)|    rs.get(s).status == Pending and projectAllows(rs, s) and (rs.get(s).entry == Pipeline or targetAllows(fixed, lock, rs.get(s).target))|noTargetOverlap"
   "I02 キューの取り出しが対象のロックを見ない|    rs.get(s).status == Pending and projectAllows(rs, s) and targetAllows(fixed, lock, rs.get(s).target)|    rs.get(s).status == Pending and projectAllows(rs, s) and (rs.get(s).entry == Queue or targetAllows(fixed, lock, rs.get(s).target))|noTargetOverlap"
   "I03 持ち主が生きていてもロックを取り戻す|    holderDead(runs, targetLock, t),|    targetLock.get(t) != FREE,|noTargetOverlap"
-  "I04 終わった run がロックを返さない|    targetLock' = releaseBy(targetLock, runs.get(s).target, s),|    targetLock' = targetLock,|lockHolderValid"
+  "I04 (b) が動いている持ち主からも取り戻す|    lock.get(t) != FREE and st.get(t) == Holding and not(running(rs.get(lock.get(t))))|    lock.get(t) != FREE and st.get(t) == Holding|noTargetOverlap"
   "I05 始めるときにロックを取らない|      targetLock' = if (FIXED) targetLock.set(t, s) else targetLock,|      targetLock' = targetLock,|noTargetOverlap"
+  "I06 (b) が取り出しの途中（starting）の持ち主からも取り戻す|    lock.get(t) != FREE and st.get(t) == Holding and not(running(rs.get(lock.get(t))))|    lock.get(t) != FREE and not(running(rs.get(lock.get(t))))|noTargetOverlap"
+  "I07 取り出しをやめてもロックを返さない|    targetLock' = releaseBy(targetLock, runs.get(s).target, s),  // 取り出しをやめたら返す|    targetLock' = targetLock,|lockHolderValid"
 )
 
 # 名前|置き換える前の行|置き換えた後の行|0 本になるはずの到達条件
 witness_mutants=(
   "W01 ロックを対象ごとでなく1つにする（粗すぎる鍵）|    not(fixed) or lock.get(t) == FREE|    not(fixed) or TARGETS.forall(u => lock.get(u) == FREE)|twoTargetsConcurrently"
   "W02 持ち主が死んだロックを取り戻さない|    holderDead(runs, targetLock, t),|    false,|reacquiredAfterCrash"
+  "W03 返し忘れのロックを (b) で取り戻さない|    staleRecoverable(runs, targetLock, lockState, t),|    false,|staleLockRecovered"
 )
 
 seed_of() {
