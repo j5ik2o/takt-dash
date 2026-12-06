@@ -9,6 +9,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use takt_dash_backend::{
   activity::ActivityStore,
+  activity_retention::purge_expired_until_stopped,
   authority::ActivityAuthority,
   config::load_config,
   conversation::{ConversationPaths, ConversationReader},
@@ -93,6 +94,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
   authority.confirm_initial(&authority_scope, initial_fingerprint)?;
   let (changes, _) = tokio::sync::broadcast::channel(16);
   let (stop_tx, stop_rx) = tokio::sync::watch::channel(false);
+  tokio::spawn(purge_expired_until_stopped(activity.clone(), stop_rx.clone()));
   let registry = McpClientRegistry::new();
   let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
   let conversation = Arc::new(ConversationReader::new(ConversationPaths::from_home(home)));

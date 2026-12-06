@@ -8,6 +8,7 @@ taktDash は、takt manager 群の状態の集約と、判断待ちの操作を�
 - Rust ツールチェーン（`rust-toolchain.toml` に従う）
 - Node.js と npm
 - `protoc`（proto の生成に使う）
+- `sqlite3` の CLI（`scripts/activity-retention-dry-run.sh` と、それを流す backend のテストに使う）
 - 初回は `npm --prefix frontend/web ci` でフロントエンドの依存を入れる
 
 ## バックエンドを起動する

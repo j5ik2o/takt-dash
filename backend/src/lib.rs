@@ -9,6 +9,7 @@
 extern crate self as takt_dash_backend;
 
 pub mod activity;
+pub mod activity_retention;
 pub mod authority;
 pub mod build_info;
 pub mod config;
