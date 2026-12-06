@@ -172,12 +172,15 @@ GET /repos/j5ik2o/takt-dash/actions/runs/<run の id>/attempts/<試行の番号>
 5. `data` と `taktdash.config.json` のリンクを `shared/` へ向けて作る。`taktdash.config.json` は `.gitignore` にあるが、`data` は無い。そこで、すべての worktree が共有する `repo.git/info/exclude` に `/data` と `/taktdash.config.json` を書き、リンクが未追跡のファイルとして `git status` に出ないようにする。`data/` のように末尾に `/` を付けた形は、ディレクトリへのリンクに当たらないので使わない。
 6. 次の「版のディレクトリの確かめ」を流す。
 
-版のディレクトリの確かめは、次のすべてを確かめ、どれかが欠けたら止まります。build の終わり（手順 6）、切り替えの直前（§4.3 の手順 4 の前）、始めるときの確かめ（§7.3）の3か所で流します。`data` のリンクが無いまま backend を起こすと、backend は SQLite の親のディレクトリを作り（`backend/src/main.rs:71`）、空の DB を新しく作ります（`backend/src/activity.rs:134` の `Connection::open`）。そうなると、本番の DB を読まない版が動きます。
+`data` のリンクが無いまま backend を起こすと、backend は SQLite の親のディレクトリを作り（`backend/src/main.rs:71`）、空の DB を新しく作ります（`backend/src/activity.rs:134` の `Connection::open`）。そうなると、本番の DB を読まない版が動きます。これを防ぐため、次の2つの確かめを分けて定めます。どちらも、欠けたものがあれば止まります。
+
+版のディレクトリの確かめは、版のディレクトリそのものを見ます。build の終わり（手順 6）、切り替えの直前（§4.3 の手順 4 の前）、始めるときの確かめ（§7.3）で流します。
 
 - `git -C releases/<SHA> rev-parse HEAD` が、その版の SHA と一致する。
 - `codesign -v` がバイナリを通し、`frontend/web/.next/BUILD_ID` がある。
-- `data` と `taktdash.config.json` がリンクで、`shared/data` と `shared/taktdash.config.json` を指す。
-- `shared/data/taktdash.sqlite` と `shared/data/activity-views.sqlite` の本体があり、`shared/taktdash.config.json` がある。
+- `data` と `taktdash.config.json` がリンクで、`shared/data` と `shared/taktdash.config.json` を指し、`shared/taktdash.config.json` がある。
+
+DB の本体の確かめは、`shared/data/taktdash.sqlite` と `shared/data/activity-views.sqlite` の本体があることを見ます。ジョブを起こす直前（§4.3 の手順 5 と §6.1 の手順 7 の前）と、始めるときの確かめ（§7.3）で流します。ただし、始めるときの確かめでは、`RollingBack` で `restored` が偽の場合に限って、この確かめを外します。戻しの途中（§6.1 の手順 3 で DB を移したあと、手順 5 で写し戻す前）は、DB の本体が無いのが正しい状態だからです。
 
 build のどこかで落ちたら、そのディレクトリを捨てて終わります。動いている版にもジョブにも触りません。build の重い処理は、この機械の決まりに合わせて `heavy-queue run --` で包めるよう、包むコマンドを引数で渡せるようにします。
 
@@ -188,8 +191,8 @@ build のどこかで落ちたら、そのディレクトリを捨てて終わ�
 1. 段を `Ready` にし、候補と戻し先（いまの `current`）を書く。
 2. Web、backend の順に `launchctl bootout` する。`bootout` はジョブが終わるまで待つ（backend は `ExitTimeOut` の 25 秒が上限）。読み込まれていないジョブは飛ばす。
 3. 止まったあとの DB を `state/backups/<UTC>-<戻し先の SHA>/` へ退避する。SQLite は `sqlite3 <DB> ".backup <退避先>"` で、`taktdash.sqlite` と `activity-views.sqlite` を写す。どちらも WAL のモードで動いているが、`.backup` は `-wal` の中身も読み、副ファイルを持たない1つのファイルとして書き出す。それぞれの sha256 を `manifest.json` に書く。`activity-authority.json` も調べのために写すが、戻しでは使わない（§6.2）。写し終えたら段を `Stopped` にする。
-4. 候補の版のディレクトリに §4.2 の「版のディレクトリの確かめ」を流し、通ったら `~/local/takt-dash-app` のリンクを候補へ付け替える（§4.1）。通らなければ段を変えずに止め、人へ渡す。
-5. backend、Web の順に、下の「ジョブの起こし直し」で起こす。
+4. 候補の版のディレクトリに §4.2 の「版のディレクトリの確かめ」を流し、通ったら `~/local/takt-dash-app` のリンクを候補へ付け替える（§4.1）。通らなければ、リンクはまだ戻し先を指しているので、戻し先の版のディレクトリに「版のディレクトリの確かめ」と「DB の本体の確かめ」を流す。どちらも通れば、戻し先の版を下の「ジョブの起こし直し」で起こし、候補を捨てて段を `Idle` に戻し、報告に理由を書く。DB は止める前の状態のままなので、戻す必要はない。戻し先の確かめも通らなければ、段を変えずに止め、人へ渡す。
+5. §4.2 の「DB の本体の確かめ」を流し、通ったら、backend、Web の順に、下の「ジョブの起こし直し」で起こす。通らなければ、空の DB で起きるのを防ぐため、段を変えずに止め、人へ渡す。
 6. 段を `Verifying` にし、`current` を候補に書き換え、後の確認の期限（§5.2）を書く。
 
 ジョブの起こし直しは、ジョブがいま読み込まれていてもいなくても、同じ結果になるように作ります。手順の途中で落ちて流し直したときに、読み込み済みのジョブへの `bootstrap` が失敗して先へ進めなくなることを防ぐためです。
@@ -219,7 +222,7 @@ backend は `~/local/takt-dash-app/scripts/deploy-backend.sh --label com.ideoplu
 
 build は数分かかるので、前の確認は build のあと、止める直前に流します。
 
-前の確認では、prod-check に加えて、権威の記録の形式の版を比べます。`git show <SHA>:backend/src/authority.rs` の `const RECORD_VERSION` と、`git show <SHA>:frontend/web/src/server/activity-authority.ts` の `const RECORD_VERSION` を、いまの版と候補の両方で読みます。4つの値が1つでも違うか、読み取れなければ、自動の反映を断ります。理由は §6.2 のとおり、戻しでは `activity-authority.json` を戻さないためです。新しい版が形式の版を上げたあとに戻すと、前の版の backend は `read_generation`（`backend/src/authority.rs:258`）で知らない版としてエラーにし、`authority.start`（`backend/src/main.rs:82`）で起動に失敗します。Web も同じ記録を拒みます（`frontend/web/src/server/activity-authority.ts:84`）。この形で戻すと、戻したあとの確認が落ちて `Halted` になり、本番が止まります。
+反映の前の確認には、権威の記録の形式の版の比べも含めます。この比べは `repo.git` の `git show` だけで済むので、prod-check と違って build の前（候補を選んだすぐあと）に流し、断る候補を毎回 build しないようにします。`git show <SHA>:backend/src/authority.rs` の `const RECORD_VERSION` と、`git show <SHA>:frontend/web/src/server/activity-authority.ts` の `const RECORD_VERSION` を、いまの版と候補の両方で読みます。4つの値が1つでも違うか、読み取れなければ、自動の反映を断ります。理由は §6.2 のとおり、戻しでは `activity-authority.json` を戻さないためです。新しい版が形式の版を上げたあとに戻すと、前の版の backend は `read_generation`（`backend/src/authority.rs:258`）で知らない版としてエラーにし、`authority.start`（`backend/src/main.rs:82`）で起動に失敗します。Web も同じ記録を拒みます（`frontend/web/src/server/activity-authority.ts:84`）。この形で戻すと、戻したあとの確認が落ちて `Halted` になり、本番が止まります。
 
 断るときは、候補を `rejected` にせず、段を `Idle` に戻して報告に理由を書きます。この候補より新しい版も、いまの版と形式の版が違うので、人が形式の移行と戻しの手順を用意して手で反映するまで、自動の反映は進みません。戻しのときに、前の版の形式で `generation` を「新しい版の値 + 1」として書き直す案もあります。しかし、スクリプトが記録の形式を知る必要があり、形式が変わるたびにスクリプトも直すことになるので、採りません。
 
@@ -258,7 +261,7 @@ build は数分かかるので、前の確認は build のあと、止める直�
 4. `shared/data/` に、2つの SQLite の本体と `-wal` と `-shm` が1つも残っていないことを確かめる。副ファイルが残ったまま退避を戻すと、開いたときに新しい版の書き込みが退避の上に重ねて適用されるか、ファイルが壊れる。
 5. §4.3 の手順 3 で退避した2つの SQLite を `shared/data/` へ写し、ジョブを起こす前に、`manifest.json` の sha256 と一致することを確かめる。一致したら、状態ファイルに `restored` を真として書く。`activity-authority.json` は戻さない（§6.2）。
 6. `~/local/takt-dash-app` のリンクを戻し先へ付け替える。
-7. backend、Web の順に、§4.3 の「ジョブの起こし直し」で起こす。段を `RollbackVerifying` にし、`current` を戻し先に書き換える。
+7. §4.2 の「DB の本体の確かめ」を流し、backend、Web の順に、§4.3 の「ジョブの起こし直し」で起こす。段を `RollbackVerifying` にし、`current` を戻し先に書き換える。
 8. 戻し先の SHA を基準に、§5.2 と同じ期限で prod-check を流す。合格したら段を `Idle` にし、戻したことを報告に書く。
 
 戻し先のディレクトリは、新しい版が後の確認を通るまで消しません。版のディレクトリの片づけは、後の確認に合格したあとだけ行い、`current` と戻し先の2つと、`rejected` の直近1つを残します。
@@ -300,8 +303,8 @@ build は数分かかるので、前の確認は build のあと、止める直�
 | --- | --- |
 | `Building` | 候補のディレクトリを消して、build からやり直す |
 | `Built` | 版のディレクトリの確かめ（§4.2）と、反映の前の確認からやり直す |
-| `Ready` | 止めて退避するところからやり直す（読み込まれていないジョブの `bootout` は飛ばし、退避は上書きする） |
-| `Stopped` | ジョブが動いていれば、段を `Ready` に戻し、止めて退避するところからやり直す。動いていなければ、リンクの付け替えと起動からやり直す（付け替え先が同じならリンクは変わらない。起動は §4.3 の「ジョブの起こし直し」なので、読み込み済みのジョブでも進める） |
+| `Ready` | 止めて退避するところからやり直す（読み込まれていないジョブの `bootout` は飛ばし、退避は上書きする。`Ready` の間は退避がまだ終わっていないので、上書きしてよい） |
+| `Stopped` | リンクの向き先で分ける。リンクが `previous` を指し、ジョブが動いていれば、段を `Ready` に戻し、止めて退避するところからやり直す（退避のあとに DB へ書いたのは前の版だけなので、退避をとり直すのが正しい）。リンクが `previous` を指し、ジョブが止まっていれば、リンクの付け替えと起動からやり直す。リンクが `cand` を指していれば、退避をとり直さない。ジョブが止まっていれば「ジョブの起こし直し」で起こし、動いていればそのまま、`current` を `cand` に書き換え、期限を書いて `Verifying` へ進む。候補が起動のときに DB を進め、書いた行は、確認の窓の行として扱う |
 | `Verifying` | 期限が残っていれば確認を続け、過ぎていれば最後の結果で決める |
 | `RollingBack` | 状態ファイルの `restored`（§6.1 の手順 5 の照合のあとに書く）が真で、リンクが戻し先を指していれば、§6.1 の手順 7 の起動からやり直す。それ以外は、止めるところから戻しをやり直す。このとき、`shared/data/` に残っている DB の本体と副ファイルは、新しい `failed` のディレクトリへ移してから退避を写し直す（最初の `failed` のディレクトリは上書きしない） |
 | `RollbackVerifying` | 戻したあとの確認を続ける |
@@ -309,7 +312,9 @@ build は数分かかるので、前の確認は build のあと、止める直�
 
 `Ready` と `Stopped` と `RollingBack` で落ちると、ジョブが止まったままになります。launchd の `KeepAlive` は `bootout` したジョブを起こさないので、次にスクリプトを流すまで本番は応答しません。手で流す間は、担当がすぐに流し直します。自動で動かすきっかけを入れるとき（§11）は、次の起動がこの続きを行います。
 
-ただし、機械の再起動やログインのあとは、`RunAtLoad` が `~/Library/LaunchAgents` のジョブを、そのときリンクが指す版で起こします。そこで、再開のときは、段にかかわらず、まず `launchctl print` でジョブが動いているか（pid があるか）を確かめ、上の表の「ジョブが動いていれば」の行に従います。たとえば `Stopped`（付け替えの前）で再起動すると、前の版が退避のあとに DB へ書きます。退避をとり直さずに切り替えると、のちの戻しで、窓より前に前の版が書いた行も消えます。`Stopped` で動いているジョブを見たら `Ready` からやり直すのは、このためです。§6.2 の「消えるのは窓の間に書いた行だけ」は、この決まりで保ちます。
+ただし、機械の再起動やログインのあとは、`RunAtLoad` が `~/Library/LaunchAgents` のジョブを、そのときリンクが指す版で起こします。そこで、再開のときは、段にかかわらず、まず `launchctl print` でジョブが動いているか（pid があるか）を確かめ、上の表の「ジョブが動いていれば」の行に従います。たとえば `Stopped`（付け替えの前）で再起動すると、前の版が退避のあとに DB へ書きます。退避をとり直さずに切り替えると、のちの戻しで、窓より前に前の版が書いた行も消えます。リンクが `previous` を指す `Stopped` で動いているジョブを見たら `Ready` からやり直すのは、このためです。
+
+一方、リンクが `cand` を指す `Stopped` は、§4.3 の手順 5（候補を起こす）と手順 6（`Verifying` を書く）の間で落ちたことを表します。再起動が無くても起きます。このとき動いているのは候補で、候補は起動で DB のスキーマを進め、前の版の知らない種類の出来事を書いていることがあります。ここで退避をとり直すと、退避が候補の書いた DB に置き換わり、のちに戻したときに前の版がその DB を読めず（`docs/rollback.md` の `Status::internal`）、戻したあとの確認が落ちて `Halted` になります。そこで、`Stopped` を書いたあとは、退避の場所を上書きしません。退避を書き換えてよいのは、`Ready` の段の間だけです。§6.2 の「消えるのは窓の間に書いた行だけ」は、この2つの決まりで保ちます。
 
 ### 7.2 排他
 
@@ -324,6 +329,7 @@ build は数分かかるので、前の確認は build のあと、止める直�
 - `~/local/takt-dash-app` がリンクで、向き先が、状態ファイルの段から決まる版のディレクトリのどれかである（下の表）。
 - そのディレクトリの HEAD がその版の SHA で、作業ツリーに変更が無い（`git status --porcelain` が空）。§4.2 の手順 5 のリンクは `info/exclude` に書いてあるので、ここには出ない。
 - 受け入れた版のディレクトリが、§4.2 の「版のディレクトリの確かめ」を通る。
+- §4.2 の「DB の本体の確かめ」を通る。ただし、`RollingBack` で `restored` が偽のときは、DB を移したあとで本体が無いのが正しいので、この確かめを外す。DB の本体は、戻しのジョブを起こす直前（§6.1 の手順 7）に確かめる。
 
 | 段 | リンクの向き先として受け入れる版 |
 | --- | --- |
@@ -376,8 +382,12 @@ CI では、`specs/quint/ci-specs.json` の `quint` ジョブと、`specs/quint/
    - `-wal` と `-shm` が残った `shared/data/` から戻すとき、副ファイルを移してから退避を写すことを確かめる。
    - Web と backend のジョブが読み込み済みのまま `Stopped` から流し直しても、`Verifying` まで進むことを確かめる。
    - `Stopped` と `RollingBack` で、再起動を写してジョブが動いている状態から流し直すと、§7.1 の表のとおり `Ready` や止めるところからやり直すことを確かめる。
+   - リンクが `cand` を指し、候補が動いている `Stopped` から流し直すと、退避の sha256 が変わらないまま `Verifying` へ進むことを確かめる。
+   - `RollingBack` で、DB を `failed` へ移したあと写し戻す前に止めた状態から流し直すと、始めるときの確かめで止まらず、戻しを終えることを確かめる。
+   - 切り替えの直前の確かめに候補が落ちたとき、戻し先の版を起こし直して `Idle` に戻ることを確かめる。
+   - `RECORD_VERSION` が違う候補を、build せずに断ることを確かめる。
    - いまの版と候補で `RECORD_VERSION` が違うとき、自動の反映を断り、候補を `rejected` にしないことを確かめる。
-   - `data` か `taktdash.config.json` のリンクが無い、または DB の本体が無い版のディレクトリで、切り替えの前に止まることを確かめる。
+   - `data` か `taktdash.config.json` のリンクが無い版のディレクトリでは切り替えの前に、DB の本体が無いときはジョブを起こす前に止まることを確かめる。
    - 新しく作った版のディレクトリで、`git status --porcelain` が空であることを確かめる。
    - prod-check の `--expect-commit` の試験（`tools/prod-check/prod_check_test.py`）。
 2. **MBT**（`make quint-mbt`）：§8 のハーネスで、モデルの跡とスクリプトの振る舞いが一致することを確かめる。
