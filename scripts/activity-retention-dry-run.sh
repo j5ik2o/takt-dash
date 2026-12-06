@@ -3,7 +3,7 @@
 # （設計: docs/design/issue-318.md の「本番で初めて消す前の確かめ」）。
 #
 # 使い方: scripts/activity-retention-dry-run.sh <SQLite のパス> [now]
-#   now は UTC の RFC3339（例 2026-12-14T00:00:00Z）。省くと今の時刻を使い、消える行が 0 行なら、
+#   now は RFC3339（例 2026-12-14T00:00:00Z、2026-12-14T09:00:00+09:00）。省くと今の時刻を使い、消える行が 0 行なら、
 #   最古の行が期限の外に出る日（最古の行の JST の日 + 30 日）の JST 0 時でも数える。
 #
 # 元のファイルは読み取り専用で開き、mktemp -d の一時ディレクトリへ写す。掃除の文
@@ -29,9 +29,16 @@ trap 'exit 129' HUP
 trap 'exit 130' INT
 trap 'exit 143' TERM
 
-sqlite3 "file:${source_db}?mode=ro" ".backup '${work}/base.sqlite'"
+if [ -e "${source_db}-wal" ] || [ -e "${source_db}-shm" ]; then
+  # URI（file:...?mode=ro）にしない。パスの # や ? が URI の区切りとして読まれ、別のファイルを開くため。
+  sqlite3 -readonly "$source_db" ".backup '${work}/base.sqlite'"
+else
+  # -wal と -shm が無ければ、本体のファイルだけで完結している。読み取り専用の接続は、WAL の
+  # データベースで -shm を作れず開けないため、ファイルをそのまま写す。
+  cp "$source_db" "$work/base.sqlite"
+fi
 
-# 写しの複製に掃除の文を流し、前後の数を出す。引数は now（UTC の RFC3339）。
+# 写しの複製に掃除の文を流し、前後の数を出す。引数は now（RFC3339。UTC に直して使う）。
 dry_run() {
   cp "$work/base.sqlite" "$work/copy.sqlite"
   sqlite3 -bail "$work/copy.sqlite" <<SQL
@@ -117,8 +124,8 @@ case ${2-} in
     ;;
 esac
 case $now in
-  *[!0-9TZ:.-]*)
-    echo "now は UTC の RFC3339 で渡してください: $now" >&2
+  *[!0-9TZ:.+-]*)
+    echo "now は RFC3339 で渡してください: $now" >&2
     exit 2
     ;;
 esac
