@@ -33,8 +33,8 @@ export type ToolCall = {
 export type Stack = {
   backendAddress: string;
   webUrl: string;
-  // ループバック以外のアドレス（LAN など）で同じ Web を開く URL。該当するインタフェースが無ければ undefined。
-  lanWebUrl: string | undefined;
+  // ループバック以外のアドレス（LAN など）で同じ Web を開く URL。該当するアドレスが無い機械では startStack が失敗する。
+  lanWebUrl: string;
   projectDir: string;
   readCalls: () => Promise<ToolCall[]>;
   // Inspect only this fixture's process output, without exposing log text in test failures.
@@ -63,6 +63,21 @@ const nonLoopbackAddress = (): string | undefined => {
     .filter((entry) => entry.family === "IPv4" && !entry.internal)
     .map((entry) => entry.address);
   return addresses.find((address) => PRIVATE_IPV4.test(address)) ?? addresses[0];
+};
+
+// LAN の IP で開いた画面の書き込みを、注記だけで済ませずに必ず確かめる（#177）。
+// 確かめたアドレスを記録に残すため、プロセスごとに1回だけ IP アドレスを出力する。
+let lanAddressReported = false;
+const requireNonLoopbackAddress = (): string => {
+  const address = nonLoopbackAddress();
+  if (address === undefined) {
+    throw new Error("ループバック以外の IPv4 アドレスがありません。LAN の IP で開いた画面の書き込みを確かめられません。");
+  }
+  if (!lanAddressReported) {
+    lanAddressReported = true;
+    console.log(`e2e の LAN の IP: ${address}`);
+  }
+  return address;
 };
 
 // 空きポートで listen したソケットを返す。番号を読むまで握っておくために使う。
@@ -323,6 +338,8 @@ const buildConfig = (input: StackConfigInput): Record<string, unknown> => ({
 });
 
 export async function startStack(options: StartStackOptions = {}): Promise<Stack> {
+  // 一時ディレクトリやプロセスを作る前に確かめ、アドレスが無い機械では何も残さずに失敗する。
+  const lanAddress = requireNonLoopbackAddress();
   // 状態・設定・SQLite・ログは実行ごとの一時ディレクトリへ置き、リポジトリ内に残さない。
   const tempDir = await mkdtemp(path.join(os.tmpdir(), "taktdash-e2e-"));
   const projectDir = path.join(tempDir, "project");
@@ -463,7 +480,7 @@ export async function startStack(options: StartStackOptions = {}): Promise<Stack
 
   let backendAddress = "";
   let webUrl = "";
-  let lanWebUrl: string | undefined;
+  let lanWebUrl = "";
 
   // 明示が無ければ既定の1プロジェクトで起動し、既存 spec の起動経路と設定を変えない。
   const projects: readonly StackProject[] =
@@ -490,7 +507,6 @@ export async function startStack(options: StartStackOptions = {}): Promise<Stack
       JSON.stringify(buildConfig({ backendAddress, projectDir, statePath, callsPath, mockPidPath, delayPath, projects, serverName })),
       "utf8",
     );
-    const lanAddress = nonLoopbackAddress();
     const authorityPath = path.join(tempDir, "activity-authority.json");
     const dashboardId = "e2e-taktdash";
     // 本番と同じく、許可ホストの環境変数は設定しない。実行する環境の値も引き継がない。
@@ -529,7 +545,7 @@ export async function startStack(options: StartStackOptions = {}): Promise<Stack
       await options.beforeWebStart?.(webPort);
       // 本番と同じく Web は 0.0.0.0 で待ち受け、利用側は listen 名と違う 127.0.0.1 から開く。
       webUrl = `http://127.0.0.1:${webPort}`;
-      lanWebUrl = lanAddress === undefined ? undefined : `http://${lanAddress}:${webPort}`;
+      lanWebUrl = `http://${lanAddress}:${webPort}`;
       webLog = path.join(tempDir, attempt === 1 ? "web.log" : `web-${attempt}.log`);
       const child = spawnWithLog(
         NEXT_BIN,

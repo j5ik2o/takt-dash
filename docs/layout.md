@@ -179,4 +179,5 @@ CSS では、コメントを除いたすべての宣言の値を調べます。
 - ファイル名：`<ページ>--w<幅>--<状態>.png`（例：`goal-detail--w1920--many.png`）。ページは `overview`、`decisions`、`goals`、`goal-detail`、`task-detail`、`run-detail`、`activity`、`conversations`、`projects` の9つ、状態は `empty`、`one`、`many`、`long`、`many-projects` の5つで、全部で135枚です。
 - 変更の前後の見比べ方：変更前の checkout で `TAKTDASH_SCREENSHOTS_LABEL=before make e2e-screenshots`、変更後に `TAKTDASH_SCREENSHOTS_LABEL=after make e2e-screenshots` を実行し、`e2e/screenshots/before/` と `e2e/screenshots/after/` の同じ名前の画像を並べて見ます。同じラベルで撮り直すと、同じ名前の画像は上書きされます。
 - データ状態は `e2e/screenshot/states.ts` の fixture（モックの takt-mcp の状態）で作ります。合成の文だけを使い、実物のプロンプトや秘密の値は入れません。0件の状態の詳細ページ（ゴール・タスク・run）は対象が無いため、404 の画面になります。
+- `startStack` は、ループバック以外の IPv4 アドレス（LAN の IP）が無い機械では起動で失敗します（issue #177。LAN の IP で開いた画面の書き込みの e2e を、確かめずに通さないためです）。撮影も同じ `startStack` を使うので、撮影はネットワークにつながった機械で実行してください。撮影は CI と machine_gate の関門には入っていないので、関門の結果には影響しません。
 - 会話と活動は takt-mcp の状態から作らないため、どの状態でも同じ見た目になります。会話は「会話を表示できません」、活動は「出来事はありません」です（スタックごとに初回の読み取りから撮るため、状態の変化の出来事がまだありません）。
