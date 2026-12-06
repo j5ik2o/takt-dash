@@ -1,0 +1,118 @@
+# 本番の反映と前の版への戻し（#302）
+
+本番の反映の手順と、後の確認に落ちたときに前の版へ戻す手順を Quint で写したモデルです。設計は `docs/design/issue-302.md` です。反映のスクリプトはまだ無いので、モデルとコードは機械的にはつながっていません。実装のあとで MBT のハーネスをつなぎます（設計書 §8）。
+
+- `deployRollback.qnt`：モデル。`current` は issue の前提の自動デプロイ（CI を見ずに main の先端を、動いているディレクトリでそのまま build し、後の確認に落ちても報告だけ）、`fixed` は設計の案です。違いは定数 `FIXED` だけで、不変条件は同じです。
+- `deployRollback_test.qnt`：筋書きを固定したテスト。
+- `mutants.sh`：不変条件と到達条件が恒真でないこと（I 変異 9 つ・W 変異 3 つ）、12 個の action に届くこと、跡で見た状態と遷移の数を確かめるスクリプト。
+
+## モデルの範囲
+
+版は 0〜3 の4つです。0 は最初から本番で動いていて確認済みの版、1〜3 は main に後から入るコミットです。main への push（`pushMain`）と CI の終わり（`ciFinish`）は、反映の手順と関係なくいつでも起きます。版ごとに、本番で prod-check に合格するか（`healthy`）を push のときに決めます。版によらない環境（takt-mcp やネットワーク）の崩れと回復（`envChange`）は、跡が環境の揺れで埋まらないよう 2 回までにしています。
+
+反映の手順は、段（`phase`）を1つずつ進めます。
+
+| 段 | action | 本番の手順（設計書） |
+| --- | --- | --- |
+| `Idle` → `Building` | `pickCandidate` | CI が緑で、いまより新しく、戻したことのない版のうち、最も新しいものを選ぶ（§3） |
+| `Building` → `Built` / `Idle` | `buildOk` / `buildFail` | 版ごとのディレクトリで build する。落ちたらディレクトリを捨てる（§4） |
+| `Built` → `Ready` / `Idle` | `preflight` | 反映の前の確認。いまの版で prod-check を流し、落ちたら候補を捨ててやめる（§5.1） |
+| `Ready` → `Stopped` | `stopAndBackup` | backend と Web のジョブを止め、DB を退避する（§4.3） |
+| `Stopped` → `Verifying` | `switchOver` | `current` を付け替えて起こす。新しい版は DB を自分の版まで進める（§4.3） |
+| `Verifying` → `Idle` / `RollingBack` | `verify` | 後の確認。期限までに合格しなければ戻しへ進む（§5.2） |
+| `RollingBack` → `RollbackVerifying` | `rollback` | `current` を戻し先へ付け替え、DB を退避から戻して起こす（§6） |
+| `RollbackVerifying` → `Idle` / `Halted` | `rollbackCheck` | 戻したあとの確認。落ちたら止まって人へ渡す（§6.3） |
+
+各 action は、状態ファイルに書いた段から再開できる手順の1つに当たります。手順の途中でスクリプトが落ちても、次の起動は同じ段の action をやり直します。どの action も持続する変数だけを読むので、落ちた位置ごとの action は足していません。2つのスクリプトが同時に動くことは、ロック（設計書 §7.2）で防ぐので、モデルには入れていません。
+
+## 条件
+
+不変条件 `safety` は次の9つの論理積です。
+
+- `onlyGreenDeployed`：`current` が指すのは、最初の版か、CI が緑の版だけ（確認の窓の間も含む）。
+- `settledVerified`：落ち着いた段（`Idle`）では、`current` は確認済みの版を指し、その版が動いている。
+- `unverifiedOnlyInWindow`：確認していない版が動くのは、切り替えてから戻しを終えるまで（`Verifying` と `RollingBack`）だけ。
+- `previousKept`：切り替えから戻しの確認までは、戻し先のディレクトリが残っていて、戻し先は確認済みの版である。
+- `currentKept`：`current` の向き先のディレクトリは常にある。
+- `dbReadable`：動いている版は DB を読める（DB を書いた版が、動いている版より新しくない）。`docs/rollback.md` の、出来事の種類が増えたあとの戻しを写したものです。
+- `rollbackReturnsPrevious`：戻したあと（`RollbackVerifying` と `Halted`）は、`current` は戻し先を指す。
+- `noRedeployRejected`：戻した版は、もう一度選ばない。
+- `noFalseReject`：版も環境も健全なのに、後の確認で落とさない。
+
+設計の問いの「本番が常に確認済みの版を指す」は、後の確認を切り替えのあとに流す限り成り立ちません。確認の窓の間は、確認していない版が動きます。そこで `settledVerified` と `unverifiedOnlyInWindow` の2つに分けて、窓の外では確認済みの版だけが動くことを確かめます。窓の長さの上限は、後の確認の期限で決めます（設計書 §5.2）。
+
+到達条件（witness）は、`deployedNew`（新しい版へ反映して確認を通った）・`rolledBack`（戻して確認を通った）・`halted`（戻したあとの確認にも落ちて人へ渡した）・`abortedByPreflight`（反映の前の確認で止めた）・`skippedRed`（赤い版を飛ばして新しい緑の版を確認の窓に入れた）・`passedBehindTip`（先端がまだ CI 中のまま、古い緑の版を確かめて通した）の6つです。
+
+## 結果（quint 0.32.0）
+
+修正後は反例なしです。
+
+```
+quint run deployRollback.qnt --main fixed --invariant safety --max-steps 14 --max-samples 20000
+```
+
+修正前は、CI がまだ流れている先端を `current` が指す反例が出ます。
+
+```
+quint run deployRollback.qnt --main current --invariant onlyGreenDeployed --max-steps 14 --max-samples 20000 --seed 0x302
+```
+
+テストは次のとおりです。
+
+```
+quint test deployRollback_test.qnt --main currentTest   # 2 passing
+quint test deployRollback_test.qnt --main fixedTest     # 8 passing
+```
+
+## 壊した版・action 到達・検査の大きさ（`mutants.sh`）
+
+```sh
+specs/quint/deploy-rollback/mutants.sh   # リポジトリの根から
+```
+
+既定は `--max-steps=14 --max-samples=20000 --seed=0x302`、action 到達確認の跡は 1,000 本、状態の数え上げは 1,000 本と 5,000 本です（`STEPS`・`SAMPLES`・`SEED`・`TRACES`・`COUNT_TRACES` で変えられます）。
+
+- **原本の対照**：`fixed` は `safety` に違反せず、6 つの到達条件のすべてに届きます（20,000 本中、`deployedNew` 4,366・`rolledBack` 292・`halted` 2・`abortedByPreflight` 388・`skippedRed` 4,171・`passedBehindTip` 1,387）。筋書きテスト（2・8 件）はすべて通ります。修正前の `current` は `onlyGreenDeployed` と `settledVerified` に違反します。
+- **I 変異**：1 行だけ壊した版を `fixed` で流し、狙った不変条件が `[violation]` を返すことを確かめます。
+
+| ID | 壊した箇所 | 狙う不変条件 |
+| --- | --- | --- |
+| I01 | CI を見ずに候補を選ぶ | `onlyGreenDeployed` |
+| I02 | 後の確認に落ちても戻さない（報告だけ） | `settledVerified` |
+| I03 | 動いているディレクトリで build する（前の版を残さない） | `previousKept` |
+| I04 | 戻すときに DB を退避から戻さない | `dbReadable` |
+| I05 | 戻しで `current` を付け替えない | `rollbackReturnsPrevious` |
+| I06 | 戻しでジョブを起こし直さない（落ちた版が動き続ける） | `unverifiedOnlyInWindow` |
+| I07 | 合格のあとの片づけで `current` のディレクトリを消す | `currentKept` |
+| I08 | prod-check が今のまま「展開先が origin/main を含む」を求める | `noFalseReject` |
+| I09 | 戻した版を選び直す | `noRedeployRejected` |
+
+I08 は、今の `tools/prod-check/prod_check.py` の「main の展開」の検査をそのまま後の確認に使うと、先端がまだ CI 中のときに健全な版を落として戻すことを示します（設計書 §5.3）。
+
+- **W 変異**：`safety` は通るのに、狙った到達条件が 0 本になる版です。
+
+| ID | 壊した箇所 | 0 本になる到達条件 |
+| --- | --- | --- |
+| W01 | 反映の前の確認を外す | `abortedByPreflight` |
+| W02 | 切り替えない（何もしない版） | `deployedNew` |
+| W03 | 戻さない（戻し待ちのまま） | `rolledBack` |
+
+W01 は、反映の前の確認が無くても安全の性質は壊れないことを示します。前の確認が防ぐのは、環境の崩れによる無駄な戻しと人への引き渡しです（設計書 §5.1）。
+
+- **action 到達確認（`--mbt --out-itf`）**：`fixed` の跡 1,000 本（各 14 手）で、12 個の action すべてが起きます（`pushMain` 3,000・`ciFinish` 2,574・`envChange` 1,995・`pickCandidate` 1,612・`buildOk` 805・`buildFail` 759・`preflight` 748・`stopAndBackup` 684・`switchOver` 547・`verify` 438・`rollback` 110・`rollbackCheck` 20）。
+- **検査の大きさ**：跡で見た異なる状態と遷移の数（`count_itf_states.py`）は、1,000 本で 2,157 状態・3,203 遷移、5,000 本で 3,376 状態・6,231 遷移です（いずれも 14 手、seed `0x302`）。乱数の跡では見落としが残るので、下の有界のモデル検査で確かめます。
+
+## 有界のモデル検査（`quint verify`）
+
+戻しまでの経路は 10 手（push → CI → 選ぶ → build → 前の確認 → 止める → 切り替え → 後の確認 → 戻し → 戻しの確認）、人への引き渡しまでは環境の崩れを足して 11 手です。`specs/quint/quint-verify.json` に入れ、CI の Quint Verify では PR で 10 手、全体で 12 手を流します。手元（Apalache 0.62.4）では、6 手が 8 秒、10 手が 14 秒、12 手が 32 秒で、いずれも違反なしです。I04（DB を戻さない）の変異は、10 手で反例が出ます。
+
+```sh
+quint verify specs/quint/deploy-rollback/deployRollback.qnt --main=fixed --invariant=safety --max-steps=12
+```
+
+## 見えないもの
+
+- 版 4 つ・環境の揺れ 2 回までの有限のモデルです。12 手より長い経路（2 回目の反映のあとの戻しなど）は、乱数の跡（14 手）でしか見ていません。
+- launchd・`git worktree`・SQLite の `.backup` の振る舞いは、action 1 つずつに畳んでいます。どれも手順の中で落ちうるので、実装では各手順を何度流しても同じ結果になるように作ります（設計書 §7.1）。
+- 後の確認の「確認できず」（prod-check の終了コード 2）の再試行は、何も変えない手順として畳み、期限の結果だけを `verify` で表します。
+- 新しい版が DB を進めるのは、モデルでは起動のときの1回です。実際には、新しい版が動いている間に書いた行も退避から戻すときに失われます（設計書 §6.2）。モデルはこの失われる行を数えません。

@@ -125,6 +125,28 @@
       ]
     },
     {
+      "dir": "deploy-rollback",
+      "spec": "deployRollback.qnt",
+      "test": "deployRollback_test.qnt",
+      "test_modules": ["currentTest", "fixedTest"],
+      "runs": [
+        {
+          "main": "fixed",
+          "invariant": "safety",
+          "max_steps": 14,
+          "max_samples": 20000
+        },
+        {
+          "main": "current",
+          "invariant": "onlyGreenDeployed",
+          "max_steps": 14,
+          "max_samples": 20000,
+          "seed": "0x302",
+          "expect": "violation"
+        }
+      ]
+    },
+    {
       "dir": "mcp-child-process",
       "spec": "childProcess.qnt",
       "test": "childProcess_test.qnt",
