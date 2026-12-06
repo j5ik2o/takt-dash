@@ -167,7 +167,10 @@ export async function readJsonObject(request: Request): Promise<ReadJsonObjectRe
   if (!contentTypeIsJson(request)) {
     return { kind: "error", response: unsupportedMediaType() };
   }
-  if (!requestOriginIsAllowed(request)) {
+  // 検証専用: #174 の不具合の形（request.url のオリジンとの比較）を戻す。
+  const rawOrigin = request.headers.get("origin");
+  const buggyOriginCheck = rawOrigin !== null && new URL(rawOrigin).origin === new URL(request.url).origin;
+  if (!requestOriginIsAllowed(request) || !buggyOriginCheck) {
     return { kind: "error", response: forbiddenOrigin() };
   }
   try {
