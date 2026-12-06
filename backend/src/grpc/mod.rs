@@ -309,7 +309,10 @@ fn assemble_runs(
         session_id:                run.session_id.clone(),
         server_id:                 view.server_id.as_str().to_owned(),
         project:                   view.name.as_str().to_owned(),
-        goal_id:                   run.goal_id.as_ref().map(|goal_id| goal_id.as_str().to_owned()).unwrap_or_default(),
+        goal_id:                   view
+          .run_goal_id(&run.run_slug, run.goal_id.as_ref())
+          .map(|id| id.as_str().to_owned())
+          .unwrap_or_default(),
         task_name:                 crate::run_log::public_text(run.task_name.as_str()),
         summary:                   crate::run_log::public_text(&run.summary),
         started_at:                optional_timestamp(run.started_at),

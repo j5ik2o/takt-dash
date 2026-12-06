@@ -1,3 +1,4 @@
+import { unassignedRunText } from "../state/running-goals";
 import { Fragment, type ReactElement } from "react";
 import Link from "next/link";
 import type { OverviewView } from "../state/dashboard";
@@ -350,7 +351,8 @@ export function OverviewContent({
         <h2 className="sec" id="h-projects">
           プロジェクト
         </h2>
-        <p>進行中のゴールは {readCountText(view.inProgressGoalCount, view.coverage)}です。</p>
+        <p>{view.unassignedRunningCount > 0 ? "実行を確認できたゴールは" : "進行中のゴールは"} {readCountText(view.inProgressGoalCount, view.coverage)}です。</p>
+        {view.unassignedRunningCount > 0 ? <p>{unassignedRunText(view.unassignedRunningCount)}</p> : null}
         <ul className="overview-cards">
           {shownProjects.map((project) => (
             <li key={project.name}>

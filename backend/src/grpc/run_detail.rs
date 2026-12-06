@@ -108,7 +108,7 @@ impl TaktDashServiceImpl {
   ) -> Result<GetRunDetailResponse, Status> {
     let target = self.resolve_run_target(&run_slug)?;
     let stored_run = target.view.runs.iter().find(|run| run.run_slug == run_slug.as_str()).cloned();
-    // 完了した run は実行中一覧から消えるため、状態ストアのタスクからゴールとタスク名を補います。
+    // 完了した run は実行中一覧から消えるため、状態ストアのタスクから名前と時刻を補います。
     // 再開した run は、タスクの sourceRunSlug が元 run の runSlug と一致します。
     let stored_task = target
       .view
@@ -140,10 +140,7 @@ impl TaktDashServiceImpl {
       );
       (Err(unsupported.clone()), Err(unsupported))
     };
-    let goal_id = stored_run
-      .as_ref()
-      .and_then(|run| run.goal_id.clone())
-      .or_else(|| stored_task.as_ref().and_then(|task| task.goal_id.clone()));
+    let goal_id = target.view.run_goal_id(run_slug.as_str(), stored_run.as_ref().and_then(|run| run.goal_id.as_ref()));
     let task_name = stored_run
       .as_ref()
       .map(|run| run.task_name.clone())

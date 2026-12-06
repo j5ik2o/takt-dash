@@ -565,6 +565,25 @@ pub struct ProjectView {
   pub snapshot:          Option<ProjectSnapshot>,
 }
 
+impl ProjectView {
+  /// run 自身の記録を優先し、欠落時は同じ run に対応する保存タスクの所属が一致する場合だけ補う。
+  pub(crate) fn run_goal_id<'a>(&'a self, slug: &str, recorded: Option<&'a GoalId>) -> Option<&'a GoalId> {
+    recorded.or_else(|| {
+      let mut direct = self.tasks.iter().filter(|task| task.run_slug.as_ref().is_some_and(|id| id.as_str() == slug));
+      if let Some(first) = direct.next() {
+        return common_task_goal(first, direct);
+      }
+      let mut resumed = self.tasks.iter().filter(|task| task.source_run_slug.as_deref() == Some(slug));
+      common_task_goal(resumed.next()?, resumed)
+    })
+  }
+}
+
+fn common_task_goal<'a>(first: &'a TaskEntry, mut rest: impl Iterator<Item = &'a TaskEntry>) -> Option<&'a GoalId> {
+  let goal = first.goal_id.as_ref()?;
+  rest.all(|task| task.goal_id.as_ref() == Some(goal)).then_some(goal)
+}
+
 #[cfg(test)]
 #[path = "model_preview_tests.rs"]
 mod preview_tests;

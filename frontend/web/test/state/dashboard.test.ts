@@ -41,7 +41,6 @@ import {
 } from "../../src/state/dashboard.ts";
 import { DomainPrimitiveError, toRunCount } from "../../src/state/domain-primitives.ts";
 import { decisionKey } from "../../src/state/decision-actions.ts";
-import { goalSection } from "../../src/state/goal-badge.ts";
 
 test("判断待ちは待ち時間の長い順に並ぶ", () => {
   const sorted = sortPendingDecisions(createDashboardState().pendingDecisions, NOW);
@@ -550,10 +549,7 @@ test("未読のプロジェクトは応答なしに含めず、異常として�
   assert.equal(view.partialReadAt, undefined, "未読を最後に読めた時刻に使わない");
 });
 
-// main のこのテストは、サーバーカードの下端の view.servers[].inProgressGoals で進行中ゴールの件数を
-// 確かめていた。概要はサーバーごとの件数を表示しなくなった（issue #120）ため、同じ7件のゴールについて、
-// 進行中の分類（goal-badge の進行中の区画から、人のマージ待ちを除く）を公開関数で確かめる。
-test("進行中ゴールは完了・中止・未着手・人のマージ待ちを除き、仕上げタスクが進行中のマージ待ちを含める", () => {
+test("概要の進行中件数は対応する実行中の run とゴールの状態から決まる", () => {
   const goalBase = createHealthyDashboardState().goals[0]!;
   const goal = (overrides: Partial<typeof goalBase>) => ({ ...goalBase, ...overrides });
   const goals = [
@@ -591,10 +587,12 @@ test("進行中ゴールは完了・中止・未着手・人のマージ待ち�
     }),
   ];
 
-  const inProgress = goals
-    .filter((item) => goalSection(item) === "inProgress" && !isHumanMergeWaiting(item))
-    .map((item) => item.goalId);
-  assert.deepEqual(inProgress, ["g-paused", "g-merge-in-progress"], "一時停止中と仕上げタスク進行中のマージ待ちだけを数える");
+  const base = createHealthyDashboardState();
+  const runs = ["g-paused", "g-completed", "g-aborted", "g-merge-in-progress"].map((goalId) => ({
+    ...base.runs[0]!, goalId,
+  }));
+  assert.equal(buildOverviewView({ ...base, goals, runs }, NOW, true).inProgressGoalCount, 1);
+  assert.equal(buildOverviewView({ ...base, goals, runs: [] }, NOW, true).inProgressGoalCount, 0);
 });
 
 // issue #141：失敗・上限超過・PR作成失敗のタスクは要件 2.7 の異常でも接続の異常でもない。

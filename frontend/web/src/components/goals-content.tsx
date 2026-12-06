@@ -5,6 +5,7 @@ import {
   mergeTaskFailureNote,
   taskStatusLabel,
 } from "../state/dashboard";
+import { runningGoals } from "../state/running-goals";
 import { goalStateSentence } from "../state/goal-badge";
 import { readCoverage } from "../state/read-coverage";
 import { goalDisplayName, goalListHeading } from "../state/goal-summary";
@@ -41,6 +42,7 @@ const countEntries = (goal: Goal): Array<{ label: string; count: number; attenti
 // 関数を使う。切断時は概要と判断待ちと同じく、内容の先頭に backend 不通の通知を
 // 1回だけ出す（issue #252）。
 export function GoalsContent({ state, snapshotLoaded, project, disconnected, unavailableSituation }: GoalsContentProps): ReactElement {
+  const activeGoals = runningGoals(state.runs);
   const goals = project === undefined ? state.goals : state.goals.filter((goal) => goal.project === project);
   // 未読の判定は、絞り込みがあるときはそのプロジェクトだけを対象にする。
   // まだ読めていない対象があると、その配下にゴールがあっても一覧へ出てこない。
@@ -94,7 +96,7 @@ export function GoalsContent({ state, snapshotLoaded, project, disconnected, una
                     <p className="goal-text">{fullName}</p>
                   </details>
                 ) : null}
-                <p>{goalStateSentence(goal)}</p>
+                <p>{goalStateSentence(goal, activeGoals.includes(goal))}</p>
                 {isHumanMergeWaiting(goal) ? <p>マージの承認待ちです。</p> : null}
                 {mergeTaskFailureNote(goal) !== undefined ? <p>{mergeTaskFailureNote(goal)}</p> : null}
                 {counts.length > 0 ? (
