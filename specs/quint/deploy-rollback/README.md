@@ -23,6 +23,22 @@
 | `RollingBack` → `RollbackVerifying` | `rollback` | `current` を戻し先へ付け替え、DB を退避から戻して起こす（§6） |
 | `RollbackVerifying` → `Idle` / `Halted` | `rollbackCheck` | 戻したあとの確認。落ちたら止まって人へ渡す（§6.3） |
 
+モデルの状態と action は、設計の本番の手順と次のように対応します。スクリプトはまだ無いので、右の列は設計で決めた置き場と、今あるコードです。
+
+| モデル | 本番（設計と今のコード） |
+| --- | --- |
+| `current` | `~/local/takt-dash-app` のシンボリックリンクの向き先（設計書 §4.1） |
+| `serving` | `launchctl print gui/<uid>/<ラベル>` の pid と、その版の `GET /` の frontend と backend のコミット（`NONE` は pid が無い） |
+| `db` | `shared/data/` の SQLite（`taktdash.sqlite`・`activity-views.sqlite`）のスキーマと、`events` に書いた出来事の種類（`docs/rollback.md`） |
+| `backup` | `state/backups/<UTC>-<SHA>/` と、その `manifest.json` の sha256（設計書 §4.3） |
+| `phase`・`cand`・`previous`・`verified`・`rejected` | 状態ファイル `state/deploy-state.json`（設計書 §7.1） |
+| `releases` | `~/local/takt-dash-releases/releases/<SHA>/` の worktree |
+| `ci` | `ci.yml` の push の run の最新の試行の job `takt-dash required CI`（設計書 §3.2） |
+| `healthy.get(v) and envOk` | `tools/prod-check/prod_check.py --expect-commit <SHA>` の終了コードが 0 であること（設計書 §5.3） |
+| `checkPasses` の `FIXED` でない分（`v == tip`） | 今の `tools/prod-check/prod_check.py:115` の `check_main_deployed`（展開先が `origin/main` を含む） |
+| `stopAndBackup`・`switchOver`・`rollback` の起動と停止 | `launchctl bootout` と、設計書 §4.3 の「ジョブの起こし直し」（backend は `scripts/deploy-backend.sh --skip-build`） |
+| `envChange` | takt-mcp の停止やネットワークの崩れなど、版によらない prod-check の不合格 |
+
 各 action は、状態ファイルに書いた段から再開できる手順の1つに当たります。手順の途中でスクリプトが落ちても、次の起動は同じ段の action をやり直します。どの action も持続する変数だけを読むので、落ちた位置ごとの action は足していません。2つのスクリプトが同時に動くことは、ロック（設計書 §7.2）で防ぐので、モデルには入れていません。
 
 ## 条件
@@ -115,4 +131,10 @@ quint verify specs/quint/deploy-rollback/deployRollback.qnt --main=fixed --invar
 - 版 4 つ・環境の揺れ 2 回までの有限のモデルです。12 手より長い経路（2 回目の反映のあとの戻しなど）は、乱数の跡（14 手）でしか見ていません。
 - launchd・`git worktree`・SQLite の `.backup` の振る舞いは、action 1 つずつに畳んでいます。どれも手順の中で落ちうるので、実装では各手順を何度流しても同じ結果になるように作ります（設計書 §7.1）。
 - 後の確認の「確認できず」（prod-check の終了コード 2）の再試行は、何も変えない手順として畳み、期限の結果だけを `verify` で表します。
+- 途中で落ちて再開する経路（設計書 §7.1 の表）と、リンクの向き先として受け入れる版の表（設計書 §7.3）は、モデルに入っていません。モデルの action は、落ちずに最後まで進んだ手順だけを表します。
+- `rollback` は、止める・DB を移す・退避を戻す・リンクを付け替える・起こす、を1手に畳んでいます。`stopAndBackup` と `switchOver` も同じく複数の手順を畳んでいます。「どの action も持続する変数だけを読む」という説明は、こうした合成した手順の途中の状態（たとえば DB を移したがまだ戻していない状態）を覆いません。途中の状態は、設計書 §7.1 の表と、実装の単体の試験で確かめます。
+- 機械の再起動やログインで、`RunAtLoad` がジョブを起こすことはモデルに入っていません（`serving` は手順の中でしか変わらない）。設計書 §7.1 の「再開のときジョブが動いていれば」の決まりは、モデルでは確かめていません。
+- `activity-authority.json` はモデルの外です。戻しではこのファイルを戻さず、記録の形式の版（`RECORD_VERSION`）がいまの版と候補で違う反映は、反映の前の確認で断ります（設計書 §5.1・§6.2）。形式の版が違うまま戻すと前の版の backend が起動できないことは、モデルでは表していません。
+- `noFalseReject` は、`fixed` では `checkPasses` の定義（版が健全で環境も健全なら合格）からほぼ恒真です。この不変条件は、今の prod-check の「main の展開」を写した I08 の変異に対する対照としてだけ意味があります。
+- 版のディレクトリの `data` のリンクが欠けて空の DB で起きる場面（設計書 §4.2 の「版のディレクトリの確かめ」）は、モデルに入っていません。
 - 新しい版が DB を進めるのは、モデルでは起動のときの1回です。実際には、新しい版が動いている間に書いた行も退避から戻すときに失われます（設計書 §6.2）。モデルはこの失われる行を数えません。
