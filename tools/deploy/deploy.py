@@ -97,9 +97,14 @@ def command(args, layout, host, report):
             state.phase, state.current, state.previous or "-", state.cand or "-", ", ".join(state.rejected) or "-"))
         return 0
     if args.command == "unreject":
-        state.rejected = [s for s in state.rejected if s != args.sha]
+        hits = [s for s in state.rejected if len(args.sha) >= 7 and s.startswith(args.sha)]
+        if len(hits) != 1:
+            report("戻した版の一覧に %s に当たる版が %d 件あります（1件だけ当たる SHA を渡してください）"
+                   % (args.sha, len(hits)))
+            return 3
+        state.rejected = [s for s in state.rejected if s != hits[0]]
         save_state(layout.state_file, state)
-        report("戻した版の一覧から外しました: %s" % args.sha)
+        report("戻した版の一覧から外しました: %s" % hits[0])
         return 0
     if args.command == "resolve":
         if state.phase != "Halted":

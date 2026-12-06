@@ -61,11 +61,11 @@ def migrate(layout, host, sha, old_dir=None, deadline_sec=300, interval_sec=30, 
 
     moves = [(os.path.join(old_dir, "data"), layout.shared_data),
              (os.path.join(old_dir, CONFIG_NAME), layout.shared_config)]
-    for job in JOBS_STOP_ORDER:
-        host.bootout(job)
     plan = SimpleNamespace(sha=sha, release=d, old_dir=old_dir, pre=pre, moves=moves,
                            deadline_sec=deadline_sec, interval_sec=interval_sec)
     try:
+        for job in JOBS_STOP_ORDER:
+            host.bootout(job)
         ok = switch_to_release(layout, host, plan, log)
     except Exception as e:
         log("移行の途中で失敗しました（%r）。元の配置先へ戻します" % (e,))

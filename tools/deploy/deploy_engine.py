@@ -156,9 +156,12 @@ class Engine:
 
     def on_Idle(self):
         self.host.fetch()
-        cand, skipped = select_candidate(self.host, self.state, self.require_tip)
+        cand, skipped, undecided = select_candidate(self.host, self.state, self.require_tip)
         for sha, why in skipped:
             self.log("飛ばした版: %s（%s）" % (sha, why))
+        if undecided:
+            self.log("CI を判定できなかったので、この回の反映をやめます")
+            return "aborted"
         if not cand:
             self.log("反映する版はありません")
             return "idle"

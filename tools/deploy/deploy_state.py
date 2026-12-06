@@ -2,6 +2,7 @@
 
 import json
 import os
+import shutil
 from dataclasses import asdict, dataclass, field
 
 PHASES = (
@@ -145,7 +146,12 @@ class LockBusy(Exception):
 
 
 class Lock:
-    """state/lock を mkdir で作れたときだけ進む（§7.2）。持ち主の pid が動いていなければ引き継ぐ。"""
+    """state/lock を原子的に作れたときだけ進む（§7.2）。持ち主の pid が動いていなければ引き継ぐ。
+
+    pid を書いた一時のディレクトリを rename で lock へ置くので、lock は作られた時点で持ち主の pid を持つ。
+    引き継ぐときは、古い lock を rename でどかしてから作り直す。どかせるのは1つの起動だけなので、
+    2つの起動が同時に引き継ぐことはない。
+    """
 
     def __init__(self, lock_dir, pid=None, alive=pid_alive):
         self.lock_dir = lock_dir
@@ -153,20 +159,35 @@ class Lock:
         self.alive = alive
         self.held = False
 
-    def _pid_file(self):
-        return os.path.join(self.lock_dir, "pid")
+    def _pid_file(self, d=None):
+        return os.path.join(d or self.lock_dir, "pid")
 
     def acquire(self):
-        os.makedirs(os.path.dirname(self.lock_dir), exist_ok=True)
-        try:
-            os.mkdir(self.lock_dir)
-        except FileExistsError:
+        parent = os.path.dirname(self.lock_dir)
+        os.makedirs(parent, exist_ok=True)
+        for _ in range(10):
+            tmp = "%s.new-%d" % (self.lock_dir, self.pid)
+            if os.path.isdir(tmp):
+                shutil.rmtree(tmp)
+            os.mkdir(tmp)
+            with open(self._pid_file(tmp), "w", encoding="utf-8") as f:
+                f.write("%d\n" % self.pid)
+            try:
+                os.rename(tmp, self.lock_dir)
+                self.held = True
+                return
+            except OSError:
+                shutil.rmtree(tmp)
             owner = self._read_owner()
             if owner is not None and owner != self.pid and self.alive(owner):
                 raise LockBusy("別の反映（pid %d）が動いています" % owner)
-        with open(self._pid_file(), "w", encoding="utf-8") as f:
-            f.write("%d\n" % self.pid)
-        self.held = True
+            stale = "%s.stale-%d" % (self.lock_dir, self.pid)
+            try:
+                os.rename(self.lock_dir, stale)
+            except FileNotFoundError:
+                continue  # 別の起動が先にどかした。作り直しを試す
+            shutil.rmtree(stale)
+        raise LockBusy("ロック %s を取れませんでした" % self.lock_dir)
 
     def _read_owner(self):
         try:
@@ -176,9 +197,10 @@ class Lock:
             return None
 
     def release(self):
+        """自分が持つときだけ消す。"""
         if not self.held:
             return
-        if os.path.exists(self._pid_file()):
+        if self._read_owner() == self.pid:
             os.remove(self._pid_file())
-        os.rmdir(self.lock_dir)
+            os.rmdir(self.lock_dir)
         self.held = False

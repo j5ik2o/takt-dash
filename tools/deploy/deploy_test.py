@@ -108,13 +108,16 @@ class WorldTest(unittest.TestCase):
 class SelectCandidateTest(WorldTest):
     def test_skips_red_and_pending_and_picks_newest_green(self):
         self.host.ci.update({self.c[1]: SUCCESS, self.c[2]: FAILURE, self.c[3]: PENDING})
-        cand, skipped = select_candidate(self.host, self.state)
-        self.assertEqual(cand, self.c[1])
+        cand, skipped, undecided = select_candidate(self.host, self.state)
+        self.assertEqual((cand, undecided), (self.c[1], False))
         self.assertEqual([s for s, _ in skipped], [self.c[3], self.c[2]])
 
     def test_unknown_stops_this_round(self):
+        self.host.ci[self.c[1]] = SUCCESS
         self.host.ci_unknown = True
-        self.assertIsNone(select_candidate(self.host, self.state)[0])
+        cand, _, undecided = select_candidate(self.host, self.state)
+        self.assertEqual((cand, undecided), (None, True))
+        self.assertEqual(self.engine().run(), "aborted")  # 終了コード 2。「反映する版が無い」の 0 と分ける
 
     def test_rejected_is_skipped_and_require_tip_waits(self):
         self.host.ci.update({self.c[1]: SUCCESS, self.c[2]: SUCCESS, self.c[3]: PENDING})
@@ -485,6 +488,12 @@ class MigrateTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.layout.app_link + ".pre-302"))
         self.assertEqual(self.host.jobs, {"web": "deploy-merge", "backend": "deploy-merge"})
 
+    def test_failed_bootout_is_undone(self):
+        self.host.crash_at["bootout"] = 2  # web は止まり、backend の bootout で落ちる
+        self.assertFalse(migrate(self.layout, self.host, self.sha, log=lambda line: None))
+        self.assertEqual(self.host.jobs, {"web": "deploy-merge", "backend": "deploy-merge"})
+        self.assertFalse(os.path.islink(self.layout.app_link))
+
     def test_release_check_failure_is_undone_before_the_link(self):
         self.host.bad_codesign.add(self.sha)
         self.assertFalse(migrate(self.layout, self.host, self.sha, log=lambda line: None))
@@ -527,7 +536,8 @@ class CommandTest(WorldTest):
         st.rejected = [self.c[1]]
         st.phase = "Halted"
         save_state(self.layout.state_file, st)
-        self.assertEqual(command(self.args("unreject", self.c[1]), self.layout, self.host, self.logs.append), 0)
+        self.assertEqual(command(self.args("unreject", "0000000"), self.layout, self.host, self.logs.append), 3)
+        self.assertEqual(command(self.args("unreject", self.c[1][:7]), self.layout, self.host, self.logs.append), 0)
         self.assertEqual(load_state(self.layout.state_file).rejected, [])
         resolve = self.args("--base-url", "http://127.0.0.1:3000", "--deadline", "60", "resolve")
         self.host.env_ok = False
@@ -623,6 +633,24 @@ class RealHostTest(unittest.TestCase):
 
 
 class LockTest(unittest.TestCase):
+    def test_only_one_of_two_takes_over_a_stale_lock(self):
+        tmp = tempfile.mkdtemp(prefix="deploy-lock-")
+        self.addCleanup(shutil.rmtree, tmp)
+        lock_dir = os.path.join(tmp, "state", "lock")
+        Lock(lock_dir, pid=101, alive=lambda pid: True).acquire()  # pid 101 は落ちたまま
+        alive = {202, 303}
+        first = Lock(lock_dir, pid=202, alive=lambda pid: pid in alive)
+        first.acquire()
+        with self.assertRaises(LockBusy):
+            Lock(lock_dir, pid=303, alive=lambda pid: pid in alive).acquire()
+        late = Lock(lock_dir, pid=303, alive=lambda pid: pid in alive)
+        late.held = True
+        late.release()  # 持っていない起動の release は、持ち主のロックを消さない
+        self.assertTrue(os.path.isdir(lock_dir))
+        first.release()
+        self.assertFalse(os.path.exists(lock_dir))
+        self.assertEqual(sorted(os.listdir(os.path.dirname(lock_dir))), [])
+
     def test_busy_and_takeover(self):
         tmp = tempfile.mkdtemp(prefix="deploy-lock-")
         self.addCleanup(shutil.rmtree, tmp)

@@ -41,10 +41,10 @@ def judge_runs(sha, runs_payload, fetch_jobs):
 
 
 def select_candidate(host, state, require_tip=False, limit=300):
-    """§3.1 の候補。返り値は (SHA または None, 飛ばした SHA と理由の一覧)。
+    """§3.1 の候補。返り値は (SHA または None, 飛ばした SHA と理由の一覧, CI を判定できなかったか)。
 
     host.first_parent(limit) は origin/main の first-parent を新しい順に返す。
-    ci_status が判定できなかった回は、その回の反映をやめる（None を返す）。
+    ci_status が判定できなかった回は、その回の反映をやめる（None と真を返す）。
     """
     skipped = []
     commits = host.first_parent(limit)
@@ -62,12 +62,12 @@ def select_candidate(host, state, require_tip=False, limit=300):
             continue
         status = host.ci_status(sha)
         if status == SUCCESS:
-            return sha, skipped
+            return sha, skipped, False
         if status == UNKNOWN:
             skipped.append((sha, "CI を判定できない"))
-            return None, skipped
+            return None, skipped, True
         skipped.append((sha, "CI が赤" if status == FAILURE else "CI 中"))
-    return None, skipped
+    return None, skipped, False
 
 
 def record_versions(host, sha):
