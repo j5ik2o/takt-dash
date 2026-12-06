@@ -9,7 +9,8 @@
 set -euo pipefail
 
 commit=${1:?TAKT のコミットを渡す}
-repo=${TAKT_REPO:-$HOME/Sources/github.com/j5ik2o/takt}
+# cd する前に絶対パスにする（TAKT_REPO に相対パスを渡しても、一時ディレクトリ基準で読まない）。
+repo=$(cd "${TAKT_REPO:-$HOME/Sources/github.com/j5ik2o/takt}" && pwd)
 here=$(cd "$(dirname "$0")" && pwd)
 
 T=$(mktemp -d) || exit 1

@@ -94,7 +94,7 @@ specs/quint/run-target-exclusion/mutants.sh   # リポジトリの根から
 | `refusePipeline` | なし | 対象のロックが取れない `--pipeline` の終了 |
 | `finish`・`crash` | 1回の実行（キューのタスクか `--pipeline`）の終わり・異常終了 | 同じ所で対象のロックを返す・残す |
 | `recover` | `recoverOwner`（実行のロック） | 対象のロックの取り戻し（PID と起動時刻） |
-| `targetLock` | なし | `${XDG_STATE_HOME:-$HOME/.local/state}/takt/target-locks/<鍵>/` |
+| `targetLock` | なし | 利用者のホームディレクトリ（`os.userInfo().homedir`）の `.local/state/takt/target-locks/<鍵>/` |
 
 ## 検査の大きさと限界
 
