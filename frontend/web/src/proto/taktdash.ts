@@ -920,7 +920,11 @@ export interface Server {
   /** 書き込み専用（読み取りプロジェクトを持たず、書き込み先としてだけ使われる） */
   writeOnly: boolean;
   /** ローカルホスト（fileHost: "local"）の負荷。リモート・未宣言サーバーでは省略する。 */
-  hostLoad?: HostLoad | undefined;
+  hostLoad?:
+    | HostLoad
+    | undefined;
+  /** 検証用: 互換の追加（#177 の §6.2） */
+  verifyLabel?: string | undefined;
 }
 
 /** 集約対象のプロジェクトを表す。 */
@@ -2411,6 +2415,7 @@ function createBaseServer(): Server {
     lastReadAt: undefined,
     writeOnly: false,
     hostLoad: undefined,
+    verifyLabel: undefined,
   };
 }
 
@@ -2436,6 +2441,9 @@ export const Server: MessageFns<Server> = {
     }
     if (message.hostLoad !== undefined) {
       HostLoad.encode(message.hostLoad, writer.uint32(66).fork()).join();
+    }
+    if (message.verifyLabel !== undefined) {
+      writer.uint32(74).string(message.verifyLabel);
     }
     return writer;
   },
@@ -2509,6 +2517,14 @@ export const Server: MessageFns<Server> = {
             message.hostLoad = HostLoad.decode(reader, reader.uint32());
             continue;
           }
+          case 9: {
+            if (tag !== 74) {
+              break;
+            }
+
+            message.verifyLabel = reader.string();
+            continue;
+          }
         }
         if ((tag & 7) === 4 || tag === 0) {
           break;
@@ -2546,6 +2562,11 @@ export const Server: MessageFns<Server> = {
         : isSet(object.host_load)
         ? HostLoad.fromJSON(object.host_load)
         : undefined,
+      verifyLabel: isSet(object.verifyLabel)
+        ? globalThis.String(object.verifyLabel)
+        : isSet(object.verify_label)
+        ? globalThis.String(object.verify_label)
+        : undefined,
     };
   },
 
@@ -2572,6 +2593,9 @@ export const Server: MessageFns<Server> = {
     if (message.hostLoad !== undefined) {
       obj.hostLoad = HostLoad.toJSON(message.hostLoad);
     }
+    if (message.verifyLabel !== undefined) {
+      obj.verifyLabel = message.verifyLabel;
+    }
     return obj;
   },
 
@@ -2589,6 +2613,7 @@ export const Server: MessageFns<Server> = {
     message.hostLoad = (object.hostLoad !== undefined && object.hostLoad !== null)
       ? HostLoad.fromPartial(object.hostLoad)
       : undefined;
+    message.verifyLabel = object.verifyLabel ?? undefined;
     return message;
   },
 };

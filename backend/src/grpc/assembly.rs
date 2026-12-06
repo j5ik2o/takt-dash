@@ -85,6 +85,7 @@ fn assemble_servers(
         last_read_at: optional_timestamp(last_read_at),
         write_only,
         host_load: load,
+        verify_label: None,
       }
     })
     .collect()

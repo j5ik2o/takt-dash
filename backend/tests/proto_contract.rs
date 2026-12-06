@@ -134,6 +134,7 @@ fn generated_dashboard_state_carries_the_read_state() {
       last_read_at: None,
       write_only:   false,
       host_load:    None,
+      verify_label: None,
     }],
     thresholds: Some(v1::AnomalyThresholds {
       pending_decision_stale_minutes: 240,

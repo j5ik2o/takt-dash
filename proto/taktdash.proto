@@ -200,6 +200,7 @@ message Server {
   google.protobuf.Timestamp last_read_at = 5;  // 最後に読めた時刻
   bool write_only = 7;                         // 書き込み専用（読み取りプロジェクトを持たず、書き込み先としてだけ使われる）
   optional HostLoad host_load = 8;             // ローカルホスト（fileHost: "local"）の負荷。リモート・未宣言サーバーでは省略する。
+  optional string verify_label = 9;            // 検証用: 互換の追加（#177 の §6.2）
 
   // 同時実行の上限はサーバー単位には存在せず、プロジェクト単位であるため、
   // かつて使っていた 6 番（concurrency）は欠番にする。
