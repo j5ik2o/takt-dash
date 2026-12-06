@@ -104,7 +104,7 @@ issue が挙げる4種類は、いまの `FILE` 方針ですべて失敗しま�
 
 ### 2.5 §3.3 の手順の手元での実測
 
-§3.3 の手順（作業ツリーのコミット・試験マージ・proto の外の衝突の扱い）を、2026-12-07 に一時リポジトリで実測しました。buf は npm の `@bufbuild/buf@1.50.0`、git は 2.56.1 です。比べる proto は `main` `2d9b882` の `proto/taktdash.proto` で、方針は同じコミットの `buf.yaml` と `scripts/check-proto-compatibility.sh` です。proto ファイル1つの一時リポジトリで数秒で終わる確認なので、`heavy-queue` は通していません（中将の判断）。
+§3.3 の手順（作業ツリーのコミット・試験マージ・proto の外の衝突の扱い）を、2026-12-07 に一時リポジトリで実測しました。buf は npm の `@bufbuild/buf@1.50.0`、git は 2.56.1 です。比べる proto は `main` `2d9b882` の `proto/taktdash.proto` で、方針は同じコミットの `buf.yaml` と `scripts/check-proto-compatibility.sh` です。proto ファイル1つの一時リポジトリで数秒で終わる確認なので、`heavy-queue` は通していません。
 
 | 番号 | 場合 | 期待 | 結果 |
 | --- | --- | --- | --- |
@@ -163,11 +163,12 @@ proto-breaking:
    - 衝突が無ければ（終了コード 0）、その木を使います。
    - 衝突があっても（終了コード 1）、衝突したファイルの一覧に `proto/` の下のファイルが無ければ、その木を使います。`merge-tree` は衝突したファイルにだけ衝突の印を書き、ほかのファイルは通常のマージの結果を木に入れるので、木の `proto/` はきれいにマージされています。`main` から離れたゴールのブランチのタスクが、proto と関係の無い衝突で止まることはありません。
    - `proto/` の下のファイルが衝突したときだけ、手順 6 の `NG:` で終わります。この場合は、`main` を取り込んでから比べる必要があります。
+   - 終了コードが 0 と 1 以外のとき（共通の祖先が無い、`merge-tree` の内部の誤りなど）は、木を使わずに手順 6 の `NG:` で終わります。
 
    その木の `proto/` を `git archive` で一時ディレクトリへ展開し、検査の入力にします。分岐点と比べる形にすると、分岐のあとで `main` と枝の両方が同じ番号のフィールドを足したときに、枝の側だけを見て通してしまいます。レビューで挙がった代案の「衝突したら作業ツリーの `proto/` を `main` の先端と比べる」形は、分岐のあとで `main` が足したフィールドが枝の側に無いので、それを削除と見て誤って落ちます（§2.5 の 2d）。試験マージの `proto/` と比べれば、CI と同じ差分を見ます。
 4. 方針（`buf.yaml` と `scripts/check-proto-compatibility.sh`）は、`main` の先端から `git cat-file` で一時ディレクトリへ取り出します。作業ツリーの `buf.yaml` は使いません。修正の手順が `buf.yaml` や `check-proto-compatibility.sh` を書き換えても、関門は緩みません。ただし、`scripts/proto-breaking-local.sh` と `Makefile` の `proto-breaking` は作業ツリーのものが流れます。修正の手順がこの2つを書き換えれば、machine_gate は緩みえます。その場合も、PR の CI の「Check proto compatibility」は比較元の方針で流れるので、マージは止まります。machine_gate は CI の手前の関門で、最後の砦は CI です。PR の CI も base の先端（`main` の先端）から方針を読むので、手元と CI は同じ方針で比べます。
 5. 試験マージの `proto/` を展開した一時ディレクトリで、`GIT_DIR` にリポジトリを指定して、取り出した `check-proto-compatibility.sh <main の先端> <一時の buf.yaml>` を流します。スクリプトは比較元を `git archive` で取り、入力に一時ディレクトリ（`.`）を使います。終了コードはそのまま返します。buf が破壊的変更を見つけたときは 100 です。手順 2 から 5 の組み合わせを、§2.5 の通り手元で確かめました。
-6. 比較元を解決できないとき（取得の失敗、`proto/` の下の衝突、`main` の先端に `buf.yaml` が無い）は、`NG: 比較元を解決できません: <理由>` を出して 2 で終わります。
+6. 比較元を解決できないとき（取得の失敗、`proto/` の下の衝突、`merge-tree` の終了コードが 0 と 1 以外、`main` の先端に `buf.yaml` が無い）は、`NG: 比較元を解決できません: <理由>` を出して 2 で終わります。
 
 GNU make はレシピの失敗の終了コードを一律に 2 へ変えます（`Makefile` の `prod-check` の注記の通り）。`make proto-breaking` と machine_gate のコマンドの終了コードは、どちらの失敗でも 2 になります。2つの失敗は終了コードではなく出力で区別します。比較元を解決できないときは出力が `NG: 比較元を解決できません` で始まり、破壊的変更のときは buf の JSON の行（`"type":"FIELD_NO_DELETE"` など）が出ます。
 
@@ -387,13 +388,14 @@ Mac mini の作業ツリーで、§5.4 の 2 の手順で `e2e` のコマンド�
 | `scripts/proto-breaking-local.sh` | 新規。§3.3 の手順 |
 | `.takt/workflows/taktdash-change.yaml` | `machine_gate` に2つの検査、成功の条件、失敗の行き先、2つの修正の手順、`ignore_steps` |
 | `tools/repo-gate/gate_common.py` | `DONE_TARGETS` と `MACHINE_GATE_TARGETS` に分ける。`GATE_MAKE_TARGETS` に足す |
-| `tools/repo-gate/gate_machine_gate_rules.py` | `MACHINE_GATE_COMMANDS` に足す。名前と言い回しを直す |
-| `tools/repo-gate/gate_makefile.py`・`gate_workflow.py` | 新しい一覧の名前を使う |
+| `tools/repo-gate/gate_machine_gate_rules.py` | `MACHINE_GATE_COMMANDS` に足す。名前と言い回しを直す。`loop_monitors` の `ignore_steps` の検査（§5.3）を足す |
+| `tools/repo-gate/gate_makefile.py`・`gate_workflow.py` | 新しい一覧の名前を使う。`gate_workflow.py` から `ignore_steps` の検査を呼ぶ |
 | `tools/repo-gate/gate_ci_compat.py`・`repo_gate.py` | 新規の `ci-compat` と、その登録 |
 | `tools/repo-gate/repo_gate_test.py` | §3.4 と §5.3 の試験 |
 | `e2e/support/stack.ts` | `lanWebUrl` を必須にする。LAN の IP を1行出力する |
 | `e2e/tests/flow-3-decisions-answer.spec.ts`・`flow-4-csrf-boundary.spec.ts`・`issue-304-merge-confirm-target.spec.ts` | 注記だけで成功する分岐を消す |
 | `e2e/tests/issue-177-hostname-write.spec.ts` | 新規。§4.3 |
+| `docs/layout.md` | 「撮影」に、ループバック以外のアドレスが無い機械では撮影も起動で落ちることを書き足す（§4.2） |
 | `AGENTS.md` | 対応表に、proto の破壊的変更の検査（ゲート + CI：`done` の「Check proto compatibility」・`make proto-breaking`・`ci-compat`）と、machine_gate が CI と同じ検査を流すこと（ゲート：`gate_machine_gate_rules`）の行を足す |
 | `README.md` | `make proto-breaking` の使い方と、互換性を壊す変更を入れる手順（§5.2 の最後） |
 
@@ -403,7 +405,7 @@ aislop の検査の範囲（`scripts/aislop-accepted.json` の `scope.paths`）�
 
 実装の PR は次の2つに分けると、レビューしやすくなります。
 
-1. e2e の強化（§4.2・§4.3・§6.3 の 1 と 2）
+1. e2e の強化（§4.2・§4.3・§6.3 の 1 と 2、`docs/layout.md`）
 2. `proto-breaking`・machine_gate・repo-gate・`AGENTS.md`（§3.2〜§3.4・§5）
 
 §6.1・§6.2・§6.3 の 3 の使い捨てのブランチは、2つ目の PR をマージしたあとに流します。

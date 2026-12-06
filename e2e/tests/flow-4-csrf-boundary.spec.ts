@@ -80,10 +80,11 @@ test("判断待ちへの書き込みが content-type と origin の境界で拒�
 
 // Origin を付けない直接の要求（curl など）は、宛先が LAN の IP でもループバックでも拒否される（#303）。
 // 正しい Origin は、許可ホストの設定なしで境界を通ることを、同じ宛先への対照で切り分ける。
+// LAN の IP は startStack が必ず用意するので、LAN 宛てを確かめずに通ることはない。
 test("Origin の無い書き込みが LAN の IP 宛てでもループバック宛てでも拒否される", async ({
   request,
   isolatedStack: stack,
-}, testInfo) => {
+}) => {
   const body = JSON.stringify({
     serverId: SERVER_ID,
     project: PROJECT_NAME,
@@ -94,12 +95,8 @@ test("Origin の無い書き込みが LAN の IP 宛てでもループバック�
   const destinations: Array<[label: string, baseUrl: string]> = [
     ["ループバック宛て", stack.webUrl],
     ["localhost 宛て", `http://localhost:${new URL(stack.webUrl).port}`],
+    ["LAN の IP 宛て", stack.lanWebUrl],
   ];
-  if (stack.lanWebUrl === undefined) {
-    testInfo.annotations.push({ type: "note", description: "ループバック以外のアドレスが無く、LAN 宛ては確かめていない" });
-  } else {
-    destinations.push(["LAN の IP 宛て", stack.lanWebUrl]);
-  }
   const before = await answerCallCount(stack);
 
   for (const [label, baseUrl] of destinations) {
