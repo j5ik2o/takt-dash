@@ -13,7 +13,11 @@
     すること。buildInfo が無ければ確認できずにする。
   - main の展開: 展開先の HEAD が origin/main を含むこと。版が一致して
     いても、修正が未展開なら不合格にする。origin の取得に失敗したら、
-    古い参照では判定せず確認できずにする。
+    古い参照では判定せず確認できずにする。--deploy-state を渡すと、
+    不合格のときに反映のスクリプトの状態から出ていない理由を添える。
+  - 期待した版の展開（--expect-commit のとき、main の展開の代わり）: 展開先
+    の HEAD が期待した SHA であること。git fetch は流さない。版の一致も、
+    稼働中の版が期待した SHA であることを求める（docs/design/issue-302.md §5.3）。
   - データの鮮度: 状態配信の readAt とプロジェクトごとの lastReadAt が
     読み取り間隔の 2 倍以内で、切断や遅延のプロジェクトが無いこと。
     最終読み取り時刻が無いプロジェクトは、まだ読めていないとして
@@ -48,6 +52,8 @@ import sys
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from prod_deploy import check_expected_deployed, deploy_state_note  # noqa: E402
+from prod_result import FAIL, PASS, UNKNOWN, WARN, Result  # noqa: E402
 from prod_http import fetch_state, http  # noqa: E402
 from prod_log import (  # noqa: E402
     JST,
@@ -68,21 +74,11 @@ WRITE_PATHS = (
     "/api/decisions/goal-registration/reject",
 )
 
-PASS, FAIL, UNKNOWN, WARN = "OK", "NG", "UNKNOWN", "WARN"
-
-
-class Result:
-    def __init__(self, name, status, detail):
-        self.name = name
-        self.status = status
-        self.detail = detail
-
-
 def now_jst():
     return datetime.now(JST)
 
 
-def check_versions(base_url, head=""):
+def check_versions(base_url, head="", expect=""):
     name = "版の一致"
     try:
         _, body = http("GET", base_url + "/")
@@ -106,6 +102,8 @@ def check_versions(base_url, head=""):
                       "状態の buildInfo にコミットがありません。三者の一致を確認できません")
     if build != back:
         return Result(name, FAIL, "backend %s と状態の buildInfo %s が一致しません" % (back, build))
+    if expect and not expect.startswith(back):
+        return Result(name, FAIL, "稼働中の版 %s は、期待した版 %s ではありません" % (back, expect))
     if head and not (head.startswith(back) or back.startswith(head)):
         return Result(name, FAIL,
                       "稼働中の backend %s が展開先の HEAD %s と違います。再起動が要ります" % (back, head))
@@ -348,6 +346,10 @@ def main():
     parser.add_argument("--expect-projects", type=int, default=20)
     parser.add_argument("--expect-interval", type=int, default=30)
     parser.add_argument("--with-e2e", action="store_true")
+    parser.add_argument("--expect-commit", default="",
+                        help="反映のスクリプトの前後の確認。展開先と稼働中の版がこの SHA であることを求める")
+    parser.add_argument("--deploy-state", default="",
+                        help="反映のスクリプトの状態ファイル。main の展開が不合格のとき、出ていない理由を添える")
     parser.add_argument("--out-dir", default=None)
     args = parser.parse_args()
 
@@ -364,9 +366,14 @@ def main():
         load = "不明"
 
     results = []
-    deployed, head = check_main_deployed(args.deploy_dir)
+    if args.expect_commit:
+        deployed, head = check_expected_deployed(args.deploy_dir, args.expect_commit)
+    else:
+        deployed, head = check_main_deployed(args.deploy_dir)
+        if args.deploy_state and deployed.status == FAIL:
+            deployed.detail += "。" + deploy_state_note(args.deploy_dir, args.deploy_state)
     results.append(deployed)
-    results.append(check_versions(base_url, head))
+    results.append(check_versions(base_url, head, args.expect_commit))
     config_result, config_interval = check_config(
         args.deploy_dir, args.expect_projects, args.expect_interval)
     interval = config_interval if config_interval is not None else args.expect_interval

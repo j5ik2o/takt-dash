@@ -22,8 +22,11 @@
      正しく判定すること
 """
 import json
+import os
+import shutil
 import subprocess
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -297,6 +300,84 @@ class CheckWriteBoundaryTest(unittest.TestCase):
         self.assertEqual(result.status, FAIL)
         self.assertIn("別オリジンを組み立てられません", result.detail)
         mock_http.assert_not_called()
+
+
+GIT = ["git", "-c", "user.name=t", "-c", "user.email=t@example.invalid", "-c", "commit.gpgsign=false"]
+
+
+def make_repo(root, n):
+    """n 個のコミットを持つ一時のリポジトリを作り、古い順の SHA を返す。"""
+    subprocess.run(GIT + ["init", "-q", "-b", "main", root], check=True)
+    shas = []
+    for i in range(n):
+        Path(root, "f").write_text(str(i))
+        subprocess.run(GIT + ["-C", root, "add", "f"], check=True)
+        subprocess.run(GIT + ["-C", root, "commit", "-q", "-m", "c%d" % i], check=True)
+        shas.append(subprocess.run(["git", "-C", root, "rev-parse", "HEAD"], capture_output=True,
+                                   text=True, check=True).stdout.strip())
+    return shas
+
+
+class ExpectCommitTest(unittest.TestCase):
+    """--expect-commit と --deploy-state（docs/design/issue-302.md §5.3）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="prod-check-expect-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.repo = os.path.join(self.tmp, "repo")
+        self.shas = make_repo(self.repo, 3)
+
+    def test_expected_head_passes_without_fetch(self):
+        with mock.patch("prod_deploy.subprocess.run", wraps=subprocess.run) as run:
+            result, head = prod_check.check_expected_deployed(self.repo, self.shas[2])
+        self.assertEqual(result.status, PASS)
+        self.assertEqual(head, self.shas[2][:7])
+        self.assertFalse(any("fetch" in call.args[0] for call in run.call_args_list))
+
+    def test_other_head_fails_and_missing_repo_is_unknown(self):
+        result, _ = prod_check.check_expected_deployed(self.repo, self.shas[1])
+        self.assertEqual(result.status, FAIL)
+        result, _ = prod_check.check_expected_deployed(os.path.join(self.tmp, "none"), self.shas[1])
+        self.assertEqual(result.status, UNKNOWN)
+
+    def page(self, commit):
+        html = "<aside>frontend <!-- -->%s backend <!-- -->%s</aside>" % (commit, commit)
+        return mock.patch("prod_check.http", return_value=(200, html.encode())), mock.patch(
+            "prod_check.fetch_state", return_value={"buildInfo": {"commit": commit}})
+
+    def test_versions_must_match_the_expected_commit(self):
+        page, state = self.page(self.shas[1][:7])
+        with page, state:
+            self.assertEqual(prod_check.check_versions("http://x", self.shas[1][:7], self.shas[1]).status, PASS)
+            result = prod_check.check_versions("http://x", self.shas[1][:7], self.shas[2])
+        self.assertEqual(result.status, FAIL)
+
+    def test_deploy_state_note_names_rolled_back_commits(self):
+        subprocess.run(["git", "-C", self.repo, "update-ref", "refs/remotes/origin/main", self.shas[2]], check=True)
+        subprocess.run(["git", "-C", self.repo, "checkout", "-q", "--detach", self.shas[0]], check=True)
+        state = os.path.join(self.tmp, "deploy-state.json")
+        Path(state).write_text(json.dumps({"phase": "Idle", "current": self.shas[0], "rejected": [self.shas[2]]}))
+        note = prod_check.deploy_state_note(self.repo, state)
+        self.assertIn(self.shas[2][:7], note)
+        self.assertIn("ほかの 1 件", note)
+        self.assertIn("読めません", prod_check.deploy_state_note(self.repo, os.path.join(self.tmp, "none.json")))
+
+    def test_main_uses_expected_check_instead_of_main_deployed(self):
+        argv = ["prod_check.py", "--deploy-dir", self.repo, "--expect-commit", self.shas[2],
+                "--out-dir", os.path.join(self.tmp, "out")]
+        page, state = self.page(self.shas[2][:7])
+        passing = prod_check.Result("x", PASS, "ok")
+        with page, state, mock.patch.object(sys, "argv", argv), \
+                mock.patch("prod_check.check_main_deployed") as main_deployed, \
+                mock.patch("prod_check.check_freshness", return_value=(passing, {})), \
+                mock.patch("prod_check.check_cycles", return_value=(passing, None)), \
+                mock.patch("prod_check.check_pages", return_value=passing), \
+                mock.patch("prod_check.check_write_boundary", return_value=passing), \
+                mock.patch("prod_check.check_config", return_value=(passing, 30)), \
+                mock.patch("builtins.print"):
+            rc = prod_check.main()
+        main_deployed.assert_not_called()
+        self.assertEqual(rc, 0)
 
 
 if __name__ == "__main__":
