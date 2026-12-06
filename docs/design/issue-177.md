@@ -85,18 +85,39 @@ issue が挙げる4種類は、いまの `FILE` 方針ですべて失敗しま�
 - 書き込みの API は `answer`・`withdraw`・`merge`・`goal-registration/approve`・`goal-registration/reject` の5つで、どれも `_shared.ts` の同じ境界を通ります。ブラウザからの操作は `issue-304`・`issue-307`・`issue-308`・`issue-311` の e2e が `127.0.0.1` の画面から確かめています。
 - `e2e` ジョブは `required-ci` の必須で、`make e2e` の成功を要求します。直近の `main` の run 47626383361 では 120 件が 10.1 分で通りました。
 
-ただし、`flow-3` の LAN の場合・`flow-4` の2つ目の試験・`issue-304` の LAN と VPN の場合は、`lanWebUrl` が無いときに注記を残して成功で終わります。`line` の出力には注記が出ません。各試験の所要時間（約 6.5 秒）は分離したスタックの起動が大半を占めるため、CI で LAN の場合が実際に走ったかを、記録からは判別できませんでした。
+ただし、ループバック以外のアドレスが無いときに、注記を残して成功で終わる試験が3つあります。`flow-3` の LAN の場合と `flow-4` の2つ目の試験は、`stack.lanWebUrl` が無いときに抜けます。`issue-304` の LAN と VPN の場合は、試験の中の `nonLoopbackWebUrls`（spec の 55-69 行）が空のときに抜けます。`line` の出力には注記が出ません。各試験の所要時間（約 6.5 秒）は分離したスタックの起動が大半を占めるため、CI で LAN の場合が実際に走ったかを、記録からは判別できませんでした。
 
 ### 2.4 machine_gate（`.takt/workflows/taktdash-change.yaml`）
 
 - `machine_gate` は `mode: system` で、`fmt`・`clippy`・`test`・`typecheck`・`lint`・`proto_check` の6つを `system_inputs` の `command` として流します。失敗した検査ごとに `fix_machine_gate_<名前>` へ進み、6つの `exit_code == 0` がそろったときだけ `aislop_gate` へ進みます。
 - 共有 TAKT の `SystemStepExecutor` は、`system_inputs` を `for … await` で上から順に1つずつ流します。並行には流しません。`proto-check` が `frontend/web/src/proto` を消して作り直しても、ほかの検査と取り合いにはなりません。
-- 共有 TAKT の `cloneAndIsolate` は、タスクのクローンを `git clone --no-local [--reference … --dissociate] --branch <タスクのブランチ>` で作ります。そのあと `git remote remove origin` で `origin` を消します。タスクのクローンには `origin/main` も `main` もありません。浅いクローンではありません。
+- 共有 TAKT（`dist/infra/task/clone.js` の 303-335 行）は、タスクのクローンを次のどれかの形で作ります。どの形でも `cloneAndIsolate` が `git clone --no-local [--reference … --dissociate]` で複製し、そのあと `git remote remove origin` で `origin` を消します（`clone-exec.js` の 290 行、`clone.js` の 335 行）。浅いクローンではありません。
+  - タスクのブランチが元のリポジトリにあれば、そのブランチを複製します。
+  - 無ければ、ベースのブランチ（`--branch <ベースのブランチ>`）か、取り寄せたベースのコミットから複製し、`git checkout -b <タスクのブランチ>` で枝を作ります。取り寄せた場合は、ベースの先端を `refs/takt/base/<ベースのブランチ>`（`gitBranchValidation.js` の 64 行）に置きます。
+  - タスクのクローンには `origin/main` がありません。ベースのブランチはゴールのブランチのこともあるので、`main` も `refs/takt/base/main` もあるとは限りません。
+- 共有 TAKT は、ステップの中で `git add` と `git commit` を禁じています（`src/shared/prompts/ja/parts/git_rules.md` の 1-3 行）。コミットはワークフローが終わったあとにだけ行われます（`postExecution.js` の 49 行）。machine_gate が流れる時点では、タスクの変更は作業ツリーに未コミットのまま（未追跡のファイルを含む）あります。
 - repo-gate は machine_gate の形を固定しています。
   - `gate_common.GATE_TARGETS` が6つの検査名を持ちます。この一覧は、machine_gate の `system_inputs`（`gate_machine_gate_rules`）と、`make done` が流すターゲット（`gate_makefile.check_machine_gate_declarations`）の両方の正本です。
   - `gate_machine_gate_rules.MACHINE_GATE_COMMANDS` が、各検査のコマンドの全文を固定しています。
   - 成功の条件は、全検査の `exit_code == 0` を `&&` でつないだ形だけを受け付けます。
 - `loop_monitors` の `ignore_steps` に、6つの `fix_machine_gate_*` が並んでいます。
+
+### 2.5 §3.3 の手順の手元での実測
+
+§3.3 の手順（作業ツリーのコミット・試験マージ・proto の外の衝突の扱い）を、一時リポジトリで次の場合について実測します。スクリプトは buf 1.50.0 と git 2.56.1 で流し、重い処理の順番待ち（`heavy-queue`）を通します。
+
+| 番号 | 場合 | 期待 |
+| --- | --- | --- |
+| 1 | §2.2 の6つの場合を、作業ツリーのコミット経由で比べる | §2.2 と同じ規則と終了コード |
+| 1b | §6.1 の4つの変更を1つのコミットに入れる | フィールドごとに §6.1 の表の規則 |
+| 2a | `main` と proto の外で衝突する枝に、未コミットの番号の再利用を置き、`HEAD` だけを試験マージする（直す前の手順） | 0 で通ってしまう（穴の再現） |
+| 2b | 2a と同じ状態で、作業ツリーのコミットを試験マージする（直した手順） | `merge-tree` は 1 で、衝突は `other.txt` だけ。buf は 100 |
+| 2c | 2b から破壊的変更を除く（`main` は分岐のあとに `Server.label = 9` を足している） | 0 |
+| 2d | 2c と同じ状態で、作業ツリーの `proto/` を `main` の先端と比べる（レビューの代案） | `main` が足した `label` を削除と見て 100 |
+| 2e | 枝も `Server` に番号 9 を別の型で足し、proto の中で衝突させる | `NG:` |
+| 3 | 流したあとのリポジトリ | index・作業ツリー・参照が変わっていない |
+
+実測の状況：2026-12-07 の時点で、`heavy-queue` の順番待ち（21 番目）にあり、結果はまだ出ていません。§2.2 の6つの場合（`HEAD` との比較の形）は、最初の版の設計のときに実測済みです。結果が出たら、この節に結果の列を足します。
 
 ---
 
@@ -129,14 +150,30 @@ proto-breaking:
 `scripts/proto-breaking-local.sh` の手順は次の通りです。
 
 1. `main` の先端を取ります。`PROTO_BREAKING_MAIN` が与えられていればそれを使い、無ければ `git fetch --no-tags --quiet https://github.com/j5ik2o/takt-dash.git main` の `FETCH_HEAD` を使います。takt のタスクのクローンには `origin` が無いので、公開のリポジトリの URL から直接取ります。リポジトリは公開なので、認証は要りません。
-2. CI と同じく、試験マージを `main` の先端と比べます。`git merge-tree --write-tree <main の先端> HEAD` で、作業ツリーを変えずに試験マージの木を作ります。その木の `proto/` を `git archive` で一時ディレクトリへ展開し、検査の入力にします。比較元は `main` の先端です。分岐点と比べる形にすると、分岐のあとで `main` と枝の両方が同じ番号のフィールドを足したときに、枝の側だけを見て通してしまいます。試験マージと比べれば、CI と同じ差分を見ます。試験マージが衝突したときは、手順 5 の `NG:` で終わります。
-3. 方針（`buf.yaml` と `scripts/check-proto-compatibility.sh`）は、`main` の先端から `git cat-file` で一時ディレクトリへ取り出します。作業ツリーの `buf.yaml` は使いません。修正の手順が `buf.yaml` や `check-proto-compatibility.sh` を書き換えても、関門は緩みません。ただし、`scripts/proto-breaking-local.sh` と `Makefile` の `proto-breaking` は作業ツリーのものが流れます。修正の手順がこの2つを書き換えれば、machine_gate は緩みえます。その場合も、PR の CI の「Check proto compatibility」は比較元の方針で流れるので、マージは止まります。machine_gate は CI の手前の関門で、最後の砦は CI です。PR の CI も base の先端（`main` の先端）から方針を読むので、手元と CI は同じ方針で比べます。
-4. 試験マージの `proto/` を展開した一時ディレクトリで、`GIT_DIR` にリポジトリを指定して、取り出した `check-proto-compatibility.sh <main の先端> <一時の buf.yaml>` を流します。スクリプトは比較元を `git archive` で取り、入力に一時ディレクトリ（`.`）を使います。終了コードはそのまま返します。buf が破壊的変更を見つけたときは 100 です。この組み合わせで、番号の再利用が 100 で終わることを手元で確かめました（git 2.56.1、buf 1.50.0）。
-5. 比較元を解決できないとき（取得の失敗、試験マージの衝突、`main` の先端に `buf.yaml` が無い）は、`NG: 比較元を解決できません: <理由>` を出して 2 で終わります。
+2. 作業ツリーをそのまま表すコミットを作ります。§2.4 の通り、machine_gate の時点ではタスクの変更は未コミットなので、`HEAD` だけを使うと変更の前を比べてしまい、破壊的変更を常に見逃します。一時の index で次のように作り、本物の index・ブランチ・作業ツリーには触れません。
+   ```sh
+   idx="$tmp/index"
+   GIT_INDEX_FILE="$idx" git read-tree HEAD
+   GIT_INDEX_FILE="$idx" git add -A          # 未追跡のファイルも含める。.gitignore は守る
+   tree=$(GIT_INDEX_FILE="$idx" git write-tree)
+   work=$(git commit-tree -p HEAD -m proto-breaking "$tree")   # どの参照からも指されない
+   ```
+   作者の名前とメールは、`GIT_AUTHOR_*`・`GIT_COMMITTER_*` に固定の値を渡します。クローンの設定に頼りません。
+3. CI と同じく、試験マージを `main` の先端と比べます。`git merge-tree --write-tree --name-only --no-messages <main の先端> "$work"` で、作業ツリーを変えずに試験マージの木を作ります。比較元は `main` の先端です。
+   - 衝突が無ければ（終了コード 0）、その木を使います。
+   - 衝突があっても（終了コード 1）、衝突したファイルの一覧に `proto/` の下のファイルが無ければ、その木を使います。`merge-tree` は衝突したファイルにだけ衝突の印を書き、ほかのファイルは通常のマージの結果を木に入れるので、木の `proto/` はきれいにマージされています。`main` から離れたゴールのブランチのタスクが、proto と関係の無い衝突で止まることはありません。
+   - `proto/` の下のファイルが衝突したときだけ、手順 6 の `NG:` で終わります。この場合は、`main` を取り込んでから比べる必要があります。
+
+   その木の `proto/` を `git archive` で一時ディレクトリへ展開し、検査の入力にします。分岐点と比べる形にすると、分岐のあとで `main` と枝の両方が同じ番号のフィールドを足したときに、枝の側だけを見て通してしまいます。レビューで挙がった代案の「衝突したら作業ツリーの `proto/` を `main` の先端と比べる」形は、分岐のあとで `main` が足したフィールドが枝の側に無いので、それを削除と見て誤って落ちます（§2.5 の 2d）。試験マージの `proto/` と比べれば、CI と同じ差分を見ます。
+4. 方針（`buf.yaml` と `scripts/check-proto-compatibility.sh`）は、`main` の先端から `git cat-file` で一時ディレクトリへ取り出します。作業ツリーの `buf.yaml` は使いません。修正の手順が `buf.yaml` や `check-proto-compatibility.sh` を書き換えても、関門は緩みません。ただし、`scripts/proto-breaking-local.sh` と `Makefile` の `proto-breaking` は作業ツリーのものが流れます。修正の手順がこの2つを書き換えれば、machine_gate は緩みえます。その場合も、PR の CI の「Check proto compatibility」は比較元の方針で流れるので、マージは止まります。machine_gate は CI の手前の関門で、最後の砦は CI です。PR の CI も base の先端（`main` の先端）から方針を読むので、手元と CI は同じ方針で比べます。
+5. 試験マージの `proto/` を展開した一時ディレクトリで、`GIT_DIR` にリポジトリを指定して、取り出した `check-proto-compatibility.sh <main の先端> <一時の buf.yaml>` を流します。スクリプトは比較元を `git archive` で取り、入力に一時ディレクトリ（`.`）を使います。終了コードはそのまま返します。buf が破壊的変更を見つけたときは 100 です。手順 2 から 5 の組み合わせを、§2.5 の通り手元で確かめました。
+6. 比較元を解決できないとき（取得の失敗、`proto/` の下の衝突、`main` の先端に `buf.yaml` が無い）は、`NG: 比較元を解決できません: <理由>` を出して 2 で終わります。
 
 GNU make はレシピの失敗の終了コードを一律に 2 へ変えます（`Makefile` の `prod-check` の注記の通り）。`make proto-breaking` と machine_gate のコマンドの終了コードは、どちらの失敗でも 2 になります。2つの失敗は終了コードではなく出力で区別します。比較元を解決できないときは出力が `NG: 比較元を解決できません` で始まり、破壊的変更のときは buf の JSON の行（`"type":"FIELD_NO_DELETE"` など）が出ます。
 
-`git fetch` の取得先は `FETCH_HEAD` だけで、ローカルのブランチや設定は変えません。何度流しても同じ結果になります。
+`git fetch` の取得先は `FETCH_HEAD` だけで、ローカルのブランチ・index・設定は変えません。手順 2 のコミットと手順 3 の木は、どの参照からも指されないオブジェクトとして残り、git の掃除で消えます。何度流しても同じ結果になります。
+
+`refs/takt/base/<ベース>` は使いません。ベースのブランチがゴールのブランチのことがあり、`main` の先端とは限らないからです。
 
 ### 3.4 CI の配線を固定する repo-gate の `ci-compat`
 
@@ -148,6 +185,8 @@ GNU make はレシピの失敗の終了コードを一律に 2 へ変えます�
 - `required-ci` の `needs` に `done` と `e2e` があり、両方の `result` が `success` であることを要求している。
 
 repo-gate の行カバレッジは 80% 以上が必要なので、`repo_gate_test.py` に、各条件を1つずつ壊した入力で失敗することを確かめる試験を足します。
+
+`ci-compat` は PR 自身の木の `ci.yml` と repo-gate で流れます。配線を外す PR が `gate_ci_compat.py` も同時に書き換えれば、`ci-compat` は通ります。止められるのは、うっかり配線を外した変更だけです。意図して外す変更は、PR のレビューで止めます。
 
 ---
 
@@ -161,11 +200,13 @@ repo-gate の行カバレッジは 80% 以上が必要なので、`repo_gate_tes
 
 `stack.ts` の `Stack.lanWebUrl` の型を `string | undefined` から `string` に変えます。ループバック以外の IPv4 が無いときは、`startStack` が「ループバック以外の IPv4 アドレスがありません。LAN の IP で開いた画面の書き込みを確かめられません。」で失敗します。
 
-次の3か所の「`lanWebUrl === undefined` なら注記を残して成功で終わる」分岐を消します。
+次の3か所の、注記を残して成功で終わる分岐を消します。
 
-- `e2e/tests/flow-3-decisions-answer.spec.ts`（LAN の IP で開いた画面から回答できる）
-- `e2e/tests/flow-4-csrf-boundary.spec.ts`（`Origin` の無い書き込みが LAN の IP 宛てでも拒否される）
-- `e2e/tests/issue-304-merge-confirm-target.spec.ts`（LAN や VPN のアドレスで開いた画面）
+- `e2e/tests/flow-3-decisions-answer.spec.ts`（LAN の IP で開いた画面から回答できる）：`stack.lanWebUrl === undefined` の分岐
+- `e2e/tests/flow-4-csrf-boundary.spec.ts`（`Origin` の無い書き込みが LAN の IP 宛てでも拒否される）：`stack.lanWebUrl === undefined` の分岐
+- `e2e/tests/issue-304-merge-confirm-target.spec.ts`（LAN や VPN のアドレスで開いた画面）：`nonLoopbackWebUrls` が空のときの分岐。`startStack` がアドレスを必須にしても、この試験は自分でアドレスを挙げるので、空なら失敗するように直します。
+
+`startStack` は、撮影の手順の `e2e/screenshot/capture.spec.ts`（`make e2e-screenshots`）も使います。LAN を必須にすると、ループバック以外のアドレスが無い機械では撮影も起動で落ちます。撮影は CI と machine_gate には入っていないので、関門には影響しません。撮影の手順を流す人は、ネットワークにつながった機械で流します。この影響を `docs/layout.md` の「撮影」に書き足します。
 
 takt を流す Mac mini には LAN のアドレスがあります。GitHub の `ubuntu-latest` にもループバック以外のアドレスがあるはずですが、§2.3 の通り記録からは確かめられていません。実装の PR の `e2e` ジョブが起動で落ちないこと（§6.3 の 2 の出力）で確かめます。ネットワークにつながっていない手元の機械では e2e が起動で落ちますが、関門の合格条件を緩めないことを優先します。
 
@@ -218,7 +259,7 @@ Chrome は、DNS で引ける名前への `http` の遷移を `https` へ上げ�
 - e2e は空きポートを使い、固定の 3000・50051 を使いません。takt のタスクの e2e が本番の Web と backend を止めることはありません。
 - 機械を占有する時間は、1周あたり15分から25分ほど延びます。takt の `concurrency` が並べるタスクの数だけ e2e が同時に走ります。
 
-成功の条件は、8つの検査の `exit_code == 0` を `&&` でつないだ形にします。失敗したときは、`proto_breaking` なら `fix_machine_gate_proto_breaking` へ、`e2e` なら `fix_machine_gate_e2e` へ進みます。どちらにも当てはまらなければ、今まで通り `ABORT` へ進みます。`loop_monitors` の `ignore_steps` に、新しい2つの修正の手順を足します。
+成功の条件は、8つの検査の `exit_code == 0` を `&&` でつないだ形にします。失敗したときは、`proto_breaking` なら `fix_machine_gate_proto_breaking` へ、`e2e` なら `fix_machine_gate_e2e` へ進みます。どちらにも当てはまらなければ、今まで通り `ABORT` へ進みます。`loop_monitors` の `ignore_steps` に、新しい2つの修正の手順を足します。いまの repo-gate は `ignore_steps` を検査しないので、§5.3 で検査を足します。
 
 ### 5.2 修正の手順
 
@@ -232,6 +273,7 @@ Chrome は、DNS で引ける名前への `http` の遷移を `https` へ上げ�
 
 - `test.skip`・`test.only` を足したり、試験の期待を緩めたりして通してはなりません。
 - `e2e/support/stack.ts` の起動の引数（`-H 0.0.0.0`・`--listen`）を変えて通してはなりません。
+- 失敗の原因がコードではなく環境のとき（Chrome が無い・起動できない、ループバック以外のアドレスが無い、`npm ci` やビルドの依存の取得の失敗、時間切れ）は、直せる問題ではありません。「裏付けられた原因を安全に修正または検証できない」として `ABORT` へ進んでください。この行き先は、ほかの `fix_machine_gate_*` と同じ ABORT の規則を使います。
 
 互換性を壊す変更を意図して入れる場合は、takt のタスクの中では扱いません。先に `main` の `buf.yaml` を変える PR を、レビューを通してマージする必要があります。方針は比較元から読むので、同じ PR の中で方針を緩めても効きません。
 
@@ -249,7 +291,8 @@ Chrome は、DNS で引ける名前への `http` の遷移を `https` へ上げ�
 - `GATE_MAKE_TARGETS` に `"proto_breaking": "proto-breaking"` を足します。
 - `MACHINE_GATE_COMMANDS` に、§5.1 の2つのコマンドの全文を足します。
 - 関数名 `check_machine_gate_five_checks` と、メッセージの「6検査」を、数に依らない名前と言い回しに直します。
-- `repo_gate_test.py` に、8つのうち1つを欠いた場合、コマンドを変えた場合、成功の条件から1つ外した場合に落ちる試験を足します。
+- `loop_monitors` の `cycle: [machine_gate]` の `ignore_steps` が、すべての `fix_machine_gate_<名前>` を含むことを検査します。
+- `repo_gate_test.py` に、8つのうち1つを欠いた場合、コマンドを変えた場合、成功の条件から1つ外した場合、`ignore_steps` から修正の手順を1つ外した場合に落ちる試験を足します。
 
 ### 5.4 共有 TAKT が止まっている間の確かめ方
 
@@ -259,7 +302,11 @@ Chrome は、DNS で引ける名前への `http` の遷移を `https` へ上げ�
 2. **コマンドの再現**：takt のタスクのクローンと同じ条件を手で作り、machine_gate の `proto_breaking` と `e2e` のコマンドの全文をそのクローンで流します。手順は次の通りです。
    1. `git clone --no-local <作業ツリー> <一時ディレクトリ>/clone` でクローンし、`git -C <一時ディレクトリ>/clone remote remove origin` で `origin` を消す。
    2. `.takt/workflows/taktdash-change.yaml` から `as: proto_breaking` と `as: e2e` の `command` を読み、クローンの直下で `bash -c` に渡す（重い処理なので `heavy-queue run --` で包む）。
-   3. 互換の変更のブランチで両方が 0 で終わることと、破壊的変更のブランチで `proto_breaking` が 0 以外で終わり、出力に buf の規則が出ることを、実装の PR の本文に記録する。
+   3. 次の4つの場合を流し、結果を実装の PR の本文に記録する。
+      - 互換の変更をコミットしたブランチ：`proto_breaking` と `e2e` が 0 で終わる。
+      - 破壊的変更をコミットしたブランチ：`proto_breaking` が 0 以外で終わり、出力に buf の規則が出る。
+      - 破壊的変更を**コミットせずに**作業ツリーに置いた状態（takt の machine_gate と同じ状態）：`proto_breaking` が 0 以外で終わり、出力に buf の規則が出る。手順 2 の穴の回帰を見る場合で、これが通れば関門は takt の中で働いていない。
+      - `main` と proto の外のファイルだけが衝突するブランチに、破壊的変更を置いた状態：`NG:` で止まらず、buf の規則が出て 0 以外で終わる。
 3. **CI の実測**：§6 の通り、同じ方針と同じスクリプトが CI で失敗と成功を出すことを実測します。
 
 共有 TAKT が再開したあと、最初の taktdash-change の run の `machine_gate` の記録で、8つの検査が流れたことを確かめます。これは実装の PR の完了条件には入れず、再開後の確認として #177 に記録します。
@@ -281,9 +328,18 @@ Chrome は、DNS で引ける名前への `http` の遷移を `https` へ上げ�
 3. draft の PR を開く（本文は `Refs #177`、検証の専用であることを書く）。
 4. 次の3つを観測し、run の URL とログの行を #177 に記録する。
    - `done` の最初に失敗した手順が「Check proto compatibility」で、終了コードが 100 である。
-   - その出力に `FIELD_NO_DELETE`・`FIELD_SAME_NAME`（または `FIELD_SAME_TYPE`）・`FIELD_SAME_TYPE`・`RPC_NO_DELETE` がそろっている。
+   - その出力に、変更ごとに次の規則がそろっている。4つを1つのコミットに入れるので、buf の各行の `message`（フィールドの番号と名前、RPC の名前）で、どの変更がどの規則を出したかを対応づけて記録する。
+
+     | 変更 | 対象 | 出るはずの規則 |
+     | --- | --- | --- |
+     | フィールドの削除 | `Server.name`（2） | `FIELD_NO_DELETE` |
+     | フィールド番号の再利用 | `Server.kind`（3）→ `int32 cores = 3` | `FIELD_SAME_NAME`・`FIELD_SAME_JSON_NAME`・`FIELD_SAME_TYPE` |
+     | 型の変更 | `Server.connected`（4）`bool` → `string` | `FIELD_SAME_TYPE` |
+     | RPC の削除 | `TaktDashService.ListGoalRegistrationProposals` | `RPC_NO_DELETE` |
+
+     `FIELD_SAME_TYPE` は再利用と型の変更の両方で出るので、規則の名前だけでなく `message` の番号（3 と 4）で区別する。この対応は §2.5 の 1b で手元で確かめた。
    - `Proto policy` の行の `policy_revision` が PR の base（`main`）の SHA である。
-5. 同じブランチの手元で `make proto-breaking` を流し、0 以外で終わって同じ規則が出ることを記録する（make を通すので終了コードは 2 になる。§5.4 の 2 も、このブランチで流す）。
+5. 同じブランチの手元で `make proto-breaking` を流し、0 以外で終わって同じ規則が出ることを記録する（make を通すので終了コードは 2 になる）。続けて、同じ4つの変更を `main` の上で**コミットせずに**置いた作業ツリーでも流し、同じ結果になることを記録する。§5.4 の 2 の4つの場合も、このとき流す。
 6. 記録したら PR を閉じ、ブランチを消す。
 
 `e2e`・`quint-mbt` などがあわせて落ちても、観測は 4 の3点で判断します。
@@ -356,7 +412,8 @@ aislop の検査の範囲（`scripts/aislop-accepted.json` の `scope.paths`）�
 
 ## 9. 決めたことと残る危険
 
-- **手元でも試験マージを `main` の先端と比べる**：CI は試験マージを base の先端と比べ、方針も base の先端から読みます。手元では `git merge-tree --write-tree` で同じ試験マージを作り、比較元も方針も `main` の先端にします。takt のクローンの `HEAD` だけを分岐点と比べる形は、`main` 側の変更との組み合わせを見落とすので採りません。
+- **手元でも作業ツリーの試験マージを `main` の先端と比べる**：CI は試験マージを base の先端と比べ、方針も base の先端から読みます。手元では、未コミットの変更を含む作業ツリーを一時の index でコミットにし、`git merge-tree --write-tree` で同じ試験マージを作り、比較元も方針も `main` の先端にします。takt の中ではタスクの変更が未コミットなので、`HEAD` だけを比べる形は採りません。分岐点と比べる形と、作業ツリーの `proto/` をそのまま比べる形も、§3.3 の理由で採りません。
+- **衝突は `proto/` の下だけを止める**：proto と関係の無い衝突では止めず、試験マージの `proto/` で比べます。
 - **CI の「Check proto compatibility」は変えない**：信頼の起点を `make done` と `npm ci` の前に置く #544 の構成を保ち、版の一致は repo-gate で検査します。
 - **e2e を `make done` に入れない**：CI では `e2e` ジョブが別に流すので、`make done` に入れると CI で2回流れます。machine_gate には、`make done` とは別の検査として入れます。
 - **危険：machine_gate の所要時間**：e2e で1周が15分から25分ほど延びます。修正の周回が3周に達すると `loop_monitors` の判定が入るので、周回の上限は今のままにします。
