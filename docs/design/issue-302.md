@@ -170,7 +170,7 @@ GET /repos/j5ik2o/takt-dash/actions/runs/<run の id>/attempts/<試行の番号>
 3. `cargo build --locked -p takt-dash-backend --target-dir releases/<SHA>/target` を流す。
 4. `npm --prefix frontend/web ci` と `npm --prefix frontend/web run build` を流す。prod-check の e2e を流すときは `npm --prefix e2e ci` も流す。
 5. `git -C releases/<SHA> rev-parse HEAD` が候補の SHA と一致し、`codesign -v` がバイナリを通し、`.next/BUILD_ID` があることを確かめる。
-6. `data` と `taktdash.config.json` のリンクを `shared/` へ向けて作る。
+6. `data` と `taktdash.config.json` のリンクを `shared/` へ向けて作る。`taktdash.config.json` は `.gitignore` にあるが、`data` は無い。そこで、すべての worktree が共有する `repo.git/info/exclude` に `/data` と `/taktdash.config.json` を書き、リンクが未追跡のファイルとして `git status` に出ないようにする。`data/` のように末尾に `/` を付けた形は、ディレクトリへのリンクに当たらないので使わない。
 
 build のどこかで落ちたら、そのディレクトリを捨てて終わります。動いている版にもジョブにも触りません。build の重い処理は、この機械の決まりに合わせて `heavy-queue run --` で包めるよう、包むコマンドを引数で渡せるようにします。
 
@@ -180,11 +180,18 @@ build のどこかで落ちたら、そのディレクトリを捨てて終わ�
 
 1. 段を `Ready` にし、候補と戻し先（いまの `current`）を書く。
 2. Web、backend の順に `launchctl bootout` する。`bootout` はジョブが終わるまで待つ（backend は `ExitTimeOut` の 25 秒が上限）。読み込まれていないジョブは飛ばす。
-3. 止まったあとの DB を `state/backups/<UTC>-<戻し先の SHA>/` へ退避する。SQLite は `sqlite3 <DB> ".backup <退避先>"` で、`taktdash.sqlite` と `activity-views.sqlite` を写す。それぞれの sha256 を `manifest.json` に書く。`activity-authority.json` も調べのために写すが、戻しでは使わない（§6.2）。写し終えたら段を `Stopped` にする。
+3. 止まったあとの DB を `state/backups/<UTC>-<戻し先の SHA>/` へ退避する。SQLite は `sqlite3 <DB> ".backup <退避先>"` で、`taktdash.sqlite` と `activity-views.sqlite` を写す。どちらも WAL のモードで動いているが、`.backup` は `-wal` の中身も読み、副ファイルを持たない1つのファイルとして書き出す。それぞれの sha256 を `manifest.json` に書く。`activity-authority.json` も調べのために写すが、戻しでは使わない（§6.2）。写し終えたら段を `Stopped` にする。
 4. `~/local/takt-dash-app` のリンクを候補へ付け替える（§4.1）。
-5. backend を `~/local/takt-dash-app/scripts/deploy-backend.sh --label com.ideoplus.taktdash-backend --skip-build` で起こす。このスクリプトは `bootstrap` のあと3秒、最初の pid のまま動き続けることを確かめる。
-6. Web を `launchctl bootstrap` で起こす。`kickstart -k` は使わない。`kickstart` は launchd が覚えている前の設定のまま起こし直すため、plist を読み直す `bootstrap` に揃える。
-7. 段を `Verifying` にし、後の確認の期限（§5.2）を書く。
+5. backend、Web の順に、下の「ジョブの起こし直し」で起こす。
+6. 段を `Verifying` にし、`current` を候補に書き換え、後の確認の期限（§5.2）を書く。
+
+ジョブの起こし直しは、ジョブがいま読み込まれていてもいなくても、同じ結果になるように作ります。手順の途中で落ちて流し直したときに、読み込み済みのジョブへの `bootstrap` が失敗して先へ進めなくなることを防ぐためです。
+
+1. `launchctl print gui/<uid>/<ラベル>` でジョブが読み込まれていれば、`launchctl bootout` で止める。
+2. `launchctl bootstrap gui/<uid> <plist>` で読み直す。失敗したら 1 秒おいて 10 回まで繰り返す。
+3. 3 秒のあいだ、最初の pid のまま動き続け、`last exit code` が `(never exited)` であることを確かめる。
+
+backend は `~/local/takt-dash-app/scripts/deploy-backend.sh --label com.ideoplus.taktdash-backend --skip-build` で起こします。このスクリプトは、上の 1〜3 に加えて、plist の実行ファイルがリンクの先のバイナリであることも確かめます。Web は、`deploy.py` の中で同じ 1〜3 を行います。`kickstart -k` は使いません。`kickstart` は launchd が覚えている前の設定のまま起こし直すため、plist を読み直す `bootstrap` に揃えます。
 
 止めてから起こすまでの間、本番は応答しません。止まっている時間は、`bootout` の待ちと退避と起動の合計で、§9.2 の予行で測ります。
 
@@ -236,11 +243,12 @@ build は数分かかるので、前の確認は build のあと、止める直�
 
 1. 段を `RollingBack` にし、候補を `rejected` に書く。
 2. Web、backend の順に `bootout` する。
-3. 新しい版が書いた DB を `state/backups/<UTC>-failed-<候補の SHA>/` へ移す。人があとで行を取り出せるように残す（いまの `data/rollback-20261124-item117` と同じ考え）。
-4. §4.3 の手順 3 で退避した2つの SQLite を `shared/data/` へ戻し、`manifest.json` の sha256 と一致することを確かめる。`activity-authority.json` は戻さない（§6.2）。
-5. `~/local/takt-dash-app` のリンクを戻し先へ付け替える。
-6. backend と Web を §4.3 の手順 5・6 と同じ形で起こす。段を `RollbackVerifying` にする。
-7. 戻し先の SHA を基準に、§5.2 と同じ期限で prod-check を流す。合格したら段を `Idle` にし、戻したことを報告に書く。
+3. 新しい版が書いた2つの SQLite を、本体と `-wal` と `-shm` の副ファイルをまとめて `state/backups/<UTC>-failed-<候補の SHA>/` へ移す。人があとで行を取り出せるように残す（いまの `data/rollback-20261124-item117` と同じ考え）。
+4. `shared/data/` に、2つの SQLite の本体と `-wal` と `-shm` が1つも残っていないことを確かめる。副ファイルが残ったまま退避を戻すと、開いたときに新しい版の書き込みが退避の上に重ねて適用されるか、ファイルが壊れる。
+5. §4.3 の手順 3 で退避した2つの SQLite を `shared/data/` へ写し、ジョブを起こす前に、`manifest.json` の sha256 と一致することを確かめる。`activity-authority.json` は戻さない（§6.2）。
+6. `~/local/takt-dash-app` のリンクを戻し先へ付け替える。
+7. backend、Web の順に、§4.3 の「ジョブの起こし直し」で起こす。段を `RollbackVerifying` にし、`current` を戻し先に書き換える。
+8. 戻し先の SHA を基準に、§5.2 と同じ期限で prod-check を流す。合格したら段を `Idle` にし、戻したことを報告に書く。
 
 戻し先のディレクトリは、新しい版が後の確認を通るまで消しません。版のディレクトリの片づけは、後の確認に合格したあとだけ行い、`current` と戻し先の2つと、`rejected` の直近1つを残します。
 
@@ -282,9 +290,9 @@ build は数分かかるので、前の確認は build のあと、止める直�
 | `Building` | 候補のディレクトリを消して、build からやり直す |
 | `Built` | 反映の前の確認からやり直す |
 | `Ready` | 止めて退避するところからやり直す（読み込まれていないジョブの `bootout` は飛ばし、退避は上書きする） |
-| `Stopped` | リンクの付け替えと起動からやり直す（付け替え先が同じならリンクは変わらない） |
+| `Stopped` | リンクの付け替えと起動からやり直す（付け替え先が同じならリンクは変わらない。起動は §4.3 の「ジョブの起こし直し」なので、読み込み済みのジョブでも進める） |
 | `Verifying` | 期限が残っていれば確認を続け、過ぎていれば最後の結果で決める |
-| `RollingBack` | 止めるところから戻しをやり直す（DB の戻しは sha256 を照合してから上書きする） |
+| `RollingBack` | 止めるところから戻しをやり直す（移し終えた副ファイルは移し先にあるので飛ばし、DB は写し直してから sha256 を照合する） |
 | `RollbackVerifying` | 戻したあとの確認を続ける |
 | `Halted` | 何もせず、`resolve` を待つ |
 
@@ -300,10 +308,19 @@ build は数分かかるので、前の確認は build のあと、止める直�
 
 スクリプトは、始めるときに次を確かめ、合わなければ何もせずに止まります。
 
-- `~/local/takt-dash-app` がリンクで、向き先が状態ファイルの `current` の版のディレクトリである。
-- そのディレクトリの HEAD が `current` の SHA で、作業ツリーに変更が無い（`git status --porcelain` が空）。
+- `~/local/takt-dash-app` がリンクで、向き先が、状態ファイルの段から決まる版のディレクトリのどれかである（下の表）。
+- そのディレクトリの HEAD がその版の SHA で、作業ツリーに変更が無い（`git status --porcelain` が空）。§4.2 の手順 6 のリンクは `info/exclude` に書いてあるので、ここには出ない。
 
-手での修正（§3.3）が入った本番を、スクリプトが上書きしたり、戻し先にしたりしないためです。
+| 段 | リンクの向き先として受け入れる版 |
+| --- | --- |
+| `Idle`・`Building`・`Built` | `current` |
+| `Ready` | `previous`（`Ready` で書いた、切り替えの前の `current`） |
+| `Stopped` | `previous` か `cand`（付け替えの前に落ちたか、後に落ちたか） |
+| `Verifying` | `cand` |
+| `RollingBack` | `cand` か `previous`（戻しの付け替えの前に落ちたか、後に落ちたか） |
+| `RollbackVerifying`・`Halted` | `previous` |
+
+付け替えの途中で落ちた起動を、手での修正と取り違えずに続けるためです。表に無い向き先や、変更のある作業ツリーは、手での修正（§3.3）が入ったものとみなします。そうした本番を、スクリプトが上書きしたり、戻し先にしたりしないためです。
 
 ---
 
@@ -329,6 +346,7 @@ CI では、`specs/quint/ci-specs.json` の `quint` ジョブと、`specs/quint/
 
 - 一時ディレクトリで、`os.replace` がディレクトリへのリンクを原子的に置き換え、向き先の中へ移さないことを確かめました（`current -> r1` を `current -> r2` に置き換え、`readlink` が `r2` を返した）。
 - 一時ディレクトリで、`git clone --bare` が `origin/main` を作らないことと、`git init --bare` に取得の refspec `+refs/heads/main:refs/remotes/origin/main` を足すと、bare のリポジトリからも、そこから作った worktree からも `origin/main` が読めることを確かめました（§4.2）。
+- 一時ディレクトリの worktree で、`shared/` へのリンク `data` が `git status --porcelain` に `?? data` と出ることと、`info/exclude` の `/data/` では消えず、`/data` で消えることを確かめました（§4.2 の手順 6）。
 - GitHub の check-runs が、失敗・取り消し・成功の SHA で §3.2 の判定に要る値を返すことを確かめました（§2.3）。
 - モデルの結果は §8 のとおりです。
 
@@ -340,7 +358,10 @@ CI では、`specs/quint/ci-specs.json` の `quint` ジョブと、`specs/quint/
    - 候補の選び方：§2.3 の実際の応答（`43b284b` の失敗、`c6fca7c` の取り消し、`608a1b8` の成功）を写した fixture で、赤と取り消しと CI 中と API の失敗を候補にしないことを確かめる。
    - 各段で落ちたときのやり直しが §7.1 の表のとおりに進むこと（launchd と prod-check を差し替えた一時ディレクトリで、段ごとにスクリプトを止めて流し直す）。
    - 戻しで、リンクが戻し先を指し、DB の sha256 が退避と一致することを確かめる。
-   - §7.3 の、手で直した本番で止まることを確かめる。
+   - §7.3 の、手で直した本番で止まることを確かめる。段ごとに、表の向き先なら続け、表に無い向き先なら止まることも確かめる。
+   - `-wal` と `-shm` が残った `shared/data/` から戻すとき、副ファイルを移してから退避を写すことを確かめる。
+   - Web と backend のジョブが読み込み済みのまま `Stopped` から流し直しても、`Verifying` まで進むことを確かめる。
+   - 新しく作った版のディレクトリで、`git status --porcelain` が空であることを確かめる。
    - prod-check の `--expect-commit` の試験（`tools/prod-check/prod_check_test.py`）。
 2. **MBT**（`make quint-mbt`）：§8 のハーネスで、モデルの跡とスクリプトの振る舞いが一致することを確かめる。
 3. **予行**（本番と同じ機械で、本番と並べた別の一式）
