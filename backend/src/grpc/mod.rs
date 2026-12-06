@@ -74,6 +74,11 @@ use crate::{
 const RECENT_EVENTS_LIMIT: usize = 20;
 /// GetActivity が返す出来事の一覧の件数。proto に指定がないため設計で決めます。
 const ACTIVITY_EVENTS_LIMIT: usize = 100;
+// 保持期限の外でも残す件数が一覧の上限を下回ると、掃除のあとに一覧が欠ける。
+const _: () = assert!(
+  crate::activity::RETAINED_RECENT_EVENTS >= RECENT_EVENTS_LIMIT
+    && crate::activity::RETAINED_RECENT_EVENTS >= ACTIVITY_EVENTS_LIMIT
+);
 /// WatchState の送信元タスクとストリームの間のバッファの大きさ。
 const WATCH_CHANNEL_CAPACITY: usize = 16;
 /// 要求のある WatchState の送信元タスクとストリームの間のバッファの大きさ（設計 D7）。
