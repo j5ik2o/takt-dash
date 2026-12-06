@@ -3,8 +3,9 @@
 import os
 import shutil
 import time
+from types import SimpleNamespace
 
-from deploy_engine import JOBS_START_ORDER, JOBS_STOP_ORDER, NeedsHuman, make_release_links, wait_until_pass
+from deploy_engine import JOBS_START_ORDER, JOBS_STOP_ORDER, Engine, NeedsHuman, make_release_links, wait_until_pass
 from deploy_state import CONFIG_NAME, DB_NAMES, State, save_state
 
 
@@ -28,7 +29,7 @@ def control_backup(host, old_dir, now, extra_files=()):
 
 
 def migrate(layout, host, sha, old_dir=None, deadline_sec=300, interval_sec=30, extra_backup_files=(), log=print):
-    """移行する。合格すれば状態ファイルを current = sha で作り True を返す。落ちたら元へ戻して False を返す。"""
+    """移行する。合格すれば状態ファイルを current = 40 桁の SHA で作り True を返す。落ちたら元へ戻して False を返す。"""
     old_dir = os.path.abspath(old_dir or layout.app_link)
     pre = old_dir + ".pre-302"
     if os.path.exists(layout.state_file):
@@ -45,6 +46,10 @@ def migrate(layout, host, sha, old_dir=None, deadline_sec=300, interval_sec=30, 
 
     host.init_repo()
     host.fetch()
+    full = host.resolve_sha(sha)
+    if not full:
+        raise NeedsHuman("%s を main のコミットとして読めません" % sha)
+    sha = full
     d = layout.release(sha)
     if not os.path.isdir(d):
         host.create_release(sha, d, old_dir)
@@ -54,33 +59,52 @@ def migrate(layout, host, sha, old_dir=None, deadline_sec=300, interval_sec=30, 
     os.makedirs(layout.shared, exist_ok=True)
     os.makedirs(layout.state_dir, exist_ok=True)
 
-    for job in JOBS_STOP_ORDER:
-        host.bootout(job)
     moves = [(os.path.join(old_dir, "data"), layout.shared_data),
              (os.path.join(old_dir, CONFIG_NAME), layout.shared_config)]
-    for src, dst in moves:
-        os.rename(src, dst)
-    make_release_links(layout, d)
-    os.rename(old_dir, pre)
-    os.symlink(d, layout.app_link)
-
-    ok = all(os.path.isfile(os.path.join(layout.shared_data, n)) for n in DB_NAMES)
-    if ok:
-        ok = host.restart_backend() and host.restart_web()
-    if ok:
-        ok = wait_until_pass(host, sha, host.now() + deadline_sec, interval_sec)
+    for job in JOBS_STOP_ORDER:
+        host.bootout(job)
+    plan = SimpleNamespace(sha=sha, release=d, old_dir=old_dir, pre=pre, moves=moves,
+                           deadline_sec=deadline_sec, interval_sec=interval_sec)
+    try:
+        ok = switch_to_release(layout, host, plan, log)
+    except Exception as e:
+        log("移行の途中で失敗しました（%r）。元の配置先へ戻します" % (e,))
+        ok = False
     if ok:
         save_state(layout.state_file, State(phase="Idle", current=sha, verified=[sha]))
         log("移行しました: %s（前の配置先は %s）" % (sha, pre))
         return True
+    undo(layout, host, plan)
+    return False
 
-    log("移行のあとの確認に落ちたので、元の配置先へ戻します")
+
+def switch_to_release(layout, host, plan, log):
+    """data と設定を shared へ移し、版のディレクトリの確かめを通ったらリンクへ替えて起こし、確かめる。"""
+    for src, dst in plan.moves:
+        os.rename(src, dst)
+    make_release_links(layout, plan.release)
+    problems = Engine(layout, host, State(current=plan.sha)).release_dir_problems(plan.sha)
+    problems += [n for n in DB_NAMES if not os.path.isfile(os.path.join(layout.shared_data, n))]
+    if problems:
+        log("版のディレクトリの確かめに落ちました: " + "；".join(problems))
+        return False
+    os.rename(plan.old_dir, plan.pre)
+    os.symlink(plan.release, layout.app_link)
+    if not (host.restart_backend() and host.restart_web()):
+        return False
+    return wait_until_pass(host, plan.sha, host.now() + plan.deadline_sec, plan.interval_sec)
+
+
+def undo(layout, host, plan):
+    """どこまで進んだかによらず、元の配置先へ戻して起こす。"""
     for job in JOBS_STOP_ORDER:
         host.bootout(job)
-    os.remove(layout.app_link)
-    os.rename(pre, old_dir)
-    for src, dst in moves:
-        os.rename(dst, src)
+    if os.path.islink(layout.app_link):
+        os.remove(layout.app_link)
+    if os.path.isdir(plan.pre) and not os.path.exists(plan.old_dir):
+        os.rename(plan.pre, plan.old_dir)
+    for src, dst in plan.moves:
+        if os.path.lexists(dst) and not os.path.lexists(src):
+            os.rename(dst, src)
     for job in JOBS_START_ORDER:
         (host.restart_backend if job == "backend" else host.restart_web)()
-    return False

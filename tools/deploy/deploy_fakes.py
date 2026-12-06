@@ -53,7 +53,7 @@ class FakeHost:
         self.calls = []
         self.crash_at = {}
         self.ci_unknown = False
-        self.restart_fail = False
+        self.start_fail = set()  # 起動で落ちる版
         self.plists = {}
 
 
@@ -78,6 +78,10 @@ class FakeHost:
 
     def first_parent(self, limit):
         return list(reversed(self.commits[:self.tip + 1]))[:limit]
+
+    def resolve_sha(self, sha):
+        found = [c for c in self.commits[:self.tip + 1] if c.startswith(sha)]
+        return found[0] if len(found) == 1 else None
 
     def is_ancestor(self, a, b):
         return a in self.commits and b in self.commits and self.rank(a) <= self.rank(b)
@@ -139,9 +143,10 @@ class FakeHost:
         self.loaded[job] = False
 
     def _start(self, job):
-        if self.restart_fail:
-            return False
         version = self.layout.link_target_sha() or self.release_head(self.layout.app_link)
+        if version in self.start_fail:
+            self.jobs[job] = None
+            return False
         self.jobs[job] = version
         self.loaded[job] = True
         if job == "backend" and version in self.commits:

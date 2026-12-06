@@ -43,5 +43,6 @@ def deploy_state_note(deploy_dir, state_path):
         note += "出ていない main のコミットのうち、戻した版は %s。" % "、".join(back)
     others = len(pending) - len(back)
     if others > 0:
-        note += "ほかの %d 件は、CI が赤いか、CI 中か、まだ反映していない版です。" % others
+        note += ("ほかの %d 件は、CI が赤いか、CI 中か、まだ反映していない版です"
+                 "（prod-check は GitHub を読まないので、この3つは分けません）。" % others)
     return note

@@ -220,7 +220,7 @@ class Engine:
         return "continue"
 
     def backup_dbs(self, backup):
-        os.makedirs(backup, exist_ok=True)
+        os.makedirs(backup, mode=0o700, exist_ok=True)
         manifest = {}
         for name in DB_NAMES:
             src = os.path.join(self.layout.shared_data, name)
@@ -234,10 +234,12 @@ class Engine:
             finally:
                 target.close()
                 source.close()
+            os.chmod(dst, 0o600)  # backend は DB の本体を 0600 にする（backend/src/activity.rs）
             manifest[name] = sha256_file(dst)
         authority = os.path.join(self.layout.shared_data, AUTHORITY_NAME)
         if os.path.exists(authority):
             shutil.copy2(authority, os.path.join(backup, AUTHORITY_NAME))
+            os.chmod(os.path.join(backup, AUTHORITY_NAME), 0o600)
         with open(os.path.join(backup, "manifest.json"), "w", encoding="utf-8") as f:
             json.dump(manifest, f, indent=2, sort_keys=True)
 
@@ -248,13 +250,18 @@ class Engine:
         return all(self.host.job_running(job) for job in JOBS_START_ORDER)
 
     def start_jobs(self):
+        """DB の本体を確かめてから、backend・Web の順に起こす。起きなければ偽を返す。
+
+        DB の本体が無いときは、空の DB で起きるのを防ぐため、段を変えずに人へ渡す（§4.3 の手順 5）。
+        """
         problems = self.db_problems()
         if problems:
             raise NeedsHuman("DB の本体の確かめに落ちました: " + "；".join(problems))
-        if not self.host.restart_backend():
-            raise NeedsHuman("backend を起こせませんでした")
-        if not self.host.restart_web():
-            raise NeedsHuman("Web を起こせませんでした")
+        for job, restart in (("backend", self.host.restart_backend), ("web", self.host.restart_web)):
+            if not restart():
+                self.log("%s を起こせませんでした" % job)
+                return False
+        return True
 
     def on_Stopped(self):
         s = self.state
@@ -268,8 +275,12 @@ class Engine:
             if problems:
                 return self.fall_back_to_previous(problems)
             swap_link(self.layout.app_link, self.layout.release(s.cand))
-        if not self.all_jobs_running():
-            self.start_jobs()
+        if not self.all_jobs_running() and not self.start_jobs():
+            # 起動で落ちる候補は、後の確認の期限を待たずに戻す。
+            self.log("候補 %s が起動しないので、前の版 %s へ戻します" % (s.cand, s.previous))
+            rejected = s.rejected + ([s.cand] if s.cand not in s.rejected else [])
+            self.save(phase="RollingBack", current=s.cand, rejected=rejected, restored=False)
+            return "continue"
         self.save(phase="Verifying", current=s.cand, deadline=self.host.now() + self.deadline_sec)
         return "continue"
 
@@ -279,7 +290,10 @@ class Engine:
         prev_problems = self.release_dir_problems(prev) + self.db_problems()
         if prev_problems:
             raise NeedsHuman("戻し先の確かめにも落ちました: " + "；".join(prev_problems))
-        self.start_jobs()
+        if not self.start_jobs():
+            self.log("戻し先の版 %s も起動しません。人へ渡します" % prev)
+            self.save(phase="Halted")
+            return "halted"
         self.host.remove_release(self.layout.release(self.state.cand))
         self.save(phase="Idle", cand="")
         return "aborted"
@@ -320,7 +334,10 @@ class Engine:
             self.restore_dbs()
             self.save(restored=True)
             swap_link(self.layout.app_link, self.layout.release(s.previous))
-        self.start_jobs()
+        if not self.start_jobs():
+            self.log("戻し先の版 %s が起動しません。人へ渡します" % s.previous)
+            self.save(phase="Halted", current=s.previous)
+            return "halted"
         self.save(phase="RollbackVerifying", current=s.previous, deadline=self.host.now() + self.deadline_sec)
         return "continue"
 
@@ -349,6 +366,7 @@ class Engine:
             dst = os.path.join(self.layout.shared_data, name)
             tmp = dst + ".restore"
             shutil.copy2(os.path.join(backup, name), tmp)
+            os.chmod(tmp, 0o600)
             os.replace(tmp, dst)
             if sha256_file(dst) != manifest.get(name):
                 raise NeedsHuman("戻した %s の sha256 が退避と一致しません" % name)

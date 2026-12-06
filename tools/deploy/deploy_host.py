@@ -63,6 +63,14 @@ class RealHost:
                            check=True)
         return r.stdout.split()
 
+    def resolve_sha(self, sha):
+        """短い SHA も、origin/main に含まれるコミットの 40 桁の SHA にする。読めなければ None。"""
+        r = self._repo_git("rev-parse", "--verify", "--quiet", sha + "^{commit}")
+        full = r.stdout.strip()
+        if r.returncode != 0 or not full or not self.is_ancestor(full, "refs/remotes/origin/main"):
+            return None
+        return full
+
     def is_ancestor(self, a, b):
         return self._repo_git("merge-base", "--is-ancestor", a, b).returncode == 0
 

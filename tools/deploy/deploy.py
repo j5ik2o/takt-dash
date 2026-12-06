@@ -3,13 +3,13 @@
 
 設計: docs/design/issue-302.md
 
-使い方:
-    python3 tools/deploy/deploy.py run --base-url http://127.0.0.1:3000 \\
-        --base-url http://<LAN の IP>:3000 --base-url http://<VPN の IP>:3000
+使い方（共通の引数は、サブコマンドより前に書く）:
+    python3 tools/deploy/deploy.py --base-url http://127.0.0.1:3000 \\
+        --base-url http://<LAN の IP>:3000 --base-url http://<VPN の IP>:3000 run
     python3 tools/deploy/deploy.py status
-    python3 tools/deploy/deploy.py resolve --base-url ...      # Halted を確かめてから Idle に戻す
+    python3 tools/deploy/deploy.py --base-url ... resolve      # Halted を確かめてから Idle に戻す
     python3 tools/deploy/deploy.py unreject <SHA>              # 戻した版をもう一度候補にする
-    python3 tools/deploy/deploy.py migrate --sha <SHA> --base-url ...   # §10 の移行（1回だけ）
+    python3 tools/deploy/deploy.py --base-url ... migrate --sha <SHA>   # §10 の移行（1回だけ）
 
 終了コード: 0 = 反映した、または反映する版が無い。1 = 後の確認に落ちて前の版へ戻した。
 2 = 反映をやめた（前の確認・build・権威の記録の形式）。本番には触っていない。
@@ -85,6 +85,9 @@ class Report:
 
 def command(args, layout, host, report):
     """ロックの中で1つのサブコマンドを流し、終了コードを返す。"""
+    if args.command in ("run", "resolve", "migrate") and not args.base_url:
+        report("--base-url を少なくとも1つ渡してください（127.0.0.1・LAN の IP・VPN の IP）")
+        return 3
     if args.command == "migrate":
         return 0 if migrate(layout, host, args.sha, deadline_sec=args.deadline, interval_sec=args.interval,
                             extra_backup_files=list(host.plists.values()), log=report) else 3
@@ -98,9 +101,6 @@ def command(args, layout, host, report):
         save_state(layout.state_file, state)
         report("戻した版の一覧から外しました: %s" % args.sha)
         return 0
-    if not args.base_url:
-        report("--base-url を少なくとも1つ渡してください（127.0.0.1・LAN の IP・VPN の IP）")
-        return 3
     if args.command == "resolve":
         if state.phase != "Halted":
             report("段が Halted ではありません（%s）" % state.phase)

@@ -202,6 +202,43 @@ class DeployTest(WorldTest):
         self.assertEqual(st.rejected, [])
         self.assertEqual(st.phase, "Idle")
 
+    def test_candidate_that_does_not_start_is_rolled_back(self):
+        self.host.ci[self.c[2]] = SUCCESS
+        self.host.start_fail.add(self.c[2])
+        self.assertEqual(self.engine().run(), "rolled_back")
+        st = load_state(self.layout.state_file)
+        self.assertEqual((st.phase, st.current, st.rejected), ("Idle", self.c[0], [self.c[2]]))
+        self.assertEqual(self.host.jobs, {"web": self.c[0], "backend": self.c[0]})
+        self.assertEqual(self.db_version(), 0)
+
+    def test_previous_that_does_not_start_halts(self):
+        self.host.ci[self.c[2]] = SUCCESS
+        self.host.start_fail.update({self.c[2], self.c[0]})
+        self.assertEqual(self.engine().run(), "halted")
+        st = load_state(self.layout.state_file)
+        self.assertEqual((st.phase, st.current), ("Halted", self.c[0]))
+        self.assertEqual(self.layout.link_target_sha(), self.c[0])
+
+    def test_fallback_to_previous_that_does_not_start_halts(self):
+        self.host.ci[self.c[1]] = SUCCESS
+        eng = self.engine()
+        while eng.state.phase != "Stopped":
+            eng.step()
+        os.remove(os.path.join(self.layout.release(self.c[1]), "data"))
+        self.host.start_fail.add(self.c[0])
+        self.assertEqual(eng.step(), "halted")
+        self.assertEqual(self.engine().startup_problems(), [])
+
+    def test_backup_and_restored_dbs_are_owner_only(self):
+        self.host.ci[self.c[2]] = SUCCESS
+        self.host.healthy[self.c[2]] = False
+        self.assertEqual(self.engine().run(), "rolled_back")
+        st = load_state(self.layout.state_file)
+        for name in DB_NAMES:
+            self.assertEqual(os.stat(os.path.join(st.backup_dir, name)).st_mode & 0o777, 0o600)
+            self.assertEqual(os.stat(os.path.join(self.layout.shared_data, name)).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(st.backup_dir).st_mode & 0o777, 0o700)
+
     def test_wal_and_shm_are_moved_before_restore(self):
         self.host.ci[self.c[2]] = SUCCESS
         self.host.healthy[self.c[2]] = False
@@ -276,12 +313,6 @@ class ResumeTest(WorldTest):
         while eng.state.phase != phase:
             eng.step()
         return eng
-
-    def test_loaded_jobs_at_stopped_still_reach_verifying(self):
-        self.host.ci[self.c[1]] = SUCCESS
-        self.advance_to("Stopped")
-        self.host.loaded = {"web": True, "backend": True}
-        self.assertEqual(self.engine().run(), "done")
 
     def test_reboot_at_stopped_before_swap_retakes_backup(self):
         self.host.ci[self.c[1]] = SUCCESS
@@ -440,6 +471,28 @@ class MigrateTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.layout.state_file))
         self.assertTrue(self.host.job_running("backend"))
 
+    def test_short_sha_is_resolved_to_the_full_sha(self):
+        self.assertTrue(migrate(self.layout, self.host, self.sha[:7], log=lambda line: None))
+        self.assertEqual(load_state(self.layout.state_file).current, self.sha)
+        self.assertEqual(self.layout.link_target_sha(), self.sha)
+        self.assertIsNone(self.host.resolve_sha("zzzzzzz"))
+
+    def test_exception_midway_is_undone(self):
+        self.host.crash_at["restart_backend"] = 1
+        self.assertFalse(migrate(self.layout, self.host, self.sha, log=lambda line: None))
+        self.assertFalse(os.path.islink(self.layout.app_link))
+        self.assertTrue(os.path.isfile(os.path.join(self.layout.app_link, "data", DB_NAMES[0])))
+        self.assertFalse(os.path.exists(self.layout.app_link + ".pre-302"))
+        self.assertEqual(self.host.jobs, {"web": "deploy-merge", "backend": "deploy-merge"})
+
+    def test_release_check_failure_is_undone_before_the_link(self):
+        self.host.bad_codesign.add(self.sha)
+        self.assertFalse(migrate(self.layout, self.host, self.sha, log=lambda line: None))
+        self.assertEqual(self.host.calls.count("restart_backend"), 1)  # 元へ戻すときの1回だけ
+        self.assertEqual(self.host.jobs, {"web": "deploy-merge", "backend": "deploy-merge"})
+        self.assertTrue(os.path.isfile(os.path.join(self.layout.app_link, "taktdash.config.json")))
+        self.assertFalse(os.path.exists(self.layout.state_file))
+
     def test_build_failure_does_not_touch_production(self):
         self.host.build_fail.add(self.sha)
         with self.assertRaises(NeedsHuman):
@@ -454,6 +507,9 @@ class CommandTest(WorldTest):
 
     def test_run_without_base_url_needs_human(self):
         self.assertEqual(command(self.args("run"), self.layout, self.host, self.logs.append), 3)
+        self.assertEqual(command(self.args("migrate", "--sha", self.c[1]), self.layout, self.host,
+                                 self.logs.append), 3)
+        self.assertNotIn("bootout", self.host.calls)
 
     def test_run_exit_codes(self):
         self.host.ci[self.c[1]] = SUCCESS
@@ -520,6 +576,41 @@ class RealHostTest(unittest.TestCase):
         self.assertIn("/attempts/1/jobs", gh.call_args_list[1].args[0])
         with unittest.mock.patch.object(host, "_gh_json", return_value=None):
             self.assertEqual(host.ci_status("608"), UNKNOWN)
+
+    def restart_web(self, printed, bootstrap_codes):
+        host = self.host([])
+        host.plists = {"web": "/p/web.plist"}
+        codes = iter(bootstrap_codes)
+        calls = []
+
+        def fake_run(args, **_):
+            calls.append(args[:2])
+            rc = next(codes) if args[1] == "bootstrap" else 0
+            return subprocess.CompletedProcess(args, rc, stdout="", stderr="")
+        with unittest.mock.patch("deploy_host.subprocess.run", side_effect=fake_run), \
+                unittest.mock.patch("deploy_host.time.sleep"), \
+                unittest.mock.patch.object(host, "_print", side_effect=printed):
+            return host.restart_web(), calls
+
+    RUNNING = "\tpid = 10\n\tlast exit code = (never exited)\n"
+
+    def test_restart_web_boots_out_a_loaded_job_first(self):
+        ok, calls = self.restart_web(["loaded", self.RUNNING, self.RUNNING], [0])
+        self.assertTrue(ok)
+        self.assertEqual(calls, [["launchctl", "bootout"], ["launchctl", "bootstrap"]])
+
+    def test_restart_web_retries_bootstrap(self):
+        ok, calls = self.restart_web([None, self.RUNNING, self.RUNNING], [5, 5, 0])
+        self.assertTrue(ok)
+        self.assertEqual(calls.count(["launchctl", "bootstrap"]), 3)
+        ok, _ = self.restart_web([None], [5] * 10)
+        self.assertFalse(ok)
+
+    def test_restart_web_rejects_a_changed_pid_or_an_exit(self):
+        changed = "\tpid = 11\n\tlast exit code = (never exited)\n"
+        self.assertFalse(self.restart_web([None, self.RUNNING, changed], [0])[0])
+        exited = "\tpid = 10\n\tlast exit code = 78\n"
+        self.assertFalse(self.restart_web([None, self.RUNNING, exited], [0])[0])
 
     def test_job_running_reads_the_pid(self):
         host = self.host([])
