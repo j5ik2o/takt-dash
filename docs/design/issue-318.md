@@ -8,7 +8,7 @@
 
 | 指摘 | 残りの作業 | この設計の提案 | Quint |
 | --- | --- | --- | --- |
-| A-12 | 保持期限が無い | JST の暦日で 30 日分を残し、backend の起動時と 1 時間ごとに古い行を消す。各プロジェクトの最新の接続の出来事は消さない | 要らない |
+| A-12 | 保持期限が無い | JST の暦日で 30 日分を残し、backend の起動時と 1 時間ごとに古い行を消す。各プロジェクトの最新の接続の出来事は消さない。出来事の一覧は期限内だけを出す | 要らない |
 | A-13 | until が文字列 | 不採用。Buf の互換性検査の下では、その場で enum にできない | 要らない |
 | R13 | .takt のパスが設定に無い | 要件 2.4 から「ログを読む .takt のパス」を外し、takt の既定の置き場だけを読むと書く | 要らない |
 | P1 | 展開用ブランチだけのテスト差分 | 解消済み。2 ファイルは main の版に揃った（展開用ブランチの変更は捨てた）。作業は無い | 要らない |
@@ -48,7 +48,8 @@
 `now` を含む JST の日と、その前の 29 日（合わせて 30 日）の出来事を残す。
 
 - 7 日は短すぎる。`recent_events` の一覧は 100 件を出すが、直近 7 日の行は 102 行しかない。出来事の少ない週が続くと、一覧が 100 件に満たなくなる。
-- 30 日なら、写しでは 2022 行で、一覧はいつも埋まる。日次集計（7 日）と完了タスク数（24 時間）は範囲の内側に余裕をもって入る。
+- 30 日なら、写しでは 2022 行あり、今の量なら一覧は 100 件で埋まる。ただし「いつも」ではない。量が減れば 30 日でも埋まらない。疎な合成の標本で期限内だけを数えると、100 件の一覧は 72 件から 45 件、別の標本では 100 件から 23 件に減った（項目 2069）。量が減ったときに一覧が 100 件に満たなくなることは認める。
+- 日次集計（7 日）と完了タスク数（24 時間）は範囲の内側に余裕をもって入る。
 - 障害を調べるとき、前の週や前の月の出来事を SQLite から直接引ける。A-12 の点検も本番の写しの 14 日分を使った。
 - 日数は定数（`ACTIVITY_RETENTION_DAYS = 30`）で持ち、設定項目にはしない。変えたい人が今いないため。
 
@@ -56,9 +57,28 @@
 
 ### 消さない行：各プロジェクトの最新の接続の出来事
 
-`last_connection_event` には時刻の範囲が無い。ある (サーバー, プロジェクト) の最新の接続の出来事が 30 日より前の「切断」のとき（30 日以上つながらないまま）、それを消すと、再起動の後の `seed_connection_baseline`（`poller.rs:516`）が「履歴なし」と読み、同じ障害の切断をもう一度記録する。`specs/quint/poller-event-recording` の `atMostOnce`（切断を検出した回数より多く記録しない）に反する。
+`last_connection_event` には時刻の範囲が無い。ある (サーバー, プロジェクト) の最新の接続の出来事が 30 日より前の「切断」のとき（30 日以上つながらないまま）、それを消すと、再起動の後の `seed_connection_baseline`（`poller.rs:515`）が「履歴なし」と読み、同じ障害の切断をもう一度記録する。`specs/quint/poller-event-recording` の `atMostOnce`（切断を検出した回数より多く記録しない）に反する。
 
 そこで、`(server_id, project)` ごとに、`kind IN ('connection_lost', 'connection_restored')` の行のうち `ORDER BY occurred_at DESC, id DESC` で先頭の 1 行は、古くても消さない。並べ方は `last_connection_event` と同じにする。最新が「復帰」の行も残す。復帰と「履歴なし」は `seed_connection_baseline` で同じ扱いだが、残すと「掃除の前後で `last_connection_event` の結果が変わらない」と一言で言え、テストもそれを直接見られる。残る行はプロジェクトあたり 1 行だけなので、量は増えない。
+
+### 出来事の一覧：期限内だけを出す
+
+`recent_events`（`activity.rs:239`）には時刻の範囲が無い。上の例外で残した期限外の接続の出来事も、`ORDER BY occurred_at DESC, id DESC LIMIT n` で並ぶ。出来事の少ない時期が続くと、10 月の切断や復帰が 30 日以内の行と並んで一覧に出る（レビューで、作業用の SQLite に設計の DELETE を流して確かめた）。今の本番の量では、上位 100 件に期限外の行は無い。
+
+項目 2069 は「期限内だけを出す」と「最新 100 件も残して出す」の 2 つを比べた。この設計の形（期限内と、各組の最新の接続の出来事）は比べていない。表示の方針は項目 2067 で決めることになっている。選べる形は次の 2 つ。
+
+| 形 | 一覧に出るもの | 変更 |
+| --- | --- | --- |
+| 期限内だけを出す（提案） | `cutoff` 以後の出来事だけ | `recent_events` に `now` を渡し、`occurred_at >= cutoff` を足す |
+| 期限外の接続の出来事も出す | 期限内と、各組の最新の接続の出来事 | なし |
+
+期限内だけを出す形を提案する。
+
+- 一覧の中身が「30 日分」の一言で言える。期限外の接続の出来事は、再起動の後の照合（`last_connection_event`）のために残す内部の行で、一覧に見せるためのものではない。
+- 一覧の結果が、掃除の前後で同じになる（下の R3）。掃除は 1 時間ごとなので、絞らないと、同じ時刻に引いた一覧が掃除の前か後かで変わる。
+- 条件は `occurred_at` の範囲なので、索引 `events_occurred_at` で読める。
+
+呼び手は `grpc/mod.rs:437`（`GetProjects`、20 件）と `467`（`GetActivity`、100 件）で、どちらも同じ関数の中に `now` がある。`cutoff` は掃除と同じ関数で作る。項目 2067 で「期限外の接続の出来事も出す」と決めた場合は、`recent_events` を変えず、R3 から一覧を外し、一覧の例のテストの期待を「出る」に変える。
 
 ### 消す処理の形
 
@@ -105,7 +125,8 @@ WHERE occurred_at < ?1
 
 - R1: `B` のうち `occurred_at >= cutoff` の行は、すべて `A` に同じ id と同じ内容で残る。
 - R2: `B` のうち `occurred_at < cutoff` の行は、各 (サーバー, プロジェクト) の最新の接続の出来事を除いて、`A` に無い。最新の接続の出来事は残る。
-- R3: どの (サーバー, プロジェクト) でも、`last_connection_event` の結果は前後で同じ。`daily_summaries(now)`、`today_counts_by_server(now)`、`completed_tasks_since(p, now - 24h)` の結果も前後で同じ（R1 から従う）。
+- R3: どの (サーバー, プロジェクト) でも、`last_connection_event` の結果は前後で同じ。`daily_summaries(now)`、`today_counts_by_server(now)`、`completed_tasks_since(p, now - 24h)`、`recent_events(20, now)`、`recent_events(100, now)` の結果も前後で同じ（R1 と、一覧を `cutoff` で絞ることから従う）。
+- R5: `recent_events(n, now)` は `occurred_at < cutoff` の行を返さない。期限外に残した接続の出来事も返さない。
 - R4: 同じ `now` で 2 回呼ぶと、2 回目は 0 行を消す。`now1 <= now2` の順に呼んだ結果は、`now2` で 1 回呼んだ結果と同じ。
 
 ### 壊しうる入力
@@ -119,15 +140,18 @@ WHERE occurred_at < ?1
 | 同じ時刻の接続の出来事が 2 行 | id の大きい方が残る（`last_connection_event` と同じ） | 性質のテスト（同じ時刻を生成） |
 | サーバーが空の出来事（backend の起動） | ほかの行と同じく、古ければ消える | 性質のテスト |
 | `now` より新しい行（時計のずれ） | `cutoff` より新しいので残る | 性質のテスト |
+| 期限外に残した接続の出来事と、期限内の行が少ないとき | 一覧に出ない（R5）。一覧は 100 件に満たない | 例のテスト、性質のテスト |
 | 空のテーブル | 0 行を消す | 例のテスト |
 | 時計が先へ跳ぶ | 跳んだ先の `now` で消す。戻せない | 扱わない。`Utc::now()` を信じる |
 
 ### テスト
 
 - `backend/tests/activity_retention_test.rs`（新規）
-  - 性質（proptest、256 件）: `now` と出来事の集まり（0〜60 件）を生成し、ファイルの SQLite に `record_all` で書く。時刻は `now` の 40 日前〜1 日後で、半分ほどを `cutoff` の前後（-1 ms、0、+1 ms）に寄せる。サーバーは空を含む 3 つ、プロジェクトは 2 つ、種類は接続の 2 種類を多めに 15 種類から選ぶ。別の接続で全行を読み、R1・R2 で期待する残りの行を Rust で計算する。`purge_expired(now)` の後の全行と比べ、消した行の数も比べる。続けて R3（`last_connection_event` と 3 つの集計が前後で同じ）と R4（2 回目は 0 行）を確かめる。
-  - 例のテスト: `cutoff` ちょうどは残り 1 ms 前は消える。30 日より前の切断が掃除の後も `last_connection_event` に出る。空のテーブルで 0 行。
-- 掃除の仕事のテスト（`tokio::time::pause` を使う）: 古い行を書いて仕事を始めると、すぐ消える。もう一度古い行を書いて 1 時間進めると消える。停止の合図で仕事が終わる。`purge_expired` が失敗する store（読み取り専用で開いたファイルなど）でも、仕事は止まらず次の刻みで呼ぶ。
+  - 性質（proptest、256 件）: `now` と出来事の集まり（0〜60 件）を生成し、ファイルの SQLite に `record_all` で書く。時刻は `now` の 40 日前〜1 日後で、半分ほどを `cutoff` の前後（-1 ms、0、+1 ms）に寄せる。サーバーは空を含む 3 つ、プロジェクトは 2 つ、種類は接続の 2 種類を多めに 15 種類から選ぶ。別の接続で全行を読み、R1・R2 で期待する残りの行を Rust で計算する。`purge_expired(now)` の後の全行と比べ、消した行の数も比べる。続けて R3（`last_connection_event`、3 つの集計、`recent_events(20, now)` と `recent_events(100, now)` が前後で同じ）、R4（2 回目は 0 行）、R5（一覧に `cutoff` より前の行が無い）を確かめる。
+  - 例のテスト: `cutoff` ちょうどは残り 1 ms 前は消える。30 日より前の切断が掃除の後も `last_connection_event` に出る。その切断は `recent_events(100, now)` に出ず、期限内の行が 3 行なら一覧は 3 件になる。空のテーブルで 0 行。
+- 掃除の仕事のテスト（`tokio::time::pause` を使う）: 古い行を書いて仕事を始めると、すぐ消える。もう一度古い行を書いて 1 時間進めると消える。停止の合図で仕事が終わる。`purge_expired` が失敗しても、仕事は止まらず次の刻みで呼ぶ。
+  - 失敗のさせ方は trigger にする。ファイルの store を開いた後、別の接続で `CREATE TRIGGER fail_purge BEFORE DELETE ON events BEGIN SELECT RAISE(ABORT, 'purge blocked'); END` を作ると、DELETE は必ず失敗する。古い行が残り、仕事が続いていることを確かめた後、`DROP TRIGGER fail_purge` で戻し、1 時間進めると消えることを確かめる。
+  - 読み取り専用のファイルでは失敗させない。`ActivityStore::open`（`activity.rs:122`）は読み書きで開いた直後に本体のファイルの権限を 0600 に変え、WAL の設定とスキーマの用意を流す（`activity.rs:126-133`）ので、読み取り専用のファイルを渡しても `open` で失敗するか、権限が戻されて DELETE が通る。
 
 ### 要件の文書の変更
 
@@ -169,6 +193,7 @@ enum にするには、番号 7 を足し、番号 5 をずっと残すしかな
 
 - enum にすると、同じ意味の欄が 2 つになる。backend は「7 だけ」「5 だけ」「両方で一致」「両方で食い違い」「どちらも空」を分けて扱うことになり、今より状態が増える。番号 5 は `FILE` の下では消せないので、この 2 本立ては終わらない。
 - 得るものが小さい。値の誤りは backend が境界で断る（誤動作しない、と issue 自身が書いている）。web は 1 か所の固定の値をテストで守り、CLI は型から文字列を作る。enum で防げる綴りの誤りは、もう防げている。
+- 番号 5 の型をその場で変えると、Buf が無くても壊れる。`string` はワイヤの上で長さ付き（wire type 2）、enum は varint（wire type 0）で、形式が違う。この要求を復号するのは backend（prost）だけで、prost は wire type の合わない欄を復号の失敗として扱う。web と backend の版がずれる間は、古い web が長さ付きで送っても、新しい web が varint で送っても、相手の版の backend が要求全体を断る。Buf の結果は、この壊れ方を CI で止めている。
 - proto のコメント（`taktdash.proto:902`）に、取りうる値と意味が書いてある。
 
 採る場合の形も書いておく。番号 7 に `MergeUntil until_kind`（`MERGE_UNTIL_UNSPECIFIED = 0`、`PREPARE = 1`、`MERGE = 2`）を足し、番号 5 に `[deprecated = true]` を付ける。backend は 7 が指定されていれば 7 を使い、無ければ 5 を読む。両方あって食い違えば `invalid_argument`。7 が `UNSPECIFIED` で 5 も空、または未知の値なら、今と同じく `invalid_argument`。展開の順は backend を先にする。古い web が 5 だけを送っても backend が読めるので、web と backend の版がずれる間も壊れない。web と CLI は 7 だけを送るよう変える。書き込みの台帳（`grpc/write_ledger.rs:147`）は要求の符号化をそのまま比べる。台帳は backend のメモリ上にあり、backend を動かしたまま web だけを展開すると残る。その間に、古い web が番号 5 で送った要求を、新しい web が同じ `idempotency_key` で番号 7 で再送すると、符号化が違うので「別の内容」として断られる。最初の書き込みが成功していた場合、利用者が新しい鍵で操作し直すと二重になるおそれがある。そこで、採る場合は、backend の `ApproveGoalMerge`（`grpc/mod.rs:994`）が台帳へ渡す前に要求を正規化する。5 と 7 から `MergeUntil` を決め、7 にその値を入れ、5 を空にした要求を台帳の `request` に渡す。こうすると、5 で送っても 7 で送っても、同じ鍵の同じ操作は同じ符号化になる。この正規化も、enum にすると増える仕事の 1 つになる。
@@ -199,6 +224,8 @@ taktDash は 2 だけを許す。1 で別の場所を指したプロジェクト
 
 本番の設定の 5 プロジェクト（takt、takt-dash、modern-ddd-book、fraktor-ng-rs、ddd-principles）で、`.takt/config.yaml` と `.takt/home/config.yaml` を読んだ。`worktree_dir` を有効にしているのは modern-ddd-book だけで、値は `<cwd>/../takt-worktrees` と同じ場所だった。5 つとも `<cwd>/../takt-worktrees` があり、2 の置き場を使っている。
 
+ただし、既定と違う置き場が使われた時期はあった。modern-ddd-book の `.takt/tasks.yaml` には、`worktree_path` が `/Users/j5ik2o/takt-worktrees/...` の完了したタスクが 3 件ある（2026-11-13〜14 に作ったもの）。そのディレクトリは今は無い。今の設定がすべて既定という結論は変わらないが、`worktree_dir` を一時的に変えることは実際に起きる。下の「必要になったら `worktreesRoot` を足す」は、これが繰り返されたときの判断材料にする。
+
 ### 提案：要件から「.takt のパス」を外す
 
 設定項目は足さない。
@@ -209,7 +236,7 @@ taktDash は 2 だけを許す。1 で別の場所を指したプロジェクト
 
 要件 2.4 の最後の段落を次のように改める（実装の PR で直す。コードは変えない）。
 
-> プロジェクトとサーバーの対応・各プロジェクトの cwd・読み取り間隔・異常判定の閾値も同じ設定ファイルに持つ。.takt は各プロジェクトの cwd の直下の `.takt` とし、worktree の置き場は takt の既定（`<cwd>/../takt-worktrees`）とする。takt の `worktree_dir` で別の置き場を使うプロジェクトでは、worktree で動いた run を読めない。
+> プロジェクトとサーバーの対応・各プロジェクトの cwd・読み取り間隔・異常判定の閾値も同じ設定ファイルに持つ。.takt は各プロジェクトの cwd の直下の `.takt` とし、worktree の置き場は takt の既定（`<cwd>/../takt-worktrees`）とする。takt の `worktree_dir` で別の置き場を使うプロジェクトと、`<cwd>/..` に書けず takt が `<cwd>/.takt/worktrees` を使うプロジェクトでは、worktree で動いた run を読めない。
 
 ### Quint
 
@@ -235,7 +262,8 @@ taktDash は 2 だけを許す。1 で別の場所を指したプロジェクト
 
 ## 実装の PR の範囲
 
-- A-12: `ActivityStore::purge_expired`、`main.rs` の掃除の仕事、`backend/tests/activity_retention_test.rs`、`docs/requirements.md` 2.4 の段落の追加。
+- A-12: `ActivityStore::purge_expired`、`recent_events` への `now` と `cutoff` の条件の追加、`main.rs` の掃除の仕事、`backend/tests/activity_retention_test.rs`、`docs/requirements.md` 2.4 の段落の追加。
+- A-12: `docs/rollback.md:9` の「`events` テーブルは削除も期限も持ちません。」を直す。実装の後は事実と違うため。直した文は「`events` テーブルは、JST の暦日で 30 日より古い行を消す（各組の最新の接続の出来事を除く）。新しい種類の行も、30 日を過ぎるまでは残る。」のように、戻すときに新しい種類の行を消す必要が今も残ることを保つ。
 - R13: `docs/requirements.md` 2.4 の最後の段落の書き換え。
 - A-13、P1: 変更なし。A-13 を採るとオーナーが決めた場合は、上の「採る場合の形」で別の PR にする。
 
