@@ -155,4 +155,12 @@ module fixedTest {
       .then(start(1)).then(finishLeaked(1))
       .then(readStale("pr42")).then(commitStale("pr42")).then(claim(2)).then(markRunning(2))
       .expect(staleLockRecovered and safety)
+
+  // 持ち主の親が死んで子が残る間に来た --pipeline は、待たずに拒否される（子が終わるまで取り戻さない）。
+  run pipelineRefusedWhileOrphanedTest =
+    initWith(run3(Queue, "A", "pr42", Pipeline, "B", "pr42"))
+      .then(claim(1)).then(markRunning(1)).then(crash(1))
+      .expect(orphansBlockRecovery and not(holderDead(runs, targetLock, "pr42")))
+      .then(refusePipeline(2))
+      .expect(pipelineRefused and safety)
 }

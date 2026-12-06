@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # runTargetExclusion.qnt の不変条件と到達条件が恒真でないことと、各 action に届くことを確かめる（issue #336）。
 # (a) 原本の `fixed` が `safety` に違反せず、12 の到達条件がどれも 1 本以上の跡で起きること、
-#     筋書きテスト（currentTest 4 件・currentConcurrentTest 1 件・fixedTest 12 件）がすべて通ること、
+#     筋書きテスト（currentTest 4 件・currentConcurrentTest 1 件・fixedTest 13 件）がすべて通ること、
 #     修正前の `current`・`currentConcurrent` が経路ごとの重なりの不変条件に違反し、
 #     `current`（concurrency: 1）が親の生きている run どうしの同じチェックアウトの重なりには違反しないことを確かめる。
 # (b) 1 行だけを置き換えた変異を `fixed` で流し、狙った不変条件で `[violation]` が出ること（I 変異 10）と、
@@ -36,7 +36,7 @@ work="${T:?}/w"
 
 witnesses=(twoTargetsConcurrently twoTargetsInOneCheckout reacquiredAfterCrash pipelineRefused queueWaitsForTarget staleLockRecovered claimAbandonedReleased claimInProgressBlocksOthers leakedThenCrashedRecovered forceFailedHolderKept orphansBlockRecovery staleReadOutdated)
 actions=(start claim markRunning abandonClaim refusePipeline finish finishLeaked forceFail crash reapOrphans crashLeaked recover readStale commitStale)
-tests=("currentTest:4" "currentConcurrentTest:1" "fixedTest:12")
+tests=("currentTest:4" "currentConcurrentTest:1" "fixedTest:13")
 current_violations=("current:noOverlapViaPipeline" "current:noOverlapAcrossCheckouts" "current:noOverlapInOneCheckout" "currentConcurrent:noOverlapInOneCheckout")
 # 修正前でも違反しないはずの組（concurrency: 1 は、親が生きている run どうしの同じチェックアウトの重なりを防ぐ）。
 current_holds=("current:noLiveOverlapInOneCheckout")
@@ -220,7 +220,12 @@ for n in "$traces" "$count_traces"; do
   mkdir -p "$work/count"
   if "$quint" run "$spec" --main=fixed --max-steps="$steps" --max-samples="$n" --n-traces="$n" \
     --mbt --out-itf="$work/count/t_{seq}.itf.json" --seed="$seed" >"$work/log" 2>&1; then
-    echo "OK（検査の大きさ、$steps 手）: $(python3 -I "$counter" "$work/count")"
+    if size=$(python3 -I "$counter" "$work/count"); then
+      echo "OK（検査の大きさ、$steps 手）: $size"
+    else
+      echo "NG（跡の状態を数えられない）: 検査の大きさ $n 本"
+      failed=1
+    fi
   else
     echo "NG（--mbt の跡を書き出せない）: 検査の大きさ $n 本"
     failed=1

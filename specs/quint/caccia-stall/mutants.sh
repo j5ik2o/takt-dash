@@ -200,7 +200,12 @@ for n in "$traces" "$count_traces"; do
   mkdir -p "$work/count"
   if "$quint" run "$spec" --main=fixed --max-steps="$steps" --max-samples="$n" --n-traces="$n" \
     --mbt --out-itf="$work/count/t_{seq}.itf.json" --seed="$seed" >"$work/log" 2>&1; then
-    echo "OK（検査の大きさ、$steps 手）: $(python3 -I "$counter" "$work/count")"
+    if size=$(python3 -I "$counter" "$work/count"); then
+      echo "OK（検査の大きさ、$steps 手）: $size"
+    else
+      echo "NG（跡の状態を数えられない）: 検査の大きさ $n 本"
+      failed=1
+    fi
   else
     echo "NG（--mbt の跡を書き出せない）: 検査の大きさ $n 本"
     failed=1

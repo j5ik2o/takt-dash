@@ -9,7 +9,7 @@
 //   running にし、記録を running に書き換える。
 // - 持ち主は終わるとき、記録を finished に書き換えてからロックを消す。finished は持ち主だけが書く
 //   終わりの印で、そのあと持ち主は記録に触れない。
-// - 取り戻すのは、(a) 持ち主のプロセスグループが死に絶えたとき、(b) 記録が finished のとき（消し忘れ）。
+// - 取り戻すのは、(a) 持ち主の親のプロセスと記録した子がすべて死んだとき、(b) 記録が finished のとき（消し忘れ）。
 //   (b) は記録を読み、消す前に同じ持ち主の finished のままかを確かめ直す。タスクストアは読まない
 //   （takt list の force-fail は、プロセスを止めずにストアのタスクを failed にするため）。
 module runTargetExclusion {
@@ -28,7 +28,7 @@ module runTargetExclusion {
   type Entry = Queue | Pipeline
   // Claiming は、キューの取り出しが対象のロックを取ったが、タスクストアではまだ pending の間。
   // Orphaned は、実行の親のプロセスは死んだが、子のプロセス（エージェントの CLI・git push）が残りうる間。
-  // Crashed は、プロセスグループがすべて死んだあと。
+  // Crashed は、親と記録した子がすべて死んだあと。
   type Status = Pending | Claiming | Running | Done | Orphaned | Crashed | Refused
   // storeFailed は、タスクストアの見え方：takt list の force-fail で failed にされたか。
   type Run = { entry: Entry, checkout: str, target: str, status: Status, storeFailed: bool }
@@ -79,7 +79,11 @@ module runTargetExclusion {
   pure def holderAlive(rs: int -> Run, lock: str -> int, t: str): bool =
     lock.get(t) != FREE and active(rs.get(lock.get(t)))
 
-  // (a) 持ち主のプロセスグループがすべて死んでいる。
+  // 対象のロックがあり、すぐには取り戻せない（持ち主が生きているか、親が死んで子が残る）。
+  pure def holderBlocks(rs: int -> Run, lock: str -> int, t: str): bool =
+    lock.get(t) != FREE and (active(rs.get(lock.get(t))) or rs.get(lock.get(t)).status == Orphaned)
+
+  // (a) 持ち主の親と記録した子がすべて死んでいる。
   pure def holderDead(rs: int -> Run, lock: str -> int, t: str): bool =
     lock.get(t) != FREE and rs.get(lock.get(t)).status == Crashed
 
@@ -164,12 +168,13 @@ module runTargetExclusion {
     leakedDead' = leakedDead,
   }
 
-  // 修正後の --pipeline は、生きている run が対象のロックを持っていれば拒否して終わる。
+  // 修正後の --pipeline は、対象のロックが取れなければ拒否して終わる。持ち主が生きているか、
+  // 親が死んで子が残る（(a) でまだ取り戻せない）ときである。
   action refusePipeline(s: int): bool = all {
     FIXED,
     runs.get(s).status == Pending,
     runs.get(s).entry == Pipeline,
-    holderAlive(runs, targetLock, runs.get(s).target),
+    holderBlocks(runs, targetLock, runs.get(s).target),
     runs' = withStatus(runs, s, Refused),
     targetLock' = targetLock,
     lockState' = lockState,
@@ -241,7 +246,7 @@ module runTargetExclusion {
     leakedDead' = leakedDead,
   }
 
-  // 残っていた子のプロセスがすべて終わり、プロセスグループが死に絶える。
+  // 残っていた子のプロセスがすべて終わる（記録の無い子が残りうるときは、人が確かめてから）。
   action reapOrphans(s: int): bool = all {
     runs.get(s).status == Orphaned,
     runs' = withStatus(runs, s, Crashed),
@@ -270,7 +275,7 @@ module runTargetExclusion {
     leakedDead' = leakedDead.union(Set(s)),
   }
 
-  // (a) 持ち主のプロセスグループが死に絶えたロックを取り戻す（記録の状態は問わない）。
+  // (a) 持ち主の親と記録した子がすべて死んだロックを取り戻す（記録の状態は問わない）。
   action recover(t: str): bool = all {
     FIXED,
     holderDead(runs, targetLock, t),
@@ -386,7 +391,7 @@ module runTargetExclusion {
     })
 
   // ロックの持ち主は、その対象の run で、動いているか、取り出しの途中か、親が死んだか、
-  // プロセスグループが死に絶えて (a) の取り戻し待ちか、終わりの印を書いて (b) の取り戻し待ちである。
+  // 親と子がすべて死んで (a) の取り戻し待ちか、終わりの印を書いて (b) の取り戻し待ちである。
   val lockHolderValid: bool =
     TARGETS.forall(t => targetLock.get(t) != FREE implies {
       val r = runs.get(targetLock.get(t))
