@@ -66,18 +66,18 @@
 
 ```sql
 DELETE FROM events
-WHERE occurred_at < ?cutoff
+WHERE occurred_at < ?1
   AND id NOT IN (
     SELECT id FROM (
       SELECT id, ROW_NUMBER() OVER (
         PARTITION BY server_id, project ORDER BY occurred_at DESC, id DESC
       ) AS rank
-      FROM events WHERE kind IN (?lost, ?restored)
+      FROM events WHERE kind IN (?2, ?3)
     ) WHERE rank = 1
   )
 ```
 
-- `cutoff` は `format_timestamp` で文字列にして束縛する。保存している値と同じ書式にするため（理由は [issue-318-a12.md](issue-318-a12.md) の「同じ結果になる理由」）。
+- `?1` は `cutoff`、`?2` と `?3` は `connection_lost` と `connection_restored`（`EventKind::as_str`）。`cutoff` は `format_timestamp` で文字列にして束縛する。保存している値と同じ書式にするため（理由は [issue-318-a12.md](issue-318-a12.md) の「同じ結果になる理由」）。
 - 窓関数は、同梱の SQLite（rusqlite 0.41 の `bundled`）で使える。文の形（窓関数か、`GROUP BY` と `MAX` か）は実装に任せる。テストは消えた行と残った行だけを見る。
 - 本番の写しの複製で、`cutoff` を 2026-11-24T15:00:00.000Z（JST 11-25 の 0 時）にして流した。1784 行を消し、`cutoff` より古い行は 16 行（各組の最新の接続の出来事）だけ残った。`cutoff` 以後の行は 1 行も減らず、全組の `last_connection_event` に当たる行は前後で同じだった。外側の条件は `SEARCH events USING COVERING INDEX events_occurred_at (occurred_at<?)` で、索引で範囲を絞る。
 - 接続の出来事を選ぶ内側の問い合わせは、kind の索引が無いので表を読む。残る行は 30 日分（写しで 2000 行ほど）で、1 時間に 1 回なので索引は足さない。
@@ -171,7 +171,7 @@ enum にするには、番号 7 を足し、番号 5 をずっと残すしかな
 - 得るものが小さい。値の誤りは backend が境界で断る（誤動作しない、と issue 自身が書いている）。web は 1 か所の固定の値をテストで守り、CLI は型から文字列を作る。enum で防げる綴りの誤りは、もう防げている。
 - proto のコメント（`taktdash.proto:902`）に、取りうる値と意味が書いてある。
 
-採る場合の形も書いておく。番号 7 に `MergeUntil until_kind`（`MERGE_UNTIL_UNSPECIFIED = 0`、`PREPARE = 1`、`MERGE = 2`）を足し、番号 5 に `[deprecated = true]` を付ける。backend は 7 が指定されていれば 7 を使い、無ければ 5 を読む。両方あって食い違えば `invalid_argument`。7 が `UNSPECIFIED` で 5 も空、または未知の値なら、今と同じく `invalid_argument`。展開の順は backend を先にする。古い web が 5 だけを送っても backend が読めるので、web と backend の版がずれる間も壊れない。web と CLI は 7 だけを送るよう変える。書き込みの台帳（`grpc/write_ledger.rs:147`）は要求の符号化をそのまま比べるので、同じ鍵で 5 と 7 を混ぜた再送は「別の内容」として断られる。台帳はメモリ上で、版をまたいで残らないため、実害は無い。
+採る場合の形も書いておく。番号 7 に `MergeUntil until_kind`（`MERGE_UNTIL_UNSPECIFIED = 0`、`PREPARE = 1`、`MERGE = 2`）を足し、番号 5 に `[deprecated = true]` を付ける。backend は 7 が指定されていれば 7 を使い、無ければ 5 を読む。両方あって食い違えば `invalid_argument`。7 が `UNSPECIFIED` で 5 も空、または未知の値なら、今と同じく `invalid_argument`。展開の順は backend を先にする。古い web が 5 だけを送っても backend が読めるので、web と backend の版がずれる間も壊れない。web と CLI は 7 だけを送るよう変える。書き込みの台帳（`grpc/write_ledger.rs:147`）は要求の符号化をそのまま比べる。台帳は backend のメモリ上にあり、backend を動かしたまま web だけを展開すると残る。その間に、古い web が番号 5 で送った要求を、新しい web が同じ `idempotency_key` で番号 7 で再送すると、符号化が違うので「別の内容」として断られる。最初の書き込みが成功していた場合、利用者が新しい鍵で操作し直すと二重になるおそれがある。そこで、採る場合は、backend の `ApproveGoalMerge`（`grpc/mod.rs:994`）が台帳へ渡す前に要求を正規化する。5 と 7 から `MergeUntil` を決め、7 にその値を入れ、5 を空にした要求を台帳の `request` に渡す。こうすると、5 で送っても 7 で送っても、同じ鍵の同じ操作は同じ符号化になる。この正規化も、enum にすると増える仕事の 1 つになる。
 
 ### Quint
 
@@ -227,7 +227,7 @@ taktDash は 2 だけを許す。1 で別の場所を指したプロジェクト
 
 ### 範囲の外として残すこと
 
-展開用ブランチは今も main とは別のマージコミットで、`.takt/` の下の 35 ファイルが main と違う（takt のワークフロー、ファセット、`config.yaml` など）。issue の「本番は main と同じコミットから動かす」は、`.takt/` について満たしていない。これはアプリのコードでもテストでもなく、展開場所で takt を動かすための設定で、P1 の指摘（テスト 2 ファイル）とは別の問題になる。#318 では扱わない。直すなら、展開の手順（展開用ブランチを使い続けるか、main を直接展開するか）を決める別の issue で扱う。
+展開用ブランチは今も main とは別のマージコミットで、`.takt/` の下の 35 ファイルが main と違う（takt のワークフロー、ファセット、`config.yaml` など）。issue の「本番は main と同じコミットから動かす」は、`.takt/` について満たしていない。これはアプリのコードでもテストでもなく、展開場所で takt を動かすための設定で、P1 の指摘（テスト 2 ファイル）とは別の問題になる。#318 では扱わない。直すなら、展開の手順（展開用ブランチを使い続けるか、main を直接展開するか）を決める別の issue で扱う。この別の issue は、#318 を閉じる前に起こし、#318 から参照する（下の「実装の PR の範囲」）。
 
 ### Quint
 
@@ -239,7 +239,7 @@ taktDash は 2 だけを許す。1 で別の場所を指したプロジェクト
 - R13: `docs/requirements.md` 2.4 の最後の段落の書き換え。
 - A-13、P1: 変更なし。A-13 を採るとオーナーが決めた場合は、上の「採る場合の形」で別の PR にする。
 
-A-12 の実装の PR は、#318 を閉じる（`Closes #318`）。A-13 を採らず、P1 が解消済みで、R13 が要件の文書の変更で終わるため。
+A-12 の実装の PR は、#318 を閉じる（`Closes #318`）。A-13 を採らず、P1 が解消済みで、R13 が要件の文書の変更で終わるため。ただし、その前に、展開用ブランチの `.takt/` の差分を追う issue を起こし、#318 のコメントからリンクする。issue の「本番は main と同じコミットから動かす」はまだ満たしていないので、追う先の無いまま #318 を閉じない。
 
 ## 範囲の外
 
