@@ -18,14 +18,18 @@
 
 - 実行のロックの置き場所（`join(cwd, '.takt')`）と、`--pipeline` がロックもタスクストアも通らないこと、Caccia が前の周と照らし合わせないことは変わらない（ソースと fixture の両方）。
 - 取り出しの関数が増えた。`claimNextTasks` に加えて、worker pool の `claimTask`（`builtinProjectRuntime.ts`）と、保存した PR merge の clone を持つタスク向けの `claimTasksForClaimedClones`（`claimTasks.ts`）がある。`claimNextTasks` と `claimTask` は同じ `claimPendingTasksForClaim` を通り、どの取り出しの関数も対象の照合（`findActiveTaskTargetConflict`）を呼ばない。fixture が流したのは `claimNextTasks` だけである。
-- 取り出しを通らずに、タスクを running にするか、リモートのブランチに書く入口がほかに5つある（行番号は `f7bb769`）。
+- 取り出しを通らずに、タスクを running にするか、リモートのブランチに書く入口がほかに9つある（行番号は `f7bb769`）。
   - 直接の `takt merge <PR>`：`merge/index.ts` 256 行の `executePrWorkflow` が `startPrMergeTask`（`taskLifecycleService.ts` 180 行）で running の merge のタスクを直接作り、そのまま動かす。
   - `takt list` の push：`taskPullRequestActions.ts` 102–137 行の `publishExistingPrMergeTask` が、保存した merge のタスクのワークツリーから push する。
   - worker pool の remote claim：`remoteTaskLifecycle.ts` 270–300 行の `RemoteTaskLifecycle.claim`。`owner_pid` は null で、`task.branch`（無ければ `takt/remote-<execution_id>`）を使う。worker は別のマシンで動きうる。
   - Web の central worker：`centralStateRepository.ts` 1809 行の `adoptVerified` と `central-worker.ts` 195–240 行。`task.branch` を使う。
   - 取り出しのときブランチが決まっていないキューのタスク（issue のタスクなど）：ブランチはクローンを作るときに決まる（`clone.ts` 308 行、issue なら `takt/<issue>/<slug>`）。実行のあと `postExecution.ts` 190–235 行が既存の PR を探し、見つかればその PR に push して linked Caccia・linked merge を動かす。
+  - `takt list` の PR 作成：`taskPullRequestActions.ts` 370 行の `createPullRequestForTask` が、`publishTaskBranch`（`git.ts` 173–184 行）でタスクのブランチを push する。
+  - MCP の `takt_publish_pr_failed_goal_task`：`goalTaskPrRetryOperations.ts` 29 行 → `publishPrFailedTask` → `publishPrFailedPr`（`taskPullRequestActions.ts` 222 行で `publishTaskBranch`）が、PR の作成に失敗したタスクのブランチを push する。takt-dash はこの MCP を使う。
+  - Web の central のタスクの操作：`web-ui/task-actions.ts` 511 行の `publishTaskBranch`。
+  - MCP の `takt_complete_goal`：`goalIntegrationOperations.ts` 18 行 → `completeGoal`（`goals/integration.ts` 240・284 行）→ `prepareGoalPullRequest` が、goal の枝（goal の PR の head）へ push する（`goals/pull-request.ts` 112 行）。takt-dash はこの MCP を使う。
 - `takt list` の force-fail（`taskForceFailActions.ts` 36–58 行 → `taskLifecycleService.ts` 1102 行の `forceFailRunningTask`）は、running のタスクを failed にするが、実行中のプロセスは止めない。確認の文言は「Process <PID> may still be running. Mark ... as failed anyway?」である。実行を止めるのは goal の監視（`goalAbortMonitor.ts` 66–71 行）だけで、それも running で stop_request があるときに限る。
-- git の子プロセスは自分のプロセスグループで動く（`clone-exec.ts` の `runGitCommandAbortable` は `detached: true` で spawn する）。TAKT の親のプロセスが死んでも、push の途中の git は残りうる。
+- リモートへ書く git は、入口によって起こし方が違う。キューと `--pipeline` の push は同期の `execFileSync('git', ['push', …])`（`git.ts` 137 行。`46a13f26` では 140 行。呼び出しは `postExecution.ts` 138 行と `steps.ts` 436 行）で、同期の呼び出しは子が終わるまで戻らず、子の PID を返さない。Caccia の clone と PR の clone の git は、`clone-exec.ts` の `runGitCommandAbortable` が非同期の spawn（`detached: true`、自分のプロセスグループ）で起こし、PID を追う。goal の push は `runGoalGit` で起こす。どの起こし方でも、親の TAKT が SIGKILL などで死ねば、子は親を失ったまま動き続けうる（`detached` でない子も同じ）。親が死んでも、リモートへの書き込みの途中の子は残りうる。
 - 終わりのフック（`taskFinishHook.ts` 507–512 行）は、実行が返したあと（終わりの遷移のあと）で動く。
 - 保存した PR merge の clone を守る clone gate（#294、`src/features/merge/clone-swap-gate.ts`）が入った。鍵は clone の親ディレクトリと clone 名の組で、clone 名には乱数が付く（`merge-pr-<n>-<16 桁>`）。clone の差し替えを直列にするもので、同じ PR の別々のタスクや、merge でないタスクは直列にならない。取り出しでは取り出しの間だけ持ち、取り出しのあとで返す（`claimTasksUnderCloneGates` の `finally`）。設計 1 は、この gate の作り（持ち主の印の受け渡しと、取る順の決まり）を土台にする。
 
@@ -39,7 +43,7 @@
   - `taskRetryService.ts` 69 行：やり直しの登録。
 - **取り出し（`claimNextTasks`、241 行〜）は照合しない**。pending のタスクを上から `count` 件 running にする。
 - 直接の `--pipeline`（`src/app/cli/routing.ts` → `src/features/pipeline/execute.ts` の `runPipeline`、79–169 行）は、実行のロックを取らない。ワークフローの実行（`steps.ts` の `runWorkflow` → `executeTaskWithResult`）・commit・push・PR 作成・linked Caccia は、タスクストアも通らない。呼び出し先まで読んで確かめた。そのあとの linked merge（`merge.autoStart` が有効なとき、`merge/index.ts` の `runLinkedMergeSafely` → `runMerge`）だけが、merge のタスクを `startPrMergeTask` でストアに登録し、そこで登録の照合（同じ PR・ブランチの pending・running のタスク）が効く。そのときには、ワークフローと push はもう終わっている。
-- 結果として、同じ PR を2つの run が同時に操作できる経路は3つある：(1) キューの run と `--pipeline`、(2) 別のチェックアウトのキュー（Orca のワークツリーごとに `.takt/` が別なので、ワークツリーからキューを動かせば起こりうる）、(3) 同じチェックアウトのキューで `concurrency` が 2 以上のとき。もう1つ、Quint のモデルで見つけた経路がある：(4) `concurrency: 1` でも、TAKT の親のプロセスが死んだあと、`detached: true` の git の子が push を続けている間に、同じチェックアウトの次の run が始まる。今の実行のロックは親の PID と起動時刻だけで取り戻すからである（「(a) わざと壊した版で」の表）。
+- 結果として、同じ PR を2つの run が同時に操作できる経路は3つある：(1) キューの run と `--pipeline`、(2) 別のチェックアウトのキュー（Orca のワークツリーごとに `.takt/` が別なので、ワークツリーからキューを動かせば起こりうる）、(3) 同じチェックアウトのキューで `concurrency` が 2 以上のとき。もう1つ、Quint のモデルで見つけた経路がある：(4) `concurrency: 1` でも、TAKT の親のプロセスが死んだあと、リモートへ書く git の子が push を続けている間に、同じチェックアウトの次の run が始まる。今の実行のロックは親の PID と起動時刻だけで取り戻すからである（「(a) わざと壊した版で」の表）。
 
 ### 一工程の中の反復
 
@@ -98,7 +102,7 @@ TAKT 46a13f26e571b85850e9bacba79064084981c324
 ### 鍵の材料と正規化
 
 - 鍵は、push 先のリポジトリと、ブランチの名前の組である。PR のタスクなら PR の head のリポジトリと head ブランチ、PR の無いタスクなら push 先（`origin`）とそのブランチになる。PR 番号で指しても head ブランチで指しても、同じ鍵に畳む。
-- head のリポジトリを保存しているのは merge のタスクだけ（`merge_head_repository_url`、`taskExecutionSchemas.ts` 62 行）である。`pr_review` のタスクには `pr_number` と `branch` しかない。このため、`pr_review` のタスクは取り出しの前に PR の head のリポジトリを GitHub から得る（`gh pr view <n> --json headRepository,headRepositoryOwner`）。得られないとき（ネットワーク・権限）は取り出さず、`waiting_reason` に理由を書いて待つ。push 先の URL から作り直した鍵で代えない。フォークからの PR が、head のリポジトリから作った鍵と、push 先から作った鍵の2つに割れるからである。
+- head のリポジトリを保存しているのは merge のタスクだけ（`merge_head_repository_url`、`taskExecutionSchemas.ts` 62 行）である。`pr_review` のタスクには `pr_number` と `branch` しかない。このため、`pr_review` のタスクは取り出しの前に PR の head のリポジトリを GitHub から得る（`gh pr view <n> --json headRepository,headRepositoryOwner`）。得られないとき（ネットワーク・権限）は取り出さず、`waiting_reason` に理由を書いて待つ。これで取り出しの経路にネットワークの呼び出しが入るが、得られなければ待つだけなので、重なりを防ぐことには関わらない（遅れるだけである）。push 先の URL から作り直した鍵で代えない。フォークからの PR が、head のリポジトリから作った鍵と、push 先から作った鍵の2つに割れるからである。
 - リポジトリは `ホスト[:ポート]/オーナー/名前` の形に正規化する。scp 形式（`git@github.com:o/r`）と URL 形式（`https://`・`ssh://`・`git://`）のどちらも同じ形にし、認証情報と末尾の `.git` と `/` を落とす。ポートは、その方式の既定のポート（ssh の 22、https の 443、http の 80、git の 9418）なら落とし、それ以外は残す。同じホストの別のポートで別のリポジトリのサービスが動く場合に、無関係な2つのリポジトリを同じ鍵にしないためである。scp 形式と既定のポートの ssh・https の形式は同じ鍵になる。GitHub のホスト・オーナー・リポジトリ名は大文字小文字を区別しないので、小文字にそろえる。ブランチの名前は大文字小文字を区別するので、そのまま使う。
 - 鍵の文字列は `<正規化したリポジトリ>\u0000<ブランチ>` とし、その sha256 をディレクトリ名にする。
 
@@ -125,17 +129,18 @@ TAKT 46a13f26e571b85850e9bacba79064084981c324
 
 - ディレクトリを一時名で作って持ち主の記録（`owner-<ownerId>.json`）を書き、`rename` で公開する。公開されたディレクトリには、いつも記録のファイルが入っている（空のディレクトリは公開されない）。記録の項目は、`ownerId`・実行の `execution_id`（`--pipeline` は呼び出しごとの乱数）・入口の種別・タスク名・`cwd`・TAKT のプロセスの PID と起動時刻・子の一覧（下）・状態である。`cwd` と入口とタスク名は、待たされた側に「どのチェックアウトの何が持っているか」を表示するために入れる。`project-execution-lock.ts` の取得・解放の作り（一時ファイルを書いて同じディレクトリで `rename`）を使う。
 - 記録の状態は `starting`（キューの取り出しの途中。ロックは取ったが、タスクはストアでまだ pending）→ `running`（タスクを running にしたあと。`--pipeline` などは取ったときから running）→ `finished`（持ち主が返す直前に書く終わりの印）と進み、逆には戻らない。記録を書くのは持ち主だけで、`finished` を書いたあとは持ち主も記録に触れない。返すときは、`finished` を書いてから記録とディレクトリを消す。
-- 子の一覧：git は `detached: true` で自分のプロセスグループを作るので、TAKT の親が死んでも残りうる。持ち主は、リモートに書きうる子（git の push・fetch、エージェントの CLI）を次の手順で記録に足す（`caccia-git-processes.ts` が Caccia の clone の git を追っている作りを、すべての入口に広げる）。
+- 子の一覧：リモートへ書く子は、起こし方を問わず、親の TAKT が死んでも残りうる（「調べたこと」）。持ち主は、リモートへ書きうる子すべて（git の push・fetch、エージェントの CLI）を次の手順で記録に足す（`caccia-git-processes.ts` が Caccia の clone の git を追っている作りを、すべての入口に広げる）。その前提として、**リモートへ書く git をすべて非同期の spawn に変える**。今のキューと `--pipeline` の push は同期の `execFileSync` で、子が終わるまで PID が分からないので、下の手順 3 ができない（同期のままなら「起こしかけ」が push の間ずっと残り、親が push の途中で死ぬたびに人の手が要る）。非同期の spawn（Node の `spawn` は呼んだ直後に `child.pid` を返す）に変えれば、手順 1 と 3 の間は、記録の書き込みと spawn の呼び出しの間だけになる。
   1. spawn の前に、子の一覧に「起こしかけ」（乱数の印つき）を足して記録を書き換える。
   2. spawn する。
   3. spawn の直後に、その印の項目を、子の PID と起動時刻に書き換える。
   子が終わったら、その項目を消す。プロセスグループ（PGID）では判定しない。ジョブ制御の無いシェルから起こした TAKT は、そのシェルと同じプロセスグループに入るので、TAKT と子がすべて終わってもシェルが生きている限りグループが残り、ロックを取り戻せなくなるからである。
 - 取り戻すのは次の2つだけである。
-  - (a) TAKT のプロセスが死んでいて（PID と起動時刻が合わない）、記録した子もすべて死んでいて（どの子も PID と起動時刻が合わない）、子の一覧に「起こしかけ」が残っていないとき。状態は問わない。親だけが死んで子の git が push を続けている間は取り戻さない。「起こしかけ」が残っているときは、1 と 3 の間で親が死に、記録に PID の無い子が動いているかもしれないので、自動では取り戻さない。このロックは、人が子の無いことを確かめてから、手で返すコマンド（持ち主の記録を表示して確かめを求める `takt lock release <鍵>`）で返す。1 と 3 の間は同期の2つの書き込みの間だけなので、まれだが、起きたら人の手が要る。安全（二重の push を起こさない）を、自動で取り戻すことより先にした。
+  - (a) TAKT のプロセスが死んでいて（PID と起動時刻が合わない）、記録した子もすべて死んでいて（どの子も PID と起動時刻が合わない）、子の一覧に「起こしかけ」が残っていないとき。状態は問わない。親だけが死んで子の git が push を続けている間は取り戻さない。消すのは、(b) と同じく、確かめた `ownerId` を名前に持つ記録のファイルだけで、ディレクトリは空のときだけ消す（下の「(b) の読む順と消し方」の (4)）。「起こしかけ」が残っているときは、1 と 3 の間で親が死に、記録に PID の無い子が動いているかもしれないので、自動では取り戻さない。このロックは、人が子の無いことを確かめてから、手で返すコマンド（持ち主の記録を表示して確かめを求める `takt lock release <鍵>`）で返す。リモートへ書く git を非同期の spawn に変えたあとは、1 と 3 の間は記録の書き込みと spawn の呼び出しの間だけなので、まれだが、起きたら人の手が要る。安全（二重の push を起こさない）を、自動で取り戻すことより先にした。
   - (b) 記録の状態が `finished` のとき（持ち主が終わりの印を書いたが、消す前に例外や中断で消し残した）。`finished` は持ち主だけが書く終わりの印なので、持ち主はもう書き込まない。
 - (b) はタスクストアを読まない。「ストアでタスクがもう running でない」を条件にすると、`takt list` の force-fail（プロセスを止めずに failed にする）のあと、生きている持ち主からロックを奪い、2つの実行が同じブランチに書く（Quint の I08 変異）。取り出しの途中のタスクもストアでは pending なので、同じく奪ってしまう（I06 変異）。force-fail はロックに触れない。force-fail されたタスクのロックは、そのプロセスが終わって `finished` を書くか、死んで (a) に当たるまで残る。止めたいときは、プロセスを止める（今の stop_request か、プロセスへのシグナル）。
 - (b) の読む順と消し方：(1) 記録のディレクトリの識別子（dev・inode）を読む → (2) 記録を読み、`ownerId` と状態 `finished` を覚える → (3) 消す直前に、ディレクトリの識別子が同じで、記録の `ownerId` が同じで、状態がまだ `finished` であることを確かめ直す → (4) 確かめた `ownerId` を名前に持つ記録のファイル（`owner-<ownerId>.json`）だけを unlink し、そのあとディレクトリを、空のときだけ `rmdir` で消す。`finished` は持ち主が二度と書かない終わりの状態なので、(2) と (3) の間に同じ記録が書き換わることは無い。(3) と (4) の間に、ほかの取り戻しが先に古いロックを消し、新しい持ち主が取った場合でも、新しい持ち主の記録のファイルは別の名前（`owner-<新しい ownerId>.json`）で、そのディレクトリは記録の入った状態で公開されるので、(4) の unlink は新しい記録に触れず、`rmdir` は空でないので失敗する。確かめたロックだけを消すことは、ファイルの名前と `rmdir` の「空のときだけ」で保たれる。今の `removeOwner` も、記録のファイルを名前で消してから空のディレクトリだけを消す作りで、これに `ownerId` と状態の確かめ直しを足す（Quint の I09 変異は、確かめ直しを外すと取り出しの途中の持ち主のロックを消すことを示す）。
 - 時間切れでは取り戻さない（生きている長い実行から奪わない）。
+- 持ち主のプロセスが生きたまま、`finished` を書く前に失敗した場合（長く動く `takt watch` の中の例外で、返す処理まで届かなかったなど）は、(a) にも (b) にも当たらず、ロックはそのプロセスが終わるまで残る。この場合も `takt lock release <鍵>` で手で返せる。人は、記録に出る実行（`execution_id`・タスク名・`cwd`）がもう動いていないことを確かめてから返す。
 - 取り出しが `starting` のまま終わった（候補を running にしなかった）ときは、その場でロックを返す。返す前にプロセスが死んだときは (a) で取り戻す。
 - 取る順は、f7bb769 の clone gate の決まり（実行のロック → clone gate → goal とタスクストアのロック）に、対象のロックを足して「実行のロック → 対象のロック → clone gate → goal とタスクストアのロック」とする。
 
@@ -150,6 +155,10 @@ TAKT 46a13f26e571b85850e9bacba79064084981c324
 | `takt list` の push（`publishExistingPrMergeTask`） | 取る | push の前 | push せずに、持ち主を表示して終わる |
 | Web の central worker（`adoptVerified`） | 取る | `adoptVerified` でタスクを引き受ける前（`task.branch` の鍵。ブランチが無ければ上の「後で決まる」と同じ） | 引き受けずに pending のまま残す |
 | 単独の `takt caccia <PR>` | 取る | 始まりに試す | 拒否して終わる |
+| `takt list` の PR 作成（`createPullRequestForTask` → `publishTaskBranch`） | 取る | `publishTaskBranch` の前（タスクのブランチの鍵） | push せずに、持ち主を表示して終わる |
+| MCP の `takt_publish_pr_failed_goal_task`（`publishPrFailedTask` → `publishPrFailedPr` → `publishTaskBranch`） | 取る | `publishTaskBranch` の前（タスクのブランチの鍵） | push せずに、ロックが取れないことをエラーとして MCP に返す（タスクは `pr_failed` のまま） |
+| Web の central のタスクの操作（`task-actions.ts` の `publishTaskBranch`） | 取る | `publishTaskBranch` の前（タスクのブランチの鍵） | push せずに、持ち主を画面に返す |
+| MCP の `takt_complete_goal`（`completeGoal` → `prepareGoalPullRequest`） | 取る | goal の枝への push の前（goal の枝の鍵） | push せずに、ロックが取れないことをエラーとして MCP に返す（goal は完了にしない） |
 | 実行の中の linked Caccia・linked merge | 持ち主の印で同じロックを使う | — | — |
 | worker pool の remote claim（`RemoteTaskLifecycle.claim`） | 防げないものに入れる | — | — |
 
@@ -195,7 +204,7 @@ TAKT 46a13f26e571b85850e9bacba79064084981c324
 
 | モデル | 修正前の違反 | I 変異（狙った不変条件に違反） | W 変異（`safety` は通り、到達条件が 0 本） |
 | --- | --- | --- | --- |
-| run-target-exclusion | `current`（`concurrency: 1`）が `noOverlapViaPipeline`・`noOverlapAcrossCheckouts`・`noOverlapInOneCheckout` に、`currentConcurrent`（`concurrency: 2`）が `noOverlapInOneCheckout` に違反する。`current` の同じチェックアウトの違反は、親が死んで `detached: true` の git が push を続ける間に、親の PID だけで実行のロックが取り戻される経路である。親が生きている run どうし（`noLiveOverlapInOneCheckout`）では違反しない | 10/10（`--pipeline` がロックを見ない・キューがロックを見ない・(a) が生きている持ち主から取り戻す・(b) が running の持ち主から取り戻す・`--pipeline` がロックを取らない・(b) が starting の持ち主から取り戻す・取り出しをやめても返さない・(b) がストアを読み force-fail の持ち主から取り戻す・(b) が消す前に確かめ直さない・(a) が子の残るうちに取り戻す） | 3/3（ロックを PR ごとでなく1つにする→別々の PR が並行しない、死んだ持ち主から取り戻さない→取り直しが起きない、消し残しを取り戻さない→(b) が起きない） |
+| run-target-exclusion | `current`（`concurrency: 1`）が `noOverlapViaPipeline`・`noOverlapAcrossCheckouts`・`noOverlapInOneCheckout` に、`currentConcurrent`（`concurrency: 2`）が `noOverlapInOneCheckout` に違反する。`current` の同じチェックアウトの違反は、親が死んでリモートへ書く git の子が push を続ける間に、親の PID だけで実行のロックが取り戻される経路である。親が生きている run どうし（`noLiveOverlapInOneCheckout`）では違反しない | 10/10（`--pipeline` がロックを見ない・キューがロックを見ない・(a) が生きている持ち主から取り戻す・(b) が running の持ち主から取り戻す・`--pipeline` がロックを取らない・(b) が starting の持ち主から取り戻す・取り出しをやめても返さない・(b) がストアを読み force-fail の持ち主から取り戻す・(b) が消す前に確かめ直さない・(a) が子の残るうちに取り戻す） | 3/3（ロックを PR ごとでなく1つにする→別々の PR が並行しない、死んだ持ち主から取り戻さない→取り直しが起きない、消し残しを取り戻さない→(b) が起きない） |
 | caccia-stall | `current` が `noRoundOnRepeatedFindings` に違反する（同じ指摘のまま次の周を始める） | 6/6（停滞の判定を外す・1つでも残れば止める・上限の比較のずれ・指摘が残るのに成功・上限の1周前で止める・上限の周では停滞を判定しない） | 2/2（push しない→停滞に届かない、前の周の指紋を持ち越さない→一部が直った周で進まない） |
 
 設計の判断ごとに、それを外した変異がある。(b) を finished に限る判断は I04・I06、ストアを読まない判断（force-fail）は I08、読む順と確かめ直しは I09、(a) を親だけでなく記録した子まで見る判断は I10、停滞を上限より先に判定する判断は caccia の I06 である。
@@ -240,7 +249,7 @@ caccia の不変条件は判定の関数を呼ばずに書いたが、式はモ�
 | `finishLeaked(s)` | なし | finished を書いたあと、消す前の例外や中断で消し残す（キューも `--pipeline` も） |
 | `forceFail(s)` | `takt list` の force-fail（`taskForceFailActions.ts` → `forceFailRunningTask`。プロセスは止めない） | 同じ。ロックには触れない |
 | `crash(s)` | 実行の親のプロセスの異常終了（取り出しの途中でも起きる） | 同じ |
-| `reapOrphans(s)` | `detached: true` で spawn した git の子（`runGitCommandAbortable`）が終わる | 同じ。子の PID と起動時刻を記録に残し、それで終わりを確かめる（「起こしかけ」が残るときは人が確かめる） |
+| `reapOrphans(s)` | 親を失ったリモートへ書く子（同期の `execFileSync` の git push も、`runGitCommandAbortable` の detached の git も）が終わる | 同じ。子の PID と起動時刻を記録に残し、それで終わりを確かめる（「起こしかけ」が残るときは人が確かめる） |
 | `crashLeaked(s)` | なし | 消し残したあとのプロセスの死 |
 | `recover(t)` | `recoverOwner`（実行のロック。親の PID と起動時刻だけ） | (a) 親と記録した子がすべて死に、「起こしかけ」の残っていないロックの取り戻し（残っていれば人が確かめて手で返す） |
 | `readStale(t)`・`commitStale(t)` | なし | (b) 記録を読み、ディレクトリの識別子・`ownerId`・状態 finished を消す直前に確かめ直してから消す |
@@ -265,7 +274,7 @@ caccia の不変条件は判定の関数を呼ばずに書いたが、式はモ�
 
 | モデル | 乱数の跡（`quint run`） | 跡で見た状態・遷移の数 | 有界のモデル検査（`quint verify`、Apalache 0.62.4） |
 | --- | --- | --- | --- |
-| run-target-exclusion | 20 手・20,000 本 | 1,000 本で 11,521 状態・11,416 遷移、5,000 本で 49,150 状態・51,405 遷移（本数とともに伸び続けるので下限） | 初めの 4,096 通りすべてから 4 手まで違反なし（手元で 92 秒）。5 手は 300 秒で終わらない。CI は PR で 3 手、週1回で 4 手 |
+| run-target-exclusion | 20 手・20,000 本 | 1,000 本で 11,521 状態・11,416 遷移、5,000 本で 49,150 状態・51,405 遷移（本数とともに伸び続けるので下限） | 初めの 512 通り（入口 2 × チェックアウト 2 × PR 2 = 8 通りの run が 3 つ）すべてから 4 手まで違反なし（手元で 92 秒）。5 手は 300 秒で終わらない。CI は PR で 3 手、週1回で 4 手 |
 | caccia-stall | 12 手・20,000 本 | 1,000 本で 176・230、5,000 本で 270・365、20,000 本で 326・447、50,000 本で 350・472 | 7 手で違反なし（手元で 5 秒）。どの経路も 7 手以内に終わるので、到達しうるすべての状態を調べた。CI は PR・週1回とも 7 手 |
 
 状態の数は、跡の各状態から `mbt::` の欄と ITF の meta を除いた変数の値で比べた（`specs/quint/count_itf_states.py`）。run-target-exclusion は、乱数の跡でも有界のモデル検査でも、到達しうる状態をすべて調べてはいない。4 手より長い経路で初めて起きる場面（force-fail のあとの取り戻し、(b) の読みと消すの間の持ち主の入れ替わり、子が残る間の取り戻し）は、乱数の跡と筋書きテストでだけ見ている。
@@ -288,7 +297,7 @@ caccia の不変条件は判定の関数を呼ばずに書いたが、式はモ�
 
 [j5ik2o/takt#139](https://github.com/j5ik2o/takt/issues/139) には、この節を載せる。
 
-1. 対象のロック（上の「設計 1」）。受け入れ：fixture の `runOverlap` 2・5・6 の期待が逆になる（別のチェックアウトの2つ目は取れない、同じプロセスの `concurrency: 2` でも同じ PR の2件目は取り出さない、`--pipeline` はロックを取る）。`claimNextTasks`・`claimTask`・`claimTasksForClaimedClones`・`takt merge`・`takt list` の push・central worker・ブランチが後で決まるタスクのどの入口でも同じになる。持ち主と記録した子がすべて死んだロックと、`finished` のまま消し残したロックを取り戻せる。`takt list` の force-fail のあと、生きている持ち主のロックは取り戻せない。親が死んで子の git が残る間も取り戻せない。別の PR は並行して動く。
+1. 対象のロック（上の「設計 1」）。受け入れ：fixture の `runOverlap` 2・5・6 の期待が逆になる（別のチェックアウトの2つ目は取れない、同じプロセスの `concurrency: 2` でも同じ PR の2件目は取り出さない、`--pipeline` はロックを取る）。`claimNextTasks`・`claimTask`・`claimTasksForClaimedClones`・`takt merge`・`takt list` の push と PR 作成・MCP の `takt_publish_pr_failed_goal_task` と `takt_complete_goal`・central worker と central のタスクの操作・ブランチが後で決まるタスクのどの入口でも同じになる。リモートへ書く git は、すべて非同期の spawn で起こし、spawn の前に「起こしかけ」、直後に PID と起動時刻を記録に書く。持ち主と記録した子がすべて死んだロックと、`finished` のまま消し残したロックを取り戻せる。`takt list` の force-fail のあと、生きている持ち主のロックは取り戻せない。親が死んで子の git が残る間も取り戻せない。別の PR は並行して動く。
 2. Caccia の停滞の判定（上の「設計 2」）。受け入れ：fixture の `cacciaStall` 1 が 1 周で `outcome: limit`・`stopReason: stalled` になる。一部の指摘が消えた周は次の周へ進む。優先度は 1 より低い。
 3. 2 つとも、上流（nrslib/takt）へ出すかは別に決める。
 

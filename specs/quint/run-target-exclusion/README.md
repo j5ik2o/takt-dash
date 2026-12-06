@@ -61,7 +61,7 @@ quint run runTargetExclusion.qnt --main current --invariant noOverlapInOneChecko
 quint run runTargetExclusion.qnt --main currentConcurrent --invariant noOverlapInOneCheckout --max-steps 20 --max-samples 20000 --seed 0x336
 ```
 
-3つ目は、TAKT の親のプロセスが死んでも、`detached: true` で spawn した git（自分のプロセスグループ）が push を続けうるのに、今の実行のロックは親の PID だけで取り戻すためです（筋書きテスト `orphanOverlapsInOneCheckoutTest`）。親が生きている run どうしなら、`concurrency: 1` で重なりません（`noLiveOverlapInOneCheckout` は修正前でも違反しない）。
+3つ目は、TAKT の親のプロセスが死んでも、リモートへ書く git の子（キューと `--pipeline` の同期の `execFileSync` の push も、`runGitCommandAbortable` の `detached: true` の git も）が親を失ったまま push を続けうるのに、今の実行のロックは親の PID だけで取り戻すためです（筋書きテスト `orphanOverlapsInOneCheckoutTest`）。親が生きている run どうしなら、`concurrency: 1` で重なりません（`noLiveOverlapInOneCheckout` は修正前でも違反しない）。
 
 テストは次のとおりです。
 
@@ -115,11 +115,11 @@ specs/quint/run-target-exclusion/mutants.sh   # リポジトリの根から
 | `finish` | 600 | `readStale` | 902 |
 | `finishLeaked` | 609 | `commitStale` | 370 |
 
-- **検査の大きさ**：跡で見た異なる状態と遷移の数（`count_itf_states.py`。状態は `mbt::` と ITF の meta を除いた変数の値で比べる）は、1,000 本で 11,521 状態・11,416 遷移、5,000 本で 49,150 状態・51,405 遷移です。本数を増やすと伸び続けるので、到達しうる状態をすべて見たわけではありません（下限）。初めの状態だけで 4,096 通り（3つの run がそれぞれ 16 通りの入口・チェックアウト・PR）あります。
+- **検査の大きさ**：跡で見た異なる状態と遷移の数（`count_itf_states.py`。状態は `mbt::` と ITF の meta を除いた変数の値で比べる）は、1,000 本で 11,521 状態・11,416 遷移、5,000 本で 49,150 状態・51,405 遷移です。本数を増やすと伸び続けるので、到達しうる状態をすべて見たわけではありません（下限）。初めの状態だけで 512 通り（入口 2 × チェックアウト 2 × PR 2 = 8 通りの run が 3 つで、8³）あります。
 
 ## 有界のモデル検査（`quint verify`）
 
-`specs/quint/quint-verify.json` に入れ、CI の Quint Verify（PR では `max_steps` 3、週1回の全体では 4）で流します。Apalache が、初めの 4,096 通りすべてから、その手数までのすべての経路で `safety` が保たれることを確かめます。手元（Apalache 0.62.4）では、3 手が 17 秒、4 手が 92 秒で違反なし、5 手は 300 秒で終わりませんでした。
+`specs/quint/quint-verify.json` に入れ、CI の Quint Verify（PR では `max_steps` 3、週1回の全体では 4）で流します。Apalache が、初めの 512 通りすべてから、その手数までのすべての経路で `safety` が保たれることを確かめます。手元（Apalache 0.62.4）では、3 手が 17 秒、4 手が 92 秒で違反なし、5 手は 300 秒で終わりませんでした。
 
 ```sh
 quint verify specs/quint/run-target-exclusion/runTargetExclusion.qnt --main=fixed --invariant=safety --max-steps=4
@@ -141,7 +141,7 @@ quint verify specs/quint/run-target-exclusion/runTargetExclusion.qnt --main=fixe
 | `finish` | 実行の終わり | 終わりのフックのあとで、記録を finished に書いてからロックを消す |
 | `finishLeaked` | なし | finished を書いたあと、消す前の例外や中断で消し残す |
 | `forceFail` | `takt list` の force-fail（`taskForceFailActions.ts` → `forceFailRunningTask`） | 同じ。ロックには触れない |
-| `crash`・`reapOrphans` | 親のプロセスの死と、`detached: true` の git の子の終わり | 同じ。spawn の前に「起こしかけ」を、直後に子の PID と起動時刻を記録に残し、それで子の終わりを確かめる（「起こしかけ」が残れば人が確かめる） |
+| `crash`・`reapOrphans` | 親のプロセスの死と、親を失ったリモートへ書く子（同期の `execFileSync` の git push も、detached の git も）の終わり | リモートへ書く git をすべて非同期の spawn に変え、spawn の前に「起こしかけ」を、直後に子の PID と起動時刻を記録に残し、それで子の終わりを確かめる（「起こしかけ」が残れば人が確かめる） |
 | `crashLeaked` | なし | 消し残したあとのプロセスの死 |
 | `recover` | `recoverOwner`（実行のロック。親の PID と起動時刻だけ） | (a) 親と記録した子がすべて死んだロックの取り戻し（「起こしかけ」が残れば `takt lock release` で人が返す） |
 | `readStale`・`commitStale` | なし | (b) 記録を読み、ディレクトリの識別子・`ownerId`・状態 finished を確かめ直してから消す |
