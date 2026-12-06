@@ -114,4 +114,20 @@ module fixedTest {
       .then(claim(1)).then(abandonClaim(1))
       .then(claim(2)).then(markRunning(2))
       .expect(claimAbandonedReleased and safety)
+
+  // 返し忘れたあとプロセスが死んだロックは、記録が running のままでも (a) で取り戻せる。
+  run leakedThenCrashedRecoveredTest =
+    initWith(run3(Queue, "A", "pr42", Queue, "B", "pr42"))
+      .then(claim(1)).then(markRunning(1)).then(finishLeaked(1)).then(crashLeaked(1))
+      .expect(not(staleRecoverable(runs, targetLock, lockState, "pr42")) and safety)
+      .then(recover("pr42")).then(claim(2)).then(markRunning(2))
+      .expect(leakedThenCrashedRecovered and safety)
+
+  // --pipeline の持ち主は (b) の外：返し忘れず、終われば返す。
+  run pipelineOwnerNotStaleTest =
+    initWith(run3(Pipeline, "A", "pr42", Queue, "B", "pr42"))
+      .then(start(1))
+      .expect(not(staleRecoverable(runs, targetLock, lockState, "pr42")) and safety)
+      .then(finish(1)).then(claim(2)).then(markRunning(2))
+      .expect(safety)
 }

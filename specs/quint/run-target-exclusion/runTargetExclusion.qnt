@@ -39,6 +39,8 @@ module runTargetExclusion {
   var reacquired: bool
   // 観測用：返し忘れのロックを (b) で取り戻したか。
   var staleRecovered: bool
+  // 観測用：返し忘れたあとプロセスが死んだ run。
+  var leakedDead: Set[int]
   // 観測用：取り出しを途中でやめてロックを返したか。
   var claimAbandoned: bool
 
@@ -75,9 +77,11 @@ module runTargetExclusion {
   pure def releaseBy(lock: str -> int, t: str, s: int): str -> int =
     if (lock.get(t) == s) lock.set(t, FREE) else lock
 
-  // 返し忘れたロックを (b) で取り戻せるか：記録が running の持ち主のタスクが、ストアでもう running でない。
+  // 返し忘れたロックを (b) で取り戻せるか：持ち主がキューのタスクで、記録が running なのに、
+  // そのタスクがストアでもう running でない。--pipeline はタスクストアを持たないので (b) の外。
   pure def staleRecoverable(rs: int -> Run, lock: str -> int, st: str -> OwnerState, t: str): bool =
-    lock.get(t) != FREE and st.get(t) == Holding and not(running(rs.get(lock.get(t))))
+    lock.get(t) != FREE and rs.get(lock.get(t)).entry == Queue
+      and st.get(t) == Holding and not(running(rs.get(lock.get(t))))
       and rs.get(lock.get(t)).status != Crashed
 
   // run を始める。修正前はキューの取り出しも --pipeline もこれで始まる。修正後は --pipeline だけで、
@@ -94,6 +98,7 @@ module runTargetExclusion {
       recoveredTargets' = recoveredTargets,
       staleRecovered' = staleRecovered,
       claimAbandoned' = claimAbandoned,
+      leakedDead' = leakedDead,
     },
   }
 
@@ -111,6 +116,7 @@ module runTargetExclusion {
       recoveredTargets' = recoveredTargets,
       staleRecovered' = staleRecovered,
       claimAbandoned' = claimAbandoned,
+      leakedDead' = leakedDead,
     },
   }
 
@@ -124,6 +130,7 @@ module runTargetExclusion {
     reacquired' = reacquired,
     staleRecovered' = staleRecovered,
     claimAbandoned' = claimAbandoned,
+    leakedDead' = leakedDead,
   }
 
   // 修正後のキューの取り出しを途中でやめる（候補を running にしない）。その場でロックを返す。
@@ -136,6 +143,7 @@ module runTargetExclusion {
     reacquired' = reacquired,
     staleRecovered' = staleRecovered,
     claimAbandoned' = true,
+    leakedDead' = leakedDead,
   }
 
   // 修正後の --pipeline は、生きている run が対象のロックを持っていれば拒否して終わる。
@@ -151,6 +159,7 @@ module runTargetExclusion {
     reacquired' = reacquired,
     staleRecovered' = staleRecovered,
     claimAbandoned' = claimAbandoned,
+    leakedDead' = leakedDead,
   }
 
   action finish(s: int): bool = all {
@@ -162,11 +171,14 @@ module runTargetExclusion {
     reacquired' = reacquired,
     staleRecovered' = staleRecovered,
     claimAbandoned' = claimAbandoned,
+    leakedDead' = leakedDead,
   }
 
-  // 実行は終わったが、ロックを返し忘れる（プロセスは生きている）。修正後だけ意味を持つ。
+  // キューのタスクの実行は終わったが、ロックを返し忘れる（プロセスは生きている）。修正後だけ意味を持つ。
+  // --pipeline は1回の呼び出しが1つのプロセスなので、終われば exit で返すか、返す前に死ぬ（crash）。
   action finishLeaked(s: int): bool = all {
     FIXED,
+    runs.get(s).entry == Queue,  // --pipeline は返し忘れない
     running(runs.get(s)),
     runs' = withStatus(runs, s, Done),
     targetLock' = targetLock,
@@ -175,6 +187,7 @@ module runTargetExclusion {
     reacquired' = reacquired,
     staleRecovered' = staleRecovered,
     claimAbandoned' = claimAbandoned,
+    leakedDead' = leakedDead,
   }
 
   // run のプロセスが死ぬ（取り出しの途中でも）。ロックは持ち主の記録を残したまま残る。
@@ -187,6 +200,21 @@ module runTargetExclusion {
     reacquired' = reacquired,
     staleRecovered' = staleRecovered,
     claimAbandoned' = claimAbandoned,
+    leakedDead' = leakedDead,
+  }
+
+  // 返し忘れたロックを持つ実行のプロセスが、そのあと死ぬ。記録は running のまま残り、(a) で取り戻せる。
+  action crashLeaked(s: int): bool = all {
+    runs.get(s).status == Done,
+    targetLock.get(runs.get(s).target) == s,
+    runs' = withStatus(runs, s, Crashed),
+    targetLock' = targetLock,
+    lockState' = lockState,
+    recoveredTargets' = recoveredTargets,
+    reacquired' = reacquired,
+    staleRecovered' = staleRecovered,
+    claimAbandoned' = claimAbandoned,
+    leakedDead' = leakedDead.union(Set(s)),
   }
 
   // (a) 持ち主のプロセスが死んでいるロックを取り戻す（PID と起動時刻で確かめる。記録の状態は問わない）。
@@ -200,6 +228,7 @@ module runTargetExclusion {
     reacquired' = reacquired,
     staleRecovered' = staleRecovered,
     claimAbandoned' = claimAbandoned,
+    leakedDead' = leakedDead,
   }
 
   // (b) 返し忘れのロックを取り戻す。記録が running の持ち主だけで、starting の持ち主は取り戻さない。
@@ -213,6 +242,7 @@ module runTargetExclusion {
     reacquired' = reacquired,
     staleRecovered' = true,
     claimAbandoned' = claimAbandoned,
+    leakedDead' = leakedDead,
   }
 
   pure val RUN_CONFIGS: Set[Run] =
@@ -228,6 +258,7 @@ module runTargetExclusion {
     reacquired' = false,
     staleRecovered' = false,
     claimAbandoned' = false,
+    leakedDead' = Set(),
   }
 
   action init: bool = {
@@ -240,7 +271,7 @@ module runTargetExclusion {
     nondet t = TARGETS.oneOf()
     any {
       start(s), claim(s), markRunning(s), abandonClaim(s), refusePipeline(s),
-      finish(s), finishLeaked(s), crash(s), recover(t), recoverStale(t),
+      finish(s), finishLeaked(s), crash(s), crashLeaked(s), recover(t), recoverStale(t),
     }
   }
 
@@ -275,7 +306,8 @@ module runTargetExclusion {
   val lockHolderValid: bool =
     TARGETS.forall(t => targetLock.get(t) != FREE implies {
       val r = runs.get(targetLock.get(t))
-      r.target == t and (active(r) or r.status == Crashed or (r.status == Done and lockState.get(t) == Holding))
+      r.target == t and (active(r) or r.status == Crashed
+        or (r.status == Done and r.entry == Queue and lockState.get(t) == Holding))
     })
 
   // 持ち主の記録の状態は、持ち主の run と合っている（取り出しの途中は starting、動いていれば running）。
@@ -303,6 +335,10 @@ module runTargetExclusion {
 
   // 持ち主が死んだロックを取り戻し、別の run が同じ対象で動き出した。
   val reacquiredAfterCrash: bool = reacquired
+
+  // 返し忘れたあとプロセスが死んだロックを、(a) で取り戻した。
+  val leakedThenCrashedRecovered: bool =
+    SLOTS.exists(s => leakedDead.contains(s) and targetLock.get(runs.get(s).target) != s)
 
   // 返し忘れのロックを (b) で取り戻した。
   val staleLockRecovered: bool = staleRecovered

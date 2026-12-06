@@ -106,7 +106,7 @@ TAKT 46a13f26e571b85850e9bacba79064084981c324
 
 - ディレクトリを一時名で作って持ち主の記録（`token`・PID・起動時刻・`cwd`・入口の種別・タスク名・タスクストアの場所）を書き、`rename` で公開する。`project-execution-lock.ts` の取得・取り戻し・解放を使い、置き場所と記録の項目を変える。`cwd` と入口とタスク名を入れるのは、待たされた側が「どのチェックアウトの何が持っているか」を表示するためである。
 - 持ち主の記録は状態を持つ。取り出しの途中（ロックを取ったが、タスクはまだ pending）は `starting`、タスクを running にしたあとで `running` に書き換える（今の実行のロックの `starting`・`running`・`stopping` と同じ）。
-- 取り戻すのは次のどちらかのときである。(a) 持ち主のプロセスが死んでいる（PID と起動時刻が合わない）。状態は問わない。(b) 記録の状態が `running` の持ち主がキューのタスクで、記録したタスクストアでそのタスクがもう running でない（プロセスは生きているのに、返し忘れたまま終わった）。`starting` の持ち主は (b) で取り戻さない。取り出しの途中のタスクは pending なので、(b) を当てると取り出しの途中のロックを奪い、2つの実行が同じ PR で動いてしまうからである。時間切れでも取り戻さない（生きている長い実行から奪わない）。
+- 取り戻すのは次のどちらかのときである。(a) 持ち主のプロセスが死んでいる（PID と起動時刻が合わない）。状態は問わない。(b) 記録の状態が `running` の持ち主がキューのタスクで、記録したタスクストアでそのタスクがもう running でない（プロセスは生きているのに、返し忘れたまま終わった）。`starting` の持ち主は (b) で取り戻さない。取り出しの途中のタスクは pending なので、(b) を当てると取り出しの途中のロックを奪い、2つの実行が同じ PR で動いてしまうからである。時間切れでも取り戻さない（生きている長い実行から奪わない）。`--pipeline` の持ち主は (b) の外である。タスクストアを持たず、1回の呼び出しが1つのプロセスなので、終われば `exit` で返し、返す前に死ねば (a) で取り戻す。返し忘れたキューの持ち主のプロセスがそのあと死んだときも、記録は running のままだが (a) で取り戻せる。
 - 取り出しが `starting` のまま終わった（候補を running にしなかった）ときは、その場でロックを返す。返す前にプロセスが死んだときは (a) で取り戻せる。
 - 取る順は、f7bb769 の clone gate の決まり（実行のロック → clone gate → goal とタスクストアのロック）に、対象のロックを足して「実行のロック → 対象のロック → clone gate → goal とタスクストアのロック」とする。
 
@@ -158,10 +158,10 @@ TAKT 46a13f26e571b85850e9bacba79064084981c324
 
 | モデル | 修正前の違反 | I 変異（狙った不変条件に違反） | W 変異（`safety` は通り、到達条件が 0 本） |
 | --- | --- | --- | --- |
-| run-target-exclusion | `current`（`concurrency: 1`）が `noOverlapViaPipeline`・`noOverlapAcrossCheckouts` に、`currentConcurrent`（`concurrency: 2`）が `noOverlapInOneCheckout` に違反する。`current` は `noOverlapInOneCheckout` には違反しない（今の `concurrency: 1` が効いている） | 7/7（`--pipeline` がロックを見ない・キューがロックを見ない・(a) が生きている持ち主から取り戻す・(b) が動いている持ち主から取り戻す・ロックを取らない・(b) が取り出しの途中の持ち主から取り戻す・取り出しをやめてもロックを返さない） | 3/3（ロックを PR ごとでなく1つにする→別々の PR が並行しない、死んだ持ち主から取り戻さない→取り直しが起きない、返し忘れを取り戻さない→(b) が起きない） |
+| run-target-exclusion | `current`（`concurrency: 1`）が `noOverlapViaPipeline`・`noOverlapAcrossCheckouts` に、`currentConcurrent`（`concurrency: 2`）が `noOverlapInOneCheckout` に違反する。`current` は `noOverlapInOneCheckout` には違反しない（今の `concurrency: 1` が効いている） | 8/8（`--pipeline` がロックを見ない・キューがロックを見ない・(a) が生きている持ち主から取り戻す・(b) が動いている持ち主から取り戻す・ロックを取らない・(b) が取り出しの途中の持ち主から取り戻す・取り出しをやめてもロックを返さない・`--pipeline` も返し忘れる） | 3/3（ロックを PR ごとでなく1つにする→別々の PR が並行しない、死んだ持ち主から取り戻さない→取り直しが起きない、返し忘れを取り戻さない→(b) が起きない） |
 | caccia-stall | `current` が `noRoundOnRepeatedFindings` に違反する（同じ指摘のまま次の周を始める） | 5/5（停滞の判定を外す・1つでも残れば止める・上限の比較のずれ・指摘が残るのに成功・上限の1周前で止める） | 2/2（push しない→停滞に届かない、前の周の指紋を持ち越さない→一部が直った周で進まない） |
 
-PR のレビューで指摘された競合（キューの取り出しの途中のタスクは pending なので、返し忘れの取り戻し (b) を当てるとロックを奪える）は、最初のモデルでは見えなかった。最初のモデルは、ロックを取ることとタスクを running にすることを1手にしていたからである。取り出しを `claim`（記録は starting）と `markRunning`（記録は running）の2手に分け、返し忘れ（`finishLeaked`）と (b) の取り戻し（`recoverStale`）を足した。(b) を running の記録に限る条件を外した変異（I06）は `noTargetOverlap` に違反する。
+PR のレビューで指摘された競合（キューの取り出しの途中のタスクは pending なので、返し忘れの取り戻し (b) を当てるとロックを奪える）は、最初のモデルでは見えなかった。最初のモデルは、ロックを取ることとタスクを running にすることを1手にしていたからである。取り出しを `claim`（記録は starting）と `markRunning`（記録は running）の2手に分け、キューのタスクの返し忘れ（`finishLeaked`）、返し忘れたあとのプロセスの死（`crashLeaked`）、(b) の取り戻し（`recoverStale`、キューの持ち主だけ）を足した。(b) を running の記録に限る条件を外した変異（I06）は `noTargetOverlap` に違反する。
 
 到達条件は飾りではなかった。最初の版では、観測用の変数の更新を `x' = a or b` と書いていた。Quint はこれを `(x' = a) or b` と読むので、`reacquiredAfterCrash` と `partialProgressContinues` が 0 本になり、`mutants.sh` が NG を出した。括弧で直したあと、どちらも届くようになった。
 
@@ -171,10 +171,10 @@ PR のレビューで指摘された競合（キューの取り出しの途中�
 
 | モデル | action と回数 |
 | --- | --- |
-| run-target-exclusion（20 手） | `start` 1,165・`claim` 2,142・`markRunning` 702・`abandonClaim` 702・`refusePipeline` 395・`finish` 604・`finishLeaked` 610・`crash` 1,388・`recover` 1,388・`recoverStale` 610 |
+| run-target-exclusion（20 手） | `start` 1,079・`claim` 2,261・`markRunning` 739・`abandonClaim` 754・`refusePipeline` 411・`finish` 786・`finishLeaked` 251・`crash` 1,545・`crashLeaked` 62・`recover` 1,606・`recoverStale` 189 |
 | caccia-stall（12 手） | `review` 1,356・`fixAndPush` 356・`dismissAll` 350・`validButNoCommit` 338 |
 
-到達条件の数（20,000 本中）：run-target-exclusion は `twoTargetsConcurrently` 4,254・`twoTargetsInOneCheckout` 194・`reacquiredAfterCrash` 8,092・`pipelineRefused` 7,005・`queueWaitsForTarget` 11,671・`staleLockRecovered` 10,090・`claimAbandonedReleased` 8,415・`claimInProgressBlocksOthers` 10,830。caccia-stall は `stalledStop` 2,482・`limitStop` 83・`successStop` 2,164・`failedStop` 7,002・`partialProgressContinues` 1,915・`limitWithChangingFindings` 83。
+到達条件の数（20,000 本中）：run-target-exclusion は `twoTargetsConcurrently` 4,329・`twoTargetsInOneCheckout` 207・`reacquiredAfterCrash` 9,681・`pipelineRefused` 7,158・`queueWaitsForTarget` 11,657・`staleLockRecovered` 3,457・`claimAbandonedReleased` 8,470・`claimInProgressBlocksOthers` 10,953・`leakedThenCrashedRecovered` 1,389。caccia-stall は `stalledStop` 2,482・`limitStop` 83・`successStop` 2,164・`failedStop` 7,002・`partialProgressContinues` 1,915・`limitWithChangingFindings` 83。
 
 CI（`quint` ジョブ）には、修正後の `safety` と、修正前の違反（`expect: violation`、seed `0x336`）を `ci-specs.json` に入れた。I 変異・W 変異・action の到達は `mutants.sh` で手元から流す（他のモデルと同じ）。
 
@@ -195,10 +195,11 @@ CI（`quint` ジョブ）には、修正後の `safety` と、修正前の違反
 | `abandonClaim(s)` | なし | running にしなかった候補のロックをすぐ返す |
 | `refusePipeline(s)` | なし | 対象のロックが取れない `--pipeline` の終了 |
 | `finish(s)` | タスクの終わりの遷移（`completeTask`・`failTask` など）か `--pipeline` の終わり | 同じ所で、その実行の対象のロックを返す |
-| `finishLeaked(s)` | なし | 終わりの遷移でロックを返し忘れる（実装の誤りか、返す前の例外） |
+| `finishLeaked(s)` | なし | キューのタスクの終わりの遷移でロックを返し忘れる（実装の誤りか、返す前の例外）。`--pipeline` は1つのプロセスなので返し忘れず、終われば返すか、返す前に死ぬ |
+| `crashLeaked(s)` | なし | 返し忘れたロックを持つプロセスが、そのあと死ぬ（(a) で取り戻す） |
 | `crash(s)` | 実行のプロセスの異常終了（ロックの記録が残る。取り出しの途中でも起きる） | 同じ |
 | `recover(t)` | `recoverOwner`（実行のロック） | (a) 持ち主のプロセスが死んだロックの取り戻し（PID と起動時刻、記録の状態は問わない） |
-| `recoverStale(t)` | なし | (b) 記録が running の持ち主のタスクが、ストアでもう running でないロックの取り戻し |
+| `recoverStale(t)` | なし | (b) 持ち主がキューのタスクで、記録が running なのに、そのタスクがストアでもう running でないロックの取り戻し |
 | `targetLock`・`lockState` | なし | ホームディレクトリの `.local/state/takt/target-locks/<鍵>/` と、持ち主の記録の状態（starting・running） |
 | `TARGETS` の1つ | PR 番号と head ブランチ | 正規化した head のリポジトリと head ブランチの組 |
 
