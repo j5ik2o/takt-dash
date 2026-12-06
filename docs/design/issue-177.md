@@ -119,7 +119,7 @@ CI の「Check proto compatibility」は、今のまま `bufbuild/buf-action` �
 `Makefile` に次のターゲットを足します。中身は `scripts/proto-breaking-local.sh` に置き、`Makefile` からはこのスクリプトを呼ぶだけにします。
 
 ```make
-# proto の破壊的変更を、main との分岐点の proto と比べる（CI の「Check proto compatibility」と同じ方針）。
+# proto の破壊的変更を、main へ試しにマージした proto と main の先端の proto で比べる（CI の「Check proto compatibility」と同じ比べ方）。
 # make done には入れない（CI では done ジョブの専用の手順が流す）。machine_gate の proto_breaking が流す。
 proto-breaking:
 	test -x node_modules/.bin/buf || npm ci
@@ -129,10 +129,10 @@ proto-breaking:
 `scripts/proto-breaking-local.sh` の手順は次の通りです。
 
 1. `main` の先端を取ります。`PROTO_BREAKING_MAIN` が与えられていればそれを使い、無ければ `git fetch --no-tags --quiet https://github.com/j5ik2o/takt-dash.git main` の `FETCH_HEAD` を使います。takt のタスクのクローンには `origin` が無いので、公開のリポジトリの URL から直接取ります。リポジトリは公開なので、認証は要りません。
-2. 比較元の proto は `git merge-base HEAD <main の先端>` の分岐点にします。`main` の先端と比べると、分岐のあとで `main` に足されたフィールドが「削除」に見えて誤って落ちるからです。
-3. 方針（`buf.yaml` と `scripts/check-proto-compatibility.sh`）は、`main` の先端から `git cat-file` で一時ディレクトリへ取り出します。作業ツリーの `buf.yaml` は使いません。修正の手順が `buf.yaml` や `check-proto-compatibility.sh` を書き換えても、関門は緩みません。ただし、`scripts/proto-breaking-local.sh` と `Makefile` の `proto-breaking` は作業ツリーのものが流れます。修正の手順がこの2つを書き換えれば、machine_gate は緩みえます。その場合も、PR の CI の「Check proto compatibility」は比較元の方針で流れるので、マージは止まります。machine_gate は CI の手前の関門で、最後の砦は CI です。分岐のあとで `main` の方針が厳しくなっていれば、その厳しい方針で比べます。マージのときに CI が使う方針と同じです。
-4. 取り出した `check-proto-compatibility.sh <分岐点> <一時の buf.yaml>` を流し、終了コードをそのまま返します。buf が破壊的変更を見つけたときは 100 です。
-5. 比較元を解決できないとき（取得の失敗、分岐点が無い、`main` の先端に `buf.yaml` が無い）は、`NG: 比較元を解決できません: <理由>` を出して 2 で終わります。
+2. CI と同じく、試験マージを `main` の先端と比べます。`git merge-tree --write-tree <main の先端> HEAD` で、作業ツリーを変えずに試験マージの木を作ります。その木の `proto/` を `git archive` で一時ディレクトリへ展開し、検査の入力にします。比較元は `main` の先端です。分岐点と比べる形にすると、分岐のあとで `main` と枝の両方が同じ番号のフィールドを足したときに、枝の側だけを見て通してしまいます。試験マージと比べれば、CI と同じ差分を見ます。試験マージが衝突したときは、手順 5 の `NG:` で終わります。
+3. 方針（`buf.yaml` と `scripts/check-proto-compatibility.sh`）は、`main` の先端から `git cat-file` で一時ディレクトリへ取り出します。作業ツリーの `buf.yaml` は使いません。修正の手順が `buf.yaml` や `check-proto-compatibility.sh` を書き換えても、関門は緩みません。ただし、`scripts/proto-breaking-local.sh` と `Makefile` の `proto-breaking` は作業ツリーのものが流れます。修正の手順がこの2つを書き換えれば、machine_gate は緩みえます。その場合も、PR の CI の「Check proto compatibility」は比較元の方針で流れるので、マージは止まります。machine_gate は CI の手前の関門で、最後の砦は CI です。PR の CI も base の先端（`main` の先端）から方針を読むので、手元と CI は同じ方針で比べます。
+4. 試験マージの `proto/` を展開した一時ディレクトリで、`GIT_DIR` にリポジトリを指定して、取り出した `check-proto-compatibility.sh <main の先端> <一時の buf.yaml>` を流します。スクリプトは比較元を `git archive` で取り、入力に一時ディレクトリ（`.`）を使います。終了コードはそのまま返します。buf が破壊的変更を見つけたときは 100 です。この組み合わせで、番号の再利用が 100 で終わることを手元で確かめました（git 2.56.1、buf 1.50.0）。
+5. 比較元を解決できないとき（取得の失敗、試験マージの衝突、`main` の先端に `buf.yaml` が無い）は、`NG: 比較元を解決できません: <理由>` を出して 2 で終わります。
 
 GNU make はレシピの失敗の終了コードを一律に 2 へ変えます（`Makefile` の `prod-check` の注記の通り）。`make proto-breaking` と machine_gate のコマンドの終了コードは、どちらの失敗でも 2 になります。2つの失敗は終了コードではなく出力で区別します。比較元を解決できないときは出力が `NG: 比較元を解決できません` で始まり、破壊的変更のときは buf の JSON の行（`"type":"FIELD_NO_DELETE"` など）が出ます。
 
@@ -356,7 +356,7 @@ aislop の検査の範囲（`scripts/aislop-accepted.json` の `scope.paths`）�
 
 ## 9. 決めたことと残る危険
 
-- **比較元は分岐点、方針は `main` の先端にする**：CI は試験マージを base の先端と比べます。手元には試験マージが無いので、分岐点と比べることで同じ差分を見ます。方針は、マージのときに CI が使う `main` の先端から読みます。
+- **手元でも試験マージを `main` の先端と比べる**：CI は試験マージを base の先端と比べ、方針も base の先端から読みます。手元では `git merge-tree --write-tree` で同じ試験マージを作り、比較元も方針も `main` の先端にします。takt のクローンの `HEAD` だけを分岐点と比べる形は、`main` 側の変更との組み合わせを見落とすので採りません。
 - **CI の「Check proto compatibility」は変えない**：信頼の起点を `make done` と `npm ci` の前に置く #544 の構成を保ち、版の一致は repo-gate で検査します。
 - **e2e を `make done` に入れない**：CI では `e2e` ジョブが別に流すので、`make done` に入れると CI で2回流れます。machine_gate には、`make done` とは別の検査として入れます。
 - **危険：machine_gate の所要時間**：e2e で1周が15分から25分ほど延びます。修正の周回が3周に達すると `loop_monitors` の判定が入るので、周回の上限は今のままにします。
