@@ -71,11 +71,68 @@ jobs:
       ci_ref: v2
 """
 
+# j5ik2o/takt-dash#552 の定義（そのままの写し）。pull_request の edited を購読せず、
+# base を main に付け替えた PR に status が付かなかった。
+WITHOUT_EDITED = """\
+name: Review Thread Resolution
+
+on:
+  # 新しい head にも必須の status を付ける。
+  pull_request:
+    branches: [main]
+    types: [opened, synchronize, reopened]
+  # スレッドへの返信は、1件でも pull_request_review の submitted として届く。
+  # pull_request_review_comment は同じ返信で2本目の run を作るだけなので購読しない。
+  pull_request_review:
+    types: [submitted, edited, dismissed]
+  # issue_comment は購読しない。既定のブランチで走るので、ボットの要約の編集の
+  # たびに main で run ができていた。トップレベルの要約への「対応済み：」は
+  # `gh pr review <N> --comment` で書けば pull_request_review で評価される。
+  # トップレベルのコメントで書いたときは
+  # `gh workflow run review-thread-resolution.yml -f pr_number=<N>` で評価する。
+  schedule:
+    - cron: "17 18 * * *"
+  workflow_dispatch:
+    inputs:
+      pr_number:
+        description: PR number to refresh. Leave empty to refresh all open main PRs.
+        required: false
+        type: string
+      wait_for_other_checks:
+        description: Wait for other PR checks before evaluating review threads.
+        required: false
+        default: true
+        type: boolean
+
+jobs:
+  # ボットの本文の無いレビューも評価する（if で飛ばさない）。既存スレッドへの返信か、
+  # 本文を省いて新しい指摘を付けたレビューかは、イベントの中身では区別できない。
+  # マージキューが無く、飛ばした分を後で評価し直す run も無い。
+  refresh:
+    uses: j5ik2o/ci/.github/workflows/review-thread-resolution.yml@v2
+    permissions:
+      contents: read
+      checks: write
+      statuses: write
+      issues: read
+      pull-requests: read
+    with:
+      pr_number: ${{ inputs.pr_number }}
+      wait_for_other_checks: ${{ format('{0}', inputs.wait_for_other_checks) }}
+      base_branch: main
+      required_context: Check unresolved comments
+      extra_ignored_auto_report_author_patterns: |
+        coderabbitai\tReview limit reached
+        cursor\tBugbot couldn't run - usage limit reached
+        chatgpt-codex-connector\tCodex Review Summary
+      ci_ref: v2
+"""
+
 # ボットの本文の無いレビューを飛ばす if（ideo-plus/fraktor-rs#1381 の形）。マージキューの
 # 無いリポジトリでは、本文を省いた新しい指摘のレビューを取りこぼす。
 SKIP_BOT_NO_BODY_IF = (
-    "${{ !(github.event.sender.type == 'Bot' && github.event_name == 'pull_request_review'"
-    " && github.event.action == 'submitted' && !github.event.review.body) }}"
+    "!(github.event.sender.type == 'Bot' && github.event_name == 'pull_request_review'"
+    " && github.event.action == 'submitted' && !github.event.review.body)"
 )
 
 TOKEN = re.compile(
@@ -176,30 +233,38 @@ def evaluate(expression: str, context: dict):
     return Expression(expression, context).value()
 
 
-def read_definition(text: str) -> tuple[set[str], str]:
-    """ワークフローの on: の購読名と、refresh ジョブの if を取り出す。"""
+def read_definition(text: str) -> tuple[dict[str, set[str] | None], str]:
+    """ワークフローの on: の購読名とその types（無ければ None）、refresh ジョブの if を取り出す。"""
     on_block = re.search(r"^on:\n((?:[ #].*\n|\n)*)", text, re.MULTILINE).group(1)
-    names = set(re.findall(r"^  ([a-z_]+):", on_block, re.MULTILINE))
+    triggers = {}
+    for match in re.finditer(r"^  ([a-z_]+):\n((?:    .*\n)*)", on_block, re.MULTILINE):
+        types = re.search(r"^    types: \[(.*)\]$", match.group(2), re.MULTILINE)
+        triggers[match.group(1)] = (
+            {name.strip() for name in types.group(1).split(",")} if types else None
+        )
     block = re.search(r"^  refresh:\n((?:    .*\n)*)", text, re.MULTILINE).group(1)
     folded = re.search(r"^    if: >-\n((?:      .*\n)+)", block, re.MULTILINE)
     job_if = (
         " ".join(line.strip() for line in folded.group(1).splitlines())
         if folded
-        else "${{ true }}"
+        else "true"
     )
-    return names, job_if
+    return triggers, job_if
 
 
 def sender(login: str) -> dict:
     return {"login": login, "type": "Bot" if login.endswith("[bot]") else "User"}
 
 
-def pr_event(action: str, login: str) -> tuple[str, dict]:
-    return "pull_request", {
+def pr_event(action: str, login: str, changes: dict | None = None) -> tuple[str, dict]:
+    payload = {
         "action": action,
         "sender": sender(login),
-        "pull_request": {"number": 42},
+        "pull_request": {"number": 42, "base": {"ref": "main"}},
     }
+    if changes is not None:
+        payload["changes"] = changes
+    return "pull_request", payload
 
 
 def review(action: str, login: str, body: str | None) -> tuple[str, dict]:
@@ -233,10 +298,26 @@ def other(event_name: str, login: str) -> tuple[str, dict]:
 
 SUMMARY = "<!-- This is an auto-generated comment: summarize by coderabbit.ai -->\nWalkthrough"
 
-EVENTS: list[tuple[str, tuple[str, dict], Outcome]] = [
+# 期待が 2 つあるものは、どちらでも評価のジョブが動かない（run ができても job は skipped）。
+EVENTS: list[tuple[str, tuple[str, dict], Outcome | tuple[Outcome, ...]]] = [
     ("人の push", pr_event("synchronize", "j5ik2o"), "evaluated"),
     ("ボットの push", pr_event("synchronize", "dependabot[bot]"), "evaluated"),
     ("PR を開く", pr_event("opened", "j5ik2o"), "evaluated"),
+    (
+        "base を main に付け替える",
+        pr_event("edited", "j5ik2o", {"base": {"ref": {"from": "feature"}}}),
+        "evaluated",
+    ),
+    (
+        "PR の本文の編集",
+        pr_event("edited", "cursor[bot]", {"body": {"from": "x"}}),
+        ("skipped", "no run"),
+    ),
+    (
+        "PR のタイトルの編集",
+        pr_event("edited", "j5ik2o", {"title": {"from": "x"}}),
+        ("skipped", "no run"),
+    ),
     (
         "ボットの本文のあるレビュー",
         review("submitted", "coderabbitai[bot]", "Actionable comments posted: 2"),
@@ -303,20 +384,26 @@ EVENTS: list[tuple[str, tuple[str, dict], Outcome]] = [
 ]
 
 
-def outcome(triggers: set[str], job_if: str, event: tuple[str, dict]) -> Outcome:
+def outcome(
+    triggers: dict[str, set[str] | None], job_if: str, event: tuple[str, dict]
+) -> Outcome:
     event_name, payload = event
     if event_name not in triggers:
+        return "no run"
+    types = triggers[event_name]
+    if types is not None and payload.get("action") not in types:
         return "no run"
     context = {"github": {"event_name": event_name, "event": payload}, "inputs": {}}
     return "evaluated" if evaluate(job_if, context) else "skipped"
 
 
-def violations(triggers: set[str], job_if: str) -> list[str]:
+def violations(triggers: dict[str, set[str] | None], job_if: str) -> list[str]:
     found = []
     for name, event, expected in EVENTS:
+        allowed = expected if isinstance(expected, tuple) else (expected,)
         actual = outcome(triggers, job_if, event)
-        if actual != expected:
-            found.append(f"{name}: {actual}（期待は {expected}）")
+        if actual not in allowed:
+            found.append(f"{name}: {actual}（期待は {' か '.join(allowed)}）")
     return found
 
 
@@ -332,6 +419,7 @@ class ReviewThreadResolutionTriggers(unittest.TestCase):
                 "人の push: no run（期待は evaluated）",
                 "ボットの push: no run（期待は evaluated）",
                 "PR を開く: no run（期待は evaluated）",
+                "base を main に付け替える: no run（期待は evaluated）",
                 "ボットのスレッドへの返信のコメント: evaluated（期待は no run）",
                 "人のスレッドへの返信のコメント: evaluated（期待は no run）",
                 "人のトップレベルの対応済み: evaluated（期待は no run）",
@@ -340,10 +428,26 @@ class ReviewThreadResolutionTriggers(unittest.TestCase):
             ],
         )
 
-    def test_skipping_bot_reviews_with_no_body_misses_new_threads(self):
+    def test_without_edited_a_retargeted_pr_got_no_status(self):
+        self.assertEqual(
+            violations(*read_definition(WITHOUT_EDITED)),
+            ["base を main に付け替える: no run（期待は evaluated）"],
+        )
+
+    def test_edited_without_the_if_evaluates_every_body_and_title_edit(self):
         triggers, _ = read_definition(WORKFLOW.read_text(encoding="utf-8"))
         self.assertEqual(
-            violations(triggers, SKIP_BOT_NO_BODY_IF),
+            violations(triggers, "true"),
+            [
+                "PR の本文の編集: evaluated（期待は skipped か no run）",
+                "PR のタイトルの編集: evaluated（期待は skipped か no run）",
+            ],
+        )
+
+    def test_skipping_bot_reviews_with_no_body_misses_new_threads(self):
+        triggers, job_if = read_definition(WORKFLOW.read_text(encoding="utf-8"))
+        self.assertEqual(
+            violations(triggers, f"({job_if}) && {SKIP_BOT_NO_BODY_IF}"),
             [
                 "ボットのスレッドへの返信: skipped（期待は evaluated）",
                 "ボットの本文を省いた新しい指摘のレビュー: skipped（期待は evaluated）",
