@@ -15,10 +15,12 @@
   ci-runs-make-done    .github/workflows/ の各 CI が make done を呼び、Rust の stable と
                        nightly（rustfmt）と Node をセットアップする。
   workflow-machine-gate taktdash-change の machine_gate が mode: system で、
-                       proto-check・fmt・clippy・test・typecheck・lint の6検査を
-                       system_inputs の command として実行し、各検査の make ターゲットを
-                       呼ぶ。6検査の exit_code == 0 の同時成立で次のステップへ進み、
+                       fmt・clippy・test・typecheck・lint・proto-check・proto-breaking・e2e の
+                       検査を system_inputs の command として実行し、各検査の make ターゲットを
+                       呼ぶ。全検査の exit_code == 0 の同時成立で次のステップへ進み、
                        検査ごとの失敗は対応する修正ステップへ回して machine_gate へ戻る。
+                       loop_monitors の cycle: [machine_gate] の ignore_steps が、すべての
+                       修正ステップを含む。
                        公開ステップ（publish.py）は任意で、置く場合は commit / push / pr /
                        status の 4 段階を実行し、commit / push / pr の成功だけを完了条件に
                        し、失敗は再試行または修正へ回し、ABORT へは遷移しない。公開ステップを
@@ -27,6 +29,11 @@
                        （scripts/aislop-accepted.json）の各エントリが reason に解消 issue の
                        URL を含み、対象ファイルごとの maxLines を持ち、対象ファイルの実測行数が
                        maxLines 以下であることも確かめる。
+  ci-compat            CI の done ジョブが、比較元のコミットから取り出した
+                       check-proto-compatibility.sh を make done より前に必ず流し、buf-action の
+                       版がルートの package.json の @bufbuild/buf と同じである。e2e ジョブが
+                       make e2e を流し、required-ci が always() で done と e2e の success を要求する。
+                       止められるのはうっかり配線を外した変更だけで、意図して外す変更はレビューで止める。
   gitignore-rules      .gitignore が Rust と Node とローカルデータの生成物を除外する。
   stable-toolchain     rust-toolchain.toml のチャネルが stable のままである。
 
@@ -49,6 +56,7 @@ from pathlib import Path
 
 from gate_aislop import invokes_aislop_check, runs_aislop_gate
 from gate_ci import check_ci
+from gate_ci_compat import check_ci_compat
 from gate_common import GateError, run_command, tomllib
 from gate_frontend_style import check_frontend_style
 from gate_makefile import check_machine_gate, install_commands, is_install_guard, parse_makefile
@@ -81,6 +89,7 @@ def run_checks(root, make_timeout_seconds, skip_make):
     checks = [
         ("workspace-layout", lambda: check_workspace_layout(root, _run)),
         ("ci-runs-make-done", lambda: check_ci(root)),
+        ("ci-compat", lambda: check_ci_compat(root)),
         ("workflow-machine-gate", lambda: check_workflow_machine_gate(root)),
         ("gitignore-rules", lambda: check_gitignore(root)),
         ("stable-toolchain", lambda: check_toolchain(root)),

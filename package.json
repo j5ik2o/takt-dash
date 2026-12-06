@@ -7,6 +7,7 @@
     "test:aislop": "node scripts/aislop-check-bootstrap.mjs test"
   },
   "devDependencies": {
+    "@bufbuild/buf": "1.50.0",
     "@informalsystems/quint": "0.32.0",
     "aislop": "0.22.2"
   },

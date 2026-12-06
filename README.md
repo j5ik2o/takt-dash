@@ -352,6 +352,24 @@ make proto-check # 再生成後の差分が 0 であることを確認
 
 Rust 側の生成物は `backend/build.rs` がビルド時に `proto/taktdash.proto` から生成します。
 
+### 互換性を壊す変更を確かめる
+
+proto の変更が既存の利用者との互換性を壊していないかは、次のコマンドで確かめます。
+
+```bash
+make proto-breaking
+```
+
+`make proto-breaking` は、作業ツリー（コミットしていない変更と未追跡のファイルを含む）を `main` の先端へ試しにマージし、その proto を `main` の先端の proto と Buf で比べます。比べ方は CI の `done` ジョブの「Check proto compatibility」と同じで、方針（`buf.yaml` と `scripts/check-proto-compatibility.sh`）も `main` の先端から読みます。`main` の先端は公開のリポジトリから取得するので、ネットワークが必要です。buf はルートの `package.json` の `@bufbuild/buf` で入ります（無ければ `npm ci` を実行します）。
+
+- 破壊的変更が無ければ 0 で終わります。
+- 破壊的変更があれば、buf の JSON の行（`"type":"FIELD_NO_DELETE"` など）を出して失敗します。フィールドを消さずに残す、番号を使い回さずに新しい番号のフィールドを足す、型を変えずに新しいフィールドを足す、RPC を消さずに残す、の形に直してください。
+- 出力が `NG: 比較元を解決できません` で始まるときは、`main` の先端を取得できないか、`proto/` の下のファイルが `main` と衝突しています。`main` を取り込んでから流し直してください。
+
+`make done` には入っていません。TAKT の `taktdash-change` の machine_gate が `proto_breaking` として流し、CI では `done` ジョブの専用の手順が流します。
+
+互換性を壊す変更を意図して入れるときは、先に `main` の `buf.yaml` の方針を変える PR を、レビューを通してマージしてください。方針は比較元（`main`）から読むので、同じ PR の中で `buf.yaml` を緩めても効きません。TAKT のタスクの中では、互換性を壊す変更を扱いません。
+
 ## 起動の実測結果（issue #73 / AC5）
 
 空きポートで実バックエンドと実フロントエンドを起動し、ヘッドレス Chrome の `--dump-dom` で

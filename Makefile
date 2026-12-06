@@ -1,4 +1,4 @@
-.PHONY: fmt clippy test typecheck lint proto-gen proto-check coverage aislop done quint-mbt e2e e2e-build e2e-prod e2e-screenshots e2e-skip-only-check prod-check workflow-inspect takt-check
+.PHONY: fmt clippy test typecheck lint proto-gen proto-check proto-breaking coverage aislop done quint-mbt e2e e2e-build e2e-prod e2e-screenshots e2e-skip-only-check prod-check workflow-inspect takt-check
 
 BASE_URL ?= http://127.0.0.1:3000
 
@@ -61,6 +61,13 @@ proto-gen:
 	rm -rf frontend/web/src/proto
 	mkdir -p frontend/web/src/proto
 	npm --prefix frontend/web run proto:generate
+
+# proto の破壊的変更を、作業ツリーを main へ試しにマージした proto と main の先端の proto で比べる
+# （CI の「Check proto compatibility」と同じ比べ方。docs/design/issue-177.md の §3.3）。
+# make done には入れない（CI では done ジョブの専用の手順が流す）。machine_gate の proto_breaking が流す。
+proto-breaking:
+	test -x node_modules/.bin/buf || npm ci
+	PATH="$(CURDIR)/node_modules/.bin:$$PATH" bash scripts/proto-breaking-local.sh
 
 proto-check:
 	@set -e; \

@@ -9,11 +9,14 @@ try:
 except ModuleNotFoundError:  # pragma: no cover - Python 3.11 未満は対象外
     tomllib = None
 
-GATE_TARGETS = ["fmt", "clippy", "test", "typecheck", "lint", "proto_check"]
+# make done が流す検査。machine_gate もすべてを流す。
+DONE_TARGETS = ["fmt", "clippy", "test", "typecheck", "lint", "proto_check"]
+# machine_gate が流す検査。make done の検査に加えて、CI では done ジョブの専用の手順と
+# e2e ジョブが流す proto の破壊的変更の検査と e2e を流す（make done には入れない）。
+MACHINE_GATE_TARGETS = DONE_TARGETS + ["proto_breaking", "e2e"]
 # machine_gate の system_input の as 名と、Makefile のターゲット名の対応。
-# proto-check は Makefile のターゲット名にハイフンを含むため、式から参照しやすい
-# as 名（proto_check）と分けて対応づける。
-GATE_MAKE_TARGETS = {"proto_check": "proto-check"}
+# Makefile のターゲット名がハイフンを含むものは、式から参照しやすい as 名と分けて対応づける。
+GATE_MAKE_TARGETS = {"proto_check": "proto-check", "proto_breaking": "proto-breaking"}
 
 
 def gate_make_target(name):

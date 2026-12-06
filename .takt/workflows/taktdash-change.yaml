@@ -2,8 +2,8 @@ name: taktdash-change
 description: >-
   taktDash の変更作業の標準ワークフロー。builtin の development-core に
   taktdash-rules の知識を注入して計画・実装・レビュー・修正を行う。
-  develop の後、整形・clippy・テスト・型検査・lint を検査ごとに
-  判定する機械ゲートの固定ステップを回す。
+  develop の後、整形・clippy・テスト・型検査・lint・proto の生成物の一致・
+  proto の破壊的変更・e2e を検査ごとに判定する機械ゲートの固定ステップを回す。
 all_steps:
   rules:
     - ref: findings-handling
@@ -25,6 +25,8 @@ loop_monitors:
       - fix_machine_gate_typecheck
       - fix_machine_gate_lint
       - fix_machine_gate_proto_check
+      - fix_machine_gate_proto_breaking
+      - fix_machine_gate_e2e
       - aislop_gate
       - fix_aislop_gate
     threshold: 3
@@ -113,7 +115,7 @@ steps:
       - condition: ABORT
         next: ABORT
   - name: machine_gate
-    description: proto-check・fmt・clippy・test・typecheck・lint を検査ごとに実行し、すべて通るときだけ完了とする
+    description: fmt・clippy・test・typecheck・lint・proto-check・proto-breaking・e2e を検査ごとに実行し、すべて通るときだけ完了とする
     mode: system
     system_inputs:
       - type: command
@@ -140,6 +142,15 @@ steps:
         as: proto_check
         command: "bash -o pipefail -c 'make proto-check 2>&1 | tail -c 60000'"
         timeout_ms: 1800000
+      # proto-check は frontend/web/src/proto を作り直すので、e2e はその後ろに置く（system_inputs は上から順に流れる）。
+      - type: command
+        as: proto_breaking
+        command: "bash -o pipefail -c 'make proto-breaking 2>&1 | tail -c 60000'"
+        timeout_ms: 600000
+      - type: command
+        as: e2e
+        command: "bash -o pipefail -c 'make e2e 2>&1 | tail -c 60000'"
+        timeout_ms: 2700000
     rules:
       - condition: when(context.machine_gate.fmt.exit_code != 0)
         next: fix_machine_gate_fmt
@@ -153,7 +164,11 @@ steps:
         next: fix_machine_gate_lint
       - condition: when(context.machine_gate.proto_check.exit_code != 0)
         next: fix_machine_gate_proto_check
-      - condition: when(context.machine_gate.proto_check.exit_code == 0 && context.machine_gate.fmt.exit_code == 0 && context.machine_gate.clippy.exit_code == 0 && context.machine_gate.test.exit_code == 0 && context.machine_gate.typecheck.exit_code == 0 && context.machine_gate.lint.exit_code == 0)
+      - condition: when(context.machine_gate.proto_breaking.exit_code != 0)
+        next: fix_machine_gate_proto_breaking
+      - condition: when(context.machine_gate.e2e.exit_code != 0)
+        next: fix_machine_gate_e2e
+      - condition: when(context.machine_gate.proto_check.exit_code == 0 && context.machine_gate.fmt.exit_code == 0 && context.machine_gate.clippy.exit_code == 0 && context.machine_gate.test.exit_code == 0 && context.machine_gate.typecheck.exit_code == 0 && context.machine_gate.lint.exit_code == 0 && context.machine_gate.proto_breaking.exit_code == 0 && context.machine_gate.e2e.exit_code == 0)
         next: aislop_gate
       - condition: when(true)
         next: ABORT
@@ -311,6 +326,67 @@ steps:
         {context:machine_gate.proto_check.stderr}
     rules:
       - condition: make proto-check の失敗を修正して検証した
+        next: machine_gate
+      - condition: 裏付けられた原因を安全に修正または検証できない
+        next: ABORT
+  - name: fix_machine_gate_proto_breaking
+    description: make proto-breaking の失敗出力を確認して、proto を互換性を保つ形に直し、機械ゲートへ戻る
+    capabilities: edit
+    edit: true
+    persona: coder
+    promotion:
+      - at: 2
+    policy: coding
+    knowledge: taktdash-rules
+    required_permission_mode: edit
+    pass_previous_response: false
+    instruction:
+      - fix-supervisor
+      - |
+        make proto-breaking が失敗しました。proto の変更が main の先端の proto との互換性を壊しています。
+        互換性を保つ形に直してください。フィールドを消さずに残す、番号を使い回さずに新しい番号のフィールドを足す、
+        型を変えずに新しいフィールドを足す、RPC を消さずに残す、の形です。
+        buf.yaml・scripts/check-proto-compatibility.sh・scripts/proto-breaking-local.sh・Makefile の proto-breaking を
+        書き換えてはなりません。方針は main の先端から読むので、前の2つを書き換えても関門は緩みません。
+        後の2つを書き換えて machine_gate を通しても、PR の CI の「Check proto compatibility」で止まります。
+        出力が「NG: 比較元を解決できません」で始まるときは、コードの問題ではありません。
+        「裏付けられた原因を安全に修正または検証できない」として ABORT へ進み、理由を報告してください。
+        互換性を壊す変更を意図して入れる場合は、takt のタスクの中では扱いません。ABORT へ進み、理由を報告してください。
+        --- make proto-breaking の stdout ---
+        {context:machine_gate.proto_breaking.stdout}
+        --- make proto-breaking の stderr ---
+        {context:machine_gate.proto_breaking.stderr}
+    rules:
+      - condition: make proto-breaking の失敗を修正して検証した
+        next: machine_gate
+      - condition: 裏付けられた原因を安全に修正または検証できない
+        next: ABORT
+  - name: fix_machine_gate_e2e
+    description: make e2e の失敗出力を確認して修正し、機械ゲートへ戻る
+    capabilities: edit
+    edit: true
+    persona: coder
+    promotion:
+      - at: 2
+    policy: coding
+    knowledge: taktdash-rules
+    required_permission_mode: edit
+    pass_previous_response: false
+    instruction:
+      - fix-supervisor
+      - |
+        make e2e が失敗しました。次の出力の e2e の失敗を、コードを直して修正してください。
+        test.skip・test.only を足したり、試験の期待を緩めたりして通してはなりません。
+        e2e/support/stack.ts の起動の引数（-H 0.0.0.0・--listen）を変えて通してはなりません。
+        失敗の原因がコードではなく環境のとき（Chrome が無い・起動できない、ループバック以外のアドレスが無い、
+        npm ci やビルドの依存の取得の失敗、時間切れ）は、直せる問題ではありません。
+        「裏付けられた原因を安全に修正または検証できない」として ABORT へ進み、理由を報告してください。
+        --- make e2e の stdout ---
+        {context:machine_gate.e2e.stdout}
+        --- make e2e の stderr ---
+        {context:machine_gate.e2e.stderr}
+    rules:
+      - condition: make e2e の失敗を修正して検証した
         next: machine_gate
       - condition: 裏付けられた原因を安全に修正または検証できない
         next: ABORT
