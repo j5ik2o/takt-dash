@@ -14,7 +14,7 @@ use std::{
 };
 
 use chrono::{DateTime, Duration, FixedOffset, NaiveDate, Utc};
-use rusqlite::{params, Connection, OpenFlags};
+use rusqlite::{named_params, params, Connection, OpenFlags};
 
 use crate::{
   domain::{DailyDate, RunSlug, ServerId, TaskCount},
@@ -25,6 +25,14 @@ use crate::{
 const READ_CONNECTIONS: usize = 4;
 /// SQLite がロック解放を待つ上限。待ちを計測する対象は Rust 側の Mutex と接続プール。
 const SQLITE_BUSY_TIMEOUT: StdDuration = StdDuration::from_secs(5);
+
+/// 出来事を残す JST の暦日の数。`now` を含む日と、その前の日を合わせて数える。
+pub const ACTIVITY_RETENTION_DAYS: i64 = 30;
+/// 保持期限の外でも残す、全種別の最新の出来事の件数。出来事の一覧の上限より小さくすると、
+/// 掃除のあとに一覧が欠ける（`grpc` の表明で比べる）。
+pub const RETAINED_RECENT_EVENTS: usize = 100;
+/// 保持期限を過ぎた出来事を消す文。確かめのスクリプトも同じファイルを流す。
+const PURGE_EXPIRED_SQL: &str = include_str!("activity_purge.sql");
 
 /// 判断待ちと異常に数える出来事の種類。
 pub const ATTENTION_KINDS: [EventKind; 2] = [EventKind::Inquiry, EventKind::AwaitingMerge];
@@ -233,6 +241,24 @@ impl ActivityStore {
       )?;
     }
     transaction.commit()
+  }
+
+  /// `now` で保持期限を過ぎた出来事を消し、消した行の数を返す。
+  ///
+  /// 期限は `now` を含む JST の日から数えて [`ACTIVITY_RETENTION_DAYS`] 日目の 0
+  /// 時。期限より前でも、
+  /// サーバーとプロジェクトの組ごとの最新の接続の出来事（`last_connection_event` が返す行）と、
+  /// 全種別の最新 [`RETAINED_RECENT_EVENTS`] 件は残す。同じ `now` で何度呼んでも結果は同じです。
+  pub fn purge_expired(&self, now: DateTime<Utc>) -> rusqlite::Result<usize> {
+    let jst = FixedOffset::east_opt(9 * 3600).expect("JST のオフセットは固定です");
+    let oldest_kept_day = now.with_timezone(&jst).date_naive() - Duration::days(ACTIVITY_RETENTION_DAYS - 1);
+    let (cutoff, _) = jst_day_range(oldest_kept_day);
+    self.writer().execute(PURGE_EXPIRED_SQL, named_params! {
+      ":cutoff": cutoff,
+      ":connection_lost": EventKind::ConnectionLost.as_str(),
+      ":connection_restored": EventKind::ConnectionRestored.as_str(),
+      ":keep_recent": RETAINED_RECENT_EVENTS as i64,
+    })
   }
 
   /// 出来事の一覧を新しい順に指定件数だけ返す。
