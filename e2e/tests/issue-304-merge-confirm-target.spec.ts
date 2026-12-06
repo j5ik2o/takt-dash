@@ -58,15 +58,14 @@ const nonLoopbackWebUrls = (webUrl: string): string[] => {
     .map((entry) => `http://${entry.address}:${port}`);
 };
 
+// この試験はダイアログを開いて閉じるだけで、マージの書き込みは送らない。アドレスが1つも無いときは、
+// 確かめずに通らないよう失敗する（startStack も LAN の IP が無ければ起動で失敗する）。
 test("LAN や VPN のアドレスで開いた画面でも、マージの確認ダイアログのリンクの宛先は変わらない", async ({
   page,
   isolatedStack: stack,
-}, testInfo) => {
+}) => {
   const webUrls = nonLoopbackWebUrls(stack.webUrl);
-  if (webUrls.length === 0) {
-    testInfo.annotations.push({ type: "note", description: "ループバック以外のアドレスが無く、LAN や VPN のアドレスでは確かめていない" });
-    return;
-  }
+  expect(webUrls, "ループバック以外の IPv4 アドレスがありません").toContain(stack.lanWebUrl);
   for (const webUrl of webUrls) {
     await test.step(`${new URL(webUrl).hostname} で開く`, async () => {
       await expectMergeDialogTarget(page, webUrl);

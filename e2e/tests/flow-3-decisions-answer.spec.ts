@@ -43,12 +43,9 @@ test("判断待ちの回答がモックへ正しい引数で届き結果が表�
 });
 
 // LAN の IP で開いた画面からも、許可ホストの設定なしで回答できる。機械の IP が変わっても、
-// 開いている URL の Origin と Host が一致していれば書き込みは通る。
-test("LAN の IP で開いた画面から回答できる", async ({ page, isolatedStack: stack }, testInfo) => {
-  if (stack.lanWebUrl === undefined) {
-    testInfo.annotations.push({ type: "note", description: "ループバック以外のアドレスが無く、LAN の IP では確かめていない" });
-    return;
-  }
+// 開いている URL の Origin と Host が一致していれば書き込みは通る。LAN の IP は startStack が
+// 必ず用意する（無い機械では起動で失敗する）ので、この試験は確かめずに通ることがない。
+test("LAN の IP で開いた画面から回答できる", async ({ page, isolatedStack: stack }) => {
   await page.goto(`${stack.lanWebUrl}/decisions`);
 
   const decisionItem = page
