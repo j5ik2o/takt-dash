@@ -93,25 +93,28 @@ issue の前提のうち、「main への変更は CI が落ちていても最�
 
 候補は、`origin/main` の first-parent の履歴（`git rev-list --first-parent origin/main`）にあるコミットのうち、次をすべて満たすものです。
 
-- いまの版（状態ファイルの `current`）の子孫である。自動で古い版へ下げることはしない。下げるのは §6 の戻しだけ。
-- 戻したことがない（状態ファイルの `rejected` に無い）。
+- いまの版（状態ファイルの `current`）の子孫である。スクリプトが古い版へ下げるのは、§6 の戻しのときだけです。
+- 戻したことがない（状態ファイルの `rejected` に無い）。`rejected` の版は、より新しい版が出れば飛ばされるだけです。環境の崩れで健全な版を戻したときのように、同じ版を出し直したいときは、人が原因を確かめてから `deploy.py unreject <SHA>` で外します。
 - `takt-dash required CI` が緑である（§3.2）。
 
 候補のうち最も新しいものを選びます。main は squash マージで一直線なので、赤いコミットを飛ばして新しい緑のコミットを選んでも、そのコミットの CI は木全体を確かめています。先端がまだ CI 中なら、それより古い緑のコミットを選びます。先端を待つかどうかは、スクリプトの引数（`--require-tip`）で選べるようにし、既定は待たないことにします。
 
 ### 3.2 CI の判定
 
-CI の結果は、GitHub の check-runs から読みます。CI 側にタグを打つ手順は足しません。タグを打つには CI に `contents: write` が要り、権限が広がるためです。
+CI の結果は、GitHub Actions の API から読みます。CI 側にタグを打つ手順は足しません。タグを打つには CI に `contents: write` が要り、権限が広がるためです。
 
 ```
-GET /repos/j5ik2o/takt-dash/commits/<40 桁の SHA>/check-runs?check_name=takt-dash%20required%20CI&filter=latest
+GET /repos/j5ik2o/takt-dash/actions/workflows/ci.yml/runs?head_sha=<40 桁の SHA>&event=push&branch=main
+GET /repos/j5ik2o/takt-dash/actions/runs/<run の id>/attempts/<試行の番号>/jobs
 ```
 
-次をすべて満たすときだけ緑とします。どれかが欠けたら、そのコミットは候補にしません（閉じる側に倒す）。
+次をすべて満たすときだけ緑とします。どれかが欠けたら、そのコミットを候補にしません。判定できないときは、緑でない側に倒します。
 
-- `app.slug` が `github-actions` で、`head_sha` が問い合わせた SHA と一致する check-run が1つ以上ある。
-- そのうち最新（`filter=latest`、再実行のときは最後の試行）の `status` が `completed` で、`conclusion` が `success` である。
+- `ci.yml` の run のうち、`event` が `push` で、`head_branch` が `main` で、`head_sha` が問い合わせた SHA と一致するものがある。PR の run は試験マージのコミットで動くので、`main` の SHA と一致しません。それでも `event` で絞るのは、手での `workflow_dispatch` などの別の起動を数えないためです。
+- その run の最新の試行（`run_attempt` が最大のもの。再実行のときは最後の試行）の job `takt-dash required CI` の `status` が `completed` で、`conclusion` が `success` である。
 - API の呼び出しが成功した。時間切れ、認証の失敗、429 は、緑ではなく「判定できず」とし、その回の反映をやめる。
+
+この問い合わせは、§2.3 の3つの SHA で、`43b284b` を `failure`、`c6fca7c`（run は `cancelled`）を `failure`、`608a1b8` を `success` と返しました（2026-12-07）。
 
 `Quint Verify Gate` は `main` への push で動かないので、判定に入れません。PR の段階でマージを止める必須検査なので、`main` に入ったコミットは通っています。
 
@@ -134,7 +137,7 @@ GET /repos/j5ik2o/takt-dash/commits/<40 桁の SHA>/check-runs?check_name=takt-d
 
 ```
 ~/local/takt-dash-releases/
-  repo.git/                 # 取得だけに使う bare のクローン
+  repo.git/                 # 取得だけに使う bare のリポジトリ（§4.2）
   releases/<40 桁の SHA>/   # git worktree --detach。build の成果物もこの中に置く
     data -> ../../shared/data
     taktdash.config.json -> ../../shared/taktdash.config.json
@@ -161,11 +164,12 @@ GET /repos/j5ik2o/takt-dash/commits/<40 桁の SHA>/check-runs?check_name=takt-d
 
 ### 4.2 build
 
-1. `repo.git` で `git fetch origin` を流し、候補の SHA を `git worktree add --detach releases/<SHA> <SHA>` で取り出す。同じ名前のディレクトリが残っていれば、`git worktree remove --force` で消してから取り出す（やり直しで同じ結果にする）。
+1. `repo.git` で `git fetch origin` を流し、候補の SHA を `git worktree add --detach releases/<SHA> <SHA>` で取り出す。同じ名前のディレクトリが残っていれば、`git worktree remove --force` で消してから取り出す。こうすると、やり直しても同じ結果になる。
+   `repo.git` は `git clone --bare` では作らない。`git clone --bare` は `refs/remotes/origin/main` を作らないので、§3.1 の `origin/main` も、prod-check の「main の展開」も読めない。`git init --bare` のあと、`origin` を足し、取得の refspec を `+refs/heads/main:refs/remotes/origin/main` にする。この形なら、版のディレクトリ（worktree）からも `origin/main` が読める（一時ディレクトリで確かめた。§9.1）。
 2. 前の版の `target` を APFS の複製（`cp -c -R`）で写す。中身の同じブロックは共有されるので、8.9 GB の `target` を毎回まるごと増やさずに、増分の build で済む。
 3. `cargo build --locked -p takt-dash-backend --target-dir releases/<SHA>/target` を流す。
 4. `npm --prefix frontend/web ci` と `npm --prefix frontend/web run build` を流す。prod-check の e2e を流すときは `npm --prefix e2e ci` も流す。
-5. 成果物を確かめる。`git -C releases/<SHA> rev-parse HEAD` が候補の SHA と一致し、`codesign -v` がバイナリを通し、`.next/BUILD_ID` があること。
+5. `git -C releases/<SHA> rev-parse HEAD` が候補の SHA と一致し、`codesign -v` がバイナリを通し、`.next/BUILD_ID` があることを確かめる。
 6. `data` と `taktdash.config.json` のリンクを `shared/` へ向けて作る。
 
 build のどこかで落ちたら、そのディレクトリを捨てて終わります。動いている版にもジョブにも触りません。build の重い処理は、この機械の決まりに合わせて `heavy-queue run --` で包めるよう、包むコマンドを引数で渡せるようにします。
@@ -176,7 +180,7 @@ build のどこかで落ちたら、そのディレクトリを捨てて終わ�
 
 1. 段を `Ready` にし、候補と戻し先（いまの `current`）を書く。
 2. Web、backend の順に `launchctl bootout` する。`bootout` はジョブが終わるまで待つ（backend は `ExitTimeOut` の 25 秒が上限）。読み込まれていないジョブは飛ばす。
-3. 止まったあとの DB を `state/backups/<UTC>-<戻し先の SHA>/` へ退避する。SQLite は `sqlite3 <DB> ".backup <退避先>"` で、`taktdash.sqlite` と `activity-views.sqlite` を写す。`activity-authority.json` は写す。それぞれの sha256 を `manifest.json` に書く。写し終えたら段を `Stopped` にする。
+3. 止まったあとの DB を `state/backups/<UTC>-<戻し先の SHA>/` へ退避する。SQLite は `sqlite3 <DB> ".backup <退避先>"` で、`taktdash.sqlite` と `activity-views.sqlite` を写す。それぞれの sha256 を `manifest.json` に書く。`activity-authority.json` も調べのために写すが、戻しでは使わない（§6.2）。写し終えたら段を `Stopped` にする。
 4. `~/local/takt-dash-app` のリンクを候補へ付け替える（§4.1）。
 5. backend を `~/local/takt-dash-app/scripts/deploy-backend.sh --label com.ideoplus.taktdash-backend --skip-build` で起こす。このスクリプトは `bootstrap` のあと3秒、最初の pid のまま動き続けることを確かめる。
 6. Web を `launchctl bootstrap` で起こす。`kickstart -k` は使わない。`kickstart` は launchd が覚えている前の設定のまま起こし直すため、plist を読み直す `bootstrap` に揃える。
@@ -233,7 +237,7 @@ build は数分かかるので、前の確認は build のあと、止める直�
 1. 段を `RollingBack` にし、候補を `rejected` に書く。
 2. Web、backend の順に `bootout` する。
 3. 新しい版が書いた DB を `state/backups/<UTC>-failed-<候補の SHA>/` へ移す。人があとで行を取り出せるように残す（いまの `data/rollback-20261124-item117` と同じ考え）。
-4. §4.3 の手順 3 で退避した DB を `shared/data/` へ戻し、`manifest.json` の sha256 と一致することを確かめる。
+4. §4.3 の手順 3 で退避した2つの SQLite を `shared/data/` へ戻し、`manifest.json` の sha256 と一致することを確かめる。`activity-authority.json` は戻さない（§6.2）。
 5. `~/local/takt-dash-app` のリンクを戻し先へ付け替える。
 6. backend と Web を §4.3 の手順 5・6 と同じ形で起こす。段を `RollbackVerifying` にする。
 7. 戻し先の SHA を基準に、§5.2 と同じ期限で prod-check を流す。合格したら段を `Idle` にし、戻したことを報告に書く。
@@ -244,7 +248,16 @@ build は数分かかるので、前の確認は build のあと、止める直�
 
 戻すときは、DB を切り替えの前の退避から戻します。`docs/rollback.md` のとおり、前の版の backend は、新しい版が書いた出来事の種類を読めずに `GetActivity` と `GetProjects` が `Status::internal` を返すことがあります。どの種類の行を消せば戻せるかは版ごとに違うので、`docs/rollback.md` の手順（種類を名指しした `DELETE`）は自動にできません。
 
-退避から戻すと、新しい版が動いていた間に書いた行（出来事、状態のスナップショット、既読）は本番の DB から消えます。消える範囲は、確認の窓（§5.2）の間に書いた行だけです。これらの行は §6.1 の手順 3 の移した DB に残るので、要るときは人が取り出せます。takt-dash は takt の状態を読むだけで、takt の側のデータは変わりません。
+退避から戻すと、新しい版が動いていた間に書いた行は本番の DB から消えます。消える範囲は、確認の窓（§5.2）の間に書いた行だけです。これらの行は §6.1 の手順 3 で移した DB に残るので、要るときは人が取り出せます。置き場ごとの中身と、戻しで起きることは次のとおりです。
+
+| 置き場 | 中身（定義の場所） | 戻しで起きること |
+| --- | --- | --- |
+| `taktdash.sqlite` の `events` | 出来事。backend が takt の状態の変化を読んで書く（`backend/src/activity.rs`） | 窓の間に書いた出来事が消える。前の版が、戻ったあとの読み取りで同じ変化を出来事として書き直すかは確かめていない（§12） |
+| `taktdash.sqlite` の `project_snapshots` | プロジェクトの状態のスナップショット。再起動の直後の表示に使う（`backend/src/snapshot_store.rs`、#181） | 窓の前のスナップショットに戻る。前の版は、起動のあとの最初の読み取りで今の状態を読み直す |
+| `activity-views.sqlite` の `meta`・`records` | Web の既読の記録（`frontend/web/src/state/activity-views-store.ts`） | 窓の間につけた既読が消える |
+| `activity-authority.json` | アクティビティの閲覧範囲の権威の記録。backend が起動のたびに、ファイルの `generation` に1を足して書き直す（`backend/src/authority.rs`） | 戻さない。退避から戻すと、前の版が新しい版と同じ `generation` を書き、`generation` を再利用しないという約束が崩れる。戻さなければ、前の版は新しい版の `generation` の次を書く |
+
+確認の窓の間に画面から行った書き込み（回答・マージ・承認・却下）は、takt-mcp を通して takt に届きます。戻しは takt の側を変えないので、これらの書き込みは戻したあとも takt に残ります。上の4つの置き場には、書き込みそのものの記録はありません。そのため、退避から戻しても、届いた書き込みが取り消されることも、送り直しが要ることもありません。
 
 設定（`shared/taktdash.config.json`）は版をまたいで共有し、戻しでは触りません。新しい版が設定の新しいキーを要る変更は、反映の前に設定を足しておく前提にします（§11）。
 
@@ -315,6 +328,7 @@ CI では、`specs/quint/ci-specs.json` の `quint` ジョブと、`specs/quint/
 ### 9.1 この設計の段階で確かめたこと
 
 - 一時ディレクトリで、`os.replace` がディレクトリへのリンクを原子的に置き換え、向き先の中へ移さないことを確かめました（`current -> r1` を `current -> r2` に置き換え、`readlink` が `r2` を返した）。
+- 一時ディレクトリで、`git clone --bare` が `origin/main` を作らないことと、`git init --bare` に取得の refspec `+refs/heads/main:refs/remotes/origin/main` を足すと、bare のリポジトリからも、そこから作った worktree からも `origin/main` が読めることを確かめました（§4.2）。
 - GitHub の check-runs が、失敗・取り消し・成功の SHA で §3.2 の判定に要る値を返すことを確かめました（§2.3）。
 - モデルの結果は §8 のとおりです。
 
@@ -323,12 +337,12 @@ CI では、`specs/quint/ci-specs.json` の `quint` ジョブと、`specs/quint/
 本番そのものでは、わざと後の確認に落として戻しを起こすことはしません。本番の利用者（LAN と VPN の画面）を止めるためです。戻しの経路は、次の 1〜3 で確かめ、本番では成功の経路だけを測ります。
 
 1. **単体の試験**（`tools/deploy/deploy_test.py`、`make test` で流す）
-   - 候補の選び方：§2.3 の実際の応答（`43b284b` の失敗、`c6fca7c` の取り消し、`608a1b8` の成功）を写した fixture で、赤と取り消しと CI 中と API の失敗を候補にしないこと。
+   - 候補の選び方：§2.3 の実際の応答（`43b284b` の失敗、`c6fca7c` の取り消し、`608a1b8` の成功）を写した fixture で、赤と取り消しと CI 中と API の失敗を候補にしないことを確かめる。
    - 各段で落ちたときのやり直しが §7.1 の表のとおりに進むこと（launchd と prod-check を差し替えた一時ディレクトリで、段ごとにスクリプトを止めて流し直す）。
-   - 戻しで、リンクが戻し先を指し、DB の sha256 が退避と一致すること。
-   - §7.3 の、手で直した本番で止まること。
+   - 戻しで、リンクが戻し先を指し、DB の sha256 が退避と一致することを確かめる。
+   - §7.3 の、手で直した本番で止まることを確かめる。
    - prod-check の `--expect-commit` の試験（`tools/prod-check/prod_check_test.py`）。
-2. **MBT**（`make quint-mbt`）：§8 のハーネスで、モデルの跡とスクリプトの振る舞いが一致すること。
+2. **MBT**（`make quint-mbt`）：§8 のハーネスで、モデルの跡とスクリプトの振る舞いが一致することを確かめる。
 3. **予行**（本番と同じ機械で、本番と並べた別の一式）
    - 置き場を `~/local/takt-dash-staging/`、launchd のラベルを `com.ideoplus.taktdash-staging-backend` と `-web`、ポートを本番と違うもの（backend 50061、Web 3100）にする。設定と DB は本番の写しを使い、takt-mcp は本番のものを読み取りだけで使う。
    - CI が緑の SHA を反映し、成功の経路を通す。止まっている時間（`bootout` から最初の合格まで）と、build の時間と、版のディレクトリの増えた大きさを測る。
@@ -372,6 +386,7 @@ CI では、`specs/quint/ci-specs.json` の `quint` ジョブと、`specs/quint/
 
 - `.takt` を `e40feb4` に固定している理由（§3.3）。移行の前に確かめます。
 - plist の環境変数の値（`TAKTDASH_ACTIVITY_AUTHORITY_PATH`・`TAKTDASH_ACTIVITY_VIEWS_DB` など）。値は読んでいません。どれかが配置先の中の `data/` を指していれば、リンク（`data -> shared/data`）をたどって同じ場所になります。配置先の外を指していれば、退避の対象に足します。移行のときに、値を表示せずにパスの形だけを確かめる手順を書きます。
+- 戻したあとに、前の版が窓の間の状態の変化を出来事として書き直すか（§6.2）。予行で、窓の間に状態の変わったプロジェクトがある場面を作って確かめます。
 - launchd がリンクのパスから起こしたジョブに、ログインのときの Launch Constraint がどう付くか（§9.2 の 3 で確かめる）。
 - 起動から最初の合格までの時間。後の確認の期限（既定 5 分）は、予行の実測で決め直します。
 - 版のディレクトリの大きさ。APFS の複製で `target` の重なりがどれだけ共有されるかは、予行で測ります。

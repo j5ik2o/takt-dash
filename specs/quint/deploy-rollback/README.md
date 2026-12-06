@@ -3,8 +3,8 @@
 本番の反映の手順と、後の確認に落ちたときに前の版へ戻す手順を Quint で写したモデルです。設計は `docs/design/issue-302.md` です。反映のスクリプトはまだ無いので、モデルとコードは機械的にはつながっていません。実装のあとで MBT のハーネスをつなぎます（設計書 §8）。
 
 - `deployRollback.qnt`：モデル。`current` は issue の前提の自動デプロイ（CI を見ずに main の先端を、動いているディレクトリでそのまま build し、後の確認に落ちても報告だけ）、`fixed` は設計の案です。違いは定数 `FIXED` だけで、不変条件は同じです。
-- `deployRollback_test.qnt`：筋書きを固定したテスト。
-- `mutants.sh`：不変条件と到達条件が恒真でないこと（I 変異 9 つ・W 変異 3 つ）、12 個の action に届くこと、跡で見た状態と遷移の数を確かめるスクリプト。
+- `deployRollback_test.qnt`：筋書きを固定したテストである。
+- `mutants.sh`：不変条件と到達条件が恒真でないこと（I 変異 9 つ・W 変異 3 つ）、12 個の action に届くこと、跡で見た状態と遷移の数を確かめるスクリプトである。
 
 ## モデルの範囲
 
@@ -29,9 +29,9 @@
 
 不変条件 `safety` は次の9つの論理積です。
 
-- `onlyGreenDeployed`：`current` が指すのは、最初の版か、CI が緑の版だけ（確認の窓の間も含む）。
+- `onlyGreenDeployed`：`current` が指すのは、最初の版か、CI が緑の版だけ（確認の窓の間も含む）である。
 - `settledVerified`：落ち着いた段（`Idle`）では、`current` は確認済みの版を指し、その版が動いている。
-- `unverifiedOnlyInWindow`：確認していない版が動くのは、切り替えてから戻しを終えるまで（`Verifying` と `RollingBack`）だけ。
+- `unverifiedOnlyInWindow`：確認していない版が動くのは、切り替えてから戻しを終えるまで（`Verifying` と `RollingBack`）だけである。
 - `previousKept`：切り替えから戻しの確認までは、戻し先のディレクトリが残っていて、戻し先は確認済みの版である。
 - `currentKept`：`current` の向き先のディレクトリは常にある。
 - `dbReadable`：動いている版は DB を読める（DB を書いた版が、動いている版より新しくない）。`docs/rollback.md` の、出来事の種類が増えたあとの戻しを写したものです。
