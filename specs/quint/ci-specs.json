@@ -29,6 +29,28 @@
       ]
     },
     {
+      "dir": "caccia-stall",
+      "spec": "cacciaStall.qnt",
+      "test": "cacciaStall_test.qnt",
+      "test_modules": ["currentTest", "fixedTest"],
+      "runs": [
+        {
+          "main": "fixed",
+          "invariant": "safety",
+          "max_steps": 12,
+          "max_samples": 20000
+        },
+        {
+          "main": "current",
+          "invariant": "noRoundOnRepeatedFindings",
+          "max_steps": 12,
+          "max_samples": 20000,
+          "seed": "0x336",
+          "expect": "violation"
+        }
+      ]
+    },
+    {
       "dir": "decision-offline-actions",
       "spec": "offlineActions.qnt",
       "test": "offlineActions_test.qnt",
@@ -225,6 +247,44 @@
           "invariant": "safety",
           "max_steps": 60,
           "max_samples": 100000
+        }
+      ]
+    },
+    {
+      "dir": "run-target-exclusion",
+      "spec": "runTargetExclusion.qnt",
+      "test": "runTargetExclusion_test.qnt",
+      "test_modules": ["currentTest", "currentConcurrentTest", "fixedTest"],
+      "runs": [
+        {
+          "main": "fixed",
+          "invariant": "safety",
+          "max_steps": 20,
+          "max_samples": 20000
+        },
+        {
+          "main": "current",
+          "invariant": "noOverlapViaPipeline",
+          "max_steps": 20,
+          "max_samples": 20000,
+          "seed": "0x336",
+          "expect": "violation"
+        },
+        {
+          "main": "current",
+          "invariant": "noOverlapAcrossCheckouts",
+          "max_steps": 20,
+          "max_samples": 20000,
+          "seed": "0x336",
+          "expect": "violation"
+        },
+        {
+          "main": "currentConcurrent",
+          "invariant": "noOverlapInOneCheckout",
+          "max_steps": 20,
+          "max_samples": 20000,
+          "seed": "0x336",
+          "expect": "violation"
         }
       ]
     },
