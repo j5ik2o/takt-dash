@@ -279,6 +279,14 @@
           "expect": "violation"
         },
         {
+          "main": "current",
+          "invariant": "noOverlapInOneCheckout",
+          "max_steps": 20,
+          "max_samples": 20000,
+          "seed": "0x336",
+          "expect": "violation"
+        },
+        {
           "main": "currentConcurrent",
           "invariant": "noOverlapInOneCheckout",
           "max_steps": 20,

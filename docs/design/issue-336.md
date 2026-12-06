@@ -4,7 +4,7 @@
 
 ## 結論
 
-- **run 間の排他**：TAKT のフォークに「対象のロック」を足す。鍵は PR の head ブランチ（head のリポジトリと組にする）で、置き場所はチェックアウトの外の、利用者のアカウントのホームディレクトリの下にする（環境変数には依存しない）。持ち主は1回のタスクの実行か1回の `--pipeline` で、キューの取り出しと `--pipeline` の始まりに取り、その実行の終わりまで持つ。取れないとき、キューのタスクは pending のまま待ち、`--pipeline` は拒否して終わる。持ち主のプロセスが死んだロック（PID と起動時刻で確かめる）と、記録が running の持ち主のタスクがもう running でないロック（返し忘れ）を取り戻す。キューの取り出しの途中（記録が starting）の持ち主からは、後者の条件では取り戻さない。
+- **run 間の排他**：TAKT のフォークに「対象のロック」を足す。鍵は PR の head ブランチ（head のリポジトリと組にする）で、置き場所はチェックアウトの外の、利用者のアカウントのホームディレクトリの下にする（環境変数には依存しない）。持ち主は1回のタスクの実行（`execution_id`）か1回の `--pipeline` で、リモートのブランチに書きうる入口（キューの取り出し・`--pipeline`・`takt merge`・`takt list` の push・Web の central worker・ブランチが後で決まるタスクの push の前）で取り、その実行の終わりの書き込みがすべて済むまで持つ。取れないとき、キューのタスクは pending のまま待ち、ほかの入口は拒否して終わる。取り戻すのは、(a) 持ち主のプロセスと、記録した子のプロセスグループがすべて死んだとき、(b) 持ち主が自分で書いた終わりの印（記録の `finished`）が残っているときだけである。タスクストアの状態では取り戻さない（`takt list` の force-fail はプロセスを止めずにタスクを failed にするため）。別のマシンの worker pool は防げないものに入れる。
 - **一工程の中の反復**：Caccia に停滞の判定を足す。push のあとのレビューで、前の周に対応した指摘が指紋ごとの件数で1件も減っていなければ、その周で止める。一部でも減っていれば次の周へ進む。止まったときの `outcome` は `limit` のままにし、理由（`stopReason: stalled`）を足す。
 - **takt-dash は今は何も変えない**。`.takt/config.yaml` の `concurrency: 1` と `caccia.max_iterations: 1`、README の運用の決まり（PR ブランチの作業はキュー経由、キューを処理するチェックアウトは1つ）を、フォークに上の2つが入るまで続ける。入ったあとに緩めるものは「フォークに入ったあと takt-dash で変えること」に書く。実装は共有の TAKT の再開後に行う。
 
@@ -18,6 +18,15 @@
 
 - 実行のロックの置き場所（`join(cwd, '.takt')`）と、`--pipeline` がロックもタスクストアも通らないこと、Caccia が前の周と照らし合わせないことは変わらない（ソースと fixture の両方）。
 - 取り出しの関数が増えた。`claimNextTasks` に加えて、worker pool の `claimTask`（`builtinProjectRuntime.ts`）と、保存した PR merge の clone を持つタスク向けの `claimTasksForClaimedClones`（`claimTasks.ts`）がある。`claimNextTasks` と `claimTask` は同じ `claimPendingTasksForClaim` を通り、どの取り出しの関数も対象の照合（`findActiveTaskTargetConflict`）を呼ばない。fixture が流したのは `claimNextTasks` だけである。
+- 取り出しを通らずに、タスクを running にするか、リモートのブランチに書く入口がほかに5つある（行番号は `f7bb769`）。
+  - 直接の `takt merge <PR>`：`merge/index.ts` 256 行の `executePrWorkflow` が `startPrMergeTask`（`taskLifecycleService.ts` 180 行）で running の merge のタスクを直接作り、そのまま動かす。
+  - `takt list` の push：`taskPullRequestActions.ts` 102–137 行の `publishExistingPrMergeTask` が、保存した merge のタスクのワークツリーから push する。
+  - worker pool の remote claim：`remoteTaskLifecycle.ts` 270–300 行の `RemoteTaskLifecycle.claim`。`owner_pid` は null で、`task.branch`（無ければ `takt/remote-<execution_id>`）を使う。worker は別のマシンで動きうる。
+  - Web の central worker：`centralStateRepository.ts` 1809 行の `adoptVerified` と `central-worker.ts` 195–240 行。`task.branch` を使う。
+  - 取り出しのときブランチが決まっていないキューのタスク（issue のタスクなど）：ブランチはクローンを作るときに決まる（`clone.ts` 308 行、issue なら `takt/<issue>/<slug>`）。実行のあと `postExecution.ts` 190–235 行が既存の PR を探し、見つかればその PR に push して linked Caccia・linked merge を動かす。
+- `takt list` の force-fail（`taskForceFailActions.ts` 36–58 行 → `taskLifecycleService.ts` 1102 行の `forceFailRunningTask`）は、running のタスクを failed にするが、実行中のプロセスは止めない。確認の文言は「Process <PID> may still be running. Mark ... as failed anyway?」である。実行を止めるのは goal の監視（`goalAbortMonitor.ts` 66–71 行）だけで、それも running で stop_request があるときに限る。
+- git の子プロセスは自分のプロセスグループで動く（`clone-exec.ts` の `runGitCommandAbortable` は `detached: true` で spawn する）。TAKT の親のプロセスが死んでも、push の途中の git は残りうる。
+- 終わりのフック（`taskFinishHook.ts` 507–512 行）は、実行が返したあと（終わりの遷移のあと）で動く。
 - 保存した PR merge の clone を守る clone gate（#294、`src/features/merge/clone-swap-gate.ts`）が入った。鍵は clone の親ディレクトリと clone 名の組で、clone 名には乱数が付く（`merge-pr-<n>-<16 桁>`）。clone の差し替えを直列にするもので、同じ PR の別々のタスクや、merge でないタスクは直列にならない。取り出しでは取り出しの間だけ持ち、取り出しのあとで返す（`claimTasksUnderCloneGates` の `finally`）。設計 1 は、この gate の作り（持ち主の印の受け渡しと、取る順の決まり）を土台にする。
 
 ### run 間の排他
@@ -30,7 +39,7 @@
   - `taskRetryService.ts` 69 行：やり直しの登録。
 - **取り出し（`claimNextTasks`、241 行〜）は照合しない**。pending のタスクを上から `count` 件 running にする。
 - 直接の `--pipeline`（`src/app/cli/routing.ts` → `src/features/pipeline/execute.ts` の `runPipeline`、79–169 行）は、実行のロックを取らない。ワークフローの実行（`steps.ts` の `runWorkflow` → `executeTaskWithResult`）・commit・push・PR 作成・linked Caccia は、タスクストアも通らない。呼び出し先まで読んで確かめた。そのあとの linked merge（`merge.autoStart` が有効なとき、`merge/index.ts` の `runLinkedMergeSafely` → `runMerge`）だけが、merge のタスクを `startPrMergeTask` でストアに登録し、そこで登録の照合（同じ PR・ブランチの pending・running のタスク）が効く。そのときには、ワークフローと push はもう終わっている。
-- 結果として、同じ PR を2つの run が同時に操作できる経路は3つある：(1) キューの run と `--pipeline`、(2) 別のチェックアウトのキュー（Orca のワークツリーごとに `.takt/` が別なので、ワークツリーからキューを動かせば起こりうる）、(3) 同じチェックアウトのキューで `concurrency` が 2 以上のとき。
+- 結果として、同じ PR を2つの run が同時に操作できる経路は3つある：(1) キューの run と `--pipeline`、(2) 別のチェックアウトのキュー（Orca のワークツリーごとに `.takt/` が別なので、ワークツリーからキューを動かせば起こりうる）、(3) 同じチェックアウトのキューで `concurrency` が 2 以上のとき。もう1つ、Quint のモデルで見つけた経路がある：(4) `concurrency: 1` でも、TAKT の親のプロセスが死んだあと、`detached: true` の git の子が push を続けている間に、同じチェックアウトの次の run が始まる。今の実行のロックは親の PID と起動時刻だけで取り戻すからである（「(a) わざと壊した版で」の表）。
 
 ### 一工程の中の反復
 
@@ -86,41 +95,63 @@ TAKT 46a13f26e571b85850e9bacba79064084981c324
 | **対象（PR の head ブランチ）ごとのロック** | 防げる | できる | 採る |
 | 登録のときの照合（`activeTaskTarget`）をすべての登録に広げる | 登録の後に走る経路（`--pipeline`・別のストア）を防げない | できる | 足りない。効率のための照合として残す |
 
-- 鍵は、PR の head のリポジトリと head ブランチの組である。PR 番号と head ブランチは、どちらで指しても同じ鍵に畳む（`pr_review` のタスクは `branch` に head ブランチを持ち、`--pipeline --pr` も `prBranch` を解決してから動く）。フォークからの PR は head のリポジトリが違うので、`merge_head_repository_url` と同じく head のリポジトリを鍵に入れる。リポジトリの URL は、スキーム・認証情報・末尾の `.git` を落として正規化する。
-- issue のタスクは新しいブランチを作るので、同じ issue の run が2つあっても同じブランチには書かない。issue は鍵に入れず、登録のときの照合（今の `activeTaskTarget`）に任せる。
-- ブランチだけのタスク（PR が無い）は、そのブランチを鍵にする。
+### 鍵の材料と正規化
+
+- 鍵は、push 先のリポジトリと、ブランチの名前の組である。PR のタスクなら PR の head のリポジトリと head ブランチ、PR の無いタスクなら push 先（`origin`）とそのブランチになる。PR 番号で指しても head ブランチで指しても、同じ鍵に畳む。
+- head のリポジトリを保存しているのは merge のタスクだけ（`merge_head_repository_url`、`taskExecutionSchemas.ts` 62 行）である。`pr_review` のタスクには `pr_number` と `branch` しかない。このため、`pr_review` のタスクは取り出しの前に PR の head のリポジトリを GitHub から得る（`gh pr view <n> --json headRepository,headRepositoryOwner`）。得られないとき（ネットワーク・権限）は取り出さず、`waiting_reason` に理由を書いて待つ。push 先の URL から作り直した鍵で代えない。フォークからの PR が、head のリポジトリから作った鍵と、push 先から作った鍵の2つに割れるからである。
+- リポジトリは `ホスト/オーナー/名前` の形に正規化する。scp 形式（`git@github.com:o/r`）と URL 形式（`https://`・`ssh://`・`git://`）のどちらも同じ形にし、認証情報・ポート・末尾の `.git` と `/` を落とす。GitHub のホスト・オーナー・リポジトリ名は大文字小文字を区別しないので、小文字にそろえる。ブランチの名前は大文字小文字を区別するので、そのまま使う。
+- 鍵の文字列は `<正規化したリポジトリ>\u0000<ブランチ>` とし、その sha256 をディレクトリ名にする。
+
+### issue のタスクと、ブランチが後で決まるタスク
+
+- issue のタスクのブランチは `takt/<issue>/<slug>` で、名前が先に決まる（`clone.ts` 308 行）。同じ名前の枝がすでにあると接尾辞を付けるが、それは確かめた時点で枝があるときだけ（`clone-generated-branch.ts` 121 行〜）で、push までの間に別の実行が同じ名前を選びうる。さらに、実行のあと `publishTaskPullRequest` は既存の PR を探し、見つかればその PR に push して linked Caccia・linked merge を動かす（`postExecution.ts` 190–235 行）。つまり、同じ issue の2つの実行は同じブランチ・同じ PR に書きうる。
+- このため、ブランチが取り出しのときに決まっていないタスクは、ブランチの名前が決まった直後（クローンを作ってブランチを切る前）に、そのブランチの鍵でロックを取る。取れなければ、そのタスクは失敗にせず pending へ戻す（取り出しをやめたのと同じ扱い）。
+- 既存の PR に push する前に、その PR の head ブランチの鍵を確かめる。自分のブランチと同じ鍵なら、すでに持っている。違う鍵（既存の PR が別のブランチ）なら、その鍵も取る。取れなければ push せず、PR の作成を失敗（`pr_failed`）にする。2つの鍵を持つときは、鍵の文字列の順に取って行き詰まりを避ける。
+- 登録のときの issue の照合（今の `activeTaskTarget`）は残す。
 
 ### 置き場所：チェックアウトの外の、利用者ごとの状態ディレクトリ
 
 - 利用者のホームディレクトリの `.local/state/takt/target-locks/<鍵の sha256>/` に置く。ホームディレクトリは、環境変数（`HOME`・`XDG_STATE_HOME`・`TAKT_CONFIG_DIR`）ではなく、利用者のアカウントの記録（Node の `os.userInfo().homedir`）から決める。環境変数の違う2つの TAKT（設定のディレクトリを分けたもの、ワーカーの固定の環境で動くもの）が、別々のロックの場所を選ばないためである。
 - これで、Orca のワークツリー、別のクローン、別の `TAKT_CONFIG_DIR` のあいだで、同じ利用者・同じマシンなら重なりを防げる。
-- 防げないもの：別のマシン・別の利用者の run、人の手の push、GitHub 側のボット（CodeRabbit の自動修正など）。GitHub の側に貸し出しの印（PR のラベルなど）を置く案は、消し忘れたときに PR が止まり続けるので、今回は採らない。
+- 防げないもの：別のマシン・別の利用者の run（worker pool の remote claim を含む）、人の手の push、GitHub 側のボット（CodeRabbit の自動修正など）。GitHub の側に貸し出しの印（PR のラベルなど）を置く案は、消し忘れたときに PR が止まり続けるので、今回は採らない。
 
 ### 持ち主：1回のタスクの実行か、1回の `--pipeline`
 
-- 持ち主はプロセスではない。キューのタスクなら、取り出してから終わりの遷移（完了・失敗・中断・PR の失敗）までの1回の実行、`--pipeline` なら1回の呼び出しである。`takt watch` のように1つのプロセスが長く動き、`concurrency: 2` で同じ PR のタスク2件を取り出そうとしても、2件目は別の持ち主なので取れない（今の重なりの経路 (3) を防ぐ）。
-- 取ったときに持ち主の印（乱数の `token`）を作り、実行の中へ渡す。linked Caccia・linked merge・Caccia の対応のワークフローは、その印を受け取って同じロックを使う。印を持たない呼び出しは、同じプロセスの中でも取れない。f7bb769 の clone gate の `CloneGateLease`（鍵と `token` の組を渡し、同じ鍵と同じ `token` だけが入り直せる）と同じ作りにする。
-- 返すのは、そのタスクの終わりの遷移と `--pipeline` の終わりである。プロセスの `exit` でも返す（今の実行のロックと同じ）。
+- 持ち主はプロセスではない。キューのタスクなら、取り出してから、その実行のリモートへの書き込みと終わりのフックがすべて済むまでの1回の実行（タスクの `execution_id` で指す）、`--pipeline` なら1回の呼び出しである。`takt watch` のように1つのプロセスが長く動き、`concurrency: 2` で同じ PR のタスク2件を取り出そうとしても、2件目は別の持ち主なので取れない（今の重なりの経路 (3) を防ぐ）。
+- 取ったときに持ち主の印（乱数の `ownerId`）を作り、実行の中へ渡す。linked Caccia・linked merge・Caccia の対応のワークフローは、その印を受け取って同じロックを使う。印を持たない呼び出しは、同じプロセスの中でも取れない。f7bb769 の clone gate の `CloneGateLease`（鍵と `token` の組を渡し、同じ鍵と同じ `token` だけが入り直せる）と同じ作りにする。
+- 返すのは、終わりの遷移（完了・失敗・中断・PR の失敗）のあと、終わりのフック（`taskFinishHook.ts` 507–512 行）が返したあとである。終わりのフックは終わりの遷移のあとで動くので、終わりの遷移で返すと、フックがブランチに触れる間にほかの実行が取りうる。前提として、終わりのフックと、返したあとの処理は、そのブランチに push しない（takt-dash のフックは通知だけである）。`--pipeline` は呼び出しの終わりに返す。プロセスの `exit` でも返す（今の実行のロックと同じ）。
 
-### 仕組み：実行のロックと clone gate の作りを使う
+### 持ち主の記録と、取り戻しの規則
 
-- ディレクトリを一時名で作って持ち主の記録（`token`・PID・起動時刻・`cwd`・入口の種別・タスク名・タスクストアの場所）を書き、`rename` で公開する。`project-execution-lock.ts` の取得・取り戻し・解放を使い、置き場所と記録の項目を変える。`cwd` と入口とタスク名を入れるのは、待たされた側が「どのチェックアウトの何が持っているか」を表示するためである。
-- 持ち主の記録は状態を持つ。取り出しの途中（ロックを取ったが、タスクはまだ pending）は `starting`、タスクを running にしたあとで `running` に書き換える（今の実行のロックの `starting`・`running`・`stopping` と同じ）。
-- 取り戻すのは次のどちらかのときである。(a) 持ち主のプロセスが死んでいる（PID と起動時刻が合わない）。状態は問わない。(b) 記録の状態が `running` の持ち主がキューのタスクで、記録したタスクストアでそのタスクがもう running でない（プロセスは生きているのに、返し忘れたまま終わった）。`starting` の持ち主は (b) で取り戻さない。取り出しの途中のタスクは pending なので、(b) を当てると取り出しの途中のロックを奪い、2つの実行が同じ PR で動いてしまうからである。時間切れでも取り戻さない（生きている長い実行から奪わない）。`--pipeline` の持ち主は (b) の外である。タスクストアを持たず、1回の呼び出しが1つのプロセスなので、終われば `exit` で返し、返す前に死ねば (a) で取り戻す。返し忘れたキューの持ち主のプロセスがそのあと死んだときも、記録は running のままだが (a) で取り戻せる。
-- 取り出しが `starting` のまま終わった（候補を running にしなかった）ときは、その場でロックを返す。返す前にプロセスが死んだときは (a) で取り戻せる。
+- ディレクトリを一時名で作って持ち主の記録を書き、`rename` で公開する。記録の項目は、`ownerId`・実行の `execution_id`（`--pipeline` は呼び出しごとの乱数）・入口の種別・タスク名・`cwd`・TAKT のプロセスの PID と起動時刻・子のプロセスグループの一覧（下）・状態である。`cwd` と入口とタスク名は、待たされた側に「どのチェックアウトの何が持っているか」を表示するために入れる。`project-execution-lock.ts` の取得・解放の作り（一時ファイルを書いて同じディレクトリで `rename`）を使う。
+- 記録の状態は `starting`（キューの取り出しの途中。ロックは取ったが、タスクはストアでまだ pending）→ `running`（タスクを running にしたあと。`--pipeline` などは取ったときから running）→ `finished`（持ち主が返す直前に書く終わりの印）と進み、逆には戻らない。記録を書くのは持ち主だけで、`finished` を書いたあとは持ち主も記録に触れない。返すときは、`finished` を書いてから記録とディレクトリを消す。
+- 子のプロセスグループ：git は `detached: true` で自分のプロセスグループを作る。持ち主は、リモートに書きうる子（git の push・fetch、エージェントの CLI）を spawn した直後に、その子の PID と起動時刻を記録の一覧に足す（`caccia-git-processes.ts` が Caccia の clone の git を追っている作りを、すべての入口に広げる）。エージェントの CLI は TAKT と同じプロセスグループで動くので、TAKT のプロセスグループ（PGID）も記録する。
+- 取り戻すのは次の2つだけである。
+  - (a) TAKT のプロセスが死んでいて（PID と起動時刻が合わない）、記録した子と TAKT のプロセスグループの中にも生きているプロセスが無いとき。状態は問わない。親だけが死んで子の git が push を続けている間は取り戻さない。
+  - (b) 記録の状態が `finished` のとき（持ち主が終わりの印を書いたが、消す前に例外や中断で消し残した）。`finished` は持ち主だけが書く終わりの印なので、持ち主はもう書き込まない。
+- (b) はタスクストアを読まない。「ストアでタスクがもう running でない」を条件にすると、`takt list` の force-fail（プロセスを止めずに failed にする）のあと、生きている持ち主からロックを奪い、2つの実行が同じブランチに書く（Quint の I08 変異）。取り出しの途中のタスクもストアでは pending なので、同じく奪ってしまう（I06 変異）。force-fail はロックに触れない。force-fail されたタスクのロックは、そのプロセスが終わって `finished` を書くか、死んで (a) に当たるまで残る。止めたいときは、プロセスを止める（今の stop_request か、プロセスへのシグナル）。
+- (b) の読む順：(1) 記録のディレクトリの識別子（dev・inode）を読む → (2) 記録を読み、`ownerId` と状態 `finished` を覚える → (3) 消す直前に、ディレクトリの識別子が同じで、記録の `ownerId` が同じで、状態がまだ `finished` であることを確かめ直す → (4) 消す。`finished` は持ち主が二度と書かない終わりの状態なので、(2) と (3) の間に同じディレクトリの記録が書き換わることは無い。ディレクトリが別の持ち主のものに替わった場合（ほかの取り戻しが先に消し、新しい持ち主が取った）は、(3) の識別子か `ownerId` で見分ける。今の `removeOwner` はディレクトリの inode しか比べないので、`ownerId` と状態の確かめ直しを足す（Quint の I09 変異は、この確かめ直しを外すと取り出しの途中の持ち主のロックを消すことを示す）。
+- 時間切れでは取り戻さない（生きている長い実行から奪わない）。
+- 取り出しが `starting` のまま終わった（候補を running にしなかった）ときは、その場でロックを返す。返す前にプロセスが死んだときは (a) で取り戻す。
 - 取る順は、f7bb769 の clone gate の決まり（実行のロック → clone gate → goal とタスクストアのロック）に、対象のロックを足して「実行のロック → 対象のロック → clone gate → goal とタスクストアのロック」とする。
 
 ### 取る場所と、取れないときの振る舞い
 
-| 入口 | 取るとき | 取れないとき |
-| --- | --- | --- |
-| キューの取り出し（`46a13f26` では `claimNextTasks`、`f7bb769` では `claimNextTasks`・`claimTask`・`claimTasksForClaimedClones`） | ストアのロックの前に、pending の候補ごとに待たずに試す。取れた候補だけを、ストアのロックの中で running にする（f7bb769 の `claimTasksUnderCloneGates` が clone gate で行う手順と同じ）。running にしなかった候補のロックはすぐ返す | そのタスクは pending のまま残し、`waiting_reason` に持ち主を書く。取り出しは次のタスクへ進む |
-| 直接の `--pipeline` | `resolveExecutionContext` でブランチが決まった直後、git を触る前 | 新しい終了コードで拒否して終わる（ワークフローも push も動かない） |
-| 単独の `takt caccia <PR>` | 始まりに試す | 拒否して終わる |
-| 実行の中の linked Caccia・linked merge | 持ち主の印を受け取り、同じロックを使う | — |
+| 入口 | 決めたこと | 取るとき | 取れないとき |
+| --- | --- | --- | --- |
+| キューの取り出し（`46a13f26` では `claimNextTasks`、`f7bb769` では `claimNextTasks`・`claimTask`・`claimTasksForClaimedClones`） | 取る | ストアのロックの前に、pending の候補ごとに待たずに試す。取れた候補だけを、ストアのロックの中で running にする（f7bb769 の `claimTasksUnderCloneGates` が clone gate で行う手順と同じ）。running にしなかった候補のロックはすぐ返す | そのタスクは pending のまま残し、`waiting_reason` に持ち主を書く。取り出しは次のタスクへ進む |
+| 取り出しのときブランチが決まっていないキューのタスク（issue のタスクなど） | 取る（ブランチが決まったとき） | ブランチの名前が決まった直後と、既存の PR に push する前（上の「issue のタスクと、ブランチが後で決まるタスク」） | ブランチが決まったときに取れなければ pending へ戻す。既存の PR の鍵が取れなければ push せず `pr_failed` |
+| 直接の `--pipeline` | 取る | `resolveExecutionContext` でブランチが決まった直後、git を触る前 | 新しい終了コードで拒否して終わる（ワークフローも push も動かない） |
+| 直接の `takt merge <PR>`（`executePrWorkflow` → `startPrMergeTask`） | 取る | `startPrMergeTask` で running のタスクを作る前 | タスクを作らずに拒否して終わる |
+| `takt list` の push（`publishExistingPrMergeTask`） | 取る | push の前 | push せずに、持ち主を表示して終わる |
+| Web の central worker（`adoptVerified`） | 取る | `adoptVerified` でタスクを引き受ける前（`task.branch` の鍵。ブランチが無ければ上の「後で決まる」と同じ） | 引き受けずに pending のまま残す |
+| 単独の `takt caccia <PR>` | 取る | 始まりに試す | 拒否して終わる |
+| 実行の中の linked Caccia・linked merge | 持ち主の印で同じロックを使う | — | — |
+| worker pool の remote claim（`RemoteTaskLifecycle.claim`） | 防げないものに入れる | — | — |
 
+- worker pool の remote claim は、worker が別のマシンで動きうる。ホームディレクトリのロックも、PID と起動時刻の規則も、別のマシンには当てはまらない。このため、この設計では防げないものに入れる。同じマシンの worker でも、取り出しの側（`owner_pid` は null）が実行のプロセスを知らないので、ロックの持ち主を決められない。remote claim で同じ PR を扱う場合は、今の takt-dash の運用（PR ブランチの作業はキュー経由、キューを処理するチェックアウトは1つ）に頼る。
 - ロックは実行の終わり（成功・失敗・中断のどれでも）まで持つ。工程ごとに取り直さない。push の衝突は実行のどこでも起こりうるし、工程の合間に別の実行が割り込むと、同じブランチに別々の前提の commit が混ざるためである。
-- キューは待ち、`--pipeline` は拒否する、と分けるのは、キューのタスクは後で動けば足りるが、`--pipeline` は呼び出し元がその場で結果を受けるからである。
+- キューは待ち、ほかの入口は拒否する、と分けるのは、キューのタスクは後で動けば足りるが、ほかの入口は呼び出し元がその場で結果を受けるからである。
 - 登録のときの照合は今のまま残す。対象のロックで重なりは防げるので、`takt add` と MCP の enqueue に照合を広げるのは効率の問題で、この issue の外とする。
 
 ## 設計 2：一工程の中の反復（Caccia の停滞）
@@ -135,7 +166,9 @@ TAKT 46a13f26e571b85850e9bacba79064084981c324
 
 ### 止める条件
 
-- 同じ path に同じ本文の指摘が2件あると、行番号を入れない指紋は一致する。このため、指紋は集合ではなく件数で数える。前の周に対応した指摘の、指紋 f の件数を P(f)、push のあとのレビューの件数を N(f) とする。**P の指紋のすべてで N(f) ≥ P(f)（前の周の指摘が1件も減っていない）なら止める**。
+- P は、前の周に渡したすべての指摘である。対応のワークフローが有効と判断した指摘も、無効と判断した指摘も含む。今の TAKT は、push のあと、その周のすべてのスレッドを有効・無効を問わず解決する（`index.ts` 688–705 行）。無効と判断して解決した指摘が出し直された場合も「減っていない」に数える。
+- 同じ path に同じ本文の指摘が2件あると、行番号を入れない指紋は一致する。このため、指紋は集合ではなく件数で数える。前の周の指摘の、指紋 f の件数を P(f)、push のあとのレビューの件数を N(f) とする。**P が空でなく、P の指紋のすべてで N(f) ≥ P(f)（前の周の指摘が1件も減っていない）なら止める**。
+- P が空のときは判定しない。P が空なら「すべてで N(f) ≥ P(f)」は何も確かめずに真になるからである。今の TAKT では、指摘が0件のレビューで成功として終わるので、指摘の無い周の次の周は無く、P は空にならない。それでも、判定の関数は P が空なら「止めない」を返す。
 - どれかの指紋で件数が減った（一部が消えた）ときは止めずに次の周へ進む。進んだ周で、残りの指摘が次も減らなければ止まる。
 - Quint のモデルは、1つの指紋が1件までの場合（集合）だけを写している（「(d) 検査の大きさと、見えないもの」）。
 - 前の指摘がすべて残り、新しい指摘が足されたときも止める。何も直っていないからである。
@@ -150,7 +183,7 @@ TAKT 46a13f26e571b85850e9bacba79064084981c324
 
 ## Quint のモデル
 
-2つのモデルを `specs/quint/` に足した。手順と数は各 README にあり、`mutants.sh` で次の (a)〜(c) をまとめて確かめる。CI（`quint` ジョブ）は `ci-specs.json` に入れた run（修正後の `safety` と、修正前の違反）と筋書きテストを流す。
+2つのモデルを `specs/quint/` に足した。手順と数は各 README にあり、`mutants.sh` で (a)・(b) と検査の大きさをまとめて確かめる。CI の `quint` ジョブは `ci-specs.json` に入れた run（修正後の `safety` と、修正前の違反）と筋書きテストを流し、Quint Verify ジョブは `quint-verify.json` に入れた有界のモデル検査を流す。
 
 ### (a) わざと壊した版で、不変条件が違反を返す（恒真でない）
 
@@ -158,25 +191,30 @@ TAKT 46a13f26e571b85850e9bacba79064084981c324
 
 | モデル | 修正前の違反 | I 変異（狙った不変条件に違反） | W 変異（`safety` は通り、到達条件が 0 本） |
 | --- | --- | --- | --- |
-| run-target-exclusion | `current`（`concurrency: 1`）が `noOverlapViaPipeline`・`noOverlapAcrossCheckouts` に、`currentConcurrent`（`concurrency: 2`）が `noOverlapInOneCheckout` に違反する。`current` は `noOverlapInOneCheckout` には違反しない（今の `concurrency: 1` が効いている） | 8/8（`--pipeline` がロックを見ない・キューがロックを見ない・(a) が生きている持ち主から取り戻す・(b) が動いている持ち主から取り戻す・ロックを取らない・(b) が取り出しの途中の持ち主から取り戻す・取り出しをやめてもロックを返さない・`--pipeline` も返し忘れる） | 3/3（ロックを PR ごとでなく1つにする→別々の PR が並行しない、死んだ持ち主から取り戻さない→取り直しが起きない、返し忘れを取り戻さない→(b) が起きない） |
-| caccia-stall | `current` が `noRoundOnRepeatedFindings` に違反する（同じ指摘のまま次の周を始める） | 5/5（停滞の判定を外す・1つでも残れば止める・上限の比較のずれ・指摘が残るのに成功・上限の1周前で止める） | 2/2（push しない→停滞に届かない、前の周の指紋を持ち越さない→一部が直った周で進まない） |
+| run-target-exclusion | `current`（`concurrency: 1`）が `noOverlapViaPipeline`・`noOverlapAcrossCheckouts`・`noOverlapInOneCheckout` に、`currentConcurrent`（`concurrency: 2`）が `noOverlapInOneCheckout` に違反する。`current` の同じチェックアウトの違反は、親が死んで `detached: true` の git が push を続ける間に、親の PID だけで実行のロックが取り戻される経路である。親が生きている run どうし（`noLiveOverlapInOneCheckout`）では違反しない | 10/10（`--pipeline` がロックを見ない・キューがロックを見ない・(a) が生きている持ち主から取り戻す・(b) が running の持ち主から取り戻す・`--pipeline` がロックを取らない・(b) が starting の持ち主から取り戻す・取り出しをやめても返さない・(b) がストアを読み force-fail の持ち主から取り戻す・(b) が消す前に確かめ直さない・(a) が子の残るうちに取り戻す） | 3/3（ロックを PR ごとでなく1つにする→別々の PR が並行しない、死んだ持ち主から取り戻さない→取り直しが起きない、消し残しを取り戻さない→(b) が起きない） |
+| caccia-stall | `current` が `noRoundOnRepeatedFindings` に違反する（同じ指摘のまま次の周を始める） | 6/6（停滞の判定を外す・1つでも残れば止める・上限の比較のずれ・指摘が残るのに成功・上限の1周前で止める・上限の周では停滞を判定しない） | 2/2（push しない→停滞に届かない、前の周の指紋を持ち越さない→一部が直った周で進まない） |
 
-PR のレビューで指摘された競合（キューの取り出しの途中のタスクは pending なので、返し忘れの取り戻し (b) を当てるとロックを奪える）は、最初のモデルでは見えなかった。最初のモデルは、ロックを取ることとタスクを running にすることを1手にしていたからである。取り出しを `claim`（記録は starting）と `markRunning`（記録は running）の2手に分け、キューのタスクの返し忘れ（`finishLeaked`）、返し忘れたあとのプロセスの死（`crashLeaked`）、(b) の取り戻し（`recoverStale`、キューの持ち主だけ）を足した。(b) を running の記録に限る条件を外した変異（I06）は `noTargetOverlap` に違反する。
+設計の判断ごとに、それを外した変異がある。(b) を finished に限る判断は I04・I06、ストアを読まない判断（force-fail）は I08、読む順と確かめ直しは I09、(a) をプロセスグループで見る判断は I10、停滞を上限より先に判定する判断は caccia の I06 である。
+
+レビューで指摘されたことのうち、次の2つは最初のモデルでは見えなかった。
+
+- 取り出しの途中のタスクは pending なので、ストアを読む取り戻しはロックを奪える。最初のモデルは、ロックを取ることとタスクを running にすることを1手にしていた。取り出しを `claim`（記録は starting）と `markRunning`（記録は running）の2手に分けた。
+- `takt list` の force-fail は、プロセスを止めずにストアのタスクを failed にする。最初の設計の (b)「ストアでタスクがもう running でない」は、生きている持ち主から奪う。run にストアの見え方（`storeFailed`）を持たせ、`forceFail` を足した。(b) を持ち主の書く終わりの印（finished）に限る今の設計では違反しないが、ストアを読む版（I08）は違反する。
+
+caccia の不変条件は判定の関数を呼ばずに書いたが、式はモデル自身の `prev` の上で同じ条件を言い直しているだけである。`prev` の持ち越しの誤りは不変条件では捕まらず、筋書きテストと W02 で捕まえる。最初の版では、停滞を上限より後に判定する変異が `safety` も筋書きテストもすり抜けた。`stallBeforeLimit` と筋書きテスト `stallAtLimitRoundTest` を足して、I06 として捕まえるようにした。
 
 到達条件は飾りではなかった。最初の版では、観測用の変数の更新を `x' = a or b` と書いていた。Quint はこれを `(x' = a) or b` と読むので、`reacquiredAfterCrash` と `partialProgressContinues` が 0 本になり、`mutants.sh` が NG を出した。括弧で直したあと、どちらも届くようになった。
 
 ### (b) 各 action が実行で1回は起きる
 
-`fixed` の跡 1,000 本を `--mbt --out-itf` で書き出し、`mbt::actionTaken` を数えた。
+`fixed` の跡 1,000 本を `--mbt --out-itf` で書き出し、`mbt::actionTaken` を数えた。筋書きテストも、各 action を少なくとも1回通る。
 
 | モデル | action と回数 |
 | --- | --- |
-| run-target-exclusion（20 手） | `start` 1,079・`claim` 2,261・`markRunning` 739・`abandonClaim` 754・`refusePipeline` 411・`finish` 786・`finishLeaked` 251・`crash` 1,545・`crashLeaked` 62・`recover` 1,606・`recoverStale` 189 |
+| run-target-exclusion（20 手） | `start` 1,137・`claim` 2,212・`markRunning` 731・`abandonClaim` 726・`refusePipeline` 369・`finish` 601・`finishLeaked` 620・`forceFail` 180・`crash` 1,390・`reapOrphans` 1,387・`crashLeaked` 360・`recover` 1,605・`readStale` 903・`commitStale` 388 |
 | caccia-stall（12 手） | `review` 1,356・`fixAndPush` 356・`dismissAll` 350・`validButNoCommit` 338 |
 
-到達条件の数（20,000 本中）：run-target-exclusion は `twoTargetsConcurrently` 4,329・`twoTargetsInOneCheckout` 207・`reacquiredAfterCrash` 9,681・`pipelineRefused` 7,158・`queueWaitsForTarget` 11,657・`staleLockRecovered` 3,457・`claimAbandonedReleased` 8,470・`claimInProgressBlocksOthers` 10,953・`leakedThenCrashedRecovered` 1,389。caccia-stall は `stalledStop` 2,482・`limitStop` 83・`successStop` 2,164・`failedStop` 7,002・`partialProgressContinues` 1,915・`limitWithChangingFindings` 83。
-
-CI（`quint` ジョブ）には、修正後の `safety` と、修正前の違反（`expect: violation`、seed `0x336`）を `ci-specs.json` に入れた。I 変異・W 変異・action の到達は `mutants.sh` で手元から流す（他のモデルと同じ）。
+到達条件の数（20,000 本中）：run-target-exclusion は `twoTargetsConcurrently` 4,356・`twoTargetsInOneCheckout` 226・`reacquiredAfterCrash` 9,352・`pipelineRefused` 6,995・`queueWaitsForTarget` 11,670・`staleLockRecovered` 6,872・`claimAbandonedReleased` 8,410・`claimInProgressBlocksOthers` 10,933・`leakedThenCrashedRecovered` 6,276・`forceFailedHolderKept` 3,479・`orphansBlockRecovery` 16,821・`staleReadOutdated` 2,471。caccia-stall は `stalledStop` 2,482・`limitStop` 83・`successStop` 2,164・`failedStop` 7,002・`partialProgressContinues` 1,915・`limitWithChangingFindings` 83・`stalledAtLimitRound` 63。
 
 ### (c) 状態・action と本番のコードの対応
 
@@ -186,46 +224,58 @@ CI（`quint` ジョブ）には、修正後の `safety` と、修正前の違反
 
 | モデル | 本番（`current`） | 修正の案（`fixed`、未実装） |
 | --- | --- | --- |
-| `runs`（入口・チェックアウト・対象・状態） | タスクストアの `TaskRecord`（`status`・`pr_number`・`branch`）と、`--pipeline` のプロセス | 同じ |
+| `runs`（入口・チェックアウト・対象・状態・`storeFailed`） | タスクストアの `TaskRecord`（`status`・`pr_number`・`branch`）と、`--pipeline` のプロセス | 同じ |
 | `projectAllows` | `project-execution-lock.ts` の実行のロック（チェックアウトごと）と、`claimNextTasks` の `count`（`concurrency`） | 同じ |
 | `start(s)`（`Queue`、修正前だけ） | `TaskLifecycleService.claimNextTasks`（照合なし） | — |
-| `start(s)`（`Pipeline`） | `pipeline/execute.ts` の `runPipeline`（ロックなし） | ブランチが決まった直後に対象のロックを取り、記録を running にする |
+| `start(s)`（`Pipeline`） | `pipeline/execute.ts` の `runPipeline`（ロックなし） | ブランチが決まった直後に対象のロックを取り、記録を running にする。`takt merge`（`startPrMergeTask` の前）・`takt list` の push（push の前）・central worker（`adoptVerified` の前）も同じ形（取れなければ拒否）として畳む |
 | `claim(s)` | なし | ストアのロックの前に、pending の候補の対象のロックを待たずに試す（記録は starting、タスクは pending のまま） |
 | `markRunning(s)` | なし | ストアのロックの中でタスクを running にし、記録を running に書き換える |
 | `abandonClaim(s)` | なし | running にしなかった候補のロックをすぐ返す |
-| `refusePipeline(s)` | なし | 対象のロックが取れない `--pipeline` の終了 |
-| `finish(s)` | タスクの終わりの遷移（`completeTask`・`failTask` など）か `--pipeline` の終わり | 同じ所で、その実行の対象のロックを返す |
-| `finishLeaked(s)` | なし | キューのタスクの終わりの遷移でロックを返し忘れる（実装の誤りか、返す前の例外）。`--pipeline` は1つのプロセスなので返し忘れず、終われば返すか、返す前に死ぬ |
-| `crashLeaked(s)` | なし | 返し忘れたロックを持つプロセスが、そのあと死ぬ（(a) で取り戻す） |
-| `crash(s)` | 実行のプロセスの異常終了（ロックの記録が残る。取り出しの途中でも起きる） | 同じ |
-| `recover(t)` | `recoverOwner`（実行のロック） | (a) 持ち主のプロセスが死んだロックの取り戻し（PID と起動時刻、記録の状態は問わない） |
-| `recoverStale(t)` | なし | (b) 持ち主がキューのタスクで、記録が running なのに、そのタスクがストアでもう running でないロックの取り戻し |
-| `targetLock`・`lockState` | なし | ホームディレクトリの `.local/state/takt/target-locks/<鍵>/` と、持ち主の記録の状態（starting・running） |
-| `TARGETS` の1つ | PR 番号と head ブランチ | 正規化した head のリポジトリと head ブランチの組 |
+| `refusePipeline(s)` | なし | 対象のロックが取れない入口の終了 |
+| `finish(s)` | タスクの終わりの遷移（`completeTask`・`failTask` など）か `--pipeline` の終わり | 終わりのフックのあとで、記録を finished に書いてからロックを消す |
+| `finishLeaked(s)` | なし | finished を書いたあと、消す前の例外や中断で消し残す（キューも `--pipeline` も） |
+| `forceFail(s)` | `takt list` の force-fail（`taskForceFailActions.ts` → `forceFailRunningTask`。プロセスは止めない） | 同じ。ロックには触れない |
+| `crash(s)` | 実行の親のプロセスの異常終了（取り出しの途中でも起きる） | 同じ |
+| `reapOrphans(s)` | `detached: true` で spawn した git の子（`runGitCommandAbortable`）が終わる | 同じ。子の PID と起動時刻を記録に残す |
+| `crashLeaked(s)` | なし | 消し残したあとのプロセスの死 |
+| `recover(t)` | `recoverOwner`（実行のロック。親の PID と起動時刻だけ） | (a) 親と記録した子と TAKT のプロセスグループがすべて死んだロックの取り戻し |
+| `readStale(t)`・`commitStale(t)` | なし | (b) 記録を読み、ディレクトリの識別子・`ownerId`・状態 finished を消す直前に確かめ直してから消す |
+| `targetLock`・`lockState`・`staleSeen` | なし | ホームディレクトリの `.local/state/takt/target-locks/<鍵>/`、持ち主の記録の状態（starting・running・finished）、(b) が読んだ持ち主 |
+| `TARGETS` の1つ | PR 番号と head ブランチ | 正規化した push 先のリポジトリとブランチの組 |
+| （入れていない） | ブランチが後で決まるキューのタスク（`clone.ts`・`postExecution.ts`）、worker pool の remote claim（`RemoteTaskLifecycle.claim`） | ブランチが決まったときと既存の PR に push する前に取る／防げないものに入れる |
 
 **caccia-stall**
 
 | モデル | 本番（`current`） | 修正の案（`fixed`、未実装） |
 | --- | --- | --- |
-| `review(n)` | `waitForCodeRabbitReview` と `fetchCodeRabbitReviewThreads`（`index.ts` 714–745 行）、最初のレビュー（620–654 行） | 同じ所に指紋の集合の比較を足す |
-| `afterReview` | 指摘0件で `success`、上限の周で `limit`（741 行） | その間に停滞の判定（`stalled`）を入れる |
-| `fixAndPush` | `executeWorkflow` → `commitAndPush` → スレッドの解決（660–712 行） | 同じ。対応した指紋の集合を次の周へ持ち越す |
+| `review(n)` | `waitForCodeRabbitReview` と `fetchCodeRabbitReviewThreads`（`index.ts` 714–745 行）、最初のレビュー（620–654 行） | 同じ所に指紋の件数の比較を足す |
+| `afterReview` | 指摘0件で `success`、上限の周で `limit`（741 行） | その間に停滞の判定（`stalled`）を、上限の判定より先に入れる |
+| `fixAndPush` | `executeWorkflow` → `commitAndPush` → 有効・無効を問わずその周のすべてのスレッドの解決（660–712 行、解決は 688–705 行） | 同じ。その周のすべての指摘の指紋を次の周へ持ち越す |
 | `dismissAll` | すべて無効の判断でコミットせずにスレッドを解決し、同じ head の取得で0件になる経路 | 同じ |
 | `validButNoCommit` | 有効な指摘があるのにコミットが無い例外（680–686 行） | 同じ |
-| `threads`／`prev` | `threads`（`CacciaReviewThread[]`）／なし | 指紋ごとの件数／前の周の指紋ごとの件数（モデルは件数が 1 までの集合） |
+| `threads`／`prev` | `threads`（`CacciaReviewThread[]`）／なし | 指紋ごとの件数／前の周のすべての指摘の指紋ごとの件数（モデルは件数が 1 までの集合） |
 | `Stalled` | なし | `outcome: limit` と `stopReason: stalled` |
 | `MAX_ROUNDS` | `caccia.max_iterations` | 同じ |
 
 ### (d) 検査の大きさと、見えないもの
 
-- `quint run` は乱数で選んだ跡を調べるだけで、すべての状態を調べてはいない（`quint verify` は流していない）。run-target-exclusion は run 3 つ・チェックアウト 2 つ・PR 2 つ・20 手、caccia-stall は指紋 3 つ・上限 3 周・12 手で、それぞれ 20,000 本の跡を調べた。
+| モデル | 乱数の跡（`quint run`） | 跡で見た状態・遷移の数 | 有界のモデル検査（`quint verify`、Apalache 0.62.4） |
+| --- | --- | --- | --- |
+| run-target-exclusion | 20 手・20,000 本 | 1,000 本で 11,612 状態・11,500 遷移、5,000 本で 49,502 状態・51,727 遷移（本数とともに伸び続けるので下限） | 初めの 4,096 通りすべてから 4 手まで違反なし（手元で 92 秒）。5 手は 300 秒で終わらない。CI は PR で 3 手、週1回で 4 手 |
+| caccia-stall | 12 手・20,000 本 | 1,000 本で 176・230、5,000 本で 270・365、20,000 本で 326・447、50,000 本で 350・472 | 7 手で違反なし（手元で 5 秒）。どの経路も 7 手以内に終わるので、到達しうるすべての状態を調べた。CI は PR・週1回とも 7 手 |
+
+状態の数は、跡の各状態から `mbt::` の欄と ITF の meta を除いた変数の値で比べた（`specs/quint/count_itf_states.py`）。run-target-exclusion は、乱数の跡でも有界のモデル検査でも、到達しうる状態をすべて調べてはいない。4 手より長い経路で初めて起きる場面（force-fail のあとの取り戻し、(b) の読みと消すの間の持ち主の入れ替わり、子が残る間の取り戻し）は、乱数の跡と筋書きテストでだけ見ている。
+
 - 修正の案はまだ実装が無いので、モデルと実装を照合する MBT（`quint-mbt`）は無い。実装の段で、fixture の期待を逆にした回帰テスト（別のチェックアウトの2つ目は待つ・拒む、停滞で 1 周で止まる）を TAKT に足す。
 - モデルに入れていないもの：
+  - 入口はキューと `--pipeline` の2つだけである。`takt merge`・`takt list` の push・central worker は `--pipeline` と同じ形（取れなければ拒否）に畳んだ。ブランチが後で決まるタスク（ブランチが決まったときと、既存の PR に push する前の2つの鍵を順に取る）と、worker pool の remote claim（別のマシン）は入れていない。
   - 別のマシン・別の利用者・人の手の push・GitHub 側のボット（ロックの外）。
-  - ロックの取得と公開の細かい競合（`rename` の失敗と再試行）。今の実行のロックの作りを使い、そのテスト（`project-execution-lock.test.ts`・`it-project-execution-lock.test.ts`）に任せる。
+  - ストアの外からの終わりの書き込みは force-fail だけを入れた。goal の中止（stop_request）でプロセスが止まる経路は、`crash` か `finish` に畳んでいる。
+  - (b) の読む順は、読む手（`readStale`）と、確かめ直して消す手（`commitStale`）の2手で写した。本番の比べる順（ディレクトリの識別子 → 記録 → 消す直前の確かめ直し）と、`rename` の失敗と再試行は入れていない。後者は今の実行のロックの作りを使い、そのテスト（`project-execution-lock.test.ts`・`it-project-execution-lock.test.ts`）に任せる。
+  - `finish` は、記録に finished を書くことと消すことを1手にしている。その間で死んだ場合は、`finishLeaked` と `crashLeaked` の組で写す。
+  - 子のプロセスは「残っているか、すべて終わったか」の2つに畳んだ。記録に足す前に spawn した子（spawn と記録の書き込みの順）と、記録した PGID の外へ抜けた子（さらに `detached` で spawn した孫）は入れていない。設計では、spawn した直後に記録へ足すので、足す前に親が死ぬと、その子は (a) の確かめの外になる。
   - キューのタスクが待つ間の公平さ（いつか動くこと）。持ち主の run が終わるか死ねば空くので、モデルでは「空いたら取れる」（筋書きテスト `secondCheckoutWaitsTest`・`crashRecoveryTest`）までを見る。
   - Caccia のモデルは、指紋を集合で持つ（1つの指紋は1件まで）。同じ指紋の指摘が複数あり、その件数だけが減る場合（設計の件数の比較が要る場合）は写していない。
-  - (b) の「タスクがもう running でない」は、モデルでは持ち主の run の状態で見ている。本番では持ち主の記録にあるタスクストアを読む。ストアが読めない・消えた場合は入れていない。
   - モデルの1つの run は1回の実行で、異常終了も実行ごとに起きる。本番の異常終了はプロセスごとで、`takt watch` の1つのプロセスが持つ複数の実行のロックが同時に残る。取り戻しはロックごとに行うので結果は変わらないが、同時に残ることはモデルに無い。
   - CodeRabbit が言い回しを変えて同じ指摘を出し直すこと（指紋が一致しない）。このときは今のとおり上限で止まる。指紋の正規化が実物で効くかは、「指紋」の節の仮定のとおり、まだ確かめていない。
   - Caccia のレビューの待ちのタイムアウトとレート制限（[TAKT #71](https://github.com/j5ik2o/takt/issues/71) と今の `skipped`）。
@@ -234,15 +284,23 @@ CI（`quint` ジョブ）には、修正後の `safety` と、修正前の違反
 
 [j5ik2o/takt#139](https://github.com/j5ik2o/takt/issues/139) には、この節を載せる。
 
-1. 対象のロック（上の「設計 1」）。受け入れ：fixture の `runOverlap` 2・5・6 の期待が逆になる（別のチェックアウトの2つ目は取れない、同じプロセスの `concurrency: 2` でも同じ PR の2件目は取り出さない、`--pipeline` はロックを取る）。持ち主のプロセスが死んだロックと、返し忘れたロック（持ち主のタスクがもう running でない）を取り戻せる。別の PR は並行して動く。`claimNextTasks`・`claimTask`・`claimTasksForClaimedClones` のどの取り出しでも同じになる。
+1. 対象のロック（上の「設計 1」）。受け入れ：fixture の `runOverlap` 2・5・6 の期待が逆になる（別のチェックアウトの2つ目は取れない、同じプロセスの `concurrency: 2` でも同じ PR の2件目は取り出さない、`--pipeline` はロックを取る）。`claimNextTasks`・`claimTask`・`claimTasksForClaimedClones`・`takt merge`・`takt list` の push・central worker・ブランチが後で決まるタスクのどの入口でも同じになる。持ち主と子のプロセスグループが死んだロックと、`finished` のまま消し残したロックを取り戻せる。`takt list` の force-fail のあと、生きている持ち主のロックは取り戻せない。親が死んで子の git が残る間も取り戻せない。別の PR は並行して動く。
 2. Caccia の停滞の判定（上の「設計 2」）。受け入れ：fixture の `cacciaStall` 1 が 1 周で `outcome: limit`・`stopReason: stalled` になる。一部の指摘が消えた周は次の周へ進む。優先度は 1 より低い。
 3. 2 つとも、上流（nrslib/takt）へ出すかは別に決める。
 
 ## フォークに入ったあと takt-dash で変えること
 
-- `.takt/config.yaml`：`concurrency` を 2 へ上げる（Quint の `fixed` は 2 で確かめた）。コメントの「TAKT 側で照合が入るまで 1 にする」を消す。
-- `README.md` の「TAKT でこのリポジトリを扱うときの運用」：`--pipeline` を打たない決まりと、キューを処理するチェックアウトを1つにする決まりを消す。merge のタスクを `takt_merge_goal_pr` で登録する決まりは、登録の照合のために残す。
-- Caccia を有効にするときは、`caccia.max_iterations` を既定の 3 に戻してよい。`merge-review-fix-simple-thread-gate.yaml` の `caccia_limit` の文言に、止まった理由（`stopReason`）を足す。
+緩める前に、次の条件をすべて満たす。
+
+- このリポジトリで動く TAKT のプロセスを、すべてフォークの版で起こし直している。`takt watch`・worker pool の worker・takt-dash の backend から起こす TAKT（MCP・manager）・Web の central worker のどれか1つでも古い版のまま動いていると、そのプロセスは対象のロックを取らないので、新しい版の実行と重なる。起こし直したことは、`README.md` の「run の前に TAKT の版を確かめる」の手順で、動いているプロセスの版を見て確かめる。
+- 古い版の TAKT へ戻す手順（フォーク〔`~/local/takt-custom`〕の `docs/shared-takt-switch.md` の「戻し方」と、`.takt/README.md` の「古い TAKT へ戻すとき」）に、緩めた設定を元に戻す段を足している。
+
+条件を満たしたら、次を変える。
+
+- `.takt/config.yaml`：`concurrency` を 2 へ上げる（Quint の `fixed` は 2 で確かめた）。1–5 行のコメントの「TAKT 側で照合が入るまで 1 にする」を、対象のロックで防ぐことに書き換える。
+- `.takt/config.yaml` の 28–36 行の Caccia のコメント：「TAKT は前の周と同じ指摘かを判定しない」を、停滞の判定（`stopReason: stalled`）が入ったことに書き換える。Caccia を有効にするときは、`caccia.max_iterations` を既定の 3 に戻してよい。
+- `README.md` の「TAKT でこのリポジトリを扱うときの運用」：`--pipeline` を打たない決まり（228–229 行）と、キューを処理するチェックアウトを1つにする決まり（230 行）を消す。`concurrency` を 1 にしている理由の決まり（233–234 行）を、2 にした理由に書き換える。merge のタスクを `takt_merge_goal_pr` で登録する決まり（231–232 行）は、登録の照合のために残す。worker pool の remote claim は防げないので、remote claim で PR ブランチを扱わない決まりを足す。
+- `merge-review-fix-simple-thread-gate.yaml` の `caccia_limit` の文言に、止まった理由（`stopReason`）を足す。
 - この設計書の fixture は、フォークの版で流すと期待が逆になる。そのときは fixture を新しい振る舞いの確認へ書き換える。
 
 ## この PR で変えないもの

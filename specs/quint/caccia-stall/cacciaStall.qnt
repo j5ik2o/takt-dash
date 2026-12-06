@@ -106,7 +106,9 @@ module cacciaStall {
   // ---- 不変条件 ----
 
   // 前の周の指摘が1つも消えていないのに、次の周の対応を始めない。
-  // 判定の規則（stalled）は使わずに書く。規則を壊した版でも、ここは壊れない。
+  // 判定の関数（stalled・afterReview）は呼ばずに書くが、式はモデル自身の prev の上で同じ条件を
+  // 言い直しているだけである。prev の持ち越しの誤り（fixAndPush の prev' の誤り）は、この不変条件では
+  // 捕まえられず、筋書きテストと W 変異（W02）で捕まえる。
   val noRoundOnRepeatedFindings: bool =
     not(phase == Fixing and round >= 1 and prev.subseteq(threads))
 
@@ -123,8 +125,13 @@ module cacciaStall {
   // 上限で止まるのは、上限の周まで回ったときだけ。
   val limitOnlyAtMax: bool = outcome == Limit implies round == MAX_ROUNDS
 
+  // 上限の周でも、前の周の指摘がすべて残っていれば limit ではなく停滞で止める（停滞を上限より先に判定する）。
+  val stallBeforeLimit: bool =
+    outcome == Limit implies not(round >= 1 and prev.subseteq(threads))
+
   val safety: bool =
     noRoundOnRepeatedFindings and stallOnlyOnRepeat and boundedRounds and successMeansClear and limitOnlyAtMax
+      and stallBeforeLimit
 
   // ---- 到達条件（witness） ----
 
@@ -136,6 +143,8 @@ module cacciaStall {
   val partialProgressContinues: bool = partialProgress
   // 指摘が変わり続けたまま上限に届く（停滞の判定が上限を置き換えない）。
   val limitWithChangingFindings: bool = outcome == Limit and not(prev.subseteq(threads))
+  // 上限の周のレビューで前の周の指摘がすべて残り、limit ではなく停滞で止まった。
+  val stalledAtLimitRound: bool = outcome == Stalled and round == MAX_ROUNDS
 }
 
 // 修正前：同じ指摘のまま上限（既定の 3）まで回る。

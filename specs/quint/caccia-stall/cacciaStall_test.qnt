@@ -57,4 +57,12 @@ module fixedTest {
   run validButNoCommitFailsTest =
     init.then(review(Set(1))).then(validButNoCommit)
       .expect(outcome == Failed and threads == Set(1) and safety)
+
+  // 上限の周のレビューで前の周の指摘がすべて残っていれば、limit ではなく停滞で止まる（停滞を先に判定する）。
+  run stallAtLimitRoundTest =
+    init.then(review(Set(1)))
+      .then(fixAndPush).then(review(Set(2)))
+      .then(fixAndPush).then(review(Set(3)))
+      .then(fixAndPush).then(review(Set(3)))
+      .expect(outcome == Stalled and round == 3 and stalledAtLimitRound and safety)
 }
