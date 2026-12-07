@@ -34,7 +34,7 @@
 | `phase`・`cand`・`previous`・`verified`・`rejected` | 状態ファイル `state/deploy-state.json`（設計書 §7.1） |
 | `releases` | `~/local/takt-dash-releases/releases/<SHA>/` の worktree |
 | `ci` | `ci.yml` の push の run の最新の試行の job `takt-dash required CI`（設計書 §3.2） |
-| `healthy.get(v) and envOk` | `tools/prod-check/prod_check.py --expect-commit <SHA>` の終了コードが 0 であること（設計書 §5.3） |
+| `healthy.get(v) and envOk` | `tools/prod-check/prod_check.py --expect-commit <SHA>` の終了コードが 0 であること（設計書 §5.3）。読み取りサイクルの検査は、起動後の最初の成功より前の失敗を数えない（`docs/design/issue-573.md`）。最初の成功の後の失敗は起動からの累計に残るので、実装は `checkPasses` より厳しい側にずれる |
 | `checkPasses` の `FIXED` でない分（`v == tip`） | 今の `tools/prod-check/prod_check.py:115` の `check_main_deployed`（展開先が `origin/main` を含む） |
 | `stopAndBackup`・`switchOver`・`rollback` の起動と停止 | `launchctl bootout` と、設計書 §4.3 の「ジョブの起こし直し」（backend は `scripts/deploy-backend.sh --skip-build`） |
 | `envChange` | takt-mcp の停止やネットワークの崩れなど、版によらない prod-check の不合格 |
@@ -128,6 +128,7 @@ quint verify specs/quint/deploy-rollback/deployRollback.qnt --main=fixed --invar
 
 ## 見えないもの
 
+- `checkPasses` は記憶の無い述語で、確認の時点の版と環境の健全さだけで合否を決めます。実装の読み取りサイクルの検査は、起動後の最初の成功より前の失敗だけを忘れ、その後の失敗は起動からの累計に残します（`docs/design/issue-573.md` §4.5）。確認の窓の中で最初の成功のあとに環境が崩れて直ると、モデルは合格にし、実装は不合格を出しえます。このずれは厳しい側へのずれで、`noFalseReject` を除く安全性の不変条件は崩さず、不要な戻しを増やすだけです。`noFalseReject`（健全な版を環境が健全なときに落とさない）は、この場合に実装では保証されません。MBT の prod-check の差し替え（`tools/deploy/deploy_fakes.py` の `prod_check`）も記憶が無く、本物の `check_cycles` はモデルと突き合わせていません。
 - 版 4 つ・環境の揺れ 2 回までの有限のモデルです。12 手より長い経路（2 回目の反映のあとの戻しなど）は、乱数の跡（14 手）でしか見ていません。
 - launchd・`git worktree`・SQLite の `.backup` の振る舞いは、action 1 つずつに畳んでいます。どれも手順の中で落ちうるので、実装では各手順を何度流しても同じ結果になるように作ります（設計書 §7.1）。
 - 後の確認の「確認できず」（prod-check の終了コード 2）の再試行は、何も変えない手順として畳み、期限の結果だけを `verify` で表します。

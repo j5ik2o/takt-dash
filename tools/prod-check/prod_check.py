@@ -26,6 +26,8 @@
     起動・初期化の失敗（道具の呼び出しが 0 件の失敗サイクル）と道具ごと
     の時間切れを分けて数えること。計測の項目が無いサイクルの行（main の
     backend が出す形）も数え、その場合は道具の内訳は不明として扱う。
+    最初の成功サイクルより前の失敗は起動直後のものとして数えない（一度も
+    成功していなければ全件で判定する。docs/design/issue-573.md）。
   - ページ: 主要ページが 200 で、エラーの文言が無いこと。
   - run 詳細: 出来事の記録の直近 20 件の run のうち、本番の takt-mcp から読める最新の
     run の詳細が 200 でエラーの文言が無いこと。読める run が1つも無ければ不合格にする
@@ -184,16 +186,21 @@ def check_cycles(deploy_dir):
     if log_text is None:
         return Result(name, UNKNOWN, "backend のログがありません"), None
     cycles = cycles_since_start(log_text)
-    if len(cycles) < 3:
-        return Result(name, UNKNOWN, "起動後のサイクルが %d 件しかありません" % len(cycles)), cycles
-    total = len(cycles)
-    succeeded = sum(1 for c in cycles if c["projects_failed"] == 0)
-    spawn_failed = sum(1 for c in cycles if c["projects_failed"] > 0 and c["tool_calls"] == 0)
-    timeouts = sum(c["tool_timeouts"] or 0 for c in cycles)
-    unmeasured = sum(1 for c in cycles if c["tool_calls"] is None)
+    # 起動直後の高負荷で落ちたサイクルは、最初の成功より前のものだけ数えない（docs/design/issue-573.md）。
+    # 一度も成功していなければ、ずっと落ちている backend を不合格と言えるよう、全件で判定する。
+    first_ok = next((i for i, c in enumerate(cycles) if c["projects_failed"] == 0), 0)
+    judged = cycles[first_ok:]
+    warmup = "起動直後の失敗 %d 件（最初の成功より前）は数えていません。" % first_ok if first_ok else ""
+    if len(judged) < 3:
+        return Result(name, UNKNOWN, "%s判定するサイクルが %d 件しかありません" % (warmup, len(judged))), cycles
+    total = len(judged)
+    succeeded = sum(1 for c in judged if c["projects_failed"] == 0)
+    spawn_failed = sum(1 for c in judged if c["projects_failed"] > 0 and c["tool_calls"] == 0)
+    timeouts = sum(c["tool_timeouts"] or 0 for c in judged)
+    unmeasured = sum(1 for c in judged if c["tool_calls"] is None)
     rate = succeeded * 100 // total
-    detail = "起動後の %d サイクル中 %d 件が成功（%d%%）。起動・初期化の失敗 %d 件、道具の時間切れ %d 件" % (
-        total, succeeded, rate, spawn_failed, timeouts)
+    detail = "%s%s %d サイクル中 %d 件が成功（%d%%）。起動・初期化の失敗 %d 件、道具の時間切れ %d 件" % (
+        warmup, "最初の成功からの" if first_ok else "起動後の", total, succeeded, rate, spawn_failed, timeouts)
     if unmeasured:
         detail += "。道具の内訳が無いサイクル %d 件を含みます" % unmeasured
     if spawn_failed > 0:

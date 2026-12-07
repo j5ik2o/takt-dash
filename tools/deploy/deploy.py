@@ -24,7 +24,7 @@ import time
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
-from deploy_engine import Engine, NeedsHuman, wait_until_pass  # noqa: E402
+from deploy_engine import DEFAULT_DEADLINE_SEC, Engine, NeedsHuman, wait_until_pass  # noqa: E402
 from deploy_host import DEFAULT_LABELS, RealHost, default_plists  # noqa: E402
 from deploy_migrate import migrate  # noqa: E402
 from deploy_state import Layout, Lock, LockBusy, load_state, save_state  # noqa: E402
@@ -40,7 +40,7 @@ def parse_args(argv):
     p.add_argument("--origin", default="git@github.com:j5ik2o/takt-dash.git")
     p.add_argument("--base-url", action="append", default=[],
                    help="prod-check の接続先。127.0.0.1・LAN の IP・VPN の IP の3つを渡す（§5.1）")
-    p.add_argument("--deadline", type=int, default=300, help="後の確認の期限（秒）")
+    p.add_argument("--deadline", type=int, default=DEFAULT_DEADLINE_SEC, help="後の確認と戻したあとの確認の期限（秒）")
     p.add_argument("--interval", type=int, default=30, help="後の確認を流し直す間隔（秒）")
     p.add_argument("--require-tip", action="store_true", help="main の先端が緑になるまで待つ")
     p.add_argument("--wrap", default="", help="重い build を包むコマンド（例: '/Users/j5ik2o/.local/bin/heavy-queue run --'）")

@@ -8,6 +8,7 @@ launchd・git・build・GitHub・prod-check は deploy_fakes.FakeHost で差し�
     python3 tools/deploy/deploy_test.py
 """
 
+import inspect
 import json
 import os
 import shutil
@@ -29,7 +30,7 @@ from deploy_ci import (  # noqa: E402
     record_versions_compatible,
     select_candidate,
 )
-from deploy_engine import Engine, NeedsHuman, sha256_file  # noqa: E402
+from deploy_engine import DEFAULT_DEADLINE_SEC, Engine, NeedsHuman, sha256_file  # noqa: E402
 from deploy import command, parse_args  # noqa: E402
 from deploy_fakes import Crash, build_world, read_db, sha_of, write_db  # noqa: E402
 from deploy_migrate import migrate  # noqa: E402
@@ -709,6 +710,20 @@ class RealHostTest(unittest.TestCase):
             self.assertFalse(host.job_running("web"))
         with unittest.mock.patch.object(host, "_print", return_value=None):
             self.assertFalse(host.job_running("web"))
+
+
+class DefaultDeadlineTest(unittest.TestCase):
+    """後の確認の期限の既定は1か所で決め、run・migrate・resolve で同じ値を使う（docs/design/issue-573.md §4.3）。"""
+
+    def test_cli_engine_and_migrate_share_one_default(self):
+        self.assertEqual(parse_args(["run"]).deadline, DEFAULT_DEADLINE_SEC)
+        self.assertEqual(inspect.signature(Engine).parameters["deadline_sec"].default, DEFAULT_DEADLINE_SEC)
+        self.assertEqual(inspect.signature(migrate).parameters["deadline_sec"].default, DEFAULT_DEADLINE_SEC)
+
+    def test_default_leaves_room_for_three_leading_failures_at_a_90_second_interval(self):
+        # 案B で先頭の失敗 k 件は (k + 3) サイクル目で合格する。k = 3 を 90 秒の間隔で、
+        # 最初のサイクルと流し直しと e2e に 3 分を足しても期限に収まること。
+        self.assertGreaterEqual(DEFAULT_DEADLINE_SEC, 180 + (3 + 2) * 90 + 180)
 
 
 class LockTest(unittest.TestCase):
