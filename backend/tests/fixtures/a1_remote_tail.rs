@@ -930,7 +930,7 @@ fn a_short_remote_waiter_expires_without_cancelling_a_later_waiter() {
 }
 
 #[test]
-fn the_shared_remote_budget_expires_before_the_later_waiters_own_deadline() {
+fn the_shared_remote_job_expires_before_the_later_waiters_own_deadline() {
   use takt_dash_backend::{
     config::McpConnection, mcp::HttpReadHandle, takt_dash::v1::takt_dash_service_server::TaktDashService,
   };
@@ -965,12 +965,13 @@ fn the_shared_remote_budget_expires_before_the_later_waiters_own_deadline() {
 
     let mut first = service.get_run_updates(tonic::Request::new(super::a1_updates_wire::v1_request(RUN)));
     park_remote_waiter(&mut first).await;
-    advance_deadline_clock(Duration::from_secs(20)).await;
+    advance_deadline_clock(Duration::from_secs(10)).await;
     let mut later = service.get_run_updates(tonic::Request::new(super::a1_updates_wire::v1_request(RUN)));
     park_remote_waiter(&mut later).await;
-    // t=46: the job is past 45, the later waiter is still before 65, and
-    // its single upstream session-establishment lock wait is still below 60.
-    advance_deadline_clock(Duration::from_secs(26)).await;
+    // t=16: the job's single upstream call gave up waiting for the held
+    // session establishment at its own 15-second deadline (#576), while the
+    // later waiter is still well before its own limit at 55.
+    advance_deadline_clock(Duration::from_secs(6)).await;
     let observed = tokio::time::timeout(Duration::from_secs(1), later).await;
     drop(first);
     std::fs::write(release, "").unwrap();
@@ -978,7 +979,7 @@ fn the_shared_remote_budget_expires_before_the_later_waiters_own_deadline() {
 
     assert_eq!(harness.http_server().created_session_count(), 1);
     assert!(harness.http_recorded_calls().is_empty(), "the job did not send a page before initialization");
-    assert_upstream_deadline(observed.expect("the shared budget expires before the late waiter's own limit"));
+    assert_upstream_deadline(observed.expect("the shared job expires before the late waiter's own limit"));
   });
 }
 

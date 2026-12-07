@@ -53,6 +53,8 @@ rusqlite = { version = "0.41", features = ["bundled", "trace"] }
 tempfile = "3"
 # 停止の上限を、止めた時計で確かめるため（`start_paused`）。
 tokio = { version = "1", features = ["test-util"] }
+# 試験のビルドで、HTTP の接続を同じプロセスの中の偽のサーバーへの管に差し替えるため。
+tower-service = "0.3"
 
 [build-dependencies]
 tonic-prost-build = "0.14"
