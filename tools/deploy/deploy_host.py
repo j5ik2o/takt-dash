@@ -166,6 +166,12 @@ class RealHost:
 
     def restart_web(self):
         """読み込み済みでもそうでなくても同じ結果になる起こし直し（§4.3）。kickstart -k は使わない。"""
+        # bootout と pid の確かめはラベルで、bootstrap は plist の Label で動く。違えば別のジョブを扱うので、止めずにやめる。
+        r = subprocess.run(["plutil", "-extract", "Label", "raw", "-o", "-", self.plists["web"]],
+                           capture_output=True, text=True)
+        if r.returncode != 0 or r.stdout.strip() != self.labels["web"]:
+            self.log("Web の plist %s の Label が %s ではないので、起こし直しません" % (self.plists["web"], self.labels["web"]))
+            return False
         self.bootout("web")
         domain = "gui/%d" % os.getuid()
         for attempt in range(10):

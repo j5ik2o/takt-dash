@@ -651,6 +651,8 @@ class RealHostTest(unittest.TestCase):
         calls = []
 
         def fake_run(args, **_):
+            if args[0] == "plutil":
+                return subprocess.CompletedProcess(args, 0, stdout=self.plist_label, stderr="")
             calls.append(args[:2])
             rc = next(codes) if args[1] == "bootstrap" else 0
             return subprocess.CompletedProcess(args, rc, stdout="", stderr="")
@@ -660,6 +662,13 @@ class RealHostTest(unittest.TestCase):
             return host.restart_web(), calls
 
     RUNNING = "\tpid = 10\n\tlast exit code = (never exited)\n"
+    plist_label = "w"
+
+    def test_restart_web_refuses_a_plist_with_another_label(self):
+        self.plist_label = "com.ideoplus.taktdash-web"
+        ok, calls = self.restart_web(["loaded"], [0])
+        self.assertFalse(ok)
+        self.assertEqual(calls, [])  # 止めも起こしもしない
 
     def test_restart_web_boots_out_a_loaded_job_first(self):
         ok, calls = self.restart_web(["loaded", self.RUNNING, self.RUNNING], [0])
