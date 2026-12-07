@@ -220,6 +220,29 @@ test("見つからない runSlug は本番経路で notFound()（404 の digest�
   }
 });
 
+// issue #570: run の記録が消えた run は backend が NOT_FOUND を返す。run 詳細の 404 は
+// 「backend に接続できません」ではなく、run の記録が残っていないことを示す。
+// まだ無いファイルを静的に import すると型検査が通らないため、パスを値として読み込む。
+test("NOT_FOUND の run 詳細は run の記録が残っていないことを示し、backend 不達を示さない", async () => {
+  const server = await startTaktDashServer({ runDetail: { code: grpc.status.NOT_FOUND, details: "missing" } });
+  try {
+    await withServerEnv(server.address, async () => {
+      await assert.rejects(
+        () => renderViaPage("removed-run"),
+        (error: Error & { digest?: string }) => error.digest === NOT_FOUND_DIGEST,
+      );
+    });
+  } finally {
+    await server.shutdown();
+  }
+  const href = new URL("../../app/runs/[slug]/not-found.tsx", import.meta.url).href;
+  const notFoundPage = (await import(href)) as { default: () => ReactNode };
+  const html = renderToStaticMarkup(notFoundPage.default());
+  assert.match(html, /<h1>run の記録が残っていません<\/h1>/);
+  assert.doesNotMatch(html, /backend に接続できません/);
+  assert.match(html, /<a href="\/">概要に戻る<\/a>/);
+});
+
 test("runSlug が応答と一致しないときも本番経路で notFound()（404 の digest）に到達する", async () => {
   const server = await startTaktDashServer({ runDetail: createRunDetailResponse("run-other") });
   try {

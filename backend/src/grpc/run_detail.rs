@@ -29,7 +29,7 @@ use super::{
 };
 use crate::{
   domain::RunSlug,
-  mcp::{RemoteRun, ToolError, TransportError},
+  mcp::{RemoteRun, ToolCallError, ToolError, TransportError},
   model::{ReportEntry, TaskEntry},
   run_log::SessionActivity,
   run_progress::{
@@ -83,11 +83,9 @@ pub(super) fn remote_timeout_status() -> Status {
 /// 文面は固定の文だけにします（issue #80 A1）。元の応答や理由の本文は文面にもメタデータにも
 /// 入れません。
 ///
-/// 旧版の takt-mcp は、対象の不在と meta の読み取り失敗を同じ文面の道具エラーで返すため、
-/// 上流の文面からは不在を証明できません。不在として扱うのは、ローカルで確定した不在と、
-/// 有効な一覧に無い対象（上流を呼ばない経路）だけです。輸送の失敗は run が無いことを
-/// 意味しないため、保存場所の対応表に無い run（`NotListed`）を NOT_FOUND（画面の 404）に
-/// しません。
+/// 輸送の失敗は run が無いことを意味しないため、保存場所の対応表に無い run（`NotListed`）を
+/// NOT_FOUND（画面の 404）にしません。run 詳細で takt が run の記録の不在を明示した断りは、
+/// ここへ来る前に [`run_record_absent`] で NOT_FOUND にします。
 pub(super) fn remote_failure_status(_local: RunReadFailure, remote: &ToolError) -> Status {
   match remote {
     | ToolError::Transport(TransportError::Timeout(_) | TransportError::NotSentTimeout(_)) => remote_timeout_status(),
@@ -97,6 +95,24 @@ pub(super) fn remote_failure_status(_local: RunReadFailure, remote: &ToolError) 
       super::failure::UPSTREAM_FAILED,
     ),
   }
+}
+
+/// takt_get_run が、`run_slug` の run の記録が残っていないと明示して断ったか（issue #570）。
+///
+/// takt は meta.json の無い run を `Run not found: <runSlug>` で、タスクの worktree が消えた
+/// run を `Worktree directory does not exist: [path]` で断ります。どちらも run の記録の不在です。
+/// 空や壊れた meta.json も前者の文面になりますが、読める記録が無いことに変わりはありません。
+/// 権限の拒否や ENOENT を丸めた `not found` など、ほかの断りは不在と見なしません。
+fn run_record_absent(error: &ToolError, run_slug: &RunSlug) -> bool {
+  let ToolError::Tool(ToolCallError { tool, message, refused: true }) = error else {
+    return false;
+  };
+  let Some(reason) = message.strip_prefix("Run read failed: ") else {
+    return false;
+  };
+  tool == "takt_get_run"
+    && (reason.strip_prefix("Run not found: ") == Some(run_slug.as_str())
+      || reason.starts_with("Worktree directory does not exist: "))
 }
 
 impl TaktDashServiceImpl {
@@ -279,8 +295,8 @@ pub(super) fn fill_from_run_log(
 
 /// takt_get_run から run を読んで状態を埋め、最終ログ時刻を返す。
 ///
-/// takt_get_run でも読めなければ、[`remote_failure_status`] の状態（時間切れは DEADLINE_EXCEEDED、
-/// それ以外は保存場所の読み取りの失敗 `failure` の状態）を返します。
+/// takt_get_run でも読めなければ、run の記録の不在（[`run_record_absent`]）は NOT_FOUND、
+/// それ以外は [`remote_failure_status`] の状態を返します。
 pub(super) async fn fill_from_takt_get_run(
   response: &mut GetRunDetailResponse,
   source: &mut ReadSource,
@@ -297,6 +313,9 @@ pub(super) async fn fill_from_takt_get_run(
         error = error.class(),
         "run 詳細を保存場所からも takt_get_run からも読めませんでした。"
       );
+      if run_record_absent(&error, run_slug) {
+        return Err(Status::not_found("run の記録が残っていません。"));
+      }
       return Err(remote_failure_status(failure, &error));
     },
   };
@@ -396,7 +415,6 @@ mod tests {
   use proptest::prelude::*;
 
   use super::*;
-  use crate::mcp::ToolCallError;
 
   fn run_slug() -> RunSlug {
     RunSlug::try_from("run-1").expect("テストの runSlug は有効です")
@@ -443,7 +461,7 @@ mod tests {
     }
 
     /// PBT 3：遠隔での期限切れには upstream-slow、その他の上流失敗には upstream-failed を返す。
-    /// ローカル未掲載でも、旧上流の診断文から対象の不在を判定しない。
+    /// ローカル未掲載でも、輸送や解析の失敗を対象の不在にしない。
     #[test]
     fn remote_failure_status_never_turns_a_transport_failure_into_not_found(
       local_kind in 0usize..2,
@@ -479,6 +497,38 @@ mod tests {
       prop_assert_eq!(status.code(), code);
       prop_assert_eq!(status.metadata().get("x-takt-dash-failure").and_then(|v| v.to_str().ok()), Some(class));
       prop_assert_eq!(status.message(), summary);
+    }
+  }
+
+  fn refusal(tool: &str, message: String, refused: bool) -> ToolError {
+    ToolError::Tool(ToolCallError { tool: tool.to_owned(), message, refused })
+  }
+
+  /// issue #570：takt_get_run が run の記録の不在を明示した断りだけを不在と見なす。
+  #[test]
+  fn run_record_absent_accepts_only_explicit_absence_of_the_requested_run() {
+    let slug = run_slug();
+    let not_found = || format!("Run read failed: Run not found: {}", slug.as_str());
+    let missing_worktree = || "Run read failed: Worktree directory does not exist: [path]".to_owned();
+    assert!(run_record_absent(&refusal("takt_get_run", not_found(), true), &slug));
+    assert!(run_record_absent(&refusal("takt_get_run", missing_worktree(), true), &slug));
+
+    let other_slug = RunSlug::try_from("run-2").expect("テストの runSlug は有効です");
+    assert!(!run_record_absent(&refusal("takt_get_run", not_found(), true), &other_slug));
+    assert!(!run_record_absent(&refusal("takt_get_run", not_found(), false), &slug));
+    assert!(!run_record_absent(&refusal("takt_get_goal", not_found(), true), &slug));
+    for message in ["Run read failed: not found", "Run read failed: permission denied", "Run not found: run-1"] {
+      assert!(!run_record_absent(&refusal("takt_get_run", message.to_owned(), true), &slug), "{message}");
+    }
+    let message = not_found();
+    for error in [
+      ToolError::Transport(TransportError::Timeout(1)),
+      ToolError::Transport(TransportError::Rpc { code: -32001, message: message.clone() }),
+      ToolError::Transport(TransportError::Http(message.clone())),
+      ToolError::Parse(message),
+      ToolError::Skipped,
+    ] {
+      assert!(!run_record_absent(&error, &slug), "{error:?}");
     }
   }
 }
