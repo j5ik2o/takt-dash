@@ -24,6 +24,7 @@
 import json
 import os
 import shutil
+import sqlite3
 import subprocess
 import sys
 import tempfile
@@ -35,6 +36,7 @@ from urllib.parse import urlsplit
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 import prod_check  # noqa: E402
+import prod_runs  # noqa: E402
 from prod_check import (  # noqa: E402
     FAIL,
     PASS,
@@ -318,22 +320,89 @@ def make_repo(root, n):
     return shas
 
 
-class CheckPagesRunSlugTest(unittest.TestCase):
-    def test_latest_dated_run_is_used_and_verify_dirs_are_skipped(self):
-        tmp = tempfile.mkdtemp(prefix="prod-check-runs-")
-        self.addCleanup(shutil.rmtree, tmp)
-        for name in ("20261120-010101-a", "20261124-113741-b", "verify-YaGwq6", "verify-StShuX"):
-            os.makedirs(os.path.join(tmp, ".takt", "runs", name))
+class RecentRunTest(unittest.TestCase):
+    """run 詳細は、出来事の記録の直近の run のうち読める最新のものを確かめる（prod_runs.py）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="prod-check-runs-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        os.makedirs(os.path.join(self.tmp, "data"))
+        self.db = os.path.join(self.tmp, "data", "taktdash.sqlite")
+        with sqlite3.connect(self.db) as db:
+            db.execute("CREATE TABLE events (id INTEGER PRIMARY KEY AUTOINCREMENT, occurred_at TEXT NOT NULL, "
+                       "server_id TEXT NOT NULL, project TEXT, kind TEXT NOT NULL, body TEXT NOT NULL, run_slug TEXT)")
+        db.close()
+        self.state = {"projects": [{"name": "takt-dash"}, {"name": "takt"}]}
+
+    def add(self, slug, project, at):
+        with sqlite3.connect(self.db) as db:
+            db.execute("INSERT INTO events (occurred_at, server_id, project, kind, body, run_slug) "
+                       "VALUES (?, 's', ?, 'run_started', 'b', ?)", (at, project, slug))
+        db.close()
+
+    def pages(self, readable, seen):
+        def fake_http(method, url, timeout=30):
+            seen.append(url)
+            slug = url.rsplit("/", 1)[-1]
+            if slug in readable:
+                return 200, b"<main>run</main>"
+            return 200, "backend に接続できません。".encode()
+        return mock.patch("prod_runs.http", side_effect=fake_http)
+
+    def test_newest_readable_run_passes_and_other_projects_are_ignored(self):
+        self.add("r-old", "takt", "2026-11-24T07:00:00Z")
+        self.add("r-gone", "takt-dash", "2026-11-24T11:00:00Z")
+        self.add("r-trial", "trial-40", "2026-11-29T20:00:00Z")  # もう配信していないプロジェクト
+        self.add("r-new", "takt", "2026-11-28T01:00:00Z")
+        seen = []
+        with self.pages({"r-new", "r-old"}, seen):
+            result = prod_runs.check_recent_run("http://x", self.tmp, self.state)
+        self.assertEqual(result.status, PASS)
+        self.assertIn("r-new", result.detail)
+        self.assertEqual(seen, ["http://x/runs/r-new"])
+
+    def test_skips_unreadable_newer_runs(self):
+        self.add("r-gone", "takt-dash", "2026-11-25T00:00:00Z")
+        self.add("r-ok", "takt", "2026-11-24T00:00:00Z")
+        seen = []
+        with self.pages({"r-ok"}, seen):
+            result = prod_runs.check_recent_run("http://x", self.tmp, self.state)
+        self.assertEqual(result.status, PASS)
+        self.assertEqual(seen, ["http://x/runs/r-gone", "http://x/runs/r-ok"])
+
+    def test_fails_when_none_of_the_recent_runs_is_readable(self):
+        for i in range(prod_runs.RECENT_RUNS):
+            self.add("r-gone-%02d" % i, "takt-dash", "2026-11-25T00:%02d:00Z" % i)
+        self.add("r-ok-but-21st", "takt", "2026-11-01T00:00:00Z")
+        seen = []
+        with self.pages({"r-ok-but-21st"}, seen):
+            result = prod_runs.check_recent_run("http://x", self.tmp, self.state)
+        self.assertEqual(result.status, FAIL)
+        self.assertEqual(len(seen), prod_runs.RECENT_RUNS)
+        self.assertNotIn("http://x/runs/r-ok-but-21st", seen)
+
+    def test_no_candidates_or_no_db_fails_and_no_state_is_unknown(self):
+        self.add("r-trial", "trial-40", "2026-11-29T20:00:00Z")
+        self.assertEqual(prod_runs.check_recent_run("http://x", self.tmp, self.state).status, FAIL)
+        self.assertEqual(prod_runs.check_recent_run("http://x", os.path.join(self.tmp, "none"), self.state).status,
+                         FAIL)
+        self.assertEqual(prod_runs.check_recent_run("http://x", self.tmp, None).status, UNKNOWN)
+
+    def test_connection_error_is_unknown(self):
+        self.add("r-new", "takt", "2026-11-28T01:00:00Z")
+        with mock.patch("prod_runs.http", side_effect=ConnectionError("refused")):
+            self.assertEqual(prod_runs.check_recent_run("http://x", self.tmp, self.state).status, UNKNOWN)
+
+    def test_pages_no_longer_read_main_checkout_runs(self):
+        os.makedirs(os.path.join(self.tmp, ".takt", "runs", "20261124-113741-b"))
         seen = []
 
         def fake_http(method, url, timeout=30):
             seen.append(url)
             return 200, b"ok"
         with mock.patch("prod_check.http", side_effect=fake_http):
-            result = prod_check.check_pages("http://x", {}, tmp)
-        self.assertEqual(result.status, PASS)
-        self.assertIn("http://x/runs/20261124-113741-b", seen)
-        self.assertFalse(any("verify-" in u for u in seen))
+            prod_check.check_pages("http://x", {}, self.tmp)
+        self.assertFalse(any("/runs/" in u for u in seen))
 
 
 class ExpectCommitTest(unittest.TestCase):
@@ -390,6 +459,7 @@ class ExpectCommitTest(unittest.TestCase):
                 mock.patch("prod_check.check_freshness", return_value=(passing, {})), \
                 mock.patch("prod_check.check_cycles", return_value=(passing, None)), \
                 mock.patch("prod_check.check_pages", return_value=passing), \
+                mock.patch("prod_check.check_recent_run", return_value=passing), \
                 mock.patch("prod_check.check_write_boundary", return_value=passing), \
                 mock.patch("prod_check.check_config", return_value=(passing, 30)), \
                 mock.patch("builtins.print"):
