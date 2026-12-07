@@ -27,4 +27,13 @@ python3 tools/prod-check/prod_check.py --base-url http://127.0.0.1:3000
 
 ## 呼び出し方
 
-再展開ジョブの完了条件と、定期実行の両方から呼ぶ。再展開の最中など、確認できない状態は終了コード 2 で表す。不合格のときは報告だけを行い、巻き戻しは人の判断とする。
+反映のスクリプト（`tools/deploy/deploy.py`）の反映の前後の確認と、定期実行の両方から呼ぶ。再展開の最中など、確認できない状態は終了コード 2 で表す。
+
+- 反映のスクリプトは `--expect-commit <SHA>` を付けて呼ぶ。このときは「main の展開」の代わりに「期待した版の展開」を検査し、展開先の HEAD と稼働中の版がその SHA であることを求める。`git fetch` は流さない。反映の後の確認で不合格なら、反映のスクリプトが前の版へ戻す（`docs/design/issue-302.md` §5・§6）。
+- 定期の検査は `--expect-commit` を付けずに呼ぶ。不合格のときは報告だけを行い、巻き戻しは人の判断とする。どの変更のせいで落ちたかを決められないためである。
+- 戻したあとや、CI が赤い先端を飛ばして古い緑の版を出したあとは、定期の検査が「main の展開」で不合格を出し続ける。これは、本番に出ていない main のコミットがあることを知らせる信号として残す。`--deploy-state ~/local/takt-dash-releases/state/deploy-state.json` を付けると、出ていない理由（戻した版など）を報告に添える。
+
+```sh
+python3 tools/prod-check/prod_check.py --base-url http://127.0.0.1:3000 --expect-commit <SHA>
+python3 tools/prod-check/prod_check.py --base-url http://127.0.0.1:3000 --deploy-state ~/local/takt-dash-releases/state/deploy-state.json
+```

@@ -32,6 +32,7 @@ test:
 	python3 tools/project-status/task_context_test.py
 	python3 tools/prod-check/prod_log_test.py
 	python3 tools/prod-check/prod_check_test.py
+	python3 tools/deploy/deploy_test.py
 	python3 tools/measure-refresh/measure_refresh_test.py
 	python3 tools/workflow-triggers/workflow_triggers_test.py
 	node --test --test-reporter=tap backend/tests/mock_mcp_http_server.test.mjs
@@ -122,6 +123,7 @@ quint-mbt:
 	test -d frontend/web/node_modules || npm --prefix frontend/web ci
 	PATH="$(CURDIR)/node_modules/.bin:$$PATH" cargo test -p takt-dash-backend --locked --features quint-mbt -- mbt
 	QUINT_BIN="$(CURDIR)/node_modules/.bin/quint" npm --prefix frontend/web run test:mbt
+	QUINT_BIN="$(CURDIR)/node_modules/.bin/quint" python3 tools/deploy/deploy_mbt_test.py
 
 e2e-skip-only-check:
 	! grep -RInE 'test\.(skip|only)([^A-Za-z0-9_]|$$)' e2e/tests e2e/smoke

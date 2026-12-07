@@ -1,6 +1,6 @@
 # 本番の反映と前の版への戻し（#302）
 
-本番の反映の手順と、後の確認に落ちたときに前の版へ戻す手順を Quint で写したモデルです。設計は `docs/design/issue-302.md` です。反映のスクリプトはまだ無いので、モデルとコードは機械的にはつながっていません。実装のあとで MBT のハーネスをつなぎます（設計書 §8）。
+本番の反映の手順と、後の確認に落ちたときに前の版へ戻す手順を Quint で写したモデルです。設計は `docs/design/issue-302.md` です。反映のスクリプトは `tools/deploy/` にあり、`tools/deploy/deploy_mbt_test.py`（`make quint-mbt`）が `fixed` の跡 200 本（14 手、seed `0x302`）をスクリプトの手順へ写し、各手順のあとの段・リンクの向き先・`current`・`previous`・候補・動いている版・DB と退避の版・確認済みと戻した版・版のディレクトリをモデルと比べます（設計書 §8）。
 
 - `deployRollback.qnt`：モデル。`current` は issue の前提の自動デプロイ（CI を見ずに main の先端を、動いているディレクトリでそのまま build し、後の確認に落ちても報告だけ）、`fixed` は設計の案です。違いは定数 `FIXED` だけで、不変条件は同じです。
 - `deployRollback_test.qnt`：筋書きを固定したテストである。
@@ -23,7 +23,7 @@
 | `RollingBack` → `RollbackVerifying` | `rollback` | `current` を戻し先へ付け替え、DB を退避から戻して起こす（§6） |
 | `RollbackVerifying` → `Idle` / `Halted` | `rollbackCheck` | 戻したあとの確認。落ちたら止まって人へ渡す（§6.3） |
 
-モデルの状態と action は、設計の本番の手順と次のように対応します。スクリプトはまだ無いので、右の列は設計で決めた置き場と、今あるコードです。
+モデルの状態と action は、設計の本番の手順と次のように対応します。右の列は、設計で決めた置き場と、`tools/deploy/` のコードです。MBT のハーネスは、launchd・git・build・GitHub・prod-check を `tools/deploy/deploy_fakes.py` で差し替え、リンク・状態ファイル・SQLite は一時ディレクトリの本物を使います。
 
 | モデル | 本番（設計と今のコード） |
 | --- | --- |
