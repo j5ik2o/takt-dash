@@ -549,6 +549,15 @@ class CommandTest(WorldTest):
     def args(self, *argv):
         return parse_args(["--root", self.layout.root, "--app-link", self.layout.app_link] + list(argv))
 
+    def test_labels_and_plist_dir_can_be_overridden(self):
+        from deploy import make_host
+        args = self.args("--label-backend", "x.backend", "--label-web", "x.web", "--plist-dir", "/p", "status")
+        host = make_host(args, self.layout, self.logs.append)
+        self.assertEqual(host.labels, {"backend": "x.backend", "web": "x.web"})
+        self.assertEqual(host.plists, {"backend": "/p/x.backend.plist", "web": "/p/x.web.plist"})
+        default = make_host(self.args("status"), self.layout, self.logs.append)
+        self.assertEqual(default.labels["backend"], "com.ideoplus.taktdash-backend")
+
     def test_run_without_base_url_needs_human(self):
         self.assertEqual(command(self.args("run"), self.layout, self.host, self.logs.append), 3)
         self.assertEqual(command(self.args("migrate", "--sha", self.c[1]), self.layout, self.host,

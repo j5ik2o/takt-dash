@@ -45,6 +45,10 @@ def parse_args(argv):
     p.add_argument("--require-tip", action="store_true", help="main の先端が緑になるまで待つ")
     p.add_argument("--wrap", default="", help="重い build を包むコマンド（例: '/Users/j5ik2o/.local/bin/heavy-queue run --'）")
     p.add_argument("--prod-check", default=os.path.join(REPO_ROOT, "tools", "prod-check", "prod_check.py"))
+    p.add_argument("--label-backend", default=DEFAULT_LABELS["backend"], help="backend の launchd のラベル")
+    p.add_argument("--label-web", default=DEFAULT_LABELS["web"], help="Web の launchd のラベル")
+    p.add_argument("--plist-dir", default=os.path.expanduser("~/Library/LaunchAgents"),
+                   help="plist の置き場。plist の名前は <ラベル>.plist")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("run")
     sub.add_parser("status")
@@ -57,8 +61,8 @@ def parse_args(argv):
 
 
 def make_host(args, layout, log):
-    labels = dict(DEFAULT_LABELS)
-    return RealHost(layout, origin_url=args.origin, labels=labels, plists=default_plists(labels),
+    labels = {"backend": args.label_backend, "web": args.label_web}
+    return RealHost(layout, origin_url=args.origin, labels=labels, plists=default_plists(labels, args.plist_dir),
                     prod_check_cmd=[sys.executable, args.prod_check], base_urls=args.base_url,
                     wrap=shlex.split(args.wrap), log=log)
 

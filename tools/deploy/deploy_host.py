@@ -16,8 +16,8 @@ REPO_SLUG = "j5ik2o/takt-dash"
 DEFAULT_LABELS = {"web": "com.ideoplus.taktdash-web", "backend": "com.ideoplus.taktdash-backend"}
 
 
-def default_plists(labels):
-    agents = os.path.expanduser("~/Library/LaunchAgents")
+def default_plists(labels, plist_dir=None):
+    agents = plist_dir or os.path.expanduser("~/Library/LaunchAgents")
     return {job: os.path.join(agents, label + ".plist") for job, label in labels.items()}
 
 
@@ -105,7 +105,8 @@ class RealHost:
         seed_target = os.path.join(seed, "target") if seed else None
         if seed_target and os.path.isdir(seed_target):
             # APFS の複製。中身の同じブロックを共有するので、増分の build で済む。
-            subprocess.run(["cp", "-c", "-R", seed_target, os.path.join(d, "target")], check=False)
+            # GNU の cp には -c が無いので、macOS の /bin/cp を名指しする。
+            subprocess.run(["/bin/cp", "-c", "-R", seed_target, os.path.join(d, "target")], check=False)
 
     def build_release(self, d):
         web = os.path.join(d, "frontend", "web")

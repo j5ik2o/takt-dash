@@ -318,6 +318,24 @@ def make_repo(root, n):
     return shas
 
 
+class CheckPagesRunSlugTest(unittest.TestCase):
+    def test_latest_dated_run_is_used_and_verify_dirs_are_skipped(self):
+        tmp = tempfile.mkdtemp(prefix="prod-check-runs-")
+        self.addCleanup(shutil.rmtree, tmp)
+        for name in ("20261120-010101-a", "20261124-113741-b", "verify-YaGwq6", "verify-StShuX"):
+            os.makedirs(os.path.join(tmp, ".takt", "runs", name))
+        seen = []
+
+        def fake_http(method, url, timeout=30):
+            seen.append(url)
+            return 200, b"ok"
+        with mock.patch("prod_check.http", side_effect=fake_http):
+            result = prod_check.check_pages("http://x", {}, tmp)
+        self.assertEqual(result.status, PASS)
+        self.assertIn("http://x/runs/20261124-113741-b", seen)
+        self.assertFalse(any("verify-" in u for u in seen))
+
+
 class ExpectCommitTest(unittest.TestCase):
     """--expect-commit と --deploy-state（docs/design/issue-302.md §5.3）。"""
 
