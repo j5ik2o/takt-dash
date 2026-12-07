@@ -539,8 +539,8 @@ async fn get_run_detail_returns_not_found_for_an_unknown_run_slug() {
 }
 
 #[tokio::test]
-async fn legacy_run_not_found_text_for_a_locally_unlisted_run_is_upstream_failed() {
-  // 旧 TAKT は run 不在でも meta の読み取り失敗でもこの文面を返す。
+async fn run_not_found_text_for_a_locally_unlisted_run_is_not_found() {
+  // takt は run の記録（meta.json）が無いとこの文面で断る（issue #570）。
   let mut state = mcp_state();
   state["toolErrors"] = json!({ "takt_get_run": "Run read failed: Run not found: run-1" });
   let harness = seeded_harness(state);
@@ -553,12 +553,8 @@ async fn legacy_run_not_found_text_for_a_locally_unlisted_run_is_upstream_failed
     .recorded_calls()
     .iter()
     .any(|call| call.name == "takt_get_run" && call.arguments["runSlug"] == "run-1"));
-  assert_eq!(status.code(), tonic::Code::Unavailable);
-  assert_eq!(
-    status.metadata().get("x-takt-dash-failure").and_then(|value| value.to_str().ok()),
-    Some("upstream-failed")
-  );
-  assert_eq!(status.message(), "takt-mcp から取得できませんでした。");
+  assert_eq!(status.code(), tonic::Code::NotFound, "{status:?}");
+  assert_eq!(status.message(), "run の記録が残っていません。");
 }
 
 /// takt_get_run が run-1 をリモートのサーバーの値で返す mock の状態。ローカルの保存場所の値と
