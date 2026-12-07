@@ -503,6 +503,39 @@ async fn a_session_established_after_the_deadline_does_not_send_the_tool() {
 }
 
 #[tokio::test(start_paused = true)]
+async fn a_connect_resumed_after_the_deadline_is_a_not_sent_timeout_but_keeps_the_session() {
+  // 書き込みの前の connect も、期限のあとに再開したら、確立が終わっていても期限切れを返します。
+  // 作り終えたセッションは保存されていて、次の要求が使えます。
+  let server = FakeServer::start(|kind, nth| match kind {
+    | "notifications/initialized" => Reply::Respond {
+      head_after: SECOND,
+      status:     202,
+      session_id: None,
+      body:       Body::After(Duration::ZERO, json!({})),
+    },
+    | _ => quick_establishment(kind, nth)
+      .unwrap_or_else(|| Reply::ok(Duration::ZERO, None, Body::After(Duration::ZERO, tool_result()))),
+  })
+  .await;
+  let mut handle = server.write_handle();
+
+  let error = {
+    let mut connecting = Box::pin(handle.connect());
+    tokio::select! {
+      biased;
+      arrived = server.wait_for("notifications/initialized", 1, T) => assert!(arrived, "確立が始まります"),
+      result = &mut connecting => panic!("確立が届く前に connect が終わりました: {result:?}"),
+    }
+    tokio::time::sleep(T + SECOND).await;
+    connecting.await.expect_err("期限のあとに再開した connect は期限切れです")
+  };
+
+  assert!(matches!(error, TransportError::NotSentTimeout(15)), "送る前の期限切れです: {error:?}");
+  assert_eq!(handle.session_count(), 1, "作り終えたセッションは保存されています");
+  assert_eq!(server.count("initialize"), 1);
+}
+
+#[tokio::test(start_paused = true)]
 async fn recreating_an_expired_session_and_retrying_stay_within_the_deadline() {
   // 1 回目は 5 秒で 404（-32001）を返す。作り直しの確立は 2 秒ずつの 2 往復、再試行は先頭を
   // T − 1 秒で返す。再試行は期限の残り（6 秒）で打ち切られ、呼び出しは T で時間切れです。

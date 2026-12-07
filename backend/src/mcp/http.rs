@@ -526,6 +526,9 @@ impl HttpReadHandle {
       return Err(TransportError::NotSentTimeout(request_timeout.as_secs()));
     };
     match established {
+      // 確立が期限のあとに終わったのを、期限のあとに受け取った場合も期限切れです。作り終えた
+      // セッションは保存済みなので、次の要求が使えます。
+      | Ok(Ok(_)) if Instant::now() > deadline => Err(TransportError::NotSentTimeout(request_timeout.as_secs())),
       | Ok(Ok(session)) => Ok(session),
       // 確立の期限切れは、道具をまだ送っていないことと期限切れの両方を型で保ちます。
       // 送ったあとの時間切れ（結果が不明）へ誤って変換しません（issue #80 A1）。
