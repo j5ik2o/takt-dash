@@ -84,7 +84,7 @@ def migrate(layout, host, sha, old_dir=None, deadline_sec=300, interval_sec=30, 
         log("移行の途中で失敗しました（%r）。元の配置先へ戻します" % (e,))
     if os.path.exists(layout.state_file):
         os.remove(layout.state_file)
-    undo(layout, host, plan)
+    undo(layout, host, plan, log)
     return False
 
 
@@ -108,12 +108,12 @@ def switch_to_release(layout, host, plan, log):
     return wait_until_pass(host, plan.sha, host.now() + plan.deadline_sec, plan.interval_sec)
 
 
-def undo(layout, host, plan):
+def undo(layout, host, plan, log=print):
     """どこまで進んだかによらず、元の配置先へ戻して起こす。"""
     for job in JOBS_STOP_ORDER:
         host.bootout(job)
     if plan.started:
-        engine = Engine(layout, host, State(current=plan.sha, cand=plan.sha, backup_dir=plan.backup))
+        engine = Engine(layout, host, State(current=plan.sha, cand=plan.sha, backup_dir=plan.backup), log=log)
         engine.move_failed_dbs()
         engine.restore_dbs()
     if os.path.islink(layout.app_link):

@@ -518,8 +518,10 @@ class MigrateTest(unittest.TestCase):
     def test_db_written_by_the_new_version_is_restored(self):
         sha = self.host.commits[2]  # 起動で DB のスキーマを 2 へ進める版
         self.host.healthy[sha] = False
-        self.assertFalse(migrate(self.layout, self.host, sha, deadline_sec=60, log=lambda line: None))
+        lines = []
+        self.assertFalse(migrate(self.layout, self.host, sha, deadline_sec=60, log=lines.append))
         self.assertEqual(read_db(os.path.join(self.layout.app_link, "data", DB_NAMES[0])), 0)
+        self.assertEqual(sum("sha256 は退避と一致しました" in line for line in lines), len(DB_NAMES))
         failed = [n for n in os.listdir(self.layout.backups_dir) if "-failed-" in n]
         self.assertEqual(len(failed), 1)
 
