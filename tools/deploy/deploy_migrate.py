@@ -36,7 +36,8 @@ def control_backup(host, old_dir, now, extra_files=()):
     return dest
 
 
-def migrate(layout, host, sha, old_dir=None, deadline_sec=300, interval_sec=30, extra_backup_files=(), log=print):
+def migrate(layout, host, sha, old_dir=None, deadline_sec=300, interval_sec=30, extra_backup_files=(), log=print,
+            jobs=None):
     """移行する。合格すれば状態ファイルを current = 40 桁の SHA で作り True を返す。落ちたら元へ戻して False を返す。"""
     old_dir = os.path.abspath(old_dir or layout.app_link)
     pre = old_dir + ".pre-302"
@@ -77,14 +78,14 @@ def migrate(layout, host, sha, old_dir=None, deadline_sec=300, interval_sec=30, 
             host.bootout(job)
         if switch_to_release(layout, host, plan, log):
             # 状態ファイルを書けたときだけ、移行を確定する。
-            save_state(layout.state_file, State(phase="Idle", current=sha, verified=[sha]))
+            save_state(layout.state_file, State(phase="Idle", current=sha, verified=[sha], jobs=jobs or {}))
             log("移行しました: %s（前の配置先は %s）" % (sha, pre))
             return True
     except Exception as e:
         log("移行の途中で失敗しました（%r）。元の配置先へ戻します" % (e,))
     if os.path.exists(layout.state_file):
         os.remove(layout.state_file)
-    undo(layout, host, plan)
+    undo(layout, host, plan, log)
     return False
 
 
@@ -108,12 +109,12 @@ def switch_to_release(layout, host, plan, log):
     return wait_until_pass(host, plan.sha, host.now() + plan.deadline_sec, plan.interval_sec)
 
 
-def undo(layout, host, plan):
+def undo(layout, host, plan, log=print):
     """どこまで進んだかによらず、元の配置先へ戻して起こす。"""
     for job in JOBS_STOP_ORDER:
         host.bootout(job)
     if plan.started:
-        engine = Engine(layout, host, State(current=plan.sha, cand=plan.sha, backup_dir=plan.backup))
+        engine = Engine(layout, host, State(current=plan.sha, cand=plan.sha, backup_dir=plan.backup), log=log)
         engine.move_failed_dbs()
         engine.restore_dbs()
     if os.path.islink(layout.app_link):

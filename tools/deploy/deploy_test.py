@@ -518,8 +518,10 @@ class MigrateTest(unittest.TestCase):
     def test_db_written_by_the_new_version_is_restored(self):
         sha = self.host.commits[2]  # 起動で DB のスキーマを 2 へ進める版
         self.host.healthy[sha] = False
-        self.assertFalse(migrate(self.layout, self.host, sha, deadline_sec=60, log=lambda line: None))
+        lines = []
+        self.assertFalse(migrate(self.layout, self.host, sha, deadline_sec=60, log=lines.append))
         self.assertEqual(read_db(os.path.join(self.layout.app_link, "data", DB_NAMES[0])), 0)
+        self.assertEqual(sum("sha256 は退避と一致しました" in line for line in lines), len(DB_NAMES))
         failed = [n for n in os.listdir(self.layout.backups_dir) if "-failed-" in n]
         self.assertEqual(len(failed), 1)
 
@@ -548,6 +550,38 @@ class MigrateTest(unittest.TestCase):
 class CommandTest(WorldTest):
     def args(self, *argv):
         return parse_args(["--root", self.layout.root, "--app-link", self.layout.app_link] + list(argv))
+
+    def test_labels_and_plist_dir_can_be_overridden(self):
+        from deploy import make_host
+        args = self.args("--label-backend", "x.backend", "--label-web", "x.web", "--plist-dir", "/p", "status")
+        host = make_host(args, self.layout, self.logs.append)
+        self.assertEqual(host.labels, {"backend": "x.backend", "web": "x.web"})
+        self.assertEqual(host.plists, {"backend": "/p/x.backend.plist", "web": "/p/x.web.plist"})
+        default = make_host(self.args("status"), self.layout, self.logs.append)
+        self.assertEqual(default.labels["backend"], "com.ideoplus.taktdash-backend")
+
+    def test_plist_dir_is_made_absolute_and_missing_plists_are_refused(self):
+        from deploy import make_host
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.tmp)
+        host = make_host(self.args("--plist-dir", "agents", "status"), self.layout, self.logs.append)
+        self.assertEqual(host.plists["web"], os.path.join(os.path.realpath(self.tmp), "agents",
+                                                          "com.ideoplus.taktdash-web.plist"))
+        self.host.plists = {"web": os.path.join(self.tmp, "none.plist")}
+        args = self.args("--base-url", "http://127.0.0.1:3000", "run")
+        self.assertEqual(command(args, self.layout, self.host, self.logs.append), 3)
+        self.assertNotIn("bootout", self.host.calls)
+
+    def test_resume_with_other_jobs_is_refused(self):
+        args = self.args("--base-url", "http://127.0.0.1:3000", "run")
+        self.assertEqual(command(args, self.layout, self.host, self.logs.append), 0)
+        stored = load_state(self.layout.state_file).jobs
+        self.assertEqual(stored["labels"], {"web": "fake.web", "backend": "fake.backend"})
+        self.host.labels = {"web": "com.ideoplus.taktdash-web", "backend": "com.ideoplus.taktdash-backend"}
+        self.host.ci[self.c[1]] = SUCCESS
+        self.assertEqual(command(args, self.layout, self.host, self.logs.append), 3)
+        self.assertNotIn("bootout", self.host.calls)
 
     def test_run_without_base_url_needs_human(self):
         self.assertEqual(command(self.args("run"), self.layout, self.host, self.logs.append), 3)
@@ -630,6 +664,8 @@ class RealHostTest(unittest.TestCase):
         calls = []
 
         def fake_run(args, **_):
+            if args[0] == "plutil":
+                return subprocess.CompletedProcess(args, 0, stdout=self.plist_label, stderr="")
             calls.append(args[:2])
             rc = next(codes) if args[1] == "bootstrap" else 0
             return subprocess.CompletedProcess(args, rc, stdout="", stderr="")
@@ -639,6 +675,13 @@ class RealHostTest(unittest.TestCase):
             return host.restart_web(), calls
 
     RUNNING = "\tpid = 10\n\tlast exit code = (never exited)\n"
+    plist_label = "w"
+
+    def test_restart_web_refuses_a_plist_with_another_label(self):
+        self.plist_label = "com.ideoplus.taktdash-web"
+        ok, calls = self.restart_web(["loaded"], [0])
+        self.assertFalse(ok)
+        self.assertEqual(calls, [])  # 止めも起こしもしない
 
     def test_restart_web_boots_out_a_loaded_job_first(self):
         ok, calls = self.restart_web(["loaded", self.RUNNING, self.RUNNING], [0])

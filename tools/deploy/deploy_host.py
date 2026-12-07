@@ -16,8 +16,8 @@ REPO_SLUG = "j5ik2o/takt-dash"
 DEFAULT_LABELS = {"web": "com.ideoplus.taktdash-web", "backend": "com.ideoplus.taktdash-backend"}
 
 
-def default_plists(labels):
-    agents = os.path.expanduser("~/Library/LaunchAgents")
+def default_plists(labels, plist_dir=None):
+    agents = plist_dir or os.path.expanduser("~/Library/LaunchAgents")
     return {job: os.path.join(agents, label + ".plist") for job, label in labels.items()}
 
 
@@ -105,7 +105,8 @@ class RealHost:
         seed_target = os.path.join(seed, "target") if seed else None
         if seed_target and os.path.isdir(seed_target):
             # APFS の複製。中身の同じブロックを共有するので、増分の build で済む。
-            subprocess.run(["cp", "-c", "-R", seed_target, os.path.join(d, "target")], check=False)
+            # GNU の cp には -c が無いので、macOS の /bin/cp を名指しする。
+            subprocess.run(["/bin/cp", "-c", "-R", seed_target, os.path.join(d, "target")], check=False)
 
     def build_release(self, d):
         web = os.path.join(d, "frontend", "web")
@@ -165,6 +166,12 @@ class RealHost:
 
     def restart_web(self):
         """読み込み済みでもそうでなくても同じ結果になる起こし直し（§4.3）。kickstart -k は使わない。"""
+        # bootout と pid の確かめはラベルで、bootstrap は plist の Label で動く。違えば別のジョブを扱うので、止めずにやめる。
+        r = subprocess.run(["plutil", "-extract", "Label", "raw", "-o", "-", self.plists["web"]],
+                           capture_output=True, text=True)
+        if r.returncode != 0 or r.stdout.strip() != self.labels["web"]:
+            self.log("Web の plist %s の Label が %s ではないので、起こし直しません" % (self.plists["web"], self.labels["web"]))
+            return False
         self.bootout("web")
         domain = "gui/%d" % os.getuid()
         for attempt in range(10):

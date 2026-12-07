@@ -55,6 +55,7 @@ class FakeHost:
         self.ci_unknown = False
         self.start_fail = set()  # 起動で落ちる版
         self.plists = {}
+        self.labels = {"web": "fake.web", "backend": "fake.backend"}
 
 
     def _call(self, name):

@@ -67,6 +67,7 @@ from prod_log import (  # noqa: E402
 from urlcheck.foreign_origin import foreign_origin  # noqa: E402
 
 ERROR_WORDS = ("backend に接続できません", "応答なし", "コミットが不一致です")
+RUN_SLUG = re.compile(r"^\d{8}-\d{6}-")
 WRITE_PATHS = (
     "/api/decisions/answer",
     "/api/decisions/merge",
@@ -218,7 +219,8 @@ def check_pages(base_url, state, main_checkout):
             pages.append(("ゴール詳細", "/goals/" + goals[0].get("goalId", "")))
     runs_dir = os.path.join(main_checkout, ".takt", "runs")
     if os.path.isdir(runs_dir):
-        slugs = sorted(os.listdir(runs_dir))
+        # run の slug は「日付-時刻-名前」。verify-* などの run でないディレクトリは名前順で後ろに来るので除く。
+        slugs = sorted(s for s in os.listdir(runs_dir) if RUN_SLUG.match(s))
         if slugs:
             pages.append(("run 詳細", "/runs/" + slugs[-1]))
     problems = []

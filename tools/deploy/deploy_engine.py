@@ -371,8 +371,10 @@ class Engine:
             shutil.copy2(os.path.join(backup, name), tmp)
             os.chmod(tmp, 0o600)
             os.replace(tmp, dst)
-            if sha256_file(dst) != manifest.get(name):
+            digest = sha256_file(dst)
+            if digest != manifest.get(name):
                 raise NeedsHuman("戻した %s の sha256 が退避と一致しません" % name)
+            self.log("戻した %s の sha256 は退避と一致しました: %s" % (name, digest))
 
     def on_RollbackVerifying(self):
         s = self.state

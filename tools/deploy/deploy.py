@@ -45,6 +45,10 @@ def parse_args(argv):
     p.add_argument("--require-tip", action="store_true", help="main の先端が緑になるまで待つ")
     p.add_argument("--wrap", default="", help="重い build を包むコマンド（例: '/Users/j5ik2o/.local/bin/heavy-queue run --'）")
     p.add_argument("--prod-check", default=os.path.join(REPO_ROOT, "tools", "prod-check", "prod_check.py"))
+    p.add_argument("--label-backend", default=DEFAULT_LABELS["backend"], help="backend の launchd のラベル")
+    p.add_argument("--label-web", default=DEFAULT_LABELS["web"], help="Web の launchd のラベル")
+    p.add_argument("--plist-dir", default=os.path.expanduser("~/Library/LaunchAgents"),
+                   help="plist の置き場。plist の名前は <ラベル>.plist")
     sub = p.add_subparsers(dest="command", required=True)
     sub.add_parser("run")
     sub.add_parser("status")
@@ -57,8 +61,8 @@ def parse_args(argv):
 
 
 def make_host(args, layout, log):
-    labels = dict(DEFAULT_LABELS)
-    return RealHost(layout, origin_url=args.origin, labels=labels, plists=default_plists(labels),
+    labels = {"backend": args.label_backend, "web": args.label_web}
+    return RealHost(layout, origin_url=args.origin, labels=labels, plists=default_plists(labels, os.path.abspath(os.path.expanduser(args.plist_dir))),
                     prod_check_cmd=[sys.executable, args.prod_check], base_urls=args.base_url,
                     wrap=shlex.split(args.wrap), log=log)
 
@@ -88,10 +92,24 @@ def command(args, layout, host, report):
     if args.command in ("run", "resolve", "migrate") and not args.base_url:
         report("--base-url を少なくとも1つ渡してください（127.0.0.1・LAN の IP・VPN の IP）")
         return 3
+    jobs = {"labels": dict(host.labels), "plists": dict(host.plists)}
     if args.command == "migrate":
         return 0 if migrate(layout, host, args.sha, deadline_sec=args.deadline, interval_sec=args.interval,
-                            extra_backup_files=list(host.plists.values()), log=report) else 3
+                            extra_backup_files=list(host.plists.values()), log=report, jobs=jobs) else 3
     state = load_state(layout.state_file)
+    if args.command in ("run", "resolve"):
+        if state.jobs and state.jobs != jobs:
+            # 別のジョブ（staging と本番など）へ取り違えて再開すると、違うジョブを止めて違う DB を退避する。
+            report("状態ファイルのジョブ %s と、引数のジョブ %s が違います。ラベルと plist の置き場を合わせてください"
+                   % (state.jobs.get("labels"), jobs["labels"]))
+            return 3
+        missing = [p for p in jobs["plists"].values() if not os.path.isfile(p)]
+        if missing:
+            report("plist がありません: %s" % "、".join(missing))
+            return 3
+        if not state.jobs:
+            state.jobs = jobs
+            save_state(layout.state_file, state)
     if args.command == "status":
         print("段: %s、current: %s、previous: %s、候補: %s、戻した版: %s" % (
             state.phase, state.current, state.previous or "-", state.cand or "-", ", ".join(state.rejected) or "-"))
