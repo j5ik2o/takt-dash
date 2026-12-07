@@ -37,7 +37,7 @@ from deploy import command, parse_args  # noqa: E402
 from deploy_fakes import Crash, build_world, read_db, sha_of, write_db  # noqa: E402
 from deploy_migrate import migrate  # noqa: E402
 from deploy_state import DB_NAMES, Lock, LockBusy, State, load_state, save_state  # noqa: E402
-from prod_check import CYCLE_WINDOW_SEC  # noqa: E402
+from prod_cycles import CYCLE_WINDOW_SEC  # noqa: E402
 
 # §2.3 の実際の応答（2026-12-07）を、判定に要るキーだけに写したもの。
 RUNS_43B = {"workflow_runs": [{"id": 47605629284, "run_number": 1, "run_attempt": 1, "event": "push",

@@ -291,6 +291,8 @@ README の「実装は `checkPasses` より厳しい側にずれる」（37 行�
 | `specs/quint/deploy-rollback/README.md` | 対応表の `healthy.get(v) and envOk` の行（37 行） | 「最初の成功の後の失敗は起動からの累計に残る」を「最初の成功の後の失敗は直近の窓（40 サイクルか 60 分）に残る。後の確認の間は窓が切らない」に直す |
 | `specs/quint/deploy-rollback/README.md` | 「見えないもの」の最初の項（131 行） | 同じ直しに加え、反映の前の確認（`preflight`）での過ぎた失敗のずれが窓の中に縮むこと、直近 8 サイクル以下の失敗による緩い側のずれはデータの鮮度の検査が受け持つことを書く（§7.3） |
 
+実装では、`prod_check.py` が aislop の行数の上限（`complexity/file-too-large`）を超えたため、`check_cycles` と 2 つの定数（`CYCLE_WINDOW`・`CYCLE_WINDOW_SEC`）を `tools/prod-check/prod_cycles.py` へ分けました（`prod_runs.py` と同じ分け方）。`prod_check.py` は `check_cycles` を import して使い、`deploy_test.py` は `prod_cycles` から `CYCLE_WINDOW_SEC` を import します。上の §6 の 10・§7.2 で `prod_check.py` と書いた所は、この置き場を指します。
+
 ---
 
 ## 10. 確かめ方
