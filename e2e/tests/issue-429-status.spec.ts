@@ -5,10 +5,11 @@ import { PROJECT_NAME } from "../support/fixture";
 // issue #429（docs/design/issue-429.md）の確かめ。
 // 存在しない run・ゴール・タスクの詳細 URL が HTTP 200 ではなく 404 を返すことを固定する。
 // いまの本番はルートの loading.tsx が存在チェックより先に fallback を流すため 200 になる（red）。
+// run 詳細の 404 は、run の区画の not-found.tsx が run の記録が無いことを示す（issue #570）。
 const targets = [
-  "/runs/no-such-run-429",
-  "/goals/00000000-0000-4000-8000-000000004290",
-  `/tasks/${encodeURIComponent(PROJECT_NAME)}?task=no-such-task-429`,
+  { path: "/runs/no-such-run-429", heading: "run の記録が残っていません" },
+  { path: "/goals/00000000-0000-4000-8000-000000004290", heading: "ページが見つかりません" },
+  { path: `/tasks/${encodeURIComponent(PROJECT_NAME)}?task=no-such-task-429`, heading: "ページが見つかりません" },
 ];
 
 const LOADING_TEXT = "読み込んでいます…";
@@ -73,10 +74,10 @@ test("存在しない run・ゴール・タスクの詳細は 404 を返し、�
     ).toEqual([]);
   };
 
-  for (const path of targets) {
+  for (const { path, heading } of targets) {
     const response = await page.goto(`${stack.webUrl}${path}`);
     expect(response?.status(), path).toBe(404);
-    await expect(page.getByRole("heading", { name: "ページが見つかりません" })).toBeVisible();
+    await expect(page.getByRole("heading", { name: heading })).toBeVisible();
     await expect(page.getByRole("link", { name: "概要に戻る" })).toBeVisible();
     await expect(page.getByText(LOADING_TEXT, { exact: true })).toHaveCount(0);
     // 見出しが出た後だけでなく、遷移の間に出たかどうかも確かめる。
