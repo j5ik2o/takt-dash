@@ -6,7 +6,8 @@
 //! 期限を持たないため、要求ごとに作って閉じないと、サーバー側にたまり続けます。
 //! セッションの失効（サーバー再起動などで消えた場合）は、要求が処理されて
 //! いないことが分かるため、セッションを作り直して 1 回だけ再試行します。失効と
-//! 判別できるのは、HTTP 404 かつ本文が JSON-RPC エラー -32002 のときです。素の
+//! 判別できるのは、HTTP 404 かつ本文が JSON-RPC エラー -32001（Session not found、
+//! takt #140 の期限切れ）または -32002（session not found）のときです。素の
 //! HTTP 404 は読み取りだけ未知セッションとして扱い、書き込みでは、送信済みの要求を
 //! 素の 404 だけを理由に送り直すことはしません。読み取りでは、
 //! 接続の失敗（I/O エラー）のとき、同じセッションで 1 回送り直します。書き込みでは、
@@ -390,7 +391,7 @@ fn spawn_close(closing: impl std::future::Future<Output = ()> + Send + 'static) 
 ///
 /// [`HttpSession`] のセッション ID を、要求へ `Mcp-Session-Id` として付けます。セッションは
 /// 同じ接続先のハンドルどうしで共有でき、要求は互いを待たずに並行して送ります。
-/// セッションの失効と判別できた応答（HTTP 404 かつ JSON-RPC エラー -32002）は、
+/// セッションの失効と判別できた応答（HTTP 404 かつ JSON-RPC エラー -32001/-32002）は、
 /// セッションが消えたとみなして作り直し、同じ要求を 1 回だけ再試行します。読み取り
 /// では素の HTTP 404 も未知セッションとして扱います。
 pub struct HttpReadHandle {
@@ -814,10 +815,11 @@ impl ToolCaller for HttpReadHandle {
 }
 
 /// セッションの失効と判別できる応答かどうか。HTTP 404 だけでは判別せず、本文が
-/// JSON-RPC エラー -32002（session not found）のときだけ判別します（issue #80 A1）。
+/// JSON-RPC エラー -32001（Session not found、takt #140 の期限切れ）または
+/// -32002（session not found、従来の消滅）のときだけ判別します（issue #80 A1）。
 fn is_session_expired(body: &[u8], content_type: Option<&str>) -> bool {
   match parse_incoming(body, content_type) {
-    | Ok(incoming) => incoming.error.is_some_and(|error| error.code == -32002),
+    | Ok(incoming) => incoming.error.is_some_and(|error| error.code == -32001 || error.code == -32002),
     | Err(_) => false,
   }
 }
@@ -826,7 +828,7 @@ fn is_session_expired(body: &[u8], content_type: Option<&str>) -> bool {
 enum ExchangeError {
   Status(StatusCode),
   Transport(TransportError),
-  /// セッションの失効と判別できた応答（HTTP 404 かつ JSON-RPC エラー -32002）。
+  /// セッションの失効と判別できた応答（HTTP 404 かつ JSON-RPC エラー -32001/-32002）。
   SessionExpired,
 }
 
@@ -899,5 +901,23 @@ mod tests {
   fn an_event_stream_without_a_response_message_is_an_error() {
     let body = "data: {\"jsonrpc\":\"2.0\",\"method\":\"ping\"}\n\n";
     assert!(parse_incoming(body.as_bytes(), Some("text/event-stream")).is_err(), "応答が無い SSE は失敗です");
+  }
+
+  #[test]
+  fn a_32001_session_not_found_body_is_session_expired() {
+    let body = br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32001,"message":"Session not found"}}"#;
+    assert!(is_session_expired(body, Some("application/json")), "-32001 はセッション失効です");
+  }
+
+  #[test]
+  fn a_32002_session_not_found_body_is_session_expired() {
+    let body = br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32002,"message":"session not found"}}"#;
+    assert!(is_session_expired(body, Some("application/json")), "-32002 はセッション失効です");
+  }
+
+  #[test]
+  fn another_json_rpc_error_body_is_not_session_expired() {
+    let body = br#"{"jsonrpc":"2.0","id":1,"error":{"code":-32602,"message":"invalid params"}}"#;
+    assert!(!is_session_expired(body, Some("application/json")), "-32602 はセッション失効ではありません");
   }
 }

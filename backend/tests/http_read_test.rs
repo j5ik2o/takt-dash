@@ -938,3 +938,31 @@ async fn bare_session_404_does_not_replay_a_write_but_allows_the_next_write_to_r
   assert_eq!(calls(), 2, "one attempt for each of the two operations");
   assert_eq!(server.created_session_count(), 2, "the next operation establishes a fresh session");
 }
+
+#[tokio::test]
+async fn a_write_whose_session_expired_with_32001_recreates_and_retries() {
+  // takt #140 の修正後、使われないまま期限を過ぎたセッションへの書き込みは HTTP 404 かつ
+  // JSON-RPC -32001（Session not found）で返る。書き込みはこれを失効とみなし、セッションを
+  // 作り直して 1 回だけ再試行して成功する。素の 404 と違い、送信済みの要求を送り直す理由に
+  // ならない -32001 は、要求が処理されていないことが分かるため、書き込みでも再試行できる。
+  let directory = tempfile::tempdir().unwrap();
+  let state = write_state(directory.path(), json!({}));
+  let server = HttpMockServer::start(&state, Some("expire-session-on-call-32001"));
+  let cwd = project_dir(directory.path());
+  let mut writer = HttpReadHandle::new_for_write(server.connection(), std::time::Duration::from_secs(10));
+  writer.connect().await.expect("最初のセッションは確立できます");
+  let (goal_id, question_id) = answer_ids();
+
+  takt_dash_backend::mcp::WriteToolSet::new(&mut writer, cwd)
+    .answer_goal_question(&goal_id, &question_id, json!({ "text": "はい" }))
+    .await
+    .expect("-32001 の失効は作り直して再試行し、書き込みが成功します");
+
+  assert_eq!(server.created_session_count(), 2, "失効したセッションを作り直しています");
+  let calls = server.recorded_calls();
+  assert_eq!(
+    calls.iter().filter(|call| call["name"] == "takt_answer_goal_question").count(),
+    2,
+    "失効した書き込みは 1 回だけ送り直されます: {calls:?}"
+  );
+}
