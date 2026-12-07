@@ -303,6 +303,8 @@ pub(super) struct ParsedInquiry {
 /// 1件の問い合わせを解析する。`approval` は判断待ちの種類（問い合わせとマージ待ち）に
 /// 対応する値が無いため、判定対象外として `Ok(None)` を返して読み飛ばします。未知の種類は
 /// 解析エラーにします。
+///
+/// 変えたら `snapshot_store::TERMINAL_READS_VERSION` を上げる（#576）。
 pub(super) fn parse_inquiry(
   value: &Value,
   goal_id: Option<&GoalId>,
@@ -354,6 +356,8 @@ pub(super) fn parse_inquiry(
 /// 応答に `createdAt` があればそれを使います。無い場合は、前回 snapshot の同一 inquiry_id の
 /// created_at を引き継ぎ、初回観測なら読み取り時刻を既定にします。都度読み取り時刻へ既定化して
 /// 滞留判定が毎サイクルリセットされることを避けます。
+///
+/// 変えたら `snapshot_store::TERMINAL_READS_VERSION` を上げる（#576）。
 pub(super) fn resolve_inquiry(
   parsed: ParsedInquiry,
   prev: Option<&ProjectSnapshot>,
@@ -379,6 +383,9 @@ pub(super) fn resolve_inquiry(
   }
 }
 
+/// 1 件の通知を解析する。
+///
+/// 変えたら `snapshot_store::TERMINAL_READS_VERSION` を上げる（#576）。
 pub(super) fn parse_notification(
   goal_id: &GoalId,
   value: &Value,

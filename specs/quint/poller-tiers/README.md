@@ -60,6 +60,7 @@ backend の poller（`backend/src/poller.rs` の `read_cycle_once_at`、`backend
 - takt の書き込み：tasks.yaml は `tasksWrite(changes, sameGrain)`（`changes = false` は空の claim の書き直し。`sameGrain` は粗い刻みのファイルシステムで、前の書き込みから刻みの中に同じ inode へ上書きして stat が変わらない場合）と `taskChange`（ゴールに属すタスクの変化）。goal.json は `goalWrite(sameGrain)`（`sameGrain` は粗い刻みの同じ inode への上書き）と `notify`。落ち着く前の goal.json の記録は中身（`recGoalsContent`）を持ち、次の周期に stat と中身が同じなら上げ直しません。通知の読みが縮退した周期は goal.json の鍵を記録しません。world を変える遷移は、それぞれ 4 回までです（上限が無いと手数を食い、待ちが上限に届く跡が薄くなります）。
 - 読み中に書き込みがあると、結果を捨てます（`read_result_is_stale`）。
 - 含めていないもの：速い段の中身（どの道具を呼ぶか）、出来事の検出、`gh` の PR の確かめ、並べた呼び出しの数と上限、時間切れの後の道具ごとの縮退、省いた周期で補助の読みが時間切れになったときの `takt_list_tasks` の読み直しの中身、ローカルの写しの確かめ、workflow の覚え。設計の「テストの観点」が受け持ちます。
+- 再起動も含めていません。再起動は、見せている snapshot と件数の記録（`terminal_reads.notification_counts`）を同じ行から戻し、鍵（`recTasks`・`recGoals`）と期限の起点（`lastFullStart`）を空にします（#576。設計：`docs/design/issue-576.md` §4）。最初の周期は全部読みで、通知を省く条件（記録した件数 = 一覧の件数）は普段の全部読みと同じなので、`notificationsCurrent` が守られるかは、件数の記録と見せている通知が同じ snapshot から来ることだけで決まります。それは 1 つの行を 1 回で書く作り（設計 #576 §4.3）で守り、`backend/src/snapshot_store_tests.rs` で確かめます。終わったゴールの省き（状態で省く質問と通知）も、モデルの外のままです。#576 は「仕様を直すとき」に当たりません。通知の差分読みの規則（件数が同じなら省く）は変えず、再起動の後にも同じ規則が使えるよう記録を残すだけだからです。
 
 ## 条件
 

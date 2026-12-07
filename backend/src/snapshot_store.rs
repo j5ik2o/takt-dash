@@ -2,11 +2,14 @@
 //!
 //! 既存の SQLite（`ActivityStore`）に `project_snapshots` テーブルを追加し、正常読み取り
 //! 確定時にホワイトリスト DTO 経由でスナップショットを原子的に UPSERT します。認証情報・
-//! 環境変数・接続先 URL・`cwd`・`ProposalSource`・`proposals`・`terminal_reads`・一時ハンドルは
-//! 一切保存しません。起動時復元は破損・未知スキーマ版・所属不一致・I/O エラーのいずれでも
-//! 起動を落とさず、警告ログを出して空状態（`Unread`）へフォールバックします。
+//! 環境変数・接続先 URL・`cwd`・`ProposalSource`・`proposals`・一時ハンドルは一切保存しません。
+//! `terminal_reads` のうち `questions`・`notification_counts` は保存し、再起動の後も
+//! 終わったゴールの読みを省けるようにします（#576）。
+//! `notifications`・`tasks_key`・`goals_key` は保存しません。
+//! 起動時復元は破損・未知スキーマ版・所属不一致・I/O エラーのいずれでも起動を落とさず、
+//! 警告ログを出して空状態（`Unread`）へフォールバックします。
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{params, Connection};
@@ -25,6 +28,14 @@ use crate::{
 
 /// 永続化スナップショットのスキーマ版。非互換変更時に上げる。
 pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+
+/// 保存する `terminal_reads` の読みの形の版（#576）。復元では、版が今と違う記録を戻さず、
+/// 終わったゴールの通知と質問を最初の周期で読み直させます。
+///
+/// 通知と質問の読み方（`parse_notification`・`parse_inquiry`・`resolve_inquiry`）や、終端の判定と
+/// 省く条件（`is_terminal`・`is_unchanged_terminal_goal`）を変える PR では、この数を 1 つ上げます。
+/// 上げないと、終わったゴールは古い読み方のまま残ります。
+pub const TERMINAL_READS_VERSION: u32 = 1;
 
 /// プロジェクトの永続化メタ情報（すべて非秘密）。
 #[derive(Debug, Clone, Copy)]
@@ -284,13 +295,27 @@ fn parse_strict_timestamp(text: &str) -> Result<DateTime<Utc>, &'static str> {
 /// ホワイトリスト永続化 DTO（v1）。
 #[derive(Debug, Serialize, Deserialize)]
 struct PersistedProjectSnapshotV1 {
-  goals:         Vec<PersistedGoalV1>,
-  tasks:         Vec<PersistedTaskV1>,
-  inquiries:     Vec<PersistedInquiryV1>,
-  runs:          Vec<PersistedRunV1>,
-  notifications: Vec<PersistedNotificationV1>,
+  goals:          Vec<PersistedGoalV1>,
+  tasks:          Vec<PersistedTaskV1>,
+  inquiries:      Vec<PersistedInquiryV1>,
+  runs:           Vec<PersistedRunV1>,
+  notifications:  Vec<PersistedNotificationV1>,
   #[serde(default)]
-  terminations:  BTreeMap<String, PersistedGoalTerminationV1>,
+  terminations:   BTreeMap<String, PersistedGoalTerminationV1>,
+  /// 終わったゴールの読みを省くための記録（#576）。中身は `PersistedTerminalReadsV1` だが、
+  /// 壊れた記録や形の違う版の記録で行ごと捨てないよう、形を決めずに受け取る。
+  /// 無い行（#576 より前の版が書いた行）は `None`。
+  #[serde(default)]
+  terminal_reads: Option<serde_json::Value>,
+}
+
+/// `terminal_reads` の中身。復元では `reads_version` が今の版と同じときだけ、この形へ解析する。
+#[derive(Debug, Serialize, Deserialize)]
+struct PersistedTerminalReadsV1 {
+  /// 読みの形の版（`TERMINAL_READS_VERSION`）。今の版と違えば戻さない。
+  reads_version:       u32,
+  questions:           Vec<String>,
+  notification_counts: BTreeMap<String, u64>,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -506,7 +531,18 @@ impl PersistedProjectSnapshotV1 {
           .collect()
       })
       .unwrap_or_default();
-    PersistedProjectSnapshotV1 { goals, tasks, inquiries, runs, notifications, terminations }
+    let terminal_reads = serde_json::to_value(PersistedTerminalReadsV1 {
+      reads_version:       TERMINAL_READS_VERSION,
+      questions:           snapshot.terminal_reads.questions.iter().map(|id| id.as_str().to_owned()).collect(),
+      notification_counts: snapshot
+        .terminal_reads
+        .notification_counts
+        .iter()
+        .map(|(id, count)| (id.as_str().to_owned(), *count))
+        .collect(),
+    })
+    .ok();
+    PersistedProjectSnapshotV1 { goals, tasks, inquiries, runs, notifications, terminations, terminal_reads }
   }
 
   fn try_into_domain(self) -> Result<(ProjectSnapshot, BTreeMap<GoalId, GoalTermination>), &'static str> {
@@ -620,19 +656,44 @@ impl PersistedProjectSnapshotV1 {
         if record.finish_request_requested { FinishRequest::Requested } else { FinishRequest::NotRequested };
       terminations.insert(goal_id, GoalTermination { pull_request, finish_request });
     }
+    let terminal_reads = restore_terminal_reads(self.terminal_reads, &inquiries);
     Ok((
-      ProjectSnapshot {
-        goals,
-        tasks,
-        inquiries,
-        runs,
-        notifications,
-        proposals: Vec::new(),
-        terminal_reads: TerminalReads::default(),
-      },
+      ProjectSnapshot { goals, tasks, inquiries, runs, notifications, proposals: Vec::new(), terminal_reads },
       terminations,
     ))
   }
+}
+
+/// 行の `terminal_reads` から `questions` と `notification_counts` を戻す。
+/// 設計は docs/design/issue-576.md §4.5 の手順 3・4。
+///
+/// 記録が使えなければ空にし、行のほかの欄はそのまま戻します。未回答の質問を持つゴールは
+/// `questions` から外し、最初の周期で読み直させます。回答の印（`invalidate_goal_questions`）は
+/// メモリにしか無く、回答から保存までの間の再起動で消えるためです。
+fn restore_terminal_reads(value: Option<serde_json::Value>, inquiries: &[InquiryEntry]) -> TerminalReads {
+  let Some(mut reads) = value.and_then(parse_terminal_reads) else {
+    return TerminalReads::default();
+  };
+  let unanswered: BTreeSet<&GoalId> =
+    inquiries.iter().filter(|inquiry| !inquiry.answered).filter_map(|inquiry| inquiry.goal_id.as_ref()).collect();
+  reads.questions.retain(|goal_id| !unanswered.contains(goal_id));
+  reads
+}
+
+/// 版が今と同じで、形とゴールの ID がすべて読める記録だけを解析する。
+fn parse_terminal_reads(value: serde_json::Value) -> Option<TerminalReads> {
+  if value.get("reads_version").and_then(serde_json::Value::as_u64) != Some(u64::from(TERMINAL_READS_VERSION)) {
+    return None;
+  }
+  let persisted: PersistedTerminalReadsV1 = serde_json::from_value(value).ok()?;
+  let questions =
+    persisted.questions.iter().map(|id| GoalId::try_from(id.as_str()).ok()).collect::<Option<BTreeSet<_>>>()?;
+  let notification_counts = persisted
+    .notification_counts
+    .iter()
+    .map(|(id, count)| GoalId::try_from(id.as_str()).ok().map(|goal_id| (goal_id, *count)))
+    .collect::<Option<BTreeMap<_, _>>>()?;
+  Some(TerminalReads { questions, notification_counts, ..TerminalReads::default() })
 }
 
 fn goal_status_str(s: GoalStatus) -> &'static str {
