@@ -70,8 +70,8 @@ PR の本文には、「plist の全体ではなく、揃える鍵（`JOB_PLIST_
 1. Python の `plistlib` で plist を読む。`plistlib.load` は形を見分けて読むが、どちらの形だったかは返さない。そこで、ファイルの先頭が `bplist00` なら `plistlib.FMT_BINARY`、そうでなければ `plistlib.FMT_XML` として、書くときの形を決めておく。
 2. 読んだ plist の `Label` が `label`（期待のラベル）と同じことを確かめる。違えば、書かずに偽を返す。今の `restart_web` は Label が違えば起こし直さずにやめ（`deploy_host.py:169-174`）、`deploy-backend.sh` も Label が違えば止まる（:35-36）。照合より前に書くと、取り違えた別のジョブの plist を書き換えてから照合に落ちるので、書く前にここで確かめる。
 3. 鍵の値がすべて `keys` と同じなら、何もせずに「変更なし」を返す。
-4. 違う鍵があれば、元の plist を `backup_dir/<UTC>-<ラベル>.plist` へ `shutil.copy2` で写す（権限も写る）。
-5. 鍵を書き換え、同じディレクトリの一時ファイルへ 1 で決めた形・`sort_keys=False` で書き、`shutil.copymode` で権限を合わせて、`os.replace` で置き換える。一時ファイルは `~/Library/LaunchAgents` に作ることになるので、名前を `.plist` で終わらせない（例：`.<元の名前>.tmp-<pid>`）。途中で落ちて残っても、ログインのときに launchd が読み込まないようにするため。
+4. 違う鍵があれば、元の plist を `backup_dir/<UTC>-<ラベル>.plist` へ退避する。退避も一時ファイルに書いてから `os.replace` で置き換え、`shutil.copystat` で権限と時刻を元に合わせる（`shutil.copy2` と同じ結果）。途中で失敗しても、不完全な退避が最終の名前で残らないようにするため（PR #578 のレビュー）。
+5. 鍵を書き換え、同じディレクトリの一時ファイルへ 1 で決めた形・`sort_keys=False` で書き（一時ファイルは書く前から 0600 で作る。plist には環境変数が入るため）、`shutil.copymode` で権限を合わせて、`os.replace` で置き換える。一時ファイルは `~/Library/LaunchAgents` に作ることになるので、名前を `.plist` で終わらせない（例：`.<元の名前>.tmp-<pid>`）。途中で落ちて残っても、ログインのときに launchd が読み込まないようにするため。
 6. 報告とログには、ジョブ名・鍵の名前・前と後の値だけを書く。ほかの鍵の値（環境変数を含む）は出さない。
 7. 読めない・書けないなどで失敗したら、警告をログと報告に書き、plist は触る前のまま（一時ファイルは消す）で偽を返す。
 
@@ -138,7 +138,7 @@ A をマージしてから後の測りまでの間は、main にほかの実行�
 
 急いで戻すとき（担当が行う。オーナーには叩かせない）：
 
-1. `~/local/takt-dash-releases/state/backups/launchd/` にある、いちばん新しい `<UTC>-com.ideoplus.taktdash-backend.plist` と `<UTC>-com.ideoplus.taktdash-web.plist` を、`~/Library/LaunchAgents/` の同じ名前のファイルへ写し戻す。退避が見つからないときは、`plutil -replace ProcessType -string Background <plist>` で鍵だけを戻す。
+1. `~/local/takt-dash-releases/state/backups/launchd/` にある、いちばん新しい `<UTC>-com.ideoplus.taktdash-backend.plist` と `<UTC>-com.ideoplus.taktdash-web.plist` を、それぞれ日時を除いた名前の `~/Library/LaunchAgents/com.ideoplus.taktdash-backend.plist` と `~/Library/LaunchAgents/com.ideoplus.taktdash-web.plist` へ写して置き換える（退避の名前のまま写すと、`bootstrap` が読む plist は `Standard` のまま残る）。退避が見つからないときは、`plutil -replace ProcessType -string Background <plist>` で鍵だけを戻す。
 2. web、backend の順に止めて読み直す。
    - backend：`~/local/takt-dash-app/scripts/deploy-backend.sh --label com.ideoplus.taktdash-backend --skip-build`（`bootout` と `bootstrap` と 3 秒の確かめを行う）。
    - web：`launchctl bootout gui/$(id -u)/com.ideoplus.taktdash-web` のあと `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ideoplus.taktdash-web.plist`。`kickstart -k` は使わない（#402。`kickstart` は plist を読み直さない）。

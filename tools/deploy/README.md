@@ -34,7 +34,7 @@ python3 tools/deploy/deploy.py --base-url ... migrate --sha <SHA>   # §10 の�
 
 急いで戻すとき（担当が行う）：
 
-1. `~/local/takt-dash-releases/state/backups/launchd/` にある、いちばん新しい `<UTC>-com.ideoplus.taktdash-backend.plist` と `<UTC>-com.ideoplus.taktdash-web.plist` を、`~/Library/LaunchAgents/` の同じ名前のファイルへ写し戻す。退避が見つからないときは、`plutil -replace ProcessType -string Background <plist>` で鍵だけを戻す。
+1. `~/local/takt-dash-releases/state/backups/launchd/` にある、いちばん新しい `<UTC>-com.ideoplus.taktdash-backend.plist` と `<UTC>-com.ideoplus.taktdash-web.plist` を、それぞれ日時を除いた名前の `~/Library/LaunchAgents/com.ideoplus.taktdash-backend.plist` と `~/Library/LaunchAgents/com.ideoplus.taktdash-web.plist` へ写して置き換える（退避の名前のまま写すと、`bootstrap` が読む plist は `Standard` のまま残る）。退避が見つからないときは、`plutil -replace ProcessType -string Background <plist>` で鍵だけを戻す。
 2. web、backend の順に止めて読み直す。
    - backend：`~/local/takt-dash-app/scripts/deploy-backend.sh --label com.ideoplus.taktdash-backend --skip-build`（`bootout` と `bootstrap` と 3 秒の確かめを行う）。
    - web：`launchctl bootout gui/$(id -u)/com.ideoplus.taktdash-web` のあと `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/com.ideoplus.taktdash-web.plist`。`kickstart -k` は使わない（`kickstart` は plist を読み直さない）。

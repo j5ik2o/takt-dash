@@ -236,7 +236,7 @@ def align_plist_keys(plist_path, label, keys, backup_dir, log):
     揃えたら PLIST_CHANGED、すでに揃っていれば PLIST_UNCHANGED、失敗したら None を返し、plist は触る前のままにする。
     ログにはラベル・鍵の名前・前と後の値だけを書く。ほかの鍵の値（環境変数を含む）は出さない。
     """
-    tmp = None
+    temps = []
     try:
         with open(plist_path, "rb") as f:
             raw = f.read()
@@ -254,26 +254,37 @@ def align_plist_keys(plist_path, label, keys, backup_dir, log):
             return PLIST_UNCHANGED
         os.makedirs(backup_dir, mode=0o700, exist_ok=True)
         backup = os.path.join(backup_dir, "%s-%s.plist" % (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), label))
-        shutil.copy2(plist_path, backup)
+        _replace_with(backup, raw, temps, lambda tmp: shutil.copystat(plist_path, tmp))  # copy2 と同じく権限と時刻も写す
         for k, _, v in diffs:
             data[k] = v
-        # .plist で終わる名前にすると、途中で落ちて残ったときにログインで launchd が読み込む。
-        directory, name = os.path.split(plist_path)
-        tmp = os.path.join(directory, ".%s.tmp-%d" % (name, os.getpid()))
-        with open(tmp, "xb") as f:
-            plistlib.dump(data, f, fmt=fmt, sort_keys=False)
-        shutil.copymode(plist_path, tmp)
-        os.replace(tmp, plist_path)
-        tmp = None
+        _replace_with(plist_path, plistlib.dumps(data, fmt=fmt, sort_keys=False), temps,
+                      lambda tmp: shutil.copymode(plist_path, tmp))
     except Exception as e:  # 起こし直しを止めないため、どの失敗も警告にして続ける（§2.4）
         log("警告: plist %s の鍵を揃えられませんでした（%s%s）。plist は触る前のままです" % (
             plist_path, type(e).__name__, "、" + e.strerror if isinstance(e, OSError) and e.strerror else ""))
         return None
     finally:
-        if tmp is not None:
+        for tmp in temps:
             with contextlib.suppress(OSError):
                 os.remove(tmp)
     for k, before, after in diffs:
         log("%s の plist の %s を %s から %s に揃えました（退避 %s）" % (
             label, k, "なし" if before is None else before, after, backup))
     return PLIST_CHANGED
+
+
+def _replace_with(path, content, temps, finish):
+    """content を同じディレクトリの一時ファイルに書き、finish(一時ファイル) で権限などを合わせてから path と置き換える。
+
+    一時ファイルは書く前から 0600 で作る（plist には環境変数が入る）。名前を .plist で終わらせないのは、
+    途中で落ちて ~/Library/LaunchAgents に残ったときに、ログインで launchd が読み込まないようにするため。
+    """
+    directory, name = os.path.split(path)
+    tmp = os.path.join(directory, ".%s.tmp-%d" % (name, os.getpid()))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    temps.append(tmp)
+    with os.fdopen(fd, "wb") as f:
+        f.write(content)
+    finish(tmp)
+    os.replace(tmp, path)
+    temps.remove(tmp)

@@ -835,16 +835,22 @@ class AlignPlistKeysTest(unittest.TestCase):
         self.assertEqual(self.backups(), [])
         self.assert_secret_not_logged()
 
+    def failing_replace_of(self, target, sources):
+        real_replace = os.replace
+
+        def replace(src, dst):
+            if dst != target:
+                return real_replace(src, dst)
+            sources.append(src)
+            self.assertTrue(os.path.exists(src))
+            raise PermissionError(13, "Permission denied")
+        return unittest.mock.patch("deploy_host.os.replace", side_effect=replace)
+
     def test_failed_write_leaves_the_original_and_no_temp_file(self):
         self.write()
         original = self.read_bytes(self.path)
         sources = []
-
-        def failing_replace(src, dst):
-            sources.append(src)
-            self.assertTrue(os.path.exists(src))
-            raise PermissionError(13, "Permission denied")
-        with unittest.mock.patch("deploy_host.os.replace", side_effect=failing_replace):
+        with self.failing_replace_of(self.path, sources):
             self.assertIsNone(self.align())
         [tmp] = sources
         self.assertEqual(os.path.dirname(tmp), self.agents)
@@ -853,6 +859,36 @@ class AlignPlistKeysTest(unittest.TestCase):
         self.assertEqual(self.read_bytes(self.path), original)
         self.assertEqual(sorted(os.listdir(self.agents)), [self.LABEL + ".plist"])
         self.assert_secret_not_logged()
+
+    def test_failed_backup_leaves_no_partial_backup_and_does_not_write(self):
+        self.write()
+        original = self.read_bytes(self.path)
+        sources = []
+        with unittest.mock.patch("deploy_host.time.strftime", return_value="20261207T000000Z"):
+            target = os.path.join(self.backup_dir, "20261207T000000Z-%s.plist" % self.LABEL)
+            with self.failing_replace_of(target, sources):
+                self.assertIsNone(self.align())
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(os.listdir(self.backup_dir), [])  # 途中の退避も一時ファイルも残らない
+        self.assertEqual(self.read_bytes(self.path), original)
+        self.assertEqual(sorted(os.listdir(self.agents)), [self.LABEL + ".plist"])
+
+    def test_temp_files_are_owner_only_before_the_mode_is_copied(self):
+        self.write()
+        modes = []
+        real_copystat, real_copymode = shutil.copystat, shutil.copymode
+
+        def record(real):
+            def inner(src, dst):
+                modes.append(os.stat(dst).st_mode & 0o777)
+                return real(src, dst)
+            return inner
+        old_umask = os.umask(0o022)
+        self.addCleanup(os.umask, old_umask)
+        with unittest.mock.patch("deploy_host.shutil.copystat", side_effect=record(real_copystat)), \
+                unittest.mock.patch("deploy_host.shutil.copymode", side_effect=record(real_copymode)):
+            self.align()
+        self.assertEqual(modes, [0o600, 0o600])  # 退避と plist の一時ファイル
 
 
 class RestartAlignsPlistTest(unittest.TestCase):
