@@ -23,6 +23,14 @@ JOB_PLIST_KEYS = {
 }
 PLIST_CHANGED = "changed"
 PLIST_UNCHANGED = "unchanged"
+# bootout のあと、ジョブが launchd から消えるまで待つ間隔と回数（docs/design/issue-583.md §3.2）。
+# 60 秒。backend の ExitTimeOut（25 秒、issue-302.md §4.3）を過ぎれば launchd が SIGKILL する。
+BOOTOUT_POLL_SEC = 0.5
+BOOTOUT_POLLS = 120
+
+
+class JobStopFailed(Exception):
+    """bootout のあとも、ジョブが launchd から消えない。"""
 
 
 def default_plists(labels, plist_dir=None):
@@ -31,8 +39,7 @@ def default_plists(labels, plist_dir=None):
 
 
 class RealHost:
-    def __init__(self, layout, origin_url, labels, plists, prod_check_cmd, base_urls, wrap=(), with_e2e_deps=False,
-                 log=print):
+    def __init__(self, layout, origin_url, labels, plists, prod_check_cmd, base_urls, wrap=(), log=print):
         self.layout = layout
         self.origin_url = origin_url
         self.labels = labels
@@ -40,7 +47,6 @@ class RealHost:
         self.prod_check_cmd = list(prod_check_cmd)
         self.base_urls = list(base_urls)
         self.wrap = list(wrap)
-        self.with_e2e_deps = with_e2e_deps
         self.log = log
 
 
@@ -124,8 +130,6 @@ class RealHost:
             (["npm", "--prefix", web, "ci"], d),
             (["npm", "--prefix", web, "run", "build"], d),
         ]
-        if self.with_e2e_deps:
-            steps.append((["npm", "--prefix", os.path.join(d, "e2e"), "ci"], d))
         return all(self._heavy(args, cwd) for args, cwd in steps)
 
     def remove_release(self, d):
@@ -168,11 +172,49 @@ class RealHost:
         return self._field(self._print(job), r"^\s*pid = (\d+)") is not None
 
     def bootout(self, job):
-        if self._print(job) is not None:
-            subprocess.run(["launchctl", "bootout", self._service(job)], check=True)
+        """ジョブを止め、launchd から消えるまで待つ。読み込まれていなければ何もしない。
+
+        bootout はジョブが終わるのを待たずに戻る（docs/design/issue-583.md §2.1.2）。成否は終了コードでなく、
+        後の launchctl print で決める。止まりかけのジョブへの bootout は 0、消えたあとは 3 を返す。
+        """
+        if self._print(job) is None:
+            return
+        r = subprocess.run(["launchctl", "bootout", self._service(job)], capture_output=True, text=True)
+        for _ in range(BOOTOUT_POLLS):
+            if self._print(job) is None:
+                break
+            time.sleep(BOOTOUT_POLL_SEC)
+        else:
+            # 最後の待機のあとに消えた場合も、止まったとみなす。
+            if self._print(job) is not None:
+                raise JobStopFailed("%s が %g 秒たっても launchd から消えません（bootout の終了コード %d）"
+                                    % (self.labels[job], BOOTOUT_POLLS * BOOTOUT_POLL_SEC, r.returncode))
+        if r.returncode != 0:
+            self.log("%s の bootout は %d を返しましたが、ジョブは消えています（止まったとみなします）"
+                     % (self.labels[job], r.returncode))
+
+    def _plist_value(self, job, key):
+        r = subprocess.run(["plutil", "-extract", key, "raw", "-o", "-", self.plists[job]],
+                           capture_output=True, text=True)
+        return (r.stdout or "").strip() if r.returncode == 0 else ""
 
     def restart_backend(self):
         self._align_plist("backend")
+        # スクリプトが停止の前に行う確かめ（Label・Program・codesign）を、待つ bootout の前にこちらでも行う。
+        # どれかに落ちたら backend を止めずにやめる（止めたまま確かめに落ちると、本番が止まったまま残る）。
+        if self._plist_value("backend", "Label") != self.labels["backend"]:
+            self.log("backend の plist %s の Label が %s ではないので、起こし直しません"
+                     % (self.plists["backend"], self.labels["backend"]))
+            return False
+        binary = os.path.join(self.layout.app_link, "target", "debug", "takt-dash-backend")
+        # launchd は Program があればそれを、無ければ ProgramArguments の先頭を起こす。
+        program = self._plist_value("backend", "Program") or self._plist_value("backend", "ProgramArguments.0")
+        if program != binary or not self.codesign_ok(self.layout.app_link):
+            self.log("backend の plist の実行ファイル %s か署名が、このチェックアウトのバイナリ %s と合いません。起こし直しません"
+                     % (program or "（読めません）", binary))
+            return False
+        # スクリプトの bootout は待たない（リンクの先が直す前の版のスクリプトかもしれない）。先に待つ bootout で消しておく。
+        self.bootout("backend")
         script = os.path.join(self.layout.app_link, "scripts", "deploy-backend.sh")
         r = subprocess.run([script, "--label", self.labels["backend"], "--plist", self.plists["backend"],
                             "--skip-build"])
@@ -182,9 +224,7 @@ class RealHost:
         """読み込み済みでもそうでなくても同じ結果になる起こし直し（§4.3）。kickstart -k は使わない。"""
         self._align_plist("web")
         # bootout と pid の確かめはラベルで、bootstrap は plist の Label で動く。違えば別のジョブを扱うので、止めずにやめる。
-        r = subprocess.run(["plutil", "-extract", "Label", "raw", "-o", "-", self.plists["web"]],
-                           capture_output=True, text=True)
-        if r.returncode != 0 or r.stdout.strip() != self.labels["web"]:
+        if self._plist_value("web", "Label") != self.labels["web"]:
             self.log("Web の plist %s の Label が %s ではないので、起こし直しません" % (self.plists["web"], self.labels["web"]))
             return False
         self.bootout("web")

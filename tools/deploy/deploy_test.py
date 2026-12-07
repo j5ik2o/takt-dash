@@ -34,7 +34,7 @@ from deploy_ci import (  # noqa: E402
 )
 from deploy_engine import DEFAULT_DEADLINE_SEC, Engine, NeedsHuman, sha256_file  # noqa: E402
 from deploy import command, parse_args  # noqa: E402
-from deploy_fakes import Crash, build_world, read_db, sha_of, write_db  # noqa: E402
+from deploy_fakes import Crash, HostFailure, build_world, read_db, sha_of, write_db  # noqa: E402
 from deploy_migrate import migrate  # noqa: E402
 from deploy_state import DB_NAMES, Lock, LockBusy, State, load_state, save_state  # noqa: E402
 from prod_cycles import CYCLE_WINDOW_SEC  # noqa: E402
@@ -295,6 +295,72 @@ class DeployTest(WorldTest):
         self.assertEqual(self.host.jobs, {"web": self.c[0], "backend": self.c[0]})
         self.assertEqual(load_state(self.layout.state_file).phase, "Idle")
 
+    def assert_back_on_previous(self):
+        st = load_state(self.layout.state_file)
+        self.assertEqual((st.phase, st.cand, st.current), ("Idle", "", self.c[0]))
+        self.assertEqual(st.rejected, [])  # 落ちたのは候補のせいではない
+        self.assertEqual(self.layout.link_target_sha(), self.c[0])
+        self.assertEqual(self.host.jobs, {"web": self.c[0], "backend": self.c[0]})
+        self.assertFalse(os.path.exists(self.layout.release(self.c[1])))
+
+    def test_failure_before_swap_restarts_the_previous_version(self):
+        self.host.ci[self.c[1]] = SUCCESS
+        self.host.fail_at["bootout"] = 2  # Web を止め、backend の止めで失敗する
+        self.assertEqual(self.engine().run(), "aborted")
+        self.assert_back_on_previous()
+        self.assertTrue(any("付け替えの前に失敗しました" in line for line in self.logs))
+
+    def test_failed_backup_before_swap_restarts_the_previous_version(self):
+        self.host.ci[self.c[1]] = SUCCESS
+        with unittest.mock.patch.object(Engine, "backup_dbs", side_effect=OSError("容量不足")):
+            self.assertEqual(self.engine().run(), "aborted")
+        self.assert_back_on_previous()
+
+    def test_failure_at_stopped_before_swap_restarts_the_previous_version(self):
+        self.host.ci[self.c[1]] = SUCCESS
+        self.advance("Stopped")
+        self.assertEqual(self.host.jobs, {"web": None, "backend": None})
+        with unittest.mock.patch("deploy_engine.swap_link", side_effect=OSError("付け替えに失敗")):
+            self.assertEqual(self.engine().run(), "aborted")
+        self.assert_back_on_previous()
+
+    def test_failure_before_swap_halts_when_the_previous_version_does_not_start(self):
+        self.host.ci[self.c[1]] = SUCCESS
+        self.host.fail_at["bootout"] = 2
+        self.host.start_fail.add(self.c[0])
+        self.assertEqual(self.engine().run(), "halted")
+        self.assertEqual(load_state(self.layout.state_file).phase, "Halted")
+        self.assertEqual(self.layout.link_target_sha(), self.c[0])
+
+    def test_job_that_does_not_stop_is_not_restarted(self):
+        from deploy_host import JobStopFailed
+        self.host.ci[self.c[1]] = SUCCESS
+        real_bootout = self.host.bootout
+
+        def bootout(job):
+            if job == "backend":
+                raise JobStopFailed("消えません")
+            real_bootout(job)
+        self.host.bootout = bootout
+        with self.assertRaises(JobStopFailed):
+            self.engine().run()
+        self.assertNotIn("restart_backend", self.host.calls)
+        self.assertEqual(load_state(self.layout.state_file).phase, "Ready")
+
+    def test_missing_e2e_deps_stops_before_touching_production(self):
+        self.host.ci[self.c[1]] = SUCCESS
+        self.host.e2e_ok = False
+        self.assertEqual(self.engine().run(), "aborted")
+        self.assertNotIn("bootout", self.host.calls)
+        self.assertEqual(load_state(self.layout.state_file).phase, "Idle")
+        self.assertFalse(os.path.exists(self.layout.release(self.c[1])))
+
+    def advance(self, phase):
+        eng = self.engine()
+        while eng.state.phase != phase:
+            eng.step()
+        return eng
+
     def test_missing_db_stops_before_start(self):
         self.host.ci[self.c[1]] = SUCCESS
         eng = self.engine()
@@ -309,7 +375,8 @@ class DeployTest(WorldTest):
 
 class ResumeTest(WorldTest):
     CRASH_POINTS = [("create_release", 1), ("build_release", 1), ("prod_check", 1), ("bootout", 1),
-                    ("bootout", 2), ("restart_backend", 1), ("restart_web", 1), ("prod_check", 2)]
+                    ("bootout", 2), ("restart_backend", 1), ("restart_web", 1), ("prod_check", 2),
+                    ("prod_check", 3)]
 
     def test_crash_anywhere_on_success_converges(self):
         for name, nth in self.CRASH_POINTS:
@@ -505,7 +572,7 @@ class MigrateTest(unittest.TestCase):
         self.assertIsNone(self.host.resolve_sha("zzzzzzz"))
 
     def test_exception_midway_is_undone(self):
-        self.host.crash_at["restart_backend"] = 1
+        self.host.fail_at["restart_backend"] = 1
         self.assertFalse(migrate(self.layout, self.host, self.sha, log=lambda line: None))
         self.assertFalse(os.path.islink(self.layout.app_link))
         self.assertTrue(os.path.isfile(os.path.join(self.layout.app_link, "data", DB_NAMES[0])))
@@ -530,7 +597,7 @@ class MigrateTest(unittest.TestCase):
         self.assertEqual(len(failed), 1)
 
     def test_failed_bootout_is_undone(self):
-        self.host.crash_at["bootout"] = 2  # web は止まり、backend の bootout で落ちる
+        self.host.fail_at["bootout"] = 2  # web は止まり、backend の bootout で失敗する
         self.assertFalse(migrate(self.layout, self.host, self.sha, log=lambda line: None))
         self.assertEqual(self.host.jobs, {"web": "deploy-merge", "backend": "deploy-merge"})
         self.assertFalse(os.path.islink(self.layout.app_link))
@@ -603,6 +670,52 @@ class CommandTest(WorldTest):
         self.host.ci[self.c[3]] = SUCCESS
         self.host.env_ok = False
         self.assertEqual(command(args, self.layout, self.host, self.logs.append), 2)
+
+    def run_command(self):
+        lines = []
+        rc = command(self.args("--base-url", "http://127.0.0.1:3000", "run"), self.layout, self.host, lines.append)
+        return rc, lines
+
+    def test_run_reports_a_fresh_deploy_from_idle_first(self):
+        rc, lines = self.run_command()
+        self.assertEqual(rc, 0)
+        self.assertIn("段 Idle から新しい反映を始めます", lines[0])
+        self.assertIn(self.c[0], lines[0])
+
+    def test_run_reports_a_continuation_first(self):
+        self.host.ci[self.c[1]] = SUCCESS
+        eng = self.engine()
+        while eng.state.phase != "Ready":
+            eng.step()
+        rc, lines = self.run_command()
+        self.assertEqual(rc, 0)
+        self.assertIn("前の反映の続きを、段 Ready から行います", lines[0])
+        self.assertIn("新しい反映ではありません", lines[0])
+        self.assertIn("候補 %s" % self.c[1], lines[0])
+        self.assertNotIn("候補: ", "".join(lines))  # 候補を選び直さない
+
+    def halt(self):
+        st = load_state(self.layout.state_file)
+        st.phase = "Halted"
+        st.previous = self.c[0]
+        save_state(self.layout.state_file, st)
+
+    def test_run_in_halted_points_to_resolve(self):
+        self.halt()
+        rc, lines = self.run_command()
+        self.assertEqual(rc, 3)
+        self.assertIn("段 Halted です", lines[0])
+        self.assertIn("resolve", lines[0])
+        self.assertNotIn("bootout", self.host.calls)
+        self.assertEqual(load_state(self.layout.state_file).phase, "Halted")
+
+    def test_run_in_halted_points_to_resolve_before_the_startup_check(self):
+        self.halt()
+        os.remove(os.path.join(self.layout.shared_data, DB_NAMES[1]))
+        lines = []
+        with self.assertRaises(NeedsHuman):
+            command(self.args("--base-url", "http://127.0.0.1:3000", "run"), self.layout, self.host, lines.append)
+        self.assertIn("resolve", lines[0])
 
     def test_unreject_and_resolve(self):
         st = load_state(self.layout.state_file)
@@ -688,7 +801,7 @@ class RealHostTest(unittest.TestCase):
         self.assertEqual(calls, [])  # 止めも起こしもしない
 
     def test_restart_web_boots_out_a_loaded_job_first(self):
-        ok, calls = self.restart_web(["loaded", self.RUNNING, self.RUNNING], [0])
+        ok, calls = self.restart_web(["loaded", None, self.RUNNING, self.RUNNING], [0])
         self.assertTrue(ok)
         self.assertEqual(calls, [["launchctl", "bootout"], ["launchctl", "bootstrap"]])
 
@@ -704,6 +817,111 @@ class RealHostTest(unittest.TestCase):
         self.assertFalse(self.restart_web([None, self.RUNNING, changed], [0])[0])
         exited = "\tpid = 10\n\tlast exit code = 78\n"
         self.assertFalse(self.restart_web([None, self.RUNNING, exited], [0])[0])
+
+    SIGTERMED = "\tstate = SIGTERMed\n\tpid = 10\n"
+
+    def bootout(self, printed, rc):
+        """launchctl bootout が rc を返す（check=True なら本物と同じく例外にする）。_print の呼び出しの数と sleep の数を返す。"""
+        host = self.host([])
+        calls = []
+
+        def fake_run(args, check=False, **_):
+            calls.append(args[:2])
+            code = rc if args[:2] == ["launchctl", "bootout"] else 0
+            if check and code != 0:
+                raise subprocess.CalledProcessError(code, args)
+            return subprocess.CompletedProcess(args, code, stdout="", stderr="")
+        printer = unittest.mock.Mock(side_effect=printed)
+        with unittest.mock.patch("deploy_host.subprocess.run", side_effect=fake_run), \
+                unittest.mock.patch("deploy_host.time.sleep") as sleep, \
+                unittest.mock.patch.object(host, "_print", printer):
+            host.bootout("backend")
+        return printer.call_count, sleep.call_count, calls
+
+    def test_bootout_that_returns_no_such_process_after_the_job_is_gone(self):
+        prints, _, calls = self.bootout(["loaded", None], 3)
+        self.assertEqual(calls, [["launchctl", "bootout"]])
+        self.assertEqual(prints, 2)
+
+    def test_bootout_waits_until_the_job_is_gone(self):
+        prints, sleeps, _ = self.bootout(["loaded", self.SIGTERMED, self.SIGTERMED, None], 0)
+        self.assertEqual((prints, sleeps), (4, 2))
+
+    def test_bootout_of_a_job_that_is_not_loaded_does_nothing(self):
+        prints, sleeps, calls = self.bootout([None], 0)
+        self.assertEqual((prints, sleeps, calls), (1, 0, []))
+
+    def test_bootout_that_never_goes_away_raises(self):
+        from deploy_host import BOOTOUT_POLLS, JobStopFailed
+        host = self.host([])
+        with unittest.mock.patch("deploy_host.subprocess.run",
+                                 side_effect=lambda args, **_: subprocess.CompletedProcess(args, 0)), \
+                unittest.mock.patch("deploy_host.time.sleep") as sleep, \
+                unittest.mock.patch.object(host, "_print", return_value=self.SIGTERMED):
+            with self.assertRaises(JobStopFailed):
+                host.bootout("backend")
+        self.assertEqual(sleep.call_count, BOOTOUT_POLLS)
+
+    BACKEND_LABEL = "b"
+
+    def restart_backend(self, printed, label=BACKEND_LABEL, program="BINARY", program_arguments=None, codesign_rc=0):
+        """plutil・codesign・launchctl・スクリプトを差し替えて restart_backend を流す。呼び出しの並びを返す。"""
+        host = self.host([])
+        host.plists = {"backend": "/p/backend.plist"}
+        binary = os.path.join(host.layout.app_link, "target", "debug", "takt-dash-backend")
+        os.makedirs(os.path.dirname(binary), exist_ok=True)
+        with open(binary, "w") as f:
+            f.write("bin")
+        values = {"Label": label, "Program": binary if program == "BINARY" else program,
+                  "ProgramArguments.0": binary if program_arguments == "BINARY" else program_arguments}
+        calls = []
+        printer = unittest.mock.Mock(side_effect=printed)
+
+        def fake_run(args, check=False, **_):
+            if args[0] == "plutil":
+                key = args[2]
+                calls.append("plutil:" + key)
+                value = values[key]
+                return subprocess.CompletedProcess(args, 0 if value is not None else 1, stdout=value or "", stderr="")
+            if args[0] == "codesign":
+                calls.append("codesign")
+                return subprocess.CompletedProcess(args, codesign_rc, stdout="", stderr="")
+            if args[:2] == ["launchctl", "bootout"]:
+                calls.append("bootout")
+            elif args[0].endswith("deploy-backend.sh"):
+                calls.append("script after %d prints" % printer.call_count)
+            else:
+                calls.append(" ".join(args[:2]))
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        with unittest.mock.patch("deploy_host.subprocess.run", side_effect=fake_run), \
+                unittest.mock.patch("deploy_host.time.sleep"), \
+                unittest.mock.patch.object(host, "_print", printer):
+            return host.restart_backend(), calls
+
+    def test_restart_backend_boots_out_a_loaded_backend_before_the_script(self):
+        ok, calls = self.restart_backend(["loaded", self.SIGTERMED, None])
+        self.assertTrue(ok)
+        self.assertEqual(calls, ["plutil:Label", "plutil:Program", "codesign", "bootout", "script after 3 prints"])
+
+    def test_restart_backend_reads_program_arguments_when_program_is_absent(self):
+        ok, calls = self.restart_backend([None], program=None, program_arguments="BINARY")
+        self.assertTrue(ok)
+        self.assertEqual(calls, ["plutil:Label", "plutil:Program", "plutil:ProgramArguments.0", "codesign",
+                                 "script after 1 prints"])
+
+    def test_restart_backend_refuses_a_plist_with_another_label(self):
+        ok, calls = self.restart_backend(["loaded"], label="com.ideoplus.taktdash-backend")
+        self.assertFalse(ok)
+        self.assertEqual(calls, ["plutil:Label"])  # 止めも起こしもしない
+
+    def test_restart_backend_refuses_a_plist_with_another_program_or_bad_signature(self):
+        for kw in ({"program": "/elsewhere/takt-dash-backend"}, {"codesign_rc": 1},
+                   {"program": None, "program_arguments": None}):
+            with self.subTest(**kw):
+                ok, calls = self.restart_backend(["loaded"], **kw)
+                self.assertFalse(ok)
+                self.assertNotIn("bootout", calls)
+                self.assertFalse([c for c in calls if c.startswith("script")])
 
     def test_job_running_reads_the_pid(self):
         host = self.host([])
@@ -909,15 +1127,30 @@ class RestartAlignsPlistTest(unittest.TestCase):
                 plistlib.dump({"Label": label, "ProcessType": "Background"}, f)
         self.host = RealHost(layout, origin_url="x", labels=labels, plists=plists, prod_check_cmd=[],
                              base_urls=[], log=lambda line: None)
+        self.binary = os.path.join(layout.app_link, "target", "debug", "takt-dash-backend")
+        os.makedirs(os.path.dirname(self.binary), exist_ok=True)
+        with open(self.binary, "w") as f:
+            f.write("bin")
         self.seen = []
 
     def process_type(self, job):
         with open(self.host.plists[job], "rb") as f:
             return plistlib.load(f).get("ProcessType")
 
-    def fake_run(self, args, **_):
+    def answer(self, args):
+        """plutil（Label・Program）と codesign の答え。ほかのコマンドなら None。"""
         if args[0] == "plutil":
-            return subprocess.CompletedProcess(args, 0, stdout=self.host.labels["web"], stderr="")
+            job = "web" if args[-1] == self.host.plists["web"] else "backend"
+            value = {"Label": self.host.labels[job], "Program": self.binary}[args[2]]
+            return subprocess.CompletedProcess(args, 0, stdout=value, stderr="")
+        if args[0] == "codesign":
+            return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+        return None
+
+    def fake_run(self, args, **_):
+        answered = self.answer(args)
+        if answered:
+            return answered
         self.seen.append((args[:2], self.process_type("web"), self.process_type("backend")))
         return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
 
@@ -931,7 +1164,8 @@ class RestartAlignsPlistTest(unittest.TestCase):
         self.assertEqual(len(os.listdir(os.path.join(self.host.layout.backups_dir, "launchd"))), 1)
 
     def test_restart_backend_aligns_before_the_script(self):
-        with unittest.mock.patch("deploy_host.subprocess.run", side_effect=self.fake_run):
+        with unittest.mock.patch("deploy_host.subprocess.run", side_effect=self.fake_run), \
+                unittest.mock.patch.object(self.host, "_print", return_value=None):
             self.assertTrue(self.host.restart_backend())
         [(args, web, backend)] = self.seen
         self.assertTrue(args[0].endswith("deploy-backend.sh"))
@@ -940,10 +1174,12 @@ class RestartAlignsPlistTest(unittest.TestCase):
     def test_restart_continues_when_the_plist_cannot_be_aligned(self):
         with open(self.host.plists["backend"], "wb") as f:
             f.write(b"not a plist")
-        with unittest.mock.patch("deploy_host.subprocess.run", side_effect=lambda args, **_: (
-                self.seen.append(args), subprocess.CompletedProcess(args, 0))[1]):
+        with unittest.mock.patch("deploy_host.subprocess.run", side_effect=lambda args, **_: self.answer(args) or (
+                self.seen.append(args), subprocess.CompletedProcess(args, 0))[1]), \
+                unittest.mock.patch.object(self.host, "_print", return_value=None):
             self.assertTrue(self.host.restart_backend())
         self.assertEqual(len(self.seen), 1)
+        self.assertTrue(self.seen[0][0].endswith("deploy-backend.sh"))
 
 
 class DefaultDeadlineTest(unittest.TestCase):
