@@ -190,20 +190,21 @@ build のどこかで落ちたら、そのディレクトリを捨てて終わ�
 切り替えは、反映の前の確認（§5.1）に合格したあとに、次の順で進めます。各手順の前に状態ファイルの段を書きます（§7.1）。
 
 1. 段を `Ready` にし、候補と戻し先（いまの `current`）を書く。
-2. Web、backend の順に `launchctl bootout` する。`bootout` はジョブが終わるまで待つ（backend は `ExitTimeOut` の 25 秒が上限）。読み込まれていないジョブは飛ばす。
+2. Web、backend の順に `launchctl bootout` する。`bootout` は終わるのを待たずに戻るので、`launchctl print` でジョブが消えるまで待つ（上限 60 秒。backend は `ExitTimeOut` の 25 秒を過ぎれば launchd が SIGKILL する）。消えていれば `bootout` の終了コードによらず止まったとみなし、60 秒たっても消えなければ止める（`JobStopFailed`。`docs/design/issue-583.md` §3.2）。読み込まれていないジョブは飛ばす。
 3. 止まったあとの DB を `state/backups/<UTC>-<戻し先の SHA>/` へ退避する。SQLite は `sqlite3 <DB> ".backup <退避先>"` で、`taktdash.sqlite` と `activity-views.sqlite` を写す。どちらも WAL のモードで動いているが、`.backup` は `-wal` の中身も読み、副ファイルを持たない1つのファイルとして書き出す。それぞれの sha256 を `manifest.json` に書く。`activity-authority.json` も調べのために写すが、戻しでは使わない（§6.2）。写し終えたら段を `Stopped` にする。
 4. 候補の版のディレクトリに §4.2 の「版のディレクトリの確かめ」を流し、通ったら `~/local/takt-dash-app` のリンクを候補へ付け替える（§4.1）。通らなければ、リンクはまだ戻し先を指しているので、戻し先の版のディレクトリに「版のディレクトリの確かめ」と「DB の本体の確かめ」を流す。どちらも通れば、戻し先の版を下の「ジョブの起こし直し」で起こし、候補を捨てて段を `Idle` に戻し、報告に理由を書く。DB は止める前の状態のままなので、戻す必要はない。戻し先の確かめも通らなければ、段を変えずに止め、人へ渡す。
+   手順 2 から手順 4 の付け替えまで（段 `Ready` と、リンクが戻し先を指す `Stopped`）で、プロセスの中の例外（launchctl の失敗、退避の書き込みの失敗など）が出たときも、同じく戻し先の版のディレクトリと DB の本体を確かめ、戻し先の版を「ジョブの起こし直し」で起こし、候補を捨てて段を `Idle` に戻す（終了コード 2）。戻し先の版も起きなければ `Halted` にする。候補は `rejected` に入れない。ただし、人へ渡す知らせ（`NeedsHuman`）と、60 秒たっても消えないジョブ（`JobStopFailed`）は受けずに、段を変えずに止める（`docs/design/issue-583.md` §3.3）。
 5. §4.2 の「DB の本体の確かめ」を流し、通ったら、backend、Web の順に、下の「ジョブの起こし直し」で起こす。通らなければ、空の DB で起きるのを防ぐため、段を変えずに止め、人へ渡す。
 6. 段を `Verifying` にし、`current` を候補に書き換え、後の確認の期限（§5.2）を書く。
 
 ジョブの起こし直しは、ジョブがいま読み込まれていてもいなくても、同じ結果になるように作ります。手順の途中で落ちて流し直したときに、読み込み済みのジョブへの `bootstrap` が失敗して先へ進めなくなることを防ぐためです。
 
 0. plist の `JOB_PLIST_KEYS` の鍵（いまは `ProcessType = Standard`）を揃える（#576。`align_plist_keys`）。plist の `Label` がジョブのラベルと違えば書かない。揃っていれば何もしない。違えば、揃える前の plist を `state/backups/launchd/<UTC>-<ラベル>.plist` へ退避してから、鍵だけを書き換えて置き換える。揃えられなくても警告を報告に書いて 1 へ進む（plist は触る前のまま）。揃えた値は 2 の `bootstrap` で効く。版の戻し（§6.1）でも同じ手順を通るので、戻しで plist は戻らない。
-1. `launchctl print gui/<uid>/<ラベル>` でジョブが読み込まれていれば、`launchctl bootout` で止める。
+1. `launchctl print gui/<uid>/<ラベル>` でジョブが読み込まれていれば、`launchctl bootout` で止め、`launchctl print` でジョブが消えるまで待つ（手順 2 と同じ。上限 60 秒）。
 2. `launchctl bootstrap gui/<uid> <plist>` で読み直す。失敗したら 1 秒おいて 10 回まで繰り返す。
 3. 3 秒のあいだ、最初の pid のまま動き続け、`last exit code` が `(never exited)` であることを確かめる。
 
-backend は `~/local/takt-dash-app/scripts/deploy-backend.sh --label com.ideoplus.taktdash-backend --skip-build` で起こします。このスクリプトは、上の 1〜3 に加えて、plist の実行ファイルがリンクの先のバイナリであることも確かめます。Web は、`deploy.py` の中で同じ 1〜3 を行います。`kickstart -k` は使いません。`kickstart` は launchd が覚えている前の設定のまま起こし直すため、plist を読み直す `bootstrap` に揃えます。
+backend は `~/local/takt-dash-app/scripts/deploy-backend.sh --label com.ideoplus.taktdash-backend --skip-build` で起こします。このスクリプトは、上の 1〜3 に加えて、plist の実行ファイルがリンクの先のバイナリであることも確かめます。`deploy.py` は、スクリプトを流す前に、plist の `Label`・実行ファイル（`Program`、無ければ `ProgramArguments` の先頭）・`codesign -v` を同じく確かめ、通ったら待つ `bootout` で backend を止めてから、スクリプトを流します。リンクの先が直す前の版のスクリプト（`bootout` のあと待たない）でも、スクリプトに届くときには backend は launchd から消えています。確かめに落ちたら、backend を止めずに起こし直しをやめます（`docs/design/issue-583.md` §3.2・§3.4）。Web は、`deploy.py` の中で同じ 1〜3 を行います。`kickstart -k` は使いません。`kickstart` は launchd が覚えている前の設定のまま起こし直すため、plist を読み直す `bootstrap` に揃えます。
 
 止めてから起こすまでの間、本番は応答しません。止まっている時間は、`bootout` の待ちと退避と起動の合計で、§9.2 の予行で測ります。
 
@@ -223,6 +224,8 @@ backend は `~/local/takt-dash-app/scripts/deploy-backend.sh --label com.ideoplu
 - 戻したあとの確認も同じ理由で落ち、人へ渡す（§6.3）ことになる。
 
 読み取りサイクルの検査は直近の窓で判定するので、窓より前に止んだ高負荷では反映をやめない（`docs/design/issue-579.md`）。
+
+前の確認も、後の確認（§5.2）と同じく、軽い検査がすべて合格したら `--with-e2e` を付けて1回流し、両方の合格を求めます。後の確認が e2e まで求める以上、前の確認も e2e まで求めないと、後の確認の落ちが候補のせいだと言えないためです。e2e の依存が無いときの確認できずも、ここで不合格になり、ジョブに触る前に反映をやめます（`docs/design/issue-583.md` §4）。
 
 build は数分かかるので、前の確認は build のあと、止める直前に流します。
 
@@ -291,7 +294,7 @@ build は数分かかるので、前の確認は build のあと、止める直�
 
 ### 6.3 人へ渡すとき
 
-戻したあとの確認にも合格しなければ、段を `Halted` にして止まります。`Halted` の間は、スクリプトは新しい反映を始めません。人が原因を調べて直したあと、`deploy.py resolve` で段を `Idle` に戻します。`resolve` は、いまの `current` で prod-check に合格することを確かめてから段を戻します。
+戻したあとの確認にも合格しなければ、段を `Halted` にして止まります。`Halted` の間は、スクリプトは新しい反映を始めません。人が原因を調べて直したあと、`deploy.py resolve` で段を `Idle` に戻します。`Halted` で `run` を流すと、`run` は報告の最初の行に「段 Halted です」と `resolve` の手順を書き、終了コード 3 で終わります（`docs/design/issue-583.md` §5）。`resolve` は、いまの `current` で prod-check に合格することを確かめてから段を戻します。
 
 止まったことは、スクリプトの終了コード（0 以外）と `state/reports/` の報告で知らせます。自動で動かすきっかけを入れるとき（§11）は、通知の先もそこで決めます。
 
@@ -303,7 +306,7 @@ build は数分かかるので、前の確認は build のあと、止める直�
 
 状態ファイル `state/deploy-state.json` には、段（`phase`）、`current`、`previous`、候補（`cand`）、`verified` の一覧、`rejected` の一覧、退避の場所、期限、戻しで DB を写し終えたか（`restored`）を書きます。書くときは一時ファイルに書いてから `os.replace` で置き換えます。
 
-スクリプトは、起動のたびに状態ファイルの段から続きを行います。どの手順も、何度流しても同じ結果になるように作ります。
+スクリプトは、起動のたびに状態ファイルの段から続きを行います。`run` は、始めるときの確かめ（§7.3）より前に、報告の最初の行へ段と「新しい反映か、前の反映の続きか」を書きます（`docs/design/issue-583.md` §5）。どの手順も、何度流しても同じ結果になるように作ります。
 
 | 落ちた段 | 次の起動で行うこと |
 | --- | --- |
@@ -314,9 +317,9 @@ build は数分かかるので、前の確認は build のあと、止める直�
 | `Verifying` | 期限が残っていれば確認を続け、過ぎていれば最後の結果で決める |
 | `RollingBack` | 状態ファイルの `restored`（§6.1 の手順 5 の照合のあとに書く）が真で、リンクが戻し先を指していれば、§6.1 の手順 7 の起動からやり直す。それ以外は、止めるところから戻しをやり直す。このとき、DB を移す前に `restored` を偽にして書き、`shared/data/` に残っている DB の本体と副ファイルを新しい `failed` のディレクトリへ移してから、退避を写し直す（最初の `failed` のディレクトリは上書きしない）。`restored` を先に偽にするのは、`restored` が真でリンクがまだ `cand` を指す場合（§6.1 の手順 5 と 6 の間で落ちた場合）に、移したあとでもう一度落ちても、始めるときの確かめ（§7.3）が DB の本体の確かめを外せるようにするためです |
 | `RollbackVerifying` | 戻したあとの確認を続ける |
-| `Halted` | 何もせず、`resolve` を待つ |
+| `Halted` | 何もせず、`resolve` を待つ。報告の最初の行に、段 `Halted` であることと `resolve` の手順を書く |
 
-`Ready` と `Stopped` と `RollingBack` で落ちると、ジョブが止まったままになります。launchd の `KeepAlive` は `bootout` したジョブを起こさないので、次にスクリプトを流すまで本番は応答しません。手で流す間は、担当がすぐに流し直します。自動で動かすきっかけを入れるとき（§11）は、次の起動がこの続きを行います。
+付け替えの前（`Ready`、リンクが `previous` を指す `Stopped`）でプロセスの中の例外が出たときは、前の版を起こし直して `Idle` に戻します（§4.3 の手順 4）。ジョブが止まったまま残るのは、付け替えの前にプロセスが死んだとき（kill・再起動・Ctrl-C などのシグナル）と、付け替えのあと（リンクが `cand` を指す `Stopped`、`RollingBack`）で落ちたときだけです。launchd の `KeepAlive` は `bootout` したジョブを起こさないので、次にスクリプトを流すまで本番は応答しません。手で流す間は、担当がすぐに流し直します。自動で動かすきっかけを入れるとき（§11）は、次の起動がこの続きを行います。
 
 ただし、機械の再起動やログインのあとは、`RunAtLoad` が `~/Library/LaunchAgents` のジョブを、そのときリンクが指す版で起こします。そこで、再開のときは、段にかかわらず、まず `launchctl print` でジョブが動いているか（pid があるか）を確かめ、上の表の「ジョブが動いていれば」の行に従います。たとえば `Stopped`（付け替えの前）で再起動すると、前の版が退避のあとに DB へ書きます。退避をとり直さずに切り替えると、のちの戻しで、窓より前に前の版が書いた行も消えます。リンクが `previous` を指す `Stopped` で動いているジョブを見たら `Ready` からやり直すのは、このためです。
 

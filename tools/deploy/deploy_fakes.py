@@ -11,8 +11,15 @@ from deploy_ci import FAILURE, PENDING, SUCCESS
 from deploy_state import CONFIG_NAME, DB_NAMES, Layout, State, save_state
 
 
-class Crash(Exception):
-    """手順の途中でスクリプトが落ちたことを写す。"""
+class Crash(BaseException):
+    """手順の途中でプロセスが死んだこと（kill・再起動）を写す。
+
+    except Exception では受けられないので、プロセスの中の手当ては走らない（docs/design/issue-583.md §3.3）。
+    """
+
+
+class HostFailure(Exception):
+    """外のコマンドが失敗したことを写す。プロセスの中の手当て（except Exception）が受ける。"""
 
 
 def sha_of(i):
@@ -51,7 +58,9 @@ class FakeHost:
         self.loaded = {"web": False, "backend": False}
         self.clock = 1_800_000_000.0
         self.calls = []
-        self.crash_at = {}
+        self.crash_at = {}  # 名前 → 何回目の呼び出しで Crash を投げるか
+        self.fail_at = {}  # 名前 → 何回目の呼び出しで HostFailure を投げるか
+        self.e2e_ok = True  # 偽なら e2e ありの prod-check だけが 2（確認できず）を返す
         self.ci_unknown = False
         self.start_fail = set()  # 起動で落ちる版
         self.plists = {}
@@ -60,12 +69,14 @@ class FakeHost:
 
     def _call(self, name):
         self.calls.append(name)
-        left = self.crash_at.get(name)
-        if left is not None:
+        for counts, error in ((self.crash_at, Crash), (self.fail_at, HostFailure)):
+            left = counts.get(name)
+            if left is None:
+                continue
             if left <= 1:
-                del self.crash_at[name]
-                raise Crash(name)
-            self.crash_at[name] = left - 1
+                del counts[name]
+                raise error(name)
+            counts[name] = left - 1
 
     def rank(self, sha):
         return self.commits.index(sha)
@@ -170,7 +181,9 @@ class FakeHost:
         self._call("prod_check")
         serving = {self.jobs["web"], self.jobs["backend"]}
         ok = self.env_ok and self.healthy.get(sha, True) and serving == {sha}
-        return 0 if ok else 1
+        if not ok:
+            return 1
+        return 2 if with_e2e and not self.e2e_ok else 0
 
     def now(self):
         return self.clock
@@ -205,4 +218,4 @@ def build_world(root, n_commits=3, current_index=0):
     return layout, host, state
 
 
-__all__ = ["Crash", "FakeHost", "build_world", "read_db", "sha_of", "write_db", "FAILURE", "SUCCESS", "PENDING"]
+__all__ = ["Crash", "FakeHost", "HostFailure", "build_world", "read_db", "sha_of", "write_db", "FAILURE", "SUCCESS", "PENDING"]

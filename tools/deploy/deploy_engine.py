@@ -12,6 +12,7 @@ import sqlite3
 import time
 
 from deploy_ci import record_versions_compatible, select_candidate
+from deploy_host import JobStopFailed
 from deploy_state import AUTHORITY_NAME, CONFIG_NAME, DB_NAMES, DB_SIDECARS, save_state
 
 # 後の確認（と戻したあとの確認）の期限の既定（秒）。起動直後の失敗を除いても、合格には最初の成功から
@@ -66,10 +67,15 @@ def make_release_links(layout, d):
             f.write("".join(p + "\n" for p in missing))
 
 
+def passes_once(host, sha):
+    """軽い検査に合格したら e2e も1回流す（§5.2）。反映の前の確認と後の確認で同じ判定を使う。"""
+    return host.prod_check(sha, with_e2e=False) == 0 and host.prod_check(sha, with_e2e=True) == 0
+
+
 def wait_until_pass(host, sha, deadline, interval):
-    """期限まで prod-check を流し直す。軽い検査に合格したら e2e も1回流す（§5.2）。"""
+    """期限まで prod-check を流し直す。1回ごとの判定は passes_once。"""
     while True:
-        if host.prod_check(sha, with_e2e=False) == 0 and host.prod_check(sha, with_e2e=True) == 0:
+        if passes_once(host, sha):
             return True
         if host.now() >= deadline:
             return False
@@ -149,13 +155,45 @@ class Engine:
         return handler()
 
     def run(self):
+        # 始めるときの確かめで止まっても段が報告に残るよう、確かめより前に書く（docs/design/issue-583.md §5.2）。
+        self.log(self.opening_line())
         problems = self.startup_problems()
         if problems:
             raise NeedsHuman("手で直した本番か、途中の状態が表と合いません: " + "；".join(problems))
         outcome = "continue"
         while outcome == "continue":
-            outcome = self.step()
+            try:
+                outcome = self.step()
+            except (NeedsHuman, JobStopFailed):
+                # NeedsHuman はわざと出す人への知らせ。JobStopFailed は起こし直しても止められないジョブ。
+                raise
+            except Exception as e:  # 付け替えの前なら、本番を止めたままにしない（docs/design/issue-583.md §3.3）
+                if not self.before_swap():
+                    raise
+                outcome = self.restore_previous_before_swap(e)
         return outcome
+
+    def opening_line(self):
+        s = self.state
+        if s.phase == "Idle":
+            return "段 Idle から新しい反映を始めます（いまの版 %s）" % s.current
+        if s.phase == "Halted":
+            return ("段 Halted です（戻し先 %s で止まっています）。新しい反映は始めません。"
+                    "原因を直してから `deploy.py --base-url … resolve` で Idle に戻し、run を流し直してください"
+                    % s.previous)
+        # previous は Ready に入るまで埋まらないので、どの段でも正しい cand だけを書く。
+        return "前の反映の続きを、段 %s から行います（新しい反映ではありません。候補 %s）" % (s.phase, s.cand)
+
+    def before_swap(self):
+        """付け替えの前（Ready と、リンクがまだ previous を指す Stopped）か。"""
+        s = self.state
+        return s.phase in ("Ready", "Stopped") and self.layout.link_target_sha() == s.previous != s.cand
+
+    def restore_previous_before_swap(self, error):
+        self.log("付け替えの前に失敗しました（段 %s: %r）。前の版 %s を起こし直して、反映をやめます"
+                 % (self.state.phase, error, self.state.previous))
+        # 起こし直しの restart_backend・restart_web は、どちらも頭で待つ bootout を呼ぶ。
+        return self.fall_back_to_previous()
 
 
     def on_Idle(self):
@@ -205,9 +243,8 @@ class Engine:
     def on_Built(self):
         cand = self.state.cand
         problems = self.release_dir_problems(cand)
-        rc = None if problems else self.host.prod_check(self.state.current, with_e2e=False)
-        if problems or rc != 0:
-            why = "；".join(problems) if problems else "いまの版の prod-check が %s で終わりました" % rc
+        if problems or not passes_once(self.host, self.state.current):
+            why = "；".join(problems) if problems else "いまの版の prod-check（e2e を含む）に合格しませんでした"
             self.log("反映の前の確認に落ちたので、反映をやめます: " + why)
             self.host.remove_release(self.layout.release(cand))
             self.save(phase="Idle", cand="")
@@ -280,7 +317,8 @@ class Engine:
                 return "continue"
             problems = self.release_dir_problems(s.cand)
             if problems:
-                return self.fall_back_to_previous(problems)
+                self.log("候補の版のディレクトリの確かめに落ちました: " + "；".join(problems))
+                return self.fall_back_to_previous()
             swap_link(self.layout.app_link, self.layout.release(s.cand))
         if not self.all_jobs_running() and not self.start_jobs():
             # 起動で落ちる候補は、後の確認の期限を待たずに戻す。
@@ -291,8 +329,8 @@ class Engine:
         self.save(phase="Verifying", current=s.cand, deadline=self.host.now() + self.deadline_sec)
         return "continue"
 
-    def fall_back_to_previous(self, problems):
-        self.log("候補の版のディレクトリの確かめに落ちました: " + "；".join(problems))
+    def fall_back_to_previous(self):
+        """付け替えの前に反映をやめ、前の版を起こし直す。候補は rejected に入れない（候補のせいではない）。"""
         prev = self.state.previous
         prev_problems = self.release_dir_problems(prev) + self.db_problems()
         if prev_problems:
@@ -301,8 +339,13 @@ class Engine:
             self.log("戻し先の版 %s も起動しません。人へ渡します" % prev)
             self.save(phase="Halted")
             return "halted"
-        self.host.remove_release(self.layout.release(self.state.cand))
+        cand_dir = self.layout.release(self.state.cand)
+        # 前の版が動いたので、片づけより先に Idle を書く。片づけに落ちて段が残ると、次の run が本番をもう一度止める。
         self.save(phase="Idle", cand="")
+        try:
+            self.host.remove_release(cand_dir)
+        except Exception as e:  # 残ったディレクトリは、次の build（on_Building）か片づけ（clean_releases）が消す
+            self.log("候補の版のディレクトリ %s を消せませんでした（%r）。反映はやめています" % (cand_dir, e))
         return "aborted"
 
     def check_until_deadline(self, sha):

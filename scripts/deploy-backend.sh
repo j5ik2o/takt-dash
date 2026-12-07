@@ -54,9 +54,17 @@ echo "バイナリ: $binary sha256 $(shasum -a 256 "$binary" | cut -d' ' -f1)"
 
 domain="gui/$(id -u)"
 service="$domain/$label"
-# bootout は、ジョブが終わるまで待ってから戻る（plist の ExitTimeOut が上限）。
+# bootout はジョブが終わるのを待たずに戻る（docs/design/issue-583.md §2.1.2）。止まりかけのジョブへの bootout は
+# 0 を、消えたあとは 3（No such process）を返すので、終了コードは見ない。launchctl print が失敗する（ジョブが
+# launchd から消える）まで、0.5 秒おきに最大 60 秒待つ。
 if launchctl print "$service" > /dev/null 2>&1; then
-  launchctl bootout "$service" || die "bootout に失敗しました: $service"
+  launchctl bootout "$service" || true
+  polls=0
+  while launchctl print "$service" > /dev/null 2>&1; do
+    polls=$((polls + 1))
+    [ "$polls" -le 120 ] || die "bootout のあと 60 秒たっても $service が launchd から消えません。"
+    sleep 0.5
+  done
 fi
 attempt=0
 until launchctl bootstrap "$domain" "$plist"; do

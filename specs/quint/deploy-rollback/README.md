@@ -34,9 +34,9 @@
 | `phase`・`cand`・`previous`・`verified`・`rejected` | 状態ファイル `state/deploy-state.json`（設計書 §7.1） |
 | `releases` | `~/local/takt-dash-releases/releases/<SHA>/` の worktree |
 | `ci` | `ci.yml` の push の run の最新の試行の job `takt-dash required CI`（設計書 §3.2） |
-| `healthy.get(v) and envOk` | `tools/prod-check/prod_check.py --expect-commit <SHA>` の終了コードが 0 であること（設計書 §5.3）。読み取りサイクルの検査は、起動後の最初の成功より前の失敗を数えない（`docs/design/issue-573.md`）。最初の成功の後の失敗は直近の窓（40 サイクルか 60 分、`docs/design/issue-579.md`）に残る。後の確認の間は窓が切らないので、実装は `checkPasses` より厳しい側にずれる |
+| `healthy.get(v) and envOk` | `tools/prod-check/prod_check.py --expect-commit <SHA>` の終了コードが 0 であること（設計書 §5.3）。軽い検査に合格したら `--with-e2e` も1回流し、両方の 0 を求める（`deploy_engine.py` の `passes_once`）。反映の前の確認（`preflight`）も、いまの版に同じ判定を流す（`docs/design/issue-583.md` §4）。e2e の依存の有無は版によらない環境なので、`envOk` に入る。読み取りサイクルの検査は、起動後の最初の成功より前の失敗を数えない（`docs/design/issue-573.md`）。最初の成功の後の失敗は直近の窓（40 サイクルか 60 分、`docs/design/issue-579.md`）に残る。後の確認の間は窓が切らないので、実装は `checkPasses` より厳しい側にずれる |
 | `checkPasses` の `FIXED` でない分（`v == tip`） | 今の `tools/prod-check/prod_check.py:115` の `check_main_deployed`（展開先が `origin/main` を含む） |
-| `stopAndBackup`・`switchOver`・`rollback` の起動と停止 | `launchctl bootout` と、設計書 §4.3 の「ジョブの起こし直し」（backend は `scripts/deploy-backend.sh --skip-build`） |
+| `stopAndBackup`・`switchOver`・`rollback` の起動と停止 | `launchctl bootout` と、設計書 §4.3 の「ジョブの起こし直し」（backend は `scripts/deploy-backend.sh --skip-build`）。`bootout` のあと、`launchctl print` でジョブが消えるまで待つ（上限 60 秒、`deploy_host.py` の `RealHost.bootout`）。`restart_backend` も、スクリプトの前に同じく待つ `bootout` を流す（`docs/design/issue-583.md` §3.2・§3.4） |
 | `envChange` | takt-mcp の停止やネットワークの崩れなど、版によらない prod-check の不合格 |
 
 各 action は、状態ファイルに書いた段から再開できる手順の1つに当たります。手順の途中でスクリプトが落ちても、次の起動は同じ段の action をやり直します。どの action も持続する変数だけを読むので、落ちた位置ごとの action は足していません。2つのスクリプトが同時に動くことは、ロック（設計書 §7.2）で防ぐので、モデルには入れていません。
@@ -135,6 +135,10 @@ quint verify specs/quint/deploy-rollback/deployRollback.qnt --main=fixed --invar
 - 後の確認の「確認できず」（prod-check の終了コード 2）の再試行は、何も変えない手順として畳み、期限の結果だけを `verify` で表します。
 - 途中で落ちて再開する経路（設計書 §7.1 の表）と、リンクの向き先として受け入れる版の表（設計書 §7.3）は、モデルに入っていません。モデルの action は、落ちずに最後まで進んだ手順だけを表します。
 - `rollback` は、止める・DB を移す・退避を戻す・リンクを付け替える・起こす、を1手に畳んでいます。`stopAndBackup` と `switchOver` も同じく複数の手順を畳んでいます。「どの action も持続する変数だけを読む」という説明は、こうした合成した手順の途中の状態（たとえば DB を移したがまだ戻していない状態）を覆いません。途中の状態は、設計書 §7.1 の表と、実装の単体の試験で確かめます。
+- `launchctl bootout` は、ジョブが終わるのを待たずに戻ります（`docs/design/issue-583.md` §2.1.2）。実装はジョブが launchd から消えるまで待つことで、`stopAndBackup` の畳み方（止まってから退避する）と `rollback` の畳み方（止めてから DB を移す）を保ちます。待ちそのものはモデルの外です。
+- 付け替えの前（段 `Ready` と、リンクが戻し先を指す `Stopped`）でプロセスの中の例外が出たときに、前の版を起こし直して `Idle` に戻す手当て（`docs/design/issue-583.md` §3.3）は、上の「途中で落ちて再開する経路」と同じくモデルの外にあり、単体の試験（`tools/deploy/deploy_test.py` の `DeployTest`）で確かめます。行き着く `Idle` は、`current` が確認済みの前の版を指し、その版が動いているので、`settledVerified` を満たします。
+- 反映の前の確認に e2e を含めることは、モデルの `preflight` がすでに `checkPasses` と同じ述語（`envOk`）で表しています。直す前の実装は e2e を外していて、そのぶんモデルより弱く、e2e の環境の崩れについては W01（前の確認を外す）と同じこと（無駄な戻しと人への引き渡し）が起きていました（`docs/design/issue-583.md` §2.2）。
+- `Halted` を抜ける `resolve` はモデルの外です（モデルの `Halted` は終わりの段で、出る action はありません）。`Halted` で `run` を流すと、実装は報告に `resolve` の手順を書いて何もせずに終わります（`docs/design/issue-583.md` §5）。
 - 機械の再起動やログインで、`RunAtLoad` がジョブを起こすことはモデルに入っていません（`serving` は手順の中でしか変わらない）。設計書 §7.1 の「再開のときジョブが動いていれば」の決まりは、モデルでは確かめていません。
 - `activity-authority.json` はモデルの外です。戻しではこのファイルを戻さず、記録の形式の版（`RECORD_VERSION`）がいまの版と候補で違う反映は、反映の前の確認で断ります（設計書 §5.1・§6.2）。形式の版が違うまま戻すと前の版の backend が起動できないことは、モデルでは表していません。
 - `noFalseReject` は、`fixed` では `checkPasses` の定義（版が健全で環境も健全なら合格）からほぼ恒真です。この不変条件は、今の prod-check の「main の展開」を写した I08 の変異に対する対照としてだけ意味があります。
