@@ -172,18 +172,30 @@ def bootout(self, job):
 
 - 待つ回数は数で数えます（`time.monotonic` の期限にしない）。試験で `time.sleep` を差し替えたときに、終わらない繰り返しにならないためです。
 - `restart_web`（`deploy_host.py:190`）は同じ `bootout` を呼ぶので、`bootstrap` の前に消えるのを待つようになります。今の `bootstrap` の 10 回の繰り返し（192-197 行）は、止まりかけのジョブへの `bootstrap` の失敗を拾っていたと読めます。残しておいて害はないので、変えません。
-- `restart_backend`（`deploy_host.py:174-179`）は、今は plist を揃えたあとすぐに `deploy-backend.sh` を流し、止めるのはスクリプトに任せています。これを、`restart_web` の 190 行と同じく、Label の一致を確かめてから頭で `self.bootout("backend")`（待つ版）を呼び、それからスクリプトを流す形にします。理由は §3.4 です。スクリプトが停止前に行う確かめのうち、Label の一致だけは待つ `bootout` の前にこちらでも行います（Program・codesign の確かめはスクリプトに残ります。`_align_plist` が Program を揃えるので、これらが落ちるのは手で plist を変えたときだけで、その失敗は §3.3 の起こし直しの失敗として扱います）。
+- `restart_backend`（`deploy_host.py:174-179`）は、今は plist を揃えたあとすぐに `deploy-backend.sh` を流し、止めるのはスクリプトに任せています。これを、`restart_web` の 190 行と同じく、停止の前にスクリプトが行う確かめ（Label・Program・codesign）をこちらでも行い、通ったら頭で `self.bootout("backend")`（待つ版）を呼び、それからスクリプトを流す形にします。理由は §3.4 です。スクリプトの確かめを `bootout` の後に残すと、確かめに落ちたときに backend が止まったまま残ります（§3.3 で `Halted` になりうる）。`_align_plist` が揃えるのは `JOB_PLIST_KEYS` の `ProcessType` だけで `Program` は揃えないので、Program の一致と codesign はスクリプトに任せず、こちらで確かめます。
 
 ```python
 def restart_backend(self):
     self._align_plist("backend")
-    # スクリプトが停止の前に行う Label の確かめを、待つ bootout の前にこちらでも行う（restart_web の 185-189 行と同じ）。
-    # Label が違うと別のジョブを止めてしまうので、止めずにやめる。
+    # スクリプトが停止の前に行う確かめ（Label・Program・codesign）を、待つ bootout の前にこちらでも行う（restart_web の 185-189 行と同じ）。
+    # どれかに落ちたら、backend を止めずにやめる（止めたまま確かめに落ちると、本番が止まったまま残る）。
     r = subprocess.run(["plutil", "-extract", "Label", "raw", "-o", "-", self.plists["backend"]],
                        capture_output=True, text=True)
     if r.returncode != 0 or r.stdout.strip() != self.labels["backend"]:
         self.log("backend の plist %s の Label が %s ではないので、起こし直しません"
                  % (self.plists["backend"], self.labels["backend"]))
+        return False
+    binary = os.path.join(self.layout.app_link, "target", "debug", "takt-dash-backend")
+    r = subprocess.run(["plutil", "-extract", "Program", "raw", "-o", "-", self.plists["backend"]],
+                       capture_output=True, text=True)
+    program = r.stdout.strip() if r.returncode == 0 else ""
+    if not program:
+        r = subprocess.run(["plutil", "-extract", "ProgramArguments.0", "raw", "-o", "-", self.plists["backend"]],
+                           capture_output=True, text=True)
+        program = r.stdout.strip() if r.returncode == 0 else ""
+    if program != binary or not self.codesign_ok(self.layout.app_link):
+        self.log("backend の plist の実行ファイル %s か署名が、このチェックアウトのバイナリ %s と合いません。起こし直しません"
+                 % (program, binary))
         return False
     # スクリプトの bootout は待たない（直す前の版のスクリプトかもしれない）。先に待つ bootout で消しておく（§3.4）。
     self.bootout("backend")
@@ -206,7 +218,7 @@ def run(self):
     while outcome == "continue":
         try:
             outcome = self.step()
-        except NeedsHuman:
+        except (NeedsHuman, JobStopFailed):
             raise
         except Exception as e:  # 付け替えの前なら、本番を止めたままにしない（docs/design/issue-583.md §3.3）
             if not self.before_swap():
@@ -229,7 +241,7 @@ def restore_previous_before_swap(self, error):
 
 - 受ける例外を `Exception` 全体にするのは、run2 の失敗がまさに「予期しない」例外だったからです。種類を並べると、次の予期しない例外でまた本番を止めたまま終わります。
 - `NeedsHuman` は受けません。`NeedsHuman` は「段を変えずに人へ渡す」というわざと出す知らせで、起こし直しで覆ってはいけません。付け替えの前に出るのは2か所です。`on_Ready` の「退避する DB がありません」（219-221 行）はジョブを止める前に出ます。`fall_back_to_previous` の「戻し先の確かめにも落ちました」（297-299 行）はジョブを止めたあとに出ますが、これは起こし直しの手当てそのものが出すもので、ここで受け直すと同じ確かめを繰り返すだけです。
-- 起こし直しの中の `bootout` が `JobStopFailed` を出したら（ジョブが 60 秒たっても消えない）、それは `run` の外へ上がり、`deploy.py:160` が 3 で終わります。launchd が止められないジョブを、スクリプトが起こし直すことはできないためです。
+- 起こし直しの中の `bootout` が `JobStopFailed` を出したら（ジョブが 60 秒たっても消えない）、それは `run` の外へ上がり、`deploy.py:160` が 3 で終わります。launchd が止められないジョブを、スクリプトが起こし直すことはできないためです。`JobStopFailed` は `NeedsHuman` と同じく受けないので、`on_Stopped` が `fall_back_to_previous` を呼び、その中の起こし直しの `bootout` が `JobStopFailed` を出した場合も、付け替えの前の手当てを二度繰り返しません（60 秒待ちを二度しません）。
 - 起こし直したあとの終了コードは今の `fall_back_to_previous` と同じ 2（`aborted`）です。`deploy.py:14-15` と `tools/deploy/README.md:18` の「2 = 反映をやめた。本番には触っていない」は、今でも `fall_back_to_previous` で外れています。「2 = 反映をやめた。本番の稼働状態は経路による（起こし直した経路なら前の版で動く、preflight の失敗ならジョブに触れていない）。稼働状態は報告と `status` で別途確かめる」に直します。preflight の失敗も 2（`aborted`）を返すので、2 を「前の版で動いている」とは書かないようにします。
 - 起こし直しそのものが例外で落ちたら（`JobStopFailed` など）、今どおり `deploy.py:160` が受けて 3 で終わり、段はそのままです（`Halted` にはしません。上の「前の版も起きなければ `Halted`」は、例外ではなく `fall_back_to_previous` が前の版が起きないことを検出した場合です）。次の `run` が続きを行います（§5 で、それが続きであることを報告に書く）。
 - 候補は `rejected` に入れません。落ちたのは候補のせいではないためで、`fall_back_to_previous` と同じです。
@@ -252,7 +264,7 @@ MigrateTest の 2 つは `fail_at` に移します。`migrate` が受けるの�
 - `on_Stopped` でリンクが `cand` を指すときの再開（`deploy_engine.py:285`）。`issue-302.md` §4.3 の手順 5 と 6 の間で落ちた場合で、`all_jobs_running` が偽（たとえば backend は起き、Web は起きていない）なら、backend が動いたまま `start_jobs` から `restart_backend` へ進みます。
 - `on_RollingBack` で `restored` が真かつリンクが `previous` を指すときの再開。336 行の条件で 338-339 行の `bootout` を飛ばし、344 行の `start_jobs` へ進みます。ResumeTest の戻しの `("restart_web", 2)` がこの経路です（前の版の backend を起こしたあと、Web で落ちる）。
 
-そこで、スクリプトに止めを任せず、`restart_backend` の頭で待つ `bootout` を呼びます（§3.2）。これで、どの経路から呼ばれても、スクリプトに届く前に backend は launchd から消えていて、スクリプトの `print` は失敗し、スクリプトの `bootout` は流れません。古い版のスクリプトでも同じです。スクリプトそのものの直しが効くのは、手で流すときです。
+そこで、スクリプトに止めを任せず、`restart_backend` の頭で待つ `bootout` を呼びます（§3.2）。これで、どの経路から呼ばれても、スクリプトに届く前に backend は launchd から消えていて、スクリプトの `print` は失敗し、スクリプトの `bootout` は流れません。古い版のスクリプトでも同じです。スクリプトそのものの直しが効くのは、手で流すときです。あわせて、スクリプトが停止の前に確かめる Label・Program・codesign は、`restart_backend` が `bootout` の前に同じく確かめます（§3.2）。確かめを `bootout` の後に残すと、確かめに落ちたときに backend が止まったまま残るためです。
 
 ### 3.5 試験（先に落ちる試験を書いてから直す）
 
@@ -266,8 +278,9 @@ MigrateTest の 2 つは `fail_at` に移します。`migrate` が受けるの�
 4. `DeployTest.test_failure_before_swap_restarts_the_previous_version`（`FakeHost`）：`fail_at["bootout"] = 2`（Web を止め、backend の止めで失敗）。`run` が `aborted` を返し、段は `Idle`、`cand` は空、Web と backend が前の版で動き、候補の版のディレクトリが無いこと。今のコードでは `HostFailure` が上がって落ちる。
 5. 同じく、`on_Ready` の退避で失敗（`backup_dbs` を `OSError` に差し替え）、リンクが `previous` を指す `Stopped` での失敗、の2つ。
 6. 前の版も起きない（`start_fail` に前の版を入れる）と `Halted` になること。
-7. `RealHostTest.test_restart_backend_boots_out_a_loaded_backend_before_the_script`：`_print` は [読み込み済み, SIGTERMed の pid, None]。`subprocess.run` の呼び出しが `plutil`（Label の確かめ）→ `launchctl bootout` → `deploy-backend.sh` の順で、スクリプトの前に `_print` を 3 回呼ぶ（消えるまで待つ）こと。今のコードではスクリプトだけが呼ばれるので落ちる。
+7. `RealHostTest.test_restart_backend_boots_out_a_loaded_backend_before_the_script`：`_print` は [読み込み済み, SIGTERMed の pid, None]。`subprocess.run` の呼び出しが `plutil`（Label の確かめ）→ `plutil`（Program の確かめ）→ `codesign` → `launchctl bootout` → `deploy-backend.sh` の順で、スクリプトの前に `_print` を 3 回呼ぶ（消えるまで待つ）こと。今のコードではスクリプトだけが呼ばれるので落ちる。
 8. `RealHostTest.test_restart_backend_refuses_a_plist_with_another_label`：plist の Label が `self.labels["backend"]` と違うとき、`bootout` もスクリプトも呼ばずに `False` を返すこと（`test_restart_web_refuses_a_plist_with_another_label` の backend 版）。
+9. `RealHostTest.test_restart_backend_refuses_a_plist_with_another_program_or_bad_signature`：plist の `Program` がバイナリと違うとき、または `codesign -v` が失敗するとき、`bootout` もスクリプトも呼ばずに `False` を返すこと。
 
 直す既存の試験：
 
@@ -343,10 +356,11 @@ A を採ります。
 | 段 | 書く所 | 書く文 |
 | --- | --- | --- |
 | `Idle` | `run` の始め | 「段 Idle から新しい反映を始めます（いまの版 `<current>`）」 |
-| ほかの段（`Halted` を除く） | `run` の始め | 「前の反映の続きを、段 `<段>` から行います（新しい反映ではありません。候補 `<cand>`、戻し先 `<previous>`）」 |
+| ほかの段（`Halted` を除く） | `run` の始め | 「前の反映の続きを、段 `<段>` から行います（新しい反映ではありません。候補 `<cand>`）」 |
 | `Halted` | `run` の始め（`startup_problems` の前） | 「段 Halted です（戻し先 `<previous>` で止まっています）。新しい反映は始めません。原因を直してから `deploy.py --base-url … resolve` で Idle に戻し、run を流し直してください」 |
 
 - `run` の始めの行を `startup_problems` の確かめより前に書くと、「手で直した本番か、途中の状態が表と合いません」の `NeedsHuman`（`deploy_engine.py:152-154`）で止まったときにも、報告に段が残ります。全段で前に書きます。`Halted` ではこれが必須です（`on_Halted` は `startup_problems` の後でしか呼ばれないため、そこに案内を書くと、`Halted` で DB が欠けているなどの `NeedsHuman` に先に止められて案内に届きません）。
+- 続きの行には `候補 <cand>` だけを書きます。`<previous>` を「戻し先」と書くと、`previous` は `Ready` に入るとき（`on_Built` の 215 行）に初めて動いている版で埋まるので、`Building`・`Built` では前の反映の値（または空）のままです。どの段でも正しいのは `cand`（この反映が扱う版）だけで、動いている版は `status` とリンクで確かめられます。
 - これで `Report.write` に行が必ずあるので、どの `run` も `state/reports/` に報告を残します。
 - `status`（`deploy.py:113-116`）は今のままで、段を見るのに使えます。
 - 続きを行う段の扱い（`issue-302.md` §7.1 の表）は変えません。期限を過ぎた `Verifying`・`RollbackVerifying` の続きが 1 回の確認で決まることも今どおりです。
