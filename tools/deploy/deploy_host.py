@@ -194,9 +194,14 @@ class RealHost:
                      % (self.labels[job], r.returncode))
 
     def _plist_value(self, job, key):
+        """plist の key の値。読めなければ None。
+
+        deploy-backend.sh の $(plutil ...) と同じく、終わりの改行だけを落とす。前後の空白まで落とすと、
+        スクリプトより緩い確かめになり、bootout のあとでスクリプトが断って backend が止まったまま残る。
+        """
         r = subprocess.run(["plutil", "-extract", key, "raw", "-o", "-", self.plists[job]],
                            capture_output=True, text=True)
-        return (r.stdout or "").strip() if r.returncode == 0 else ""
+        return (r.stdout or "").rstrip("\n") if r.returncode == 0 else None
 
     def restart_backend(self):
         self._align_plist("backend")
@@ -207,11 +212,14 @@ class RealHost:
                      % (self.plists["backend"], self.labels["backend"]))
             return False
         binary = os.path.join(self.layout.app_link, "target", "debug", "takt-dash-backend")
-        # launchd は Program があればそれを、無ければ ProgramArguments の先頭を起こす。
-        program = self._plist_value("backend", "Program") or self._plist_value("backend", "ProgramArguments.0")
+        # launchd は Program があればそれを、無ければ ProgramArguments の先頭を起こす（スクリプトの || と同じく、
+        # Program を読めなかったときだけ ProgramArguments へ進む）。
+        program = self._plist_value("backend", "Program")
+        if program is None:
+            program = self._plist_value("backend", "ProgramArguments.0")
         if program != binary or not self.codesign_ok(self.layout.app_link):
             self.log("backend の plist の実行ファイル %s か署名が、このチェックアウトのバイナリ %s と合いません。起こし直しません"
-                     % (program or "（読めません）", binary))
+                     % ("（読めません）" if program is None else program, binary))
             return False
         # スクリプトの bootout は待たない（リンクの先が直す前の版のスクリプトかもしれない）。先に待つ bootout で消しておく。
         self.bootout("backend")

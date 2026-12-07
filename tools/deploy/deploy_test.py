@@ -882,8 +882,9 @@ class RealHostTest(unittest.TestCase):
         os.makedirs(os.path.dirname(binary), exist_ok=True)
         with open(binary, "w") as f:
             f.write("bin")
-        values = {"Label": label, "Program": binary if program == "BINARY" else program,
-                  "ProgramArguments.0": binary if program_arguments == "BINARY" else program_arguments}
+        def resolve(v):
+            return v.replace("BINARY", binary) if isinstance(v, str) else v
+        values = {"Label": label, "Program": resolve(program), "ProgramArguments.0": resolve(program_arguments)}
         calls = []
         printer = unittest.mock.Mock(side_effect=printed)
 
@@ -923,6 +924,17 @@ class RealHostTest(unittest.TestCase):
         ok, calls = self.restart_backend(["loaded"], label="com.ideoplus.taktdash-backend")
         self.assertFalse(ok)
         self.assertEqual(calls, ["plutil:Label"])  # 止めも起こしもしない
+
+    def test_restart_backend_compares_plist_values_as_the_script_does(self):
+        # スクリプトの $(...) は終わりの改行だけを落とし、Program を読めたときは ProgramArguments へ進まない。
+        # 確かめをそれより緩くすると、bootout のあとでスクリプトが断り、backend が止まったまま残る。
+        for kw in ({"label": "b "}, {"program": "BINARY "}, {"program": " ", "program_arguments": "BINARY"}):
+            with self.subTest(**kw):
+                ok, calls = self.restart_backend(["loaded", None], **kw)
+                self.assertFalse(ok)
+                self.assertNotIn("bootout", calls)
+        ok, calls = self.restart_backend([None], label="b\n", program="BINARY\n")
+        self.assertTrue(ok)  # 終わりの改行は、スクリプトの $(...) と同じく落とす
 
     def test_restart_backend_refuses_a_plist_with_another_program_or_bad_signature(self):
         for kw in ({"program": "/elsewhere/takt-dash-backend"}, {"codesign_rc": 1},
