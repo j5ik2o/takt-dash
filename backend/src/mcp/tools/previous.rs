@@ -41,6 +41,8 @@ pub(super) fn call_outcome(result: &Result<String, CallError>) -> ToolCallOutcom
 }
 
 /// 終端（`status == Completed` または `execution_status == Aborted`）のゴールか。
+///
+/// 変えたら `snapshot_store::TERMINAL_READS_VERSION` を上げる（#576）。
 pub(super) fn is_terminal(goal: &GoalEntry) -> bool {
   goal.status == GoalStatus::Completed || goal.execution_status == ExecutionStatus::Aborted
 }
@@ -51,6 +53,8 @@ pub(super) fn is_terminal(goal: &GoalEntry) -> bool {
 /// 初回観測、状態変化、`AwaitingMerge` などの非終端、前回の終端状態で読み取りに失敗した項目は
 /// 読み取り対象のままです。問い合わせへの回答の後に前回の記録から外されたゴールも、
 /// 質問を読み直します。
+///
+/// 変えたら `snapshot_store::TERMINAL_READS_VERSION` を上げる（#576）。
 pub(super) fn is_unchanged_terminal_goal(
   goal: &GoalEntry,
   prev: Option<&ProjectSnapshot>,
