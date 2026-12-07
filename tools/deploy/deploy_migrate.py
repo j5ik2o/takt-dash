@@ -5,7 +5,15 @@ import shutil
 import time
 from types import SimpleNamespace
 
-from deploy_engine import JOBS_START_ORDER, JOBS_STOP_ORDER, Engine, NeedsHuman, make_release_links, wait_until_pass
+from deploy_engine import (
+    JOBS_START_ORDER,
+    JOBS_STOP_ORDER,
+    Engine,
+    NeedsHuman,
+    make_release_links,
+    utc_stamp,
+    wait_until_pass,
+)
 from deploy_state import CONFIG_NAME, DB_NAMES, State, save_state
 
 
@@ -61,19 +69,21 @@ def migrate(layout, host, sha, old_dir=None, deadline_sec=300, interval_sec=30, 
 
     moves = [(os.path.join(old_dir, "data"), layout.shared_data),
              (os.path.join(old_dir, CONFIG_NAME), layout.shared_config)]
-    plan = SimpleNamespace(sha=sha, release=d, old_dir=old_dir, pre=pre, moves=moves,
+    plan = SimpleNamespace(sha=sha, release=d, old_dir=old_dir, pre=pre, moves=moves, started=False,
+                           backup=os.path.join(layout.backups_dir, "%s-migrate" % utc_stamp(host.now())),
                            deadline_sec=deadline_sec, interval_sec=interval_sec)
     try:
         for job in JOBS_STOP_ORDER:
             host.bootout(job)
-        ok = switch_to_release(layout, host, plan, log)
+        if switch_to_release(layout, host, plan, log):
+            # 状態ファイルを書けたときだけ、移行を確定する。
+            save_state(layout.state_file, State(phase="Idle", current=sha, verified=[sha]))
+            log("移行しました: %s（前の配置先は %s）" % (sha, pre))
+            return True
     except Exception as e:
         log("移行の途中で失敗しました（%r）。元の配置先へ戻します" % (e,))
-        ok = False
-    if ok:
-        save_state(layout.state_file, State(phase="Idle", current=sha, verified=[sha]))
-        log("移行しました: %s（前の配置先は %s）" % (sha, pre))
-        return True
+    if os.path.exists(layout.state_file):
+        os.remove(layout.state_file)
     undo(layout, host, plan)
     return False
 
@@ -88,8 +98,11 @@ def switch_to_release(layout, host, plan, log):
     if problems:
         log("版のディレクトリの確かめに落ちました: " + "；".join(problems))
         return False
+    # 新しい版は起動で DB を進めるので、起こす前の DB を退避する（落ちたら undo が写し戻す）。
+    Engine(layout, host, State(current=plan.sha)).backup_dbs(plan.backup)
     os.rename(plan.old_dir, plan.pre)
     os.symlink(plan.release, layout.app_link)
+    plan.started = True
     if not (host.restart_backend() and host.restart_web()):
         return False
     return wait_until_pass(host, plan.sha, host.now() + plan.deadline_sec, plan.interval_sec)
@@ -99,6 +112,10 @@ def undo(layout, host, plan):
     """どこまで進んだかによらず、元の配置先へ戻して起こす。"""
     for job in JOBS_STOP_ORDER:
         host.bootout(job)
+    if plan.started:
+        engine = Engine(layout, host, State(current=plan.sha, cand=plan.sha, backup_dir=plan.backup))
+        engine.move_failed_dbs()
+        engine.restore_dbs()
     if os.path.islink(layout.app_link):
         os.remove(layout.app_link)
     if os.path.isdir(plan.pre) and not os.path.exists(plan.old_dir):

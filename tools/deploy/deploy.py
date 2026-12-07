@@ -129,7 +129,7 @@ def main(argv=None):
     host = make_host(args, layout, report)
     if args.command == "status":
         return command(args, layout, host, report)
-    lock = Lock(layout.lock_dir)
+    lock = Lock(layout.lock_file)
     try:
         lock.acquire()
         return command(args, layout, host, report)

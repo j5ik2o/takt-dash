@@ -1,8 +1,8 @@
 """反映のスクリプトの置き場・状態ファイル・排他（docs/design/issue-302.md §4.1・§7.1・§7.2）。"""
 
+import fcntl
 import json
 import os
-import shutil
 from dataclasses import asdict, dataclass, field
 
 PHASES = (
@@ -60,7 +60,7 @@ class Layout:
         return os.path.join(self.state_dir, "deploy-state.json")
 
     @property
-    def lock_dir(self):
+    def lock_file(self):
         return os.path.join(self.state_dir, "lock")
 
     @property
@@ -103,15 +103,39 @@ class State:
     restored: bool = False
 
     def validate(self):
+        """段ごとに、その段の手順が使う SHA と退避の場所がそろっていることを確かめる。"""
         if self.phase not in PHASES:
             raise ValueError("状態ファイルの段 %r は知らない値です" % self.phase)
-        if not self.current:
-            raise ValueError("状態ファイルに current がありません")
+        problems = []
+        if not is_full_sha(self.current):
+            problems.append("current")
+        if self.phase in NEEDS_CAND:
+            if not is_full_sha(self.cand) or (self.cand == self.current and self.phase not in CAND_MAY_BE_CURRENT):
+                problems.append("cand")
+        if self.phase in NEEDS_PREVIOUS and not is_full_sha(self.previous):
+            problems.append("previous")
+        if self.phase in NEEDS_BACKUP and not self.backup_dir:
+            problems.append("backup_dir")
+        if problems:
+            raise ValueError("段 %s の状態ファイルに、正しい %s がありません" % (self.phase, "・".join(problems)))
+
+
+# 段ごとに要る値。Verifying 以降は current が候補に書き換わるので、cand == current を許す。
+NEEDS_CAND = ("Building", "Built", "Ready", "Stopped", "Verifying", "RollingBack")
+CAND_MAY_BE_CURRENT = ("Verifying", "RollingBack")
+NEEDS_PREVIOUS = ("Ready", "Stopped", "Verifying", "RollingBack", "RollbackVerifying", "Halted")
+NEEDS_BACKUP = ("Stopped", "Verifying", "RollingBack", "RollbackVerifying")
+
+
+def is_full_sha(value):
+    return isinstance(value, str) and len(value) == 40 and all(c in "0123456789abcdef" for c in value)
 
 
 def load_state(path):
     with open(path, encoding="utf-8") as f:
         raw = json.load(f)
+    if not isinstance(raw, dict) or "phase" not in raw or "current" not in raw:
+        raise ValueError("状態ファイル %s に phase か current がありません" % path)
     known = {k: raw[k] for k in State.__dataclass_fields__ if k in raw}
     state = State(**known)
     state.validate()
@@ -131,76 +155,37 @@ def save_state(path, state):
     os.replace(tmp, path)
 
 
-def pid_alive(pid):
-    try:
-        os.kill(pid, 0)
-    except ProcessLookupError:
-        return False
-    except PermissionError:
-        return True
-    return True
-
-
 class LockBusy(Exception):
     pass
 
 
 class Lock:
-    """state/lock を原子的に作れたときだけ進む（§7.2）。持ち主の pid が動いていなければ引き継ぐ。
+    """state/lock に OS の排他ロック（flock）を取れたときだけ進む（§7.2）。
 
-    pid を書いた一時のディレクトリを rename で lock へ置くので、lock は作られた時点で持ち主の pid を持つ。
-    引き継ぐときは、古い lock を rename でどかしてから作り直す。どかせるのは1つの起動だけなので、
-    2つの起動が同時に引き継ぐことはない。
+    ロックはファイルを開いている間だけ持ち、プロセスが正常に終わっても落ちても OS が外す。
+    ファイルは消さないので、古いロックを回収する手順は要らない。中身の pid は、断るときの表示のためだけに書く。
     """
 
-    def __init__(self, lock_dir, pid=None, alive=pid_alive):
-        self.lock_dir = lock_dir
-        self.pid = os.getpid() if pid is None else pid
-        self.alive = alive
-        self.held = False
-
-    def _pid_file(self, d=None):
-        return os.path.join(d or self.lock_dir, "pid")
+    def __init__(self, path):
+        self.path = path
+        self.fd = None
 
     def acquire(self):
-        parent = os.path.dirname(self.lock_dir)
-        os.makedirs(parent, exist_ok=True)
-        for _ in range(10):
-            tmp = "%s.new-%d" % (self.lock_dir, self.pid)
-            if os.path.isdir(tmp):
-                shutil.rmtree(tmp)
-            os.mkdir(tmp)
-            with open(self._pid_file(tmp), "w", encoding="utf-8") as f:
-                f.write("%d\n" % self.pid)
-            try:
-                os.rename(tmp, self.lock_dir)
-                self.held = True
-                return
-            except OSError:
-                shutil.rmtree(tmp)
-            owner = self._read_owner()
-            if owner is not None and owner != self.pid and self.alive(owner):
-                raise LockBusy("別の反映（pid %d）が動いています" % owner)
-            stale = "%s.stale-%d" % (self.lock_dir, self.pid)
-            try:
-                os.rename(self.lock_dir, stale)
-            except FileNotFoundError:
-                continue  # 別の起動が先にどかした。作り直しを試す
-            shutil.rmtree(stale)
-        raise LockBusy("ロック %s を取れませんでした" % self.lock_dir)
-
-    def _read_owner(self):
+        os.makedirs(os.path.dirname(self.path), exist_ok=True)
+        fd = os.open(self.path, os.O_RDWR | os.O_CREAT, 0o600)
         try:
-            with open(self._pid_file(), encoding="utf-8") as f:
-                return int(f.read().strip())
-        except (OSError, ValueError):
-            return None
+            fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError:
+            owner = os.read(fd, 64).decode("ascii", "replace").strip()
+            os.close(fd)
+            raise LockBusy("別の反映（pid %s）が動いています" % (owner or "不明"))
+        os.ftruncate(fd, 0)
+        os.write(fd, ("%d\n" % os.getpid()).encode("ascii"))
+        self.fd = fd
 
     def release(self):
-        """自分が持つときだけ消す。"""
-        if not self.held:
+        if self.fd is None:
             return
-        if self._read_owner() == self.pid:
-            os.remove(self._pid_file())
-            os.rmdir(self.lock_dir)
-        self.held = False
+        fcntl.flock(self.fd, fcntl.LOCK_UN)
+        os.close(self.fd)
+        self.fd = None

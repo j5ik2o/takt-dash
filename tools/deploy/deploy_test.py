@@ -25,6 +25,7 @@ from deploy_ci import (  # noqa: E402
     SUCCESS,
     UNKNOWN,
     judge_runs,
+    record_versions,
     record_versions_compatible,
     select_candidate,
 )
@@ -62,6 +63,13 @@ class JudgeRunsTest(unittest.TestCase):
         self.assertEqual(judge_runs("608", RUNS_608, lambda i, a: running), PENDING)
         self.assertEqual(judge_runs("608", None, lambda i, a: JOBS_608), UNKNOWN)
         self.assertEqual(judge_runs("608", RUNS_608, lambda i, a: None), UNKNOWN)
+
+    def test_malformed_responses_are_unknown(self):
+        no_attempt = {"workflow_runs": [{k: v for k, v in RUNS_608["workflow_runs"][0].items() if k != "run_attempt"}]}
+        self.assertEqual(judge_runs("608", no_attempt, lambda i, a: JOBS_608), UNKNOWN)
+        self.assertEqual(judge_runs("608", {}, lambda i, a: JOBS_608), UNKNOWN)
+        self.assertEqual(judge_runs("608", RUNS_608, lambda i, a: {}), UNKNOWN)
+        self.assertEqual(judge_runs("608", RUNS_608, lambda i, a: {"jobs": []}), PENDING)
 
     def test_only_push_runs_on_main_for_the_same_sha_count(self):
         dispatch = {"workflow_runs": [dict(RUNS_608["workflow_runs"][0], event="workflow_dispatch")]}
@@ -124,6 +132,18 @@ class SelectCandidateTest(WorldTest):
         self.state.rejected = [self.c[2]]
         self.assertEqual(select_candidate(self.host, self.state)[0], self.c[1])
         self.assertIsNone(select_candidate(self.host, self.state, require_tip=True)[0])
+
+    def test_record_versions_ignore_comments_and_need_one_declaration(self):
+        texts = {
+            "backend/src/authority.rs": "// const RECORD_VERSION: u8 = 9;\nconst RECORD_VERSION: u8 = 1;\n",
+            "frontend/web/src/server/activity-authority.ts":
+                "/*\nconst RECORD_VERSION = 1;\n*/\nconst RECORD_VERSION = 2;\n",
+        }
+        host = unittest.mock.Mock()
+        host.show_file.side_effect = lambda sha, path: texts[path]
+        self.assertEqual(record_versions(host, "x"), (1, 2))
+        texts["backend/src/authority.rs"] = "const RECORD_VERSION: u8 = 1;\nconst RECORD_VERSION: u8 = 2;\n"
+        self.assertEqual(record_versions(host, "x")[0], None)
 
     def test_record_versions(self):
         self.assertTrue(record_versions_compatible(self.host, self.c[0], self.c[1])[0])
@@ -488,6 +508,21 @@ class MigrateTest(unittest.TestCase):
         self.assertFalse(os.path.exists(self.layout.app_link + ".pre-302"))
         self.assertEqual(self.host.jobs, {"web": "deploy-merge", "backend": "deploy-merge"})
 
+    def test_failed_state_save_is_undone(self):
+        with unittest.mock.patch("deploy_migrate.save_state", side_effect=OSError("容量不足")):
+            self.assertFalse(migrate(self.layout, self.host, self.sha, log=lambda line: None))
+        self.assertFalse(os.path.islink(self.layout.app_link))
+        self.assertFalse(os.path.exists(self.layout.state_file))
+        self.assertTrue(os.path.isfile(os.path.join(self.layout.app_link, "data", DB_NAMES[0])))
+
+    def test_db_written_by_the_new_version_is_restored(self):
+        sha = self.host.commits[2]  # 起動で DB のスキーマを 2 へ進める版
+        self.host.healthy[sha] = False
+        self.assertFalse(migrate(self.layout, self.host, sha, deadline_sec=60, log=lambda line: None))
+        self.assertEqual(read_db(os.path.join(self.layout.app_link, "data", DB_NAMES[0])), 0)
+        failed = [n for n in os.listdir(self.layout.backups_dir) if "-failed-" in n]
+        self.assertEqual(len(failed), 1)
+
     def test_failed_bootout_is_undone(self):
         self.host.crash_at["bootout"] = 2  # web は止まり、backend の bootout で落ちる
         self.assertFalse(migrate(self.layout, self.host, self.sha, log=lambda line: None))
@@ -535,6 +570,7 @@ class CommandTest(WorldTest):
         st = load_state(self.layout.state_file)
         st.rejected = [self.c[1]]
         st.phase = "Halted"
+        st.previous = self.c[0]
         save_state(self.layout.state_file, st)
         self.assertEqual(command(self.args("unreject", "0000000"), self.layout, self.host, self.logs.append), 3)
         self.assertEqual(command(self.args("unreject", self.c[1][:7]), self.layout, self.host, self.logs.append), 0)
@@ -633,36 +669,62 @@ class RealHostTest(unittest.TestCase):
 
 
 class LockTest(unittest.TestCase):
-    def test_only_one_of_two_takes_over_a_stale_lock(self):
-        tmp = tempfile.mkdtemp(prefix="deploy-lock-")
-        self.addCleanup(shutil.rmtree, tmp)
-        lock_dir = os.path.join(tmp, "state", "lock")
-        Lock(lock_dir, pid=101, alive=lambda pid: True).acquire()  # pid 101 は落ちたまま
-        alive = {202, 303}
-        first = Lock(lock_dir, pid=202, alive=lambda pid: pid in alive)
-        first.acquire()
-        with self.assertRaises(LockBusy):
-            Lock(lock_dir, pid=303, alive=lambda pid: pid in alive).acquire()
-        late = Lock(lock_dir, pid=303, alive=lambda pid: pid in alive)
-        late.held = True
-        late.release()  # 持っていない起動の release は、持ち主のロックを消さない
-        self.assertTrue(os.path.isdir(lock_dir))
-        first.release()
-        self.assertFalse(os.path.exists(lock_dir))
-        self.assertEqual(sorted(os.listdir(os.path.dirname(lock_dir))), [])
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="deploy-lock-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.path = os.path.join(self.tmp, "state", "lock")
 
-    def test_busy_and_takeover(self):
-        tmp = tempfile.mkdtemp(prefix="deploy-lock-")
-        self.addCleanup(shutil.rmtree, tmp)
-        lock_dir = os.path.join(tmp, "state", "lock")
-        first = Lock(lock_dir, pid=101, alive=lambda pid: True)
+    def test_second_run_is_busy_until_release(self):
+        first = Lock(self.path)
         first.acquire()
-        with self.assertRaises(LockBusy):
-            Lock(lock_dir, pid=202, alive=lambda pid: True).acquire()
-        taker = Lock(lock_dir, pid=202, alive=lambda pid: False)
-        taker.acquire()
-        taker.release()
-        self.assertFalse(os.path.exists(lock_dir))
+        with self.assertRaises(LockBusy) as busy:
+            Lock(self.path).acquire()
+        self.assertIn(str(os.getpid()), str(busy.exception))
+        first.release()
+        second = Lock(self.path)
+        second.acquire()
+        second.release()
+        self.assertTrue(os.path.isfile(self.path))  # ロックのファイルは消さない
+
+    def test_lock_of_a_process_that_died_is_free(self):
+        code = ("import sys; sys.path.insert(0, %r); from deploy_state import Lock; "
+                "Lock(%r).acquire(); import os; os._exit(9)") % (os.path.dirname(os.path.abspath(__file__)), self.path)
+        self.assertEqual(subprocess.run([sys.executable, "-c", code]).returncode, 9)
+        lock = Lock(self.path)
+        lock.acquire()
+        lock.release()
+
+
+class StateFileTest(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="deploy-state-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        self.path = os.path.join(self.tmp, "deploy-state.json")
+
+    def write(self, raw):
+        with open(self.path, "w", encoding="utf-8") as f:
+            json.dump(raw, f)
+
+    def test_phase_is_required_in_the_file(self):
+        self.write({"current": sha_of(0)})
+        with self.assertRaises(ValueError):
+            load_state(self.path)
+
+    def test_each_phase_needs_its_shas(self):
+        self.write({"phase": "Building", "current": sha_of(0)})
+        with self.assertRaises(ValueError):
+            load_state(self.path)  # cand が無いまま Building を再開すると releases/ を消しうる
+        self.write({"phase": "Building", "current": sha_of(0), "cand": sha_of(0)})
+        with self.assertRaises(ValueError):
+            load_state(self.path)
+        self.write({"phase": "Stopped", "current": sha_of(0), "cand": sha_of(1), "previous": sha_of(0)})
+        with self.assertRaises(ValueError):
+            load_state(self.path)  # 退避の場所が無い
+        self.write({"phase": "Idle", "current": sha_of(0)})
+        self.assertEqual(load_state(self.path).phase, "Idle")
+        self.write({"phase": "RollingBack", "current": sha_of(1), "cand": sha_of(1), "previous": sha_of(0),
+                    "backup_dir": "/b"})
+        self.assertEqual(load_state(self.path).phase, "RollingBack")
 
 
 class RealGitExcludeTest(unittest.TestCase):

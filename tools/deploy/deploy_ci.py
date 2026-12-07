@@ -15,29 +15,34 @@ RECORD_VERSION_FILES = (
 def judge_runs(sha, runs_payload, fetch_jobs):
     """§3.2 の判定。runs_payload は workflows/ci.yml/runs の応答、fetch_jobs(run_id, attempt) は jobs の応答を返す。
 
-    判定できないときは緑でない側に倒す。
+    応答の形が欠けているか型が違うときは UNKNOWN（判定できず）にする。正規の空の一覧は PENDING にする。
     """
-    if not isinstance(runs_payload, dict):
+    if not isinstance(runs_payload, dict) or not isinstance(runs_payload.get("workflow_runs"), list):
         return UNKNOWN
-    runs = [r for r in runs_payload.get("workflow_runs") or []
+    runs = [r for r in runs_payload["workflow_runs"]
             if isinstance(r, dict)
             and r.get("event") == "push"
             and r.get("head_branch") == "main"
             and r.get("head_sha") == sha]
     if not runs:
         return PENDING
-    run = max(runs, key=lambda r: (r.get("run_number") or 0, r.get("id") or 0))
-    attempt = run.get("run_attempt") or 1
-    jobs_payload = fetch_jobs(run.get("id"), attempt)
-    if not isinstance(jobs_payload, dict):
+    if not all(_positive_int(r.get("id")) and _positive_int(r.get("run_attempt")) for r in runs):
         return UNKNOWN
-    jobs = [j for j in jobs_payload.get("jobs") or [] if isinstance(j, dict) and j.get("name") == REQUIRED_JOB]
+    run = max(runs, key=lambda r: (r.get("run_number") or 0, r["id"]))
+    jobs_payload = fetch_jobs(run["id"], run["run_attempt"])
+    if not isinstance(jobs_payload, dict) or not isinstance(jobs_payload.get("jobs"), list):
+        return UNKNOWN
+    jobs = [j for j in jobs_payload["jobs"] if isinstance(j, dict) and j.get("name") == REQUIRED_JOB]
     if not jobs:
         return PENDING
     job = jobs[-1]
     if job.get("status") != "completed":
         return PENDING
     return SUCCESS if job.get("conclusion") == "success" else FAILURE
+
+
+def _positive_int(value):
+    return isinstance(value, int) and not isinstance(value, bool) and value > 0
 
 
 def select_candidate(host, state, require_tip=False, limit=300):
@@ -70,13 +75,16 @@ def select_candidate(host, state, require_tip=False, limit=300):
     return None, skipped, False
 
 
+_COMMENTS = re.compile(r"/\*.*?\*/|//[^\n]*", re.S)
+
+
 def record_versions(host, sha):
-    """版の2つの RECORD_VERSION を返す。読み取れなければ None を入れる。"""
+    """版の2つの RECORD_VERSION を返す。コメントの中の宣言は数えず、宣言が1つに決まらなければ None を入れる。"""
     values = []
     for path, pattern in RECORD_VERSION_FILES:
         text = host.show_file(sha, path)
-        m = pattern.search(text) if text else None
-        values.append(int(m.group(1)) if m else None)
+        found = pattern.findall(_COMMENTS.sub("", text)) if text else []
+        values.append(int(found[0]) if len(found) == 1 else None)
     return tuple(values)
 
 
