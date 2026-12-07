@@ -31,7 +31,7 @@ run 詳細の取得（GetRunDetail）が、backend の総上限と Web の gRPC 
 | `WEB_DEADLINE` | `frontend/web/src/grpc/client.ts` の `RUN_DETAIL_DEADLINE_MS`（修正案で 50 秒）。修正前は `DEFAULT_UNARY_DEADLINE_MS`（30 秒）。tonic のサーバーは `grpc-timeout` で要求の future を捨てる |
 | `BUDGET` | `backend/src/grpc/mod.rs` の `RUN_DETAIL_BUDGET`（45 秒）。`get_run_detail` の本体を `tokio::time::timeout` で包む |
 | `INIT_TIMEOUT` | `backend/src/mcp/client.rs` の `INITIALIZE_TIMEOUT`（60 秒） |
-| `CALL_TIMEOUT` | `backend/src/mcp/tools/mod.rs` の `client_config` の `request_timeout`（15 秒）。HTTP は `backend/src/grpc/mod.rs` の `READ_TIMEOUT` |
+| `CALL_TIMEOUT` | `backend/src/mcp/tools/mod.rs` の `client_config` の `request_timeout`（15 秒）。HTTP は `backend/src/grpc/mod.rs` の `READ_TIMEOUT`。HTTP は #576 から `READ_TIMEOUT` が呼び出しの全体（確立の待ち・往復・送り直し）の上限（`backend/src/mcp/http.rs` の `tools_call` の `deadline`）。#576 より前は 1 往復で 2 倍まで延びた |
 | `CALLS` | 回り道（`ReadSource::read_remote_run_detail`）の呼び出しの回数。`takt_get_run` の本体、view instructions、view task の 3 回。stepLogs のページはモデルに入れない |
 | `op` と `OpInit`・`OpCalling` | `ReadSource::Stdio` の読み取り。鍵（`ClientHandle` の `lock`）を持ち、`call_tool` の中の `ensure_started` → `spawn`（起動と initialize）と、`request`（道具の往復）を進める |
 | `DETACH = "none"` の打ち切り | 修正前。要求の future を捨てると、`spawn` の中の子プロセスは `kill_on_drop` で止まり、`request` で外していた子プロセスも捨てられる（`client.rs` の `request` の説明） |

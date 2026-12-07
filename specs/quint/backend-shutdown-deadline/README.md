@@ -31,7 +31,7 @@ backend の停止が、停止の合図から launchd が SIGKILL する前に終
 | 仕様の要素 | コード |
 | --- | --- |
 | `signal` | SIGTERM・SIGINT（`main.rs`）→ 停止の watch |
-| `Draining` と `cycleLength` | `poller_stop.rs` の `run_until_stopped` が、合図の前に始めた `read_cycle_once` を待つこと。周期は道具を何回か呼び、上限は 1 回ごと（`READ_TIMEOUT_SECONDS`）なので、周期の全体の長さに上限は無い。モデルでは `CYCLE_BOUND`（30 秒）まで |
+| `Draining` と `cycleLength` | `poller_stop.rs` の `run_until_stopped` が、合図の前に始めた `read_cycle_once` を待つこと。周期は道具を何回か呼び、上限は 1 回ごと（`READ_TIMEOUT_SECONDS`）なので、周期の全体の長さに上限は無い。HTTP の 1 回は #576 から `READ_TIMEOUT_SECONDS` が上限（確立の待ち・往復・送り直しを含む）。#576 より前は 1 往復で 2 倍まで延びた。モデルでは `CYCLE_BOUND`（30 秒）まで |
 | `CANCEL_CYCLE` と `CYCLE_GRACE` | 修正案の `poller_stop.rs` の `run_until_stopped`（`cycle_until_grace`）は、周期と停止の合図を `select!` で待ち、合図のあと周期を `CYCLE_GRACE`（2 秒）だけ待って、終わらなければ周期の future を捨てる |
 | `ABORT_CYCLE_TASKS` と `cycleHeld` | 周期はプロジェクトごとに読み取りタスクを `tokio::spawn` で起動し、タスクは読み取りの間、読み取りハンドル（HTTP）やクライアント（stdio）の鍵を持つ。修正案は `poller_stop.rs` の `ReadTask` で、周期の future を捨てたらタスクも `abort` する。中断しないと、タスクは周期の長さ（`cycleLength`）まで鍵を持ったまま走り、閉じる処理は鍵を待つ |
 | `SHORT_CYCLE` | ふだんの周期の長さの見込み（2 秒）。これより短い周期は打ち切らず、その周期の出来事を記録してから止まる |

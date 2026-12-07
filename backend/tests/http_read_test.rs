@@ -527,12 +527,14 @@ async fn closing_waits_for_an_establishment_in_flight_and_closes_its_session() {
 }
 
 #[tokio::test]
-async fn a_request_waiting_for_a_slow_establishment_does_not_time_out_before_it_finishes() {
-  // 確立は initialize と notifications/initialized の 2 往復のあいだ鍵を持つ。1 往復の
-  // 上限より長くかかっても成功する確立を、同時に来た要求が待ち切れずに時間切れにしない。
+async fn a_slow_establishment_outlives_its_callers_and_is_shared_once_it_finishes() {
+  // 確立は initialize と notifications/initialized の 2 往復のあいだ鍵を持つ。1 往復は上限の
+  // 内側でも、確立の全体が呼び出しの期限を超えると、呼び出しは期限で離れる（#576）。確立の
+  // タスクは最後まで走り、鍵を待っていたほうも時間切れにならずに、作り終えたセッションを
+  // 共有する。
   let directory = tempfile::tempdir().expect("一時ディレクトリを作れます");
   let state = write_state(directory.path(), json!({ "goals": [] }));
-  // 1 往復は 1.7 秒（上限の 3 秒以内）。確立の全体は 3.4 秒かかり、1 往復の上限を超える。
+  // 1 往復は 1.7 秒（上限の 3 秒以内）。確立の全体は 3.4 秒かかり、呼び出しの期限を超える。
   let server = HttpMockServer::start(&state, Some("slow-initialize:1700"));
   let session = HttpSession::new(server.connection());
   let timeout = std::time::Duration::from_secs(3);
@@ -541,8 +543,17 @@ async fn a_request_waiting_for_a_slow_establishment_does_not_time_out_before_it_
 
   let (first_result, second_result) = tokio::join!(first.connect(), second.connect());
 
-  first_result.expect("先に始めた確立は成功します");
-  second_result.expect("確立を待っていた要求も、同じセッションで成功します");
+  assert!(matches!(first_result, Err(TransportError::NotSentTimeout(3))), "呼び出しは期限で離れます: {first_result:?}");
+  assert!(
+    matches!(second_result, Err(TransportError::NotSentTimeout(3))),
+    "鍵を待っていた呼び出しも期限で離れます: {second_result:?}"
+  );
+  let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+  while first.session_count() == 0 {
+    assert!(std::time::Instant::now() < deadline, "確立のタスクがセッションを保存しません");
+    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+  }
+  second.connect().await.expect("作り終えたセッションを使えます");
   assert_eq!(server.created_session_count(), 1, "作るセッションは 1 つだけです");
 }
 

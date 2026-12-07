@@ -35,7 +35,10 @@ use hyper_util::{
   rt::TokioExecutor,
 };
 use serde_json::{json, Value};
-use tokio::{sync::Mutex as AsyncMutex, time::timeout};
+use tokio::{
+  sync::Mutex as AsyncMutex,
+  time::{timeout, timeout_at, Instant},
+};
 
 use super::{
   client::{extract_tool_text, CallError, ToolCaller, TransportError},
@@ -57,7 +60,15 @@ const CLOSE_WAIT_FOR_ESTABLISH: Duration = Duration::from_secs(5);
 pub(crate) const SESSION_CLOSE_BOUND: Duration =
   Duration::from_secs(CLOSE_WAIT_FOR_ESTABLISH.as_secs() + CLOSE_TIMEOUT.as_secs());
 
-type HttpClient = Client<HttpConnector, Full<Bytes>>;
+/// 接続を張るもの。本番のビルドは TCP（[`HttpConnector`]）だけです。試験のビルドでは、同じ
+/// プロセスの中の偽のサーバーへ管でもつなげる形に差し替えます。止めた時計で期限を確かめるとき、
+/// TCP の待ちの間にランタイムが時計を進めてしまうためです。
+#[cfg(not(test))]
+type Connector = HttpConnector;
+#[cfg(test)]
+type Connector = deadline_tests::Connector;
+
+type HttpClient = Client<Connector, Full<Bytes>>;
 
 /// 1 台の常駐 HTTP サーバーに作る 1 つのセッション。
 ///
@@ -97,10 +108,14 @@ impl HttpSession {
 
   /// HTTP 接続先からセッションの置き場を作る。まだセッションは作りません。
   pub fn for_server(server: HttpMcpServer) -> Self {
+    Self::with_connector(server, Connector::from(HttpConnector::new()))
+  }
+
+  fn with_connector(server: HttpMcpServer, connector: Connector) -> Self {
     // 接続は要求ごとに張り、使い終えた接続を持ち越しません。サーバーが待機中の接続を
     // 閉じるのと同時に要求を送ると、要求が届いたか分からない接続の失敗になり、書き込みでは
     // 再試行できないためです。接続先はループバックで、張り直しの費用は小さく済みます。
-    let client = Client::builder(TokioExecutor::new()).pool_max_idle_per_host(0).build(HttpConnector::new());
+    let client = Client::builder(TokioExecutor::new()).pool_max_idle_per_host(0).build(connector);
     HttpSession {
       inner: Arc::new(SessionInner {
         server,
@@ -164,14 +179,17 @@ impl SessionInner {
   }
 
   /// 確立の鍵を待つ上限。鍵の持ち主は、initialize と notifications/initialized の 2 往復
-  /// （1 往復は、応答の先頭までと本文の読み取りで `request_timeout` を 2 回まで使う）と、
-  /// 失敗したときの DELETE のあいだ鍵を持ちます。待つ側の上限をそれに合わせ、先行する確立が
-  /// 成功するのに、待つ側だけが時間切れになることを防ぎます。
+  /// （1 往復は、応答の先頭と本文の読み取りを合わせて `request_timeout` まで）と、失敗した
+  /// ときの DELETE のあいだ鍵を持ちます。待つ側の上限をそれに合わせ、先行する確立が成功する
+  /// のに、待つ側だけが時間切れになることを防ぎます。
   fn establish_wait(request_timeout: Duration) -> Duration {
-    request_timeout * 4 + CLOSE_TIMEOUT
+    request_timeout * 2 + CLOSE_TIMEOUT
   }
 
   /// セッションを確立して保存する。確立済みなら、そのセッションを返します。
+  ///
+  /// 確立は呼び出し元から切り離したタスクで走るので（[`HttpReadHandle::ensure_session`]）、
+  /// 呼び出し元の期限は当てず、往復ごとに `request_timeout` の期限をかけます。
   async fn establish(&self, request_timeout: Duration) -> Result<String, TransportError> {
     let wait = Self::establish_wait(request_timeout);
     let _establishing =
@@ -189,7 +207,10 @@ impl SessionInner {
         "clientInfo": { "name": "taktdash-backend", "version": env!("CARGO_PKG_VERSION") },
       },
     });
-    let reply = self.send(initialize, None, request_timeout).await.map_err(ExchangeError::into_transport)?;
+    let reply = self
+      .send(initialize, None, request_timeout, Instant::now() + request_timeout)
+      .await
+      .map_err(ExchangeError::into_transport)?;
     // 応答の先頭で Mcp-Session-Id を受け取っていれば、サーバーはセッションを作り終えています。
     // このあとのどの失敗でも、保存しないセッションを残さないよう閉じます。
     let session = reply.session_id;
@@ -207,7 +228,9 @@ impl SessionInner {
     let session = session
       .ok_or_else(|| TransportError::Protocol("initialize の応答に Mcp-Session-Id ヘッダがありません".to_owned()))?;
     let initialized = json!({ "jsonrpc": "2.0", "method": "notifications/initialized" });
-    if let Err(error) = self.exchange(initialized, Some(&session), request_timeout).await {
+    if let Err(error) =
+      self.exchange(initialized, Some(&session), request_timeout, Instant::now() + request_timeout).await
+    {
       self.close_unsaved(Some(session)).await;
       return Err(error.into_transport());
     }
@@ -298,24 +321,30 @@ impl SessionInner {
     message: Value,
     session: Option<&str>,
     request_timeout: Duration,
+    deadline: Instant,
   ) -> Result<(Option<String>, JsonRpcIncoming), ExchangeError> {
-    let reply = self.send(message, session, request_timeout).await?;
+    let reply = self.send(message, session, request_timeout, deadline).await?;
     Ok((reply.session_id, reply.body?))
   }
 
   /// 1 つの JSON-RPC メッセージを送る。応答の先頭を受け取る前の失敗は `Err` で返します。
   /// 受け取ったあとの失敗（成功でない状態、本文の読み取りの失敗や時間切れ、解析の失敗）は、
   /// 応答の先頭にあった `Mcp-Session-Id` と一緒に [`Reply`] の中で返します。
+  ///
+  /// 応答の先頭と本文の読み取りに、同じ `deadline` を別々にかけます（#576）。往復の全体を 1 つの
+  /// 期限で包むと、本文の段で時間切れになったときに先頭の `Mcp-Session-Id` を失います。
+  /// `request_timeout` は、時間切れの文面の秒数にだけ使います。
   async fn send(
     &self,
     message: Value,
     session: Option<&str>,
     request_timeout: Duration,
+    deadline: Instant,
   ) -> Result<Reply, ExchangeError> {
     let body = serde_json::to_vec(&message)
       .map_err(|error| ExchangeError::Transport(TransportError::InvalidJson(error.to_string())))?;
     let request = self.request("POST", session, Some(body)).map_err(ExchangeError::Transport)?;
-    let response = timeout(request_timeout, self.client.request(request))
+    let response = timeout_at(deadline, self.client.request(request))
       .await
       .map_err(|_| ExchangeError::Transport(TransportError::Timeout(request_timeout.as_secs())))?
       .map_err(|error| {
@@ -344,7 +373,7 @@ impl SessionInner {
       });
     }
     let body = async {
-      let collected = timeout(request_timeout, read_body(response.into_body()))
+      let collected = timeout_at(deadline, read_body(response.into_body()))
         .await
         .map_err(|_| ExchangeError::Transport(TransportError::Timeout(request_timeout.as_secs())))??;
       if !status.is_success() && status != StatusCode::ACCEPTED && status != StatusCode::NO_CONTENT {
@@ -476,19 +505,30 @@ impl HttpReadHandle {
   /// セッションを確立する。確立済みなら何もしません。
   ///
   /// 書き込みの前に呼ぶと、道具を送る前の失敗と、送ったあとの失敗を呼び出し側が区別できます。
+  /// 呼び出しと同じく、`request_timeout` で打ち切ります。
   pub async fn connect(&mut self) -> Result<(), TransportError> {
-    self.ensure_session().await.map(|_| ())
+    self.ensure_session(Instant::now() + self.request_timeout).await.map(|_| ())
   }
 
   /// セッションを得る。確立は別のタスクで最後まで走らせます。呼び出しが途中で打ち切られても、
   /// サーバーが作り終えたセッションを保存し、次の要求が使えるようにするためです。
-  async fn ensure_session(&self) -> Result<String, TransportError> {
+  ///
+  /// 確立の終わりは `deadline` まで待ちます。期限が来たら、確立のタスクは止めずに、道具を
+  /// 送る前の期限切れ（[`TransportError::NotSentTimeout`]）を返します。
+  async fn ensure_session(&self, deadline: Instant) -> Result<String, TransportError> {
     if let Some(session) = self.session.inner.current() {
       return Ok(session);
     }
     let inner = self.session.inner.clone();
     let request_timeout = self.request_timeout;
-    match tokio::spawn(async move { inner.establish(request_timeout).await }).await {
+    let establishing = tokio::spawn(async move { inner.establish(request_timeout).await });
+    let Ok(established) = timeout_at(deadline, establishing).await else {
+      return Err(TransportError::NotSentTimeout(request_timeout.as_secs()));
+    };
+    match established {
+      // 確立が期限のあとに終わったのを、期限のあとに受け取った場合も期限切れです。作り終えた
+      // セッションは保存済みなので、次の要求が使えます。
+      | Ok(Ok(_)) if Instant::now() > deadline => Err(TransportError::NotSentTimeout(request_timeout.as_secs())),
       | Ok(Ok(session)) => Ok(session),
       // 確立の期限切れは、道具をまだ送っていないことと期限切れの両方を型で保ちます。
       // 送ったあとの時間切れ（結果が不明）へ誤って変換しません（issue #80 A1）。
@@ -513,25 +553,29 @@ impl HttpReadHandle {
   /// 処理されていないことが分かるため、セッションを作り直して 1 回だけ再試行します。
   /// サーバーの再起動は、送り直した要求への失効の応答として分かります。それ以外の失敗は
   /// 輸送エラーとして表面化させます。
+  ///
+  /// 確立の待ち・送り直し・作り直しを含めた呼び出しの全体に、`request_timeout` の 1 つの
+  /// 期限をかけます（#576）。送り直す前に期限を過ぎていれば、送らずに最初の失敗を返します。
   async fn tools_call(&mut self, name: &str, arguments: Value) -> Result<Value, TransportError> {
+    let deadline = Instant::now() + self.request_timeout;
     // ここまで道具は送っていません。書き込みの前の接続の確認（`connect`）のあとで、ほかの
     // 要求が 404 を受けて共有セッションを手放していると、ここで作り直します。その失敗も
     // 「送る前の失敗」として返します。
-    let session = self.ensure_session().await.map_err(not_sent)?;
+    let session = self.ensure_session(deadline).await.map_err(not_sent)?;
     // セッションの確立を待つ間に別の枝が時間切れになっていたら、送りません。
     // 確かめは、call_once で実際に送る直前ごとに行います。
     if self.aux_budget_exhausted() {
       return Err(TransportError::NotSent(super::client::AUX_BUDGET_NOT_SENT.to_owned()));
     }
-    let mut failure = match self.call_once(name, &arguments, &session).await {
+    let mut failure = match self.call_once(name, &arguments, &session, deadline).await {
       | Ok(incoming) => return unwrap_result(incoming),
       | Err(error) => error,
     };
-    if failure.connection_failed() && self.retry_on_io_error {
+    if failure.connection_failed() && self.retry_on_io_error && Instant::now() < deadline {
       if self.aux_budget_exhausted() {
         return Err(TransportError::NotSent(super::client::AUX_BUDGET_NOT_SENT.to_owned()));
       }
-      failure = match self.call_once(name, &arguments, &session).await {
+      failure = match self.call_once(name, &arguments, &session, deadline).await {
         | Ok(incoming) => return unwrap_result(incoming),
         | Err(error) => error,
       };
@@ -557,25 +601,41 @@ impl HttpReadHandle {
       return Err(TransportError::NotSent(super::client::AUX_BUDGET_NOT_SENT.to_owned()));
     }
     self.session.inner.forget(&session);
-    let session = self.ensure_session().await.map_err(not_sent)?;
+    let session = self.ensure_session(deadline).await.map_err(not_sent)?;
     // 張り直しの await の間に別の枝が時間切れになっていたら、再試行を送りません。
     if self.aux_budget_exhausted() {
       return Err(TransportError::NotSent(super::client::AUX_BUDGET_NOT_SENT.to_owned()));
     }
-    match self.call_once(name, &arguments, &session).await {
+    match self.call_once(name, &arguments, &session, deadline).await {
       | Ok(incoming) => unwrap_result(incoming),
       | Err(error) => Err(error.into_transport()),
     }
   }
 
-  async fn call_once(&self, name: &str, arguments: &Value, session: &str) -> Result<JsonRpcIncoming, ExchangeError> {
+  /// 1 回の tools/call を送る。送る直前に `deadline` を過ぎていれば、送らずに送る前の期限切れ
+  /// （[`TransportError::NotSentTimeout`]）を返します。確立の待ちが期限のあとに終わった場合です。
+  async fn call_once(
+    &self,
+    name: &str,
+    arguments: &Value,
+    session: &str,
+    deadline: Instant,
+  ) -> Result<JsonRpcIncoming, ExchangeError> {
+    if Instant::now() >= deadline {
+      return Err(ExchangeError::Transport(TransportError::NotSentTimeout(self.request_timeout.as_secs())));
+    }
     let request = json!({
       "jsonrpc": "2.0",
       "id": self.session.inner.take_id(),
       "method": "tools/call",
       "params": { "name": name, "arguments": arguments },
     });
-    self.session.inner.exchange(request, Some(session), self.request_timeout).await.map(|(_, incoming)| incoming)
+    self
+      .session
+      .inner
+      .exchange(request, Some(session), self.request_timeout, deadline)
+      .await
+      .map(|(_, incoming)| incoming)
   }
 }
 
@@ -863,6 +923,10 @@ impl ExchangeError {
     }
   }
 }
+
+#[cfg(test)]
+#[path = "http_deadline_tests.rs"]
+mod deadline_tests;
 
 #[cfg(test)]
 mod tests {
