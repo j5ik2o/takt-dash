@@ -234,7 +234,7 @@ T = `request_timeout`（run 詳細と書き込みは `READ_TIMEOUT` = 15 秒、p
 - 書き込み：失敗の分類は変えません。確立の期限切れは `NotSentTimeout`（送っていない）、送ったあとの期限切れは `Timeout`（結果不明）のままです。書き込みは `Io` で送り直さない（`retry_on_io_error = false`）ことも変えません。冪等キーの台帳（`specs/quint/decision-write-retry/`）が見る分類は変わりません。
 - poller：今は 15〜30 秒かかって成功していた呼び出しが、15 秒で時間切れになります。補助の読みは前回の値へ縮退し（`degrades_to_previous`）、主の読みの時間切れは周期を詰まりとして扱い、待ちを空けます（`poller-tiers` の `backoffRespected`）。どちらも設計どおりの扱いですが、高い負荷の下では時間切れの数が増えます。時間切れが目立って増えたら、二重の期限には戻さず、poller の `READ_TIMEOUT_SECONDS` の値を上げることを別に検討します。
 - 確立が T を超える負荷のとき：今は、呼び出し元が確立の終わりを期限なしで待ちます（491 行）。たとえば確立に 20 秒、往復に 10 秒かかる run 詳細は、今は 30 秒ほどで中身を返しますが、直したあとは、確立を待つ最初の呼び出しが必ず 15 秒で `NotSentTimeout` になり、DEADLINE_EXCEEDED を返します。確立はタスクの中で最後まで進むので、次の呼び出し（Web の再読み込みや次の周期）はそのセッションを使えます。takt-mcp の再起動の後や、backend の反映の直後の最初の周期で目立ちます。反映の直後のこの失敗は、#573 の「起動後の最初の成功より前の失敗は数えない」（`check_cycles`）が吸収します。
-- 反映の後の確認：prod-check の `check_cycles`（`tools/prod-check/prod_check.py:183-211`）は、最初の成功のあとのサイクルのうち `projects_failed == 0` の割合が 80% 未満なら不合格にします（`tool_timeouts` は数えて報告するだけ）。主の読みの時間切れはプロジェクトの失敗になるので、高い負荷の下で B を反映すると、後の確認に落ちて #302 の手順が前の版へ自動で戻すことがありえます。B の反映は負荷の低いとき（heavy-queue の独占の札を取り、queue の外の重い処理も止めた窓）に流し、反映の前後の `tool_timeouts` と `GetRunDetail` の時間を比べます（§6）。
+- 反映の後の確認：prod-check の `check_cycles`（`tools/prod-check/prod_cycles.py`）は、最初の成功のあとの直近の窓（40 サイクルか 60 分。`docs/design/issue-579.md`）のサイクルのうち `projects_failed == 0` の割合が 80% 未満なら不合格にします（`tool_timeouts` は数えて報告するだけ）。主の読みの時間切れはプロジェクトの失敗になるので、高い負荷の下で B を反映すると、後の確認に落ちて #302 の手順が前の版へ自動で戻すことがありえます。B の反映は負荷の低いとき（heavy-queue の独占の札を取り、queue の外の重い処理も止めた窓）に流し、反映の前後の `tool_timeouts` と `GetRunDetail` の時間を比べます（§6）。
 
 ### 3.7 試験
 

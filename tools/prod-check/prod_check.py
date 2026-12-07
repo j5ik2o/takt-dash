@@ -28,6 +28,10 @@
     backend が出す形）も数え、その場合は道具の内訳は不明として扱う。
     最初の成功サイクルより前の失敗は起動直後のものとして数えない（一度も
     成功していなければ全件で判定する。docs/design/issue-573.md）。
+    最初の成功からのサイクルのうち、直近 40 サイクルか直近 60 分（多いほう）
+    で成功率を判定する。起動・初期化の失敗は最初の成功からの全サイクルで
+    数える。窓が切ったときは累計も報告し、累計が 80% を割れば警告にする
+    （docs/design/issue-579.md、prod_cycles.py）。
   - ページ: 主要ページが 200 で、エラーの文言が無いこと。
   - run 詳細: 出来事の記録の直近 20 件の run のうち、本番の takt-mcp から読める最新の
     run の詳細が 200 でエラーの文言が無いこと。読める run が1つも無ければ不合格にする
@@ -57,6 +61,7 @@ import sys
 from datetime import datetime, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+from prod_cycles import check_cycles  # noqa: E402
 from prod_deploy import check_expected_deployed, deploy_state_note  # noqa: E402
 from prod_result import FAIL, PASS, UNKNOWN, WARN, Result  # noqa: E402
 from prod_runs import check_recent_run  # noqa: E402
@@ -64,7 +69,6 @@ from prod_http import fetch_state, http  # noqa: E402
 from prod_log import (  # noqa: E402
     JST,
     backend_started_at,
-    cycles_since_start,
     fmt_jst,
     log_excerpts,
     parse_iso,
@@ -178,36 +182,6 @@ def check_freshness(base_url, interval):
     if problems:
         return Result(name, FAIL, "。".join(problems)), state
     return Result(name, PASS, "全プロジェクトの読み取りが %d 秒以内に収まっています" % limit), state
-
-
-def check_cycles(deploy_dir):
-    name = "読み取りサイクル"
-    log_text, _ = read_backend_log(deploy_dir)
-    if log_text is None:
-        return Result(name, UNKNOWN, "backend のログがありません"), None
-    cycles = cycles_since_start(log_text)
-    # 起動直後の高負荷で落ちたサイクルは、最初の成功より前のものだけ数えない（docs/design/issue-573.md）。
-    # 一度も成功していなければ、ずっと落ちている backend を不合格と言えるよう、全件で判定する。
-    first_ok = next((i for i, c in enumerate(cycles) if c["projects_failed"] == 0), 0)
-    judged = cycles[first_ok:]
-    warmup = "起動直後の失敗 %d 件（最初の成功より前）は数えていません。" % first_ok if first_ok else ""
-    if len(judged) < 3:
-        return Result(name, UNKNOWN, "%s判定するサイクルが %d 件しかありません" % (warmup, len(judged))), cycles
-    total = len(judged)
-    succeeded = sum(1 for c in judged if c["projects_failed"] == 0)
-    spawn_failed = sum(1 for c in judged if c["projects_failed"] > 0 and c["tool_calls"] == 0)
-    timeouts = sum(c["tool_timeouts"] or 0 for c in judged)
-    unmeasured = sum(1 for c in judged if c["tool_calls"] is None)
-    rate = succeeded * 100 // total
-    detail = "%s%s %d サイクル中 %d 件が成功（%d%%）。起動・初期化の失敗 %d 件、道具の時間切れ %d 件" % (
-        warmup, "最初の成功からの" if first_ok else "起動後の", total, succeeded, rate, spawn_failed, timeouts)
-    if unmeasured:
-        detail += "。道具の内訳が無いサイクル %d 件を含みます" % unmeasured
-    if spawn_failed > 0:
-        return Result(name, FAIL, detail + "。起動・初期化の失敗が残っています"), cycles
-    if rate < 80:
-        return Result(name, FAIL, detail), cycles
-    return Result(name, PASS, detail), cycles
 
 
 def check_pages(base_url, state, main_checkout):

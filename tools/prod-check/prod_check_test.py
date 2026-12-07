@@ -29,6 +29,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest import mock
 from urllib.parse import urlsplit
@@ -41,6 +42,7 @@ from prod_check import (  # noqa: E402
     FAIL,
     PASS,
     UNKNOWN,
+    WARN,
     WRITE_PATHS,
     check_write_boundary,
     foreign_origin,
@@ -467,16 +469,45 @@ class ExpectCommitTest(unittest.TestCase):
         main_deployed.assert_not_called()
         self.assertEqual(rc, 0)
 
+    def test_cycles_warning_keeps_exit_zero_and_runs_e2e(self):
+        # 窓が合格で累計だけ 80% を割る WARN は見せるだけで、合否にも e2e の可否にも入らない（docs/design/issue-579.md §6 の 9）。
+        argv = ["prod_check.py", "--deploy-dir", self.repo, "--expect-commit", self.shas[2], "--with-e2e",
+                "--out-dir", os.path.join(self.tmp, "out")]
+        passing = prod_check.Result("x", PASS, "ok")
+        warning = prod_check.Result("読み取りサイクル", WARN, "累計は 80% を割っています")
+        with mock.patch.object(sys, "argv", argv), \
+                mock.patch("prod_check.check_expected_deployed", return_value=(passing, self.shas[2][:7])), \
+                mock.patch("prod_check.check_versions", return_value=passing), \
+                mock.patch("prod_check.check_freshness", return_value=(passing, {})), \
+                mock.patch("prod_check.check_cycles", return_value=(warning, None)), \
+                mock.patch("prod_check.check_pages", return_value=passing), \
+                mock.patch("prod_check.check_recent_run", return_value=passing), \
+                mock.patch("prod_check.check_write_boundary", return_value=passing), \
+                mock.patch("prod_check.check_config", return_value=(passing, 30)), \
+                mock.patch("prod_check.check_e2e", return_value=passing) as e2e, \
+                mock.patch("builtins.print"):
+            rc = prod_check.main()
+        e2e.assert_called_once()
+        self.assertEqual(rc, 0)
+
 
 START_LINE = "2026-12-07T05:46:30.000000Z  INFO takt_dash_backend: gRPC サーバーを起動します addr=0.0.0.0:50051"
 
 
-def cycle_line(kind, minute, simple=False):
-    """サイクルの行を1つ作る。S は成功、F は道具の時間切れで落ちたサイクル、P は道具を呼べなかったサイクル。"""
+CYCLE_BASE = datetime(2026, 12, 7, 5, 0, tzinfo=timezone.utc)
+
+
+def cycle_line(kind, index, simple=False, start=CYCLE_BASE, interval=60, stamped=True):
+    """サイクルの行を1つ作る。S は成功、F は道具の時間切れで落ちたサイクル、P は道具を呼べなかったサイクル。
+
+    行頭の時刻は start + index × interval 秒。stamped=False なら行頭の時刻を付けない。
+    """
     failed = 0 if kind == "S" else 3
     calls = 0 if kind == "P" else 40
     timeouts = 3 if kind == "F" else 0
-    stamp = "2026-12-07T05:%02d:00.000000Z  INFO takt_dash_backend: 定期読み取りの1サイクルを終えました。 " % minute
+    at = start + timedelta(seconds=index * interval)
+    head = at.strftime("%Y-%m-%dT%H:%M:%S.000000Z ") if stamped else ""
+    stamp = head + " INFO takt_dash_backend: 定期読み取りの1サイクルを終えました。 "
     if simple:
         return stamp + "projects_read=%d projects_failed=%d events_recorded=0" % (20 - failed, failed)
     return stamp + (
@@ -485,24 +516,30 @@ def cycle_line(kind, minute, simple=False):
     ) % (20 - failed, failed, calls, timeouts, timeouts, calls, timeouts)
 
 
-class CheckCyclesTest(unittest.TestCase):
-    """読み取りサイクルの検査は、起動後の最初の成功より前の失敗を数えない（docs/design/issue-573.md §4）。"""
-
+class CycleLogMixin:
     def setUp(self):
         self.tmp = tempfile.mkdtemp(prefix="prod-check-cycles-")
         self.addCleanup(shutil.rmtree, self.tmp)
         os.makedirs(os.path.join(self.tmp, "data"))
 
-    def check(self, kinds, simple=False, before=""):
+    def check(self, kinds, simple=False, before="", interval=60, unstamped=(), shifted=None):
         lines = []
         if before:
             lines.append(START_LINE)
             lines.extend(cycle_line(k, 40 + i) for i, k in enumerate(before))
         lines.append(START_LINE)
-        lines.extend(cycle_line(k, 47 + i, simple) for i, k in enumerate(kinds))
+        first = CYCLE_BASE + timedelta(minutes=47)
+        shifted = shifted or {}
+        lines.extend(cycle_line(k, i, simple, start=first + timedelta(seconds=shifted.get(i, 0)),
+                                interval=interval, stamped=i not in unstamped)
+                     for i, k in enumerate(kinds))
         Path(self.tmp, "data", "backend-launchd.err.log").write_text("\n".join(lines) + "\n")
         result, cycles = prod_check.check_cycles(self.tmp)
         return result, cycles
+
+
+class CheckCyclesTest(CycleLogMixin, unittest.TestCase):
+    """読み取りサイクルの検査は、起動後の最初の成功より前の失敗を数えない（docs/design/issue-573.md §4）。"""
 
     def test_leading_failures_before_the_first_success_are_not_counted(self):
         result, cycles = self.check("FFSSS")
@@ -556,6 +593,125 @@ class CheckCyclesTest(unittest.TestCase):
         result, _ = self.check("SSS", before="FFFF")
         self.assertEqual(result.status, PASS, result.detail)
         self.assertNotIn("起動直後の失敗", result.detail)
+
+
+# docs/design/issue-579.md §2.4 の本番の列（2026-12-07 15:02 JST の起動から 163 件）。S は成功、F は失敗。
+PROD_579 = (
+    "SFFSSSSSSSSSSSSSSSSSFFSSSFFFFFFFFFFFFFFFFFFFFFFFFFFFFFFSSSSS"
+    "SSSSFSSSFFSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSS"
+    "FFSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSSFSSSSSSSSS"
+)
+
+
+class CycleWindowTest(CycleLogMixin, unittest.TestCase):
+    """成功率は最初の成功からの直近の窓（40 サイクルか 60 分の多いほう）で数える（docs/design/issue-579.md §3・§7.1）。
+
+    間隔の指定が無いものは 120 秒（60 分が 31 サイクルに当たり、窓は数の下限の 40 件で決まる）。
+    """
+
+    def window(self, kinds, interval=120, **kwargs):
+        return self.check(kinds, interval=interval, **kwargs)
+
+    def test_a_production_shape_of_579_warns_instead_of_failing(self):
+        kinds = PROD_579[:152]
+        self.assertEqual((len(kinds), kinds.count("S"), kinds[-40:].count("S")), (152, 113, 38))
+        result, cycles = self.window(kinds)
+        self.assertEqual(result.status, WARN, result.detail)
+        self.assertIn("直近 40 サイクル", result.detail)
+        self.assertIn("38 件が成功（95%）", result.detail)
+        self.assertIn("起動後の累計は 152 サイクル中 113 件（74%）", result.detail)
+        self.assertIn("累計は 80% を割っています", result.detail)
+        self.assertEqual(len(cycles), 152)
+
+    def test_b_failures_outside_the_window_do_not_warn_when_the_total_holds(self):
+        result, _ = self.window("S" * 40 + "F" * 5 + "S" * 40)
+        self.assertEqual(result.status, PASS, result.detail)
+        self.assertIn("直近 40 サイクル", result.detail)
+        self.assertIn("40 件が成功（100%）", result.detail)
+        self.assertNotIn("80% を割っています", result.detail)
+
+    def test_c_nine_recent_failures_fail_after_a_long_success(self):
+        result, _ = self.window("S" * 100 + "F" * 9)
+        self.assertEqual(result.status, FAIL, result.detail)
+        self.assertIn("31 件が成功（77%）", result.detail)
+
+    def test_d_eight_recent_failures_are_on_the_boundary(self):
+        result, _ = self.window("S" * 100 + "F" * 8)
+        self.assertEqual(result.status, PASS, result.detail)
+        self.assertIn("32 件が成功（80%）", result.detail)
+
+    def test_e_spawn_failure_outside_the_window_still_fails(self):
+        result, _ = self.window("S" * 5 + "P" + "S" * 80)
+        self.assertEqual(result.status, FAIL, result.detail)
+        self.assertIn("起動・初期化の失敗が残っています", result.detail)
+
+    def test_f_leading_spawn_failure_is_dropped_by_plan_b(self):
+        result, _ = self.window("P" + "S" * 80)
+        self.assertEqual(result.status, PASS, result.detail)
+
+    def test_g_never_succeeding_fails_on_the_window(self):
+        result, _ = self.window("F" * 60)
+        self.assertEqual(result.status, FAIL, result.detail)
+        self.assertIn("0 件が成功（0%）", result.detail)
+
+    def test_h_time_floor_keeps_fast_cycles_in_the_window(self):
+        result, _ = self.window("S" + "F" * 30 + "S" * 60, interval=10)
+        self.assertEqual(result.status, FAIL, result.detail)
+        self.assertIn("91 サイクル中 61 件が成功（67%）", result.detail)
+
+    def test_i_count_floor_keeps_slow_cycles_in_the_window(self):
+        result, _ = self.window("S" * 20 + "F" * 10 + "S" * 12, interval=300)
+        self.assertEqual(result.status, FAIL, result.detail)
+        self.assertIn("直近 40 サイクル", result.detail)
+        self.assertIn("30 件が成功（75%）", result.detail)
+
+    def test_j_lines_without_metrics_use_the_same_window(self):
+        result, _ = self.window("S" * 100 + "F" * 9, simple=True)
+        self.assertEqual(result.status, FAIL, result.detail)
+        self.assertIn("31 件が成功（77%）", result.detail)
+
+    def test_k_window_does_not_reach_into_the_previous_start(self):
+        result, cycles = self.window("S" * 50, before="F" * 60)
+        self.assertEqual(result.status, PASS, result.detail)
+        self.assertEqual(len(cycles), 50)
+
+    def test_l_unstamped_lines_do_not_pull_the_window_back_to_the_start(self):
+        # 37 番目は 60 分の境目（38 番目）のすぐ外。時刻の無い行は飛ばし、36 番目で止まる。
+        result, _ = self.window("S" * 60 + "F" * 9, unstamped={0, 37})
+        self.assertEqual(result.status, FAIL, result.detail)
+        self.assertIn("直近 40 サイクル", result.detail)
+        self.assertIn("31 件が成功（77%）", result.detail)
+
+    def test_m_time_floor_includes_the_cycle_exactly_sixty_minutes_back(self):
+        result, _ = self.window("S" * 39 + "F" * 13 + "S" * 48, interval=60)
+        self.assertEqual(result.status, FAIL, result.detail)
+        self.assertIn("直近 61 サイクル", result.detail)
+        self.assertIn("48 件が成功（78%）", result.detail)
+
+    def test_n_unstamped_line_at_the_boundary_is_skipped_and_kept(self):
+        result, _ = self.window("S" * 38 + "F" * 13 + "S" * 49, interval=60, unstamped={38})
+        self.assertEqual(result.status, FAIL, result.detail)
+        self.assertIn("直近 62 サイクル", result.detail)
+        self.assertIn("49 件が成功（79%）", result.detail)
+
+    def test_o_reference_time_is_the_last_readable_stamp(self):
+        result, _ = self.window("S" * 39 + "F" * 13 + "S" * 48, interval=60, unstamped={99})
+        self.assertEqual(result.status, FAIL, result.detail)
+        self.assertIn("直近 62 サイクル", result.detail)
+        self.assertIn("49 件が成功（79%）", result.detail)
+
+    def test_r_clock_going_back_does_not_cut_cycles_inside_sixty_minutes(self):
+        # M の 40 番目の時刻を 2 分戻し、60 分の境目より前に見せる。窓は 60 分の内の最も前の 39 番目から。
+        result, _ = self.window("S" * 39 + "F" * 13 + "S" * 48, interval=60, shifted={40: -120})
+        self.assertEqual(result.status, FAIL, result.detail)
+        self.assertIn("直近 61 サイクル", result.detail)
+        self.assertIn("48 件が成功（78%）", result.detail)
+
+    def test_p_total_after_plan_b_excludes_leading_failures(self):
+        result, _ = self.window("F" * 3 + "S" + "F" * 30 + "S" * 40)
+        self.assertEqual(result.status, WARN, result.detail)
+        self.assertIn("起動直後の失敗 3 件", result.detail)
+        self.assertIn("最初の成功からの累計は 71 サイクル中 41 件（57%）", result.detail)
 
 
 if __name__ == "__main__":

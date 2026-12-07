@@ -20,6 +20,7 @@ import unittest
 import unittest.mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+sys.path.insert(1, os.path.join(os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "prod-check"))
 
 from deploy_ci import (  # noqa: E402
     FAILURE,
@@ -36,6 +37,7 @@ from deploy import command, parse_args  # noqa: E402
 from deploy_fakes import Crash, build_world, read_db, sha_of, write_db  # noqa: E402
 from deploy_migrate import migrate  # noqa: E402
 from deploy_state import DB_NAMES, Lock, LockBusy, State, load_state, save_state  # noqa: E402
+from prod_cycles import CYCLE_WINDOW_SEC  # noqa: E402
 
 # §2.3 の実際の応答（2026-12-07）を、判定に要るキーだけに写したもの。
 RUNS_43B = {"workflow_runs": [{"id": 47605629284, "run_number": 1, "run_attempt": 1, "event": "push",
@@ -955,7 +957,14 @@ class DefaultDeadlineTest(unittest.TestCase):
     def test_default_leaves_room_for_three_leading_failures_at_a_90_second_interval(self):
         # 案B で先頭の失敗 k 件は (k + 3) サイクル目で合格する。k = 3 を 90 秒の間隔で、
         # 最初のサイクルと流し直しと e2e に 3 分を足しても期限に収まること。
+        # 後の確認の間は読み取りサイクルの窓が何も切らないので、案B の (k + 3) サイクル目の合格は
+        # そのまま成り立つ（docs/design/issue-579.md §5）。
         self.assertGreaterEqual(DEFAULT_DEADLINE_SEC, 180 + (3 + 2) * 90 + 180)
+
+    def test_cycle_window_outlasts_the_checks_after_a_deploy(self):
+        # 期限のあと最後に check_cycles が流れるまでを 600 秒と見積もる。窓の時間の下限がそれより長ければ、
+        # 期限の内の後の確認の間は窓が何も切らず、判定は #573 のまま（docs/design/issue-579.md §7.2）。
+        self.assertGreaterEqual(CYCLE_WINDOW_SEC, DEFAULT_DEADLINE_SEC + 600)
 
 
 class LockTest(unittest.TestCase):

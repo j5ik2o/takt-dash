@@ -222,6 +222,8 @@ backend は `~/local/takt-dash-app/scripts/deploy-backend.sh --label com.ideoplu
 - 反映の前から落ちている本番では、後の確認が落ちても、新しい版のせいか環境のせいかを分けられない。環境の崩れ（takt-mcp の停止など）で、健全な版を無駄に戻すことになる。
 - 戻したあとの確認も同じ理由で落ち、人へ渡す（§6.3）ことになる。
 
+読み取りサイクルの検査は直近の窓で判定するので、窓より前に止んだ高負荷では反映をやめない（`docs/design/issue-579.md`）。
+
 build は数分かかるので、前の確認は build のあと、止める直前に流します。
 
 反映の前の確認には、権威の記録の形式の版の比べも含めます。この比べは `repo.git` の `git show` だけで済むので、prod-check と違って build の前（候補を選んだすぐあと）に流し、断る候補を毎回 build しないようにします。`git show <SHA>:backend/src/authority.rs` の `const RECORD_VERSION` と、`git show <SHA>:frontend/web/src/server/activity-authority.ts` の `const RECORD_VERSION` を、いまの版と候補の両方で読みます。4つの値が1つでも違うか、読み取れなければ、自動の反映を断ります。理由は §6.2 のとおり、戻しでは `activity-authority.json` を戻さないためです。新しい版が形式の版を上げたあとに戻すと、前の版の backend は `read_generation`（`backend/src/authority.rs:258`）で知らない版としてエラーにし、`authority.start`（`backend/src/main.rs:82`）で起動に失敗します。Web も同じ記録を拒みます（`frontend/web/src/server/activity-authority.ts:84`）。この形で戻すと、戻したあとの確認が落ちて `Halted` になり、本番が止まります。
@@ -233,7 +235,7 @@ build は数分かかるので、前の確認は build のあと、止める直�
 起こしたあと、反映した SHA を基準に prod-check を流します（`--expect-commit <候補の SHA>`、接続先は §5.1 と同じ3つ）。
 
 - 起動の直後は、データの鮮度が最初の読み取りまで不合格になる。そこで、合格するまで 30 秒ごとに流し直す。不合格も確認できずも、期限までは流し直す。
-- 期限は、既定で起こしてから 15 分（900 秒）にする。期限を引数で変えられるようにする。当初は 5 分としたが、本番の実測のサイクルの間隔は約 90 秒で、起動直後の高負荷の失敗で不要な戻しが起きたため、`docs/design/issue-573.md` §4.3 で決め直した。読み取りサイクルの検査は、起動後の最初の成功より前の失敗を数えない（同 §4.1）。
+- 期限は、既定で起こしてから 15 分（900 秒）にする。期限を引数で変えられるようにする。当初は 5 分としたが、本番の実測のサイクルの間隔は約 90 秒で、起動直後の高負荷の失敗で不要な戻しが起きたため、`docs/design/issue-573.md` §4.3 で決め直した。読み取りサイクルの検査は、起動後の最初の成功より前の失敗を数えない（同 §4.1）。長く動いた backend では直近の窓（40 サイクルか 60 分）で判定する。後の確認の間は窓が何も切らない（`docs/design/issue-579.md`）。
 - 軽い検査がすべて合格したら、`--with-e2e` を付けて1回流す（e2e-prod の smoke）。e2e の依存が無いときの確認できずも、不合格として扱う。
 - 期限までに合格しなければ、戻します（§6）。最後の prod-check の報告と、backend と Web のログの抜粋を `state/reports/` に残します。
 
