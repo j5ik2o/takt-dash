@@ -15,14 +15,16 @@ def cycle_window_start(since):
     """since のうち判定に使う窓の始まりの位置を返す（docs/design/issue-579.md §3.1 の 3）。
 
     数の下限と時間の下限の、前のほう（サイクルの多いほう）。時間の基準は時刻の読める最後の
-    サイクルで、時刻の読めないサイクルは飛ばして窓に含める。
+    サイクルで、時刻の読めないサイクルは飛ばして窓に含める。時間の下限は、基準から 60 分の内の
+    最も前のサイクルまで窓を広げるので、時計が戻っても 60 分の内のサイクルを切り落とさない。
     """
     by_count = max(0, len(since) - CYCLE_WINDOW)
     stamps = [(i, c["at"]) for i, c in enumerate(since) if c["at"] is not None]
     if not stamps:
         return 0
     cutoff = stamps[-1][1] - timedelta(seconds=CYCLE_WINDOW_SEC)
-    by_time = next((i + 1 for i, at in reversed(stamps) if at < cutoff), 0)
+    first_in = next(i for i, at in stamps if at >= cutoff)
+    by_time = max((i + 1 for i, _ in stamps if i < first_in), default=0)
     return min(by_count, by_time)
 
 

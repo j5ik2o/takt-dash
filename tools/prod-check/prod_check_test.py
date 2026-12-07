@@ -522,14 +522,16 @@ class CycleLogMixin:
         self.addCleanup(shutil.rmtree, self.tmp)
         os.makedirs(os.path.join(self.tmp, "data"))
 
-    def check(self, kinds, simple=False, before="", interval=60, unstamped=()):
+    def check(self, kinds, simple=False, before="", interval=60, unstamped=(), shifted=None):
         lines = []
         if before:
             lines.append(START_LINE)
             lines.extend(cycle_line(k, 40 + i) for i, k in enumerate(before))
         lines.append(START_LINE)
         first = CYCLE_BASE + timedelta(minutes=47)
-        lines.extend(cycle_line(k, i, simple, start=first, interval=interval, stamped=i not in unstamped)
+        shifted = shifted or {}
+        lines.extend(cycle_line(k, i, simple, start=first + timedelta(seconds=shifted.get(i, 0)),
+                                interval=interval, stamped=i not in unstamped)
                      for i, k in enumerate(kinds))
         Path(self.tmp, "data", "backend-launchd.err.log").write_text("\n".join(lines) + "\n")
         result, cycles = prod_check.check_cycles(self.tmp)
@@ -697,6 +699,13 @@ class CycleWindowTest(CycleLogMixin, unittest.TestCase):
         self.assertEqual(result.status, FAIL, result.detail)
         self.assertIn("直近 62 サイクル", result.detail)
         self.assertIn("49 件が成功（79%）", result.detail)
+
+    def test_r_clock_going_back_does_not_cut_cycles_inside_sixty_minutes(self):
+        # M の 40 番目の時刻を 2 分戻し、60 分の境目より前に見せる。窓は 60 分の内の最も前の 39 番目から。
+        result, _ = self.window("S" * 39 + "F" * 13 + "S" * 48, interval=60, shifted={40: -120})
+        self.assertEqual(result.status, FAIL, result.detail)
+        self.assertIn("直近 61 サイクル", result.detail)
+        self.assertIn("48 件が成功（78%）", result.detail)
 
     def test_p_total_after_plan_b_excludes_leading_failures(self):
         result, _ = self.window("F" * 3 + "S" + "F" * 30 + "S" * 40)
