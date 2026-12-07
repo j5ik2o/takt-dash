@@ -310,6 +310,16 @@ class DeployTest(WorldTest):
         self.assert_back_on_previous()
         self.assertTrue(any("付け替えの前に失敗しました" in line for line in self.logs))
 
+    def test_failure_before_swap_is_saved_as_idle_even_if_the_candidate_cannot_be_removed(self):
+        self.host.ci[self.c[1]] = SUCCESS
+        self.host.fail_at["bootout"] = 2
+        self.host.fail_at["remove_release"] = 1  # 候補の版のディレクトリの片づけに失敗する
+        self.assertEqual(self.engine().run(), "aborted")
+        st = load_state(self.layout.state_file)
+        self.assertEqual((st.phase, st.cand), ("Idle", ""))  # 次の run が本番をもう一度止めない
+        self.assertEqual(self.host.jobs, {"web": self.c[0], "backend": self.c[0]})
+        self.assertEqual(self.host.calls.count("bootout"), 2)
+
     def test_failed_backup_before_swap_restarts_the_previous_version(self):
         self.host.ci[self.c[1]] = SUCCESS
         with unittest.mock.patch.object(Engine, "backup_dbs", side_effect=OSError("容量不足")):

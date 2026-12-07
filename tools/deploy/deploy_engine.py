@@ -339,8 +339,13 @@ class Engine:
             self.log("戻し先の版 %s も起動しません。人へ渡します" % prev)
             self.save(phase="Halted")
             return "halted"
-        self.host.remove_release(self.layout.release(self.state.cand))
+        cand_dir = self.layout.release(self.state.cand)
+        # 前の版が動いたので、片づけより先に Idle を書く。片づけに落ちて段が残ると、次の run が本番をもう一度止める。
         self.save(phase="Idle", cand="")
+        try:
+            self.host.remove_release(cand_dir)
+        except Exception as e:  # 残ったディレクトリは、次の build（on_Building）か片づけ（clean_releases）が消す
+            self.log("候補の版のディレクトリ %s を消せませんでした（%r）。反映はやめています" % (cand_dir, e))
         return "aborted"
 
     def check_until_deadline(self, sha):
