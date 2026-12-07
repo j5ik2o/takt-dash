@@ -42,6 +42,9 @@ const delayedFirstCalls = new Set();
 // drop-connection-once で、最初の tools/call だけ応答を返さずに接続を切ったかどうか。
 let connectionDropped = false;
 let callTimedOutWithId = false;
+// expire-session-on-call-32001 で、最初の tools/call だけセッションを失効（404 / -32001）と
+// して返したかどうか。takt の期限切れ（JSON-RPC -32001 Session not found）を再現する。
+let sessionExpired32001 = false;
 const statePath = option("--state");
 const callsPath = option("--calls");
 const sessionLogPath = option("--session-log");
@@ -622,6 +625,18 @@ const server = createServer((request, response) => {
           appendFileSync(callsPath, `${JSON.stringify({ name, arguments: args })}\n`);
         }
         jsonBody(response, 404, { jsonrpc: "2.0", error: { code: -32002, message: "session not found" }, id: message.id ?? null });
+        return;
+      }
+      if (behavior === "expire-session-on-call-32001" && !sessionExpired32001) {
+        // 最初の tools/call だけ、セッションの期限切れ（HTTP 404 かつ JSON-RPC -32001
+        // Session not found）を再現する。takt #140 の期限切れ後の応答で、呼び出しの記録は残す。
+        // セッションはサーバー側で失効しているため破棄し、以後は通常の応答へ戻る。
+        sessionExpired32001 = true;
+        if (callsPath !== undefined) {
+          appendFileSync(callsPath, `${JSON.stringify({ name, arguments: args })}\n`);
+        }
+        sessions.delete(sessionId);
+        jsonBody(response, 404, { jsonrpc: "2.0", error: { code: -32001, message: "Session not found" }, id: message.id ?? null });
         return;
       }
       if (callsPath !== undefined) {
