@@ -11,6 +11,7 @@ launchd・git・build・GitHub・prod-check は deploy_fakes.FakeHost で差し�
 import inspect
 import json
 import os
+import plistlib
 import shutil
 import subprocess
 import sys
@@ -710,6 +711,237 @@ class RealHostTest(unittest.TestCase):
             self.assertFalse(host.job_running("web"))
         with unittest.mock.patch.object(host, "_print", return_value=None):
             self.assertFalse(host.job_running("web"))
+
+
+class AlignPlistKeysTest(unittest.TestCase):
+    """plist の鍵を揃える処理（docs/design/issue-576.md §2.2・§2.5）。一時ディレクトリの plist だけを使う。"""
+
+    LABEL = "com.example.taktdash-web"
+    KEYS = {"ProcessType": "Standard"}
+
+    def setUp(self):
+        self.dir = tempfile.mkdtemp(prefix="deploy-plist-")
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.agents = os.path.join(self.dir, "LaunchAgents")
+        os.makedirs(self.agents)
+        self.backup_dir = os.path.join(self.dir, "state", "backups", "launchd")
+        self.path = os.path.join(self.agents, self.LABEL + ".plist")
+        # 試験の作り物の値も文字のまま置かず、実行時につなぐ。
+        self.secret = "-".join(["dummy", "env", "value", str(os.getpid())])
+        self.logs = []
+
+    def write(self, fmt=plistlib.FMT_XML, **overrides):
+        data = {"Label": self.LABEL, "ProgramArguments": ["/bin/web", "--port", "3000"],
+                "EnvironmentVariables": {"TAKTDASH_DUMMY": self.secret}, "KeepAlive": True,
+                "ProcessType": "Background", "WorkingDirectory": "/srv/app"}
+        data.update(overrides)
+        with open(self.path, "wb") as f:
+            plistlib.dump(data, f, fmt=fmt, sort_keys=False)
+        os.chmod(self.path, 0o600)
+
+    def read_bytes(self, path):
+        with open(path, "rb") as f:
+            return f.read()
+
+    def align(self, label=LABEL):
+        from deploy_host import align_plist_keys
+        return align_plist_keys(self.path, label, self.KEYS, self.backup_dir, self.logs.append)
+
+    def backups(self):
+        return sorted(os.listdir(self.backup_dir)) if os.path.isdir(self.backup_dir) else []
+
+    def assert_secret_not_logged(self):
+        self.assertTrue(self.logs)
+        self.assertFalse([line for line in self.logs if self.secret in line])
+
+    def test_only_the_job_plist_keys_change_and_the_original_is_backed_up(self):
+        from deploy_host import JOB_PLIST_KEYS, PLIST_CHANGED
+        self.assertEqual(self.KEYS, JOB_PLIST_KEYS["web"])
+        self.write()
+        original = self.read_bytes(self.path)
+        before = plistlib.loads(original)
+        self.assertEqual(self.align(), PLIST_CHANGED)
+        after = plistlib.loads(self.read_bytes(self.path))
+        self.assertEqual(set(after), set(before))  # 足されも消されもしない
+        changed = {k for k in before if before[k] != after[k]}
+        self.assertEqual(changed, set(JOB_PLIST_KEYS["web"]))
+        self.assertEqual(after["ProcessType"], "Standard")
+        self.assertEqual(after["EnvironmentVariables"], {"TAKTDASH_DUMMY": self.secret})
+        self.assertTrue(self.read_bytes(self.path).startswith(b"<?xml"))
+        self.assertEqual(os.stat(self.path).st_mode & 0o777, 0o600)
+        [name] = self.backups()
+        self.assertRegex(name, r"^\d{8}T\d{6}Z-" + self.LABEL.replace(".", r"\.") + r"\.plist$")
+        backup = os.path.join(self.backup_dir, name)
+        self.assertEqual(self.read_bytes(backup), original)
+        self.assertEqual(os.stat(backup).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(self.backup_dir).st_mode & 0o777, 0o700)
+        self.assertEqual(sorted(os.listdir(self.agents)), [self.LABEL + ".plist"])
+        self.assert_secret_not_logged()
+        self.assertTrue(any("Background" in line and "Standard" in line for line in self.logs))
+
+    def test_binary_plist_stays_binary(self):
+        from deploy_host import PLIST_CHANGED
+        self.write(fmt=plistlib.FMT_BINARY)
+        self.assertEqual(self.align(), PLIST_CHANGED)
+        raw = self.read_bytes(self.path)
+        self.assertEqual(raw[:8], b"bplist00")
+        self.assertEqual(plistlib.loads(raw)["ProcessType"], "Standard")
+
+    def test_already_aligned_plist_is_left_untouched(self):
+        from deploy_host import PLIST_UNCHANGED
+        self.write(ProcessType="Standard")
+        os.utime(self.path, (1_000_000_000, 1_000_000_000))
+        self.assertEqual(self.align(), PLIST_UNCHANGED)
+        self.assertEqual(os.stat(self.path).st_mtime, 1_000_000_000)
+        self.assertEqual(self.backups(), [])
+
+    def test_missing_key_is_added(self):
+        from deploy_host import PLIST_CHANGED
+        self.write()
+        data = plistlib.loads(self.read_bytes(self.path))
+        del data["ProcessType"]
+        with open(self.path, "wb") as f:
+            plistlib.dump(data, f, sort_keys=False)
+        self.assertEqual(self.align(), PLIST_CHANGED)
+        self.assertEqual(plistlib.loads(self.read_bytes(self.path))["ProcessType"], "Standard")
+
+    def test_second_run_is_unchanged(self):
+        from deploy_host import PLIST_CHANGED, PLIST_UNCHANGED
+        self.write()
+        self.assertEqual(self.align(), PLIST_CHANGED)
+        aligned = self.read_bytes(self.path)
+        self.assertEqual(self.align(), PLIST_UNCHANGED)
+        self.assertEqual(self.read_bytes(self.path), aligned)
+        self.assertEqual(len(self.backups()), 1)
+
+    def test_unreadable_plist_is_left_as_is(self):
+        for broken in [b"not a plist", b'<?xml version="1.0"?><plist><dict><key>Label</key>']:
+            with self.subTest(broken=broken):
+                with open(self.path, "wb") as f:
+                    f.write(broken)
+                self.assertIsNone(self.align())
+                self.assertEqual(self.read_bytes(self.path), broken)
+                self.assertEqual(sorted(os.listdir(self.agents)), [self.LABEL + ".plist"])
+                self.assertEqual(self.backups(), [])
+        os.remove(self.path)
+        self.assertIsNone(self.align())
+        self.assertEqual(os.listdir(self.agents), [])
+
+    def test_plist_with_another_label_is_not_written(self):
+        self.write()
+        original = self.read_bytes(self.path)
+        self.assertIsNone(self.align(label="com.example.other"))
+        self.assertEqual(self.read_bytes(self.path), original)
+        self.assertEqual(self.backups(), [])
+        self.assert_secret_not_logged()
+
+    def failing_replace_of(self, target, sources):
+        real_replace = os.replace
+
+        def replace(src, dst):
+            if dst != target:
+                return real_replace(src, dst)
+            sources.append(src)
+            self.assertTrue(os.path.exists(src))
+            raise PermissionError(13, "Permission denied")
+        return unittest.mock.patch("deploy_host.os.replace", side_effect=replace)
+
+    def test_failed_write_leaves_the_original_and_no_temp_file(self):
+        self.write()
+        original = self.read_bytes(self.path)
+        sources = []
+        with self.failing_replace_of(self.path, sources):
+            self.assertIsNone(self.align())
+        [tmp] = sources
+        self.assertEqual(os.path.dirname(tmp), self.agents)
+        self.assertFalse(tmp.endswith(".plist"))  # 残っても launchd がログインで読み込まない名前
+        self.assertFalse(os.path.exists(tmp))
+        self.assertEqual(self.read_bytes(self.path), original)
+        self.assertEqual(sorted(os.listdir(self.agents)), [self.LABEL + ".plist"])
+        self.assert_secret_not_logged()
+
+    def test_failed_backup_leaves_no_partial_backup_and_does_not_write(self):
+        self.write()
+        original = self.read_bytes(self.path)
+        sources = []
+        with unittest.mock.patch("deploy_host.time.strftime", return_value="20261207T000000Z"):
+            target = os.path.join(self.backup_dir, "20261207T000000Z-%s.plist" % self.LABEL)
+            with self.failing_replace_of(target, sources):
+                self.assertIsNone(self.align())
+        self.assertEqual(len(sources), 1)
+        self.assertEqual(os.listdir(self.backup_dir), [])  # 途中の退避も一時ファイルも残らない
+        self.assertEqual(self.read_bytes(self.path), original)
+        self.assertEqual(sorted(os.listdir(self.agents)), [self.LABEL + ".plist"])
+
+    def test_temp_files_are_owner_only_before_the_mode_is_copied(self):
+        self.write()
+        modes = []
+        real_copystat, real_copymode = shutil.copystat, shutil.copymode
+
+        def record(real):
+            def inner(src, dst):
+                modes.append(os.stat(dst).st_mode & 0o777)
+                return real(src, dst)
+            return inner
+        old_umask = os.umask(0o022)
+        self.addCleanup(os.umask, old_umask)
+        with unittest.mock.patch("deploy_host.shutil.copystat", side_effect=record(real_copystat)), \
+                unittest.mock.patch("deploy_host.shutil.copymode", side_effect=record(real_copymode)):
+            self.align()
+        self.assertEqual(modes, [0o600, 0o600])  # 退避と plist の一時ファイル
+
+
+class RestartAlignsPlistTest(unittest.TestCase):
+    """起こし直しの頭で plist の鍵を揃え、揃えられなくても起こし直しを続ける（issue-576 §2.4）。"""
+
+    def setUp(self):
+        from deploy_host import RealHost
+        layout, _, _ = build_world(tempfile.mkdtemp(prefix="deploy-restart-"))
+        self.addCleanup(shutil.rmtree, os.path.dirname(layout.root))
+        self.agents = os.path.join(os.path.dirname(layout.root), "LaunchAgents")
+        os.makedirs(self.agents)
+        labels = {"web": "com.example.web", "backend": "com.example.backend"}
+        plists = {job: os.path.join(self.agents, label + ".plist") for job, label in labels.items()}
+        for label, path in zip(labels.values(), plists.values()):
+            with open(path, "wb") as f:
+                plistlib.dump({"Label": label, "ProcessType": "Background"}, f)
+        self.host = RealHost(layout, origin_url="x", labels=labels, plists=plists, prod_check_cmd=[],
+                             base_urls=[], log=lambda line: None)
+        self.seen = []
+
+    def process_type(self, job):
+        with open(self.host.plists[job], "rb") as f:
+            return plistlib.load(f).get("ProcessType")
+
+    def fake_run(self, args, **_):
+        if args[0] == "plutil":
+            return subprocess.CompletedProcess(args, 0, stdout=self.host.labels["web"], stderr="")
+        self.seen.append((args[:2], self.process_type("web"), self.process_type("backend")))
+        return subprocess.CompletedProcess(args, 0, stdout="", stderr="")
+
+    def test_restart_web_aligns_before_bootstrap(self):
+        running = "\tpid = 10\n\tlast exit code = (never exited)\n"
+        with unittest.mock.patch("deploy_host.subprocess.run", side_effect=self.fake_run), \
+                unittest.mock.patch("deploy_host.time.sleep"), \
+                unittest.mock.patch.object(self.host, "_print", side_effect=[None, running, running]):
+            self.assertTrue(self.host.restart_web())
+        self.assertEqual(self.seen, [(["launchctl", "bootstrap"], "Standard", "Background")])
+        self.assertEqual(len(os.listdir(os.path.join(self.host.layout.backups_dir, "launchd"))), 1)
+
+    def test_restart_backend_aligns_before_the_script(self):
+        with unittest.mock.patch("deploy_host.subprocess.run", side_effect=self.fake_run):
+            self.assertTrue(self.host.restart_backend())
+        [(args, web, backend)] = self.seen
+        self.assertTrue(args[0].endswith("deploy-backend.sh"))
+        self.assertEqual((web, backend), ("Background", "Standard"))
+
+    def test_restart_continues_when_the_plist_cannot_be_aligned(self):
+        with open(self.host.plists["backend"], "wb") as f:
+            f.write(b"not a plist")
+        with unittest.mock.patch("deploy_host.subprocess.run", side_effect=lambda args, **_: (
+                self.seen.append(args), subprocess.CompletedProcess(args, 0))[1]):
+            self.assertTrue(self.host.restart_backend())
+        self.assertEqual(len(self.seen), 1)
 
 
 class DefaultDeadlineTest(unittest.TestCase):

@@ -3,8 +3,10 @@
 試験では deploy_fakes.FakeHost に差し替える。ここにあるのは外のコマンドを呼ぶ薄い層だけにする。
 """
 
+import contextlib
 import json
 import os
+import plistlib
 import re
 import shutil
 import subprocess
@@ -14,6 +16,13 @@ from deploy_ci import UNKNOWN, judge_runs
 
 REPO_SLUG = "j5ik2o/takt-dash"
 DEFAULT_LABELS = {"web": "com.ideoplus.taktdash-web", "backend": "com.ideoplus.taktdash-backend"}
+# launchd の plist で、反映のたびに揃える鍵（#576）。ほかの鍵には触らない。
+JOB_PLIST_KEYS = {
+    "backend": {"ProcessType": "Standard"},
+    "web": {"ProcessType": "Standard"},
+}
+PLIST_CHANGED = "changed"
+PLIST_UNCHANGED = "unchanged"
 
 
 def default_plists(labels, plist_dir=None):
@@ -138,6 +147,10 @@ class RealHost:
         return os.path.isfile(binary) and subprocess.run(
             ["codesign", "-v", binary], capture_output=True).returncode == 0
 
+    def _align_plist(self, job):
+        """揃えるのに失敗しても起こし直しは続ける（docs/design/issue-576.md §2.4）。"""
+        align_plist_keys(self.plists[job], self.labels[job], JOB_PLIST_KEYS[job],
+                         os.path.join(self.layout.backups_dir, "launchd"), self.log)
 
     def _service(self, job):
         return "gui/%d/%s" % (os.getuid(), self.labels[job])
@@ -159,6 +172,7 @@ class RealHost:
             subprocess.run(["launchctl", "bootout", self._service(job)], check=True)
 
     def restart_backend(self):
+        self._align_plist("backend")
         script = os.path.join(self.layout.app_link, "scripts", "deploy-backend.sh")
         r = subprocess.run([script, "--label", self.labels["backend"], "--plist", self.plists["backend"],
                             "--skip-build"])
@@ -166,6 +180,7 @@ class RealHost:
 
     def restart_web(self):
         """読み込み済みでもそうでなくても同じ結果になる起こし直し（§4.3）。kickstart -k は使わない。"""
+        self._align_plist("web")
         # bootout と pid の確かめはラベルで、bootstrap は plist の Label で動く。違えば別のジョブを扱うので、止めずにやめる。
         r = subprocess.run(["plutil", "-extract", "Label", "raw", "-o", "-", self.plists["web"]],
                            capture_output=True, text=True)
@@ -213,3 +228,63 @@ class RealHost:
 
     def sleep(self, seconds):
         time.sleep(seconds)
+
+
+def align_plist_keys(plist_path, label, keys, backup_dir, log):
+    """plist の keys の鍵だけを揃える（docs/design/issue-576.md §2.2）。何度流しても同じ結果になる。
+
+    揃えたら PLIST_CHANGED、すでに揃っていれば PLIST_UNCHANGED、失敗したら None を返し、plist は触る前のままにする。
+    ログにはラベル・鍵の名前・前と後の値だけを書く。ほかの鍵の値（環境変数を含む）は出さない。
+    """
+    temps = []
+    try:
+        with open(plist_path, "rb") as f:
+            raw = f.read()
+        fmt = plistlib.FMT_BINARY if raw.startswith(b"bplist00") else plistlib.FMT_XML
+        data = plistlib.loads(raw)
+        if not isinstance(data, dict):
+            log("警告: plist %s の形が辞書ではないので、鍵を揃えません" % plist_path)
+            return None
+        # 取り違えた別のジョブの plist を書き換えないよう、書く前に Label を照合する。
+        if data.get("Label") != label:
+            log("警告: plist %s の Label が %s ではないので、鍵を揃えません" % (plist_path, label))
+            return None
+        diffs = [(k, data.get(k), v) for k, v in keys.items() if data.get(k) != v]
+        if not diffs:
+            return PLIST_UNCHANGED
+        os.makedirs(backup_dir, mode=0o700, exist_ok=True)
+        backup = os.path.join(backup_dir, "%s-%s.plist" % (time.strftime("%Y%m%dT%H%M%SZ", time.gmtime()), label))
+        _replace_with(backup, raw, temps, lambda tmp: shutil.copystat(plist_path, tmp))  # copy2 と同じく権限と時刻も写す
+        for k, _, v in diffs:
+            data[k] = v
+        _replace_with(plist_path, plistlib.dumps(data, fmt=fmt, sort_keys=False), temps,
+                      lambda tmp: shutil.copymode(plist_path, tmp))
+    except Exception as e:  # 起こし直しを止めないため、どの失敗も警告にして続ける（§2.4）
+        log("警告: plist %s の鍵を揃えられませんでした（%s%s）。plist は触る前のままです" % (
+            plist_path, type(e).__name__, "、" + e.strerror if isinstance(e, OSError) and e.strerror else ""))
+        return None
+    finally:
+        for tmp in temps:
+            with contextlib.suppress(OSError):
+                os.remove(tmp)
+    for k, before, after in diffs:
+        log("%s の plist の %s を %s から %s に揃えました（退避 %s）" % (
+            label, k, "なし" if before is None else before, after, backup))
+    return PLIST_CHANGED
+
+
+def _replace_with(path, content, temps, finish):
+    """content を同じディレクトリの一時ファイルに書き、finish(一時ファイル) で権限などを合わせてから path と置き換える。
+
+    一時ファイルは書く前から 0600 で作る（plist には環境変数が入る）。名前を .plist で終わらせないのは、
+    途中で落ちて ~/Library/LaunchAgents に残ったときに、ログインで launchd が読み込まないようにするため。
+    """
+    directory, name = os.path.split(path)
+    tmp = os.path.join(directory, ".%s.tmp-%d" % (name, os.getpid()))
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    temps.append(tmp)
+    with os.fdopen(fd, "wb") as f:
+        f.write(content)
+    finish(tmp)
+    os.replace(tmp, path)
+    temps.remove(tmp)
