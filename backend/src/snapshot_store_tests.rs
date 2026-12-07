@@ -1,4 +1,4 @@
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{collections::BTreeMap, path::PathBuf, sync::Arc};
 
 use chrono::{DateTime, Utc};
 
@@ -9,6 +9,7 @@ use crate::{
     ConversationId, GoalId, InquiryId, MergeablePrStaleMinutes, PullRequestNumber, PullRequestState,
     RegistrationRevision, RunSlug, ScreenReadLanes, ServerHost, SilentMinutes, StaleMinutes, TaskName,
   },
+  mcp::tools::read_keys::{FileKey, GoalsKeyRecord, TasksKeyRecord},
   model::{
     ExecutionStatus, GoalEntry, GoalStatus, InquiryEntry, InquiryKind, InquiryRecipient, NotificationEntry,
     PendingDecisionFilter, PreviewText, ProjectSnapshot, ProposalSource, RegistrationProposalEntry, ReportEntry,
@@ -16,6 +17,10 @@ use crate::{
   },
   store::{ConfirmedPullRequest, FinishRequest, GoalTermination, StateStore},
 };
+
+fn file_key() -> FileKey {
+  FileKey { dev: 1, ino: 2, size: 3, mtime_ns: 4, ctime_ns: 5 }
+}
 
 fn ts(text: &str) -> DateTime<Utc> {
   DateTime::parse_from_rfc3339(text).expect("時刻を解析できます").with_timezone(&Utc)
@@ -60,8 +65,20 @@ fn sample_config(sqlite_path: PathBuf, host: ServerHost) -> Config {
 fn sample_snapshot() -> ProjectSnapshot {
   let goal_open = GoalId::try_from("goal-open").unwrap();
   let goal_requested = GoalId::try_from("goal-requested").unwrap();
-  let mut terminal_reads = TerminalReads::default();
-  terminal_reads.questions.insert(goal_open.clone());
+  let terminal_reads = TerminalReads {
+    questions:           [goal_open.clone(), goal_requested.clone()].into_iter().collect(),
+    notifications:       [goal_open.clone()].into_iter().collect(),
+    notification_counts: [(goal_open.clone(), 1), (goal_requested.clone(), 0)].into_iter().collect(),
+    tasks_key:           Some(TasksKeyRecord {
+      key:     file_key(),
+      settled: true,
+      content: Arc::from(&b"tasks: []"[..]),
+    }),
+    goals_key:           Some(GoalsKeyRecord {
+      keys:      [("goal-open".to_owned(), Some(file_key()))].into_iter().collect(),
+      unsettled: BTreeMap::new(),
+    }),
+  };
   ProjectSnapshot {
     goals: vec![
       GoalEntry {
@@ -100,16 +117,28 @@ fn sample_snapshot() -> ProjectSnapshot {
       current_step:    Some("implement".to_owned()),
       merge_task:      false,
     }],
-    inquiries: vec![InquiryEntry {
-      inquiry_id: InquiryId::try_from("inq-1").unwrap(),
-      goal_id:    Some(goal_open.clone()),
-      kind:       InquiryKind::Question,
-      recipient:  InquiryRecipient::Human,
-      body:       PreviewText { text: "確認してください".to_owned(), truncated: true },
-      options:    vec!["はい".to_owned(), "いいえ".to_owned()],
-      answered:   false,
-      created_at: ts("2026-12-01T10:10:00Z"),
-    }],
+    inquiries: vec![
+      InquiryEntry {
+        inquiry_id: InquiryId::try_from("inq-1").unwrap(),
+        goal_id:    Some(goal_open.clone()),
+        kind:       InquiryKind::Question,
+        recipient:  InquiryRecipient::Human,
+        body:       PreviewText { text: "確認してください".to_owned(), truncated: true },
+        options:    vec!["はい".to_owned(), "いいえ".to_owned()],
+        answered:   false,
+        created_at: ts("2026-12-01T10:10:00Z"),
+      },
+      InquiryEntry {
+        inquiry_id: InquiryId::try_from("inq-2").unwrap(),
+        goal_id:    Some(goal_requested.clone()),
+        kind:       InquiryKind::Question,
+        recipient:  InquiryRecipient::Human,
+        body:       PreviewText { text: "回答済みの質問".to_owned(), truncated: false },
+        options:    Vec::new(),
+        answered:   true,
+        created_at: ts("2026-12-01T09:10:00Z"),
+      },
+    ],
     runs: vec![RunEntry {
       run_slug:                "run-181".to_owned(),
       session_id:              "sess-1".to_owned(),
@@ -215,7 +244,20 @@ fn round_trip_saves_and_restores_without_secrets_and_prevents_finish_request_gho
   assert_eq!(view.restored_saved_at, Some(ts("2026-12-01T10:12:01Z")));
   let restored_snap = view.snapshot.as_ref().expect("スナップショットが復元されます");
   assert!(restored_snap.proposals.is_empty(), "proposals は永続化しない");
-  assert_eq!(restored_snap.terminal_reads, TerminalReads::default(), "terminal_reads は空で復元");
+  assert_eq!(
+    restored_snap.terminal_reads,
+    TerminalReads {
+      questions: [GoalId::try_from("goal-requested").unwrap()].into_iter().collect(),
+      notification_counts: [
+        (GoalId::try_from("goal-open").unwrap(), 1),
+        (GoalId::try_from("goal-requested").unwrap(), 0)
+      ]
+      .into_iter()
+      .collect(),
+      ..TerminalReads::default()
+    },
+    "質問と件数の記録は戻り、通知の記録と鍵は空で戻る。未回答の質問を持つ goal-open は質問の記録から外れる"
+  );
   assert_eq!(restored_snap.goals.len(), 2);
   assert_eq!(restored_snap.runs.len(), 1);
 
@@ -368,4 +410,102 @@ fn delete_project_snapshot_scoped_preserves_other_server_and_scope() {
     stmt.query_map([], |row| row.get(0)).unwrap().map(|r| r.unwrap()).collect()
   });
   assert_eq!(remaining, vec!["server-b".to_owned()], "他サーバーの同名プロジェクト行は保持されます");
+}
+
+/// sample_snapshot を保存し、行の terminal_reads だけを `terminal_reads` に差し替えてから復元する。
+/// `None` は欄そのものを消す（#576 より前の版が書いた行）。行が捨てられたら（`Unread`）落とす。
+fn restore_with_terminal_reads(terminal_reads: Option<serde_json::Value>) -> ProjectSnapshot {
+  let dir = tempfile::tempdir().unwrap();
+  let db_path = dir.path().join("taktdash.sqlite");
+  let config = sample_config(db_path.clone(), ServerHost::Local);
+  let activity = ActivityStore::open(&db_path).unwrap();
+  let host_key = config.host_for_project(&config.projects[0]).generation_key();
+  let meta = SnapshotMeta::for_project(&config.projects[0], &host_key, "scope-a");
+  save_project_snapshot(
+    &activity,
+    &meta,
+    &sample_snapshot(),
+    None,
+    ts("2026-12-01T10:12:00Z"),
+    ts("2026-12-01T10:12:01Z"),
+  )
+  .unwrap();
+  let raw: String = activity.with_reader_conn(|conn| {
+    conn.query_row("SELECT snapshot_json FROM project_snapshots", [], |row| row.get(0)).unwrap()
+  });
+  let mut row: serde_json::Value = serde_json::from_str(&raw).unwrap();
+  let object = row.as_object_mut().unwrap();
+  match terminal_reads {
+    | Some(value) => object.insert("terminal_reads".to_owned(), value),
+    | None => object.remove("terminal_reads"),
+  };
+  activity.with_writer(|conn| {
+    conn.execute("UPDATE project_snapshots SET snapshot_json = ?1", [row.to_string()]).unwrap();
+  });
+  let store = StateStore::new(config.server_meta.clone(), config.projects.clone(), config.thresholds);
+  assert_eq!(restore_into_state_store(&activity, &store, &config, "scope-a"), 1, "行は捨てられず復元される");
+  store.project_views()[0].snapshot.clone().unwrap()
+}
+
+fn assert_other_fields_restored(snapshot: &ProjectSnapshot) {
+  assert_eq!(snapshot.goals.len(), 2);
+  assert_eq!(snapshot.tasks.len(), 1);
+  assert_eq!(snapshot.inquiries.len(), 2);
+  assert_eq!(snapshot.runs.len(), 1);
+  assert_eq!(snapshot.notifications.len(), 1);
+}
+
+#[test]
+fn row_without_terminal_reads_restores_default_record() {
+  let snapshot = restore_with_terminal_reads(None);
+  assert_eq!(snapshot.terminal_reads, TerminalReads::default());
+  assert_other_fields_restored(&snapshot);
+}
+
+#[test]
+fn unusable_terminal_reads_empty_only_the_record() {
+  let cases = [
+    ("版が違う", serde_json::json!({"reads_version": 2, "questions": ["goal-requested"], "notification_counts": {}})),
+    ("版が無い", serde_json::json!({"questions": ["goal-requested"], "notification_counts": {}})),
+    (
+      "版が数でない",
+      serde_json::json!({"reads_version": "1", "questions": ["goal-requested"], "notification_counts": {}}),
+    ),
+    ("版が違い形も違う", serde_json::json!({"reads_version": 2, "questions": {"x": 1}})),
+    ("質問が数", serde_json::json!({"reads_version": 1, "questions": 1, "notification_counts": {}})),
+    ("件数が負数", serde_json::json!({"reads_version": 1, "questions": [], "notification_counts": {"goal-open": -1}})),
+    (
+      "件数が文字列",
+      serde_json::json!({"reads_version": 1, "questions": [], "notification_counts": {"goal-open": "1"}}),
+    ),
+    (
+      "質問の ID が読めない",
+      serde_json::json!({"reads_version": 1, "questions": ["goal-requested", ""], "notification_counts": {}}),
+    ),
+    (
+      "件数の ID が読めない",
+      serde_json::json!({"reads_version": 1, "questions": ["goal-requested"], "notification_counts": {"": 1}}),
+    ),
+    ("記録が配列", serde_json::json!([1, 2])),
+    ("記録が null", serde_json::Value::Null),
+  ];
+  for (label, value) in cases {
+    let snapshot = restore_with_terminal_reads(Some(value));
+    assert_eq!(snapshot.terminal_reads, TerminalReads::default(), "{label}: 記録だけ空で戻る");
+    assert_other_fields_restored(&snapshot);
+  }
+}
+
+#[test]
+fn current_version_record_restores_except_goals_with_unanswered_questions() {
+  let snapshot = restore_with_terminal_reads(Some(serde_json::json!({
+    "reads_version": 1,
+    "questions": ["goal-open", "goal-requested", "goal-without-questions"],
+    "notification_counts": {"goal-open": 3},
+  })));
+  let questions: Vec<&str> = snapshot.terminal_reads.questions.iter().map(GoalId::as_str).collect();
+  assert_eq!(questions, ["goal-requested", "goal-without-questions"], "未回答の質問を持つ goal-open だけ外れる");
+  assert_eq!(snapshot.terminal_reads.notification_counts.get(&GoalId::try_from("goal-open").unwrap()), Some(&3));
+  assert!(snapshot.terminal_reads.notifications.is_empty());
+  assert_other_fields_restored(&snapshot);
 }

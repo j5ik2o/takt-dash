@@ -105,7 +105,8 @@ CREATE TABLE IF NOT EXISTS project_snapshots (
 | **保存しない** | 認証情報・環境変数（HTTP `authorization`、`stdio.env`、`ActivityAuthority::fingerprint`） | 秘密情報のディスク出力禁止（`authority.rs` と同一原則）。 |
 | **保存しない** | 接続先・パス情報（MCP URL、起動コマンド・引数、`project.cwd`、`ProposalSource`） | 環境依存・機微パスを永続化しない。 |
 | **保存しない** | `proposals`（ゴール登録承認待ち） | `RegistrationProposalEntry` が `ProposalSource { connection, cwd }` と `repository_directory` を保持し、承認/却下は接続先一致を要求するため。復元時は空とし、初回読み取り成功で最新を取得する。 |
-| **保存しない** | `terminal_reads`（`tasks_key` / `goals_key` 等）、`workflow_progress`、`RunLogHandles`、`workflows_cache`、`McpClientRegistry`、`WriteLedger` | プロセス固有の一時ハンドル・導出キャッシュ。再起動後の初回読み取りは必ず `ReadScope::Full` で検証・再構築する。 |
+| **保存する** | `terminal_reads` のうち `questions`・`notification_counts`（#576。`reads_version` と一緒に、形を決めない JSON の値として持つ） | 再起動の後の最初の周期も、終わって状態の変わらないゴールの質問と、件数が記録と同じゴールの通知を省けるようにする（`docs/design/issue-576.md` §4）。版が今と違う記録や読めない記録は、行を捨てずに記録だけを空にする。未回答の質問を持つゴールは、復元のときに `questions` から外す。 |
+| **保存しない** | `terminal_reads` のうち `notifications`・`tasks_key`・`goals_key`、`workflow_progress`、`RunLogHandles`、`workflows_cache`、`McpClientRegistry`、`WriteLedger` | プロセス固有の一時ハンドル・導出キャッシュ。再起動後の初回読み取りは必ず `ReadScope::Full` で検証・再構築する。 |
 | **保存しない** | `connection_state`、`consecutive_failures`、`unresponsive_since`、`FinishRequest::Failed(reason)` | 再起動後の接続状態・失敗理由の再評価は新プロセスで行う。 |
 
 ---
@@ -143,7 +144,7 @@ CREATE TABLE IF NOT EXISTS project_snapshots (
 3. **`Poller.previous` との分離（出来事の重複・誤発火防止）**：
    - 復元したスナップショットは `StateStore` のスロット（表示・投影用）のみに載せ、**`Poller.previous` は起動時空のまま**にする。
    - これにより、`events.rs` の現行契約（起動直後の初回読み取りは基準化のみとし、停止期間中の古い変化を現在時刻の出来事として大量誤発火させない）と、`poller_cycle.rs` の初回 `ReadScope::Full` 強制（`prev.is_none()`）をそのまま維持できる。
-   - なお、`terminal_reads` は復元時に空とするため、`poller_cycle.rs:167` の `read_baseline` が古い `tasks_key`/`goals_key` を誤用することはない。
+   - なお、`terminal_reads` のうち `questions`・`notification_counts` は保存して戻し、`notifications`・`tasks_key`・`goals_key` は保存せず空で戻す（#576。`docs/design/issue-576.md` §4.3・§4.5）。そのため、`poller_cycle.rs:167` の `read_baseline` が古い `tasks_key`/`goals_key` を誤用することはない。
 
 ### 4.3 `ProjectSlot` → `ProjectView` → proto / `StoreSignature` の伝播と状態遷移
 

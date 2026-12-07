@@ -1827,3 +1827,133 @@ async fn idle_interval_applies_only_when_all_projects_have_no_active_tasks_and_n
   fixture.cycle(&mut poller, 12).await;
   assert_eq!(poller.wait_interval(), Duration::from_secs(300));
 }
+
+fn done(id: &str) -> Value {
+  let mut goal = goal(id);
+  goal["status"] = json!("completed");
+  goal
+}
+
+fn answered_question() -> Value {
+  let mut question = question();
+  question["status"] = json!("answered");
+  question
+}
+
+/// 2 つの終わったゴール（g1・g2）。通知と質問を読み、一覧に件数を載せる。
+fn terminal_state() -> Value {
+  let mut state = state();
+  state["goals"] = json!([done("g1"), done("g2")]);
+  state["listNotificationCount"] = json!(true);
+  state["notifications"] = json!({"g1":[notice("n1")]});
+  state["goalQuestions"] = json!({"g1":[answered_question()]});
+  state
+}
+
+/// 保存のあとの再起動：poller を止め、同じ SQLite から新しい状態ストアへ復元する。
+async fn restart(fixture: &mut Fixture, mut poller: Poller) -> Poller {
+  poller.shutdown().await;
+  let cfg = takt_dash_backend::config::load_config(&fixture.config).unwrap();
+  let store = std::sync::Arc::new(takt_dash_backend::store::StateStore::new(
+    cfg.server_meta.clone(),
+    cfg.projects.clone(),
+    cfg.thresholds,
+  ));
+  let scope = takt_dash_backend::authority::ActivityAuthority::scope_for(&cfg);
+  assert_eq!(takt_dash_backend::snapshot_store::restore_into_state_store(&fixture.activity, &store, &cfg, &scope), 1);
+  fixture.store = store;
+  fixture.registry = takt_dash_backend::mcp::McpClientRegistry::new();
+  fixture.poller(false)
+}
+
+fn goal_ids(calls: &[Value], tool: &str) -> Vec<String> {
+  calls.iter().filter(|c| c["name"] == tool).map(|c| c["arguments"]["goalId"].as_str().unwrap().to_owned()).collect()
+}
+
+fn ids<'a>(set: impl IntoIterator<Item = &'a takt_dash_backend::domain::GoalId>) -> Vec<&'a str> {
+  set.into_iter().map(|id| id.as_str()).collect()
+}
+
+/// 再起動の前に 1 周期を採用して保存し、再起動して最初の周期の呼び出しを返す。
+async fn first_cycle_after_restart(state: &mut Value, while_stopped: impl FnOnce(&mut Value)) -> (Fixture, Vec<Value>) {
+  let mut fixture = Fixture::new(state);
+  fixture.guard.take();
+  let mut poller = fixture.poller(false);
+  fixture.cycle(&mut poller, 0).await;
+  while_stopped(state);
+  fixture.save(state);
+  let mut poller = restart(&mut fixture, poller).await;
+  let calls = fixture.cycle(&mut poller, 1).await;
+  poller.shutdown().await;
+  (fixture, calls)
+}
+
+#[tokio::test]
+async fn restart_skips_unchanged_terminal_goals_like_a_normal_cycle() {
+  let mut state = terminal_state();
+  let (fixture, calls) = first_cycle_after_restart(&mut state, |_| {}).await;
+  assert_eq!(goal_ids(&calls, QUESTIONS), Vec::<String>::new(), "状態の変わらない終わったゴールの質問は読まない");
+  assert_eq!(goal_ids(&calls, NOTICES), Vec::<String>::new(), "件数が記録と同じ終わったゴールの通知は読まない");
+  let snapshot = fixture.snapshot();
+  assert_eq!(ids(&snapshot.terminal_reads.notifications), ["g1", "g2"], "省いたゴールが通知の記録に戻る");
+  assert_eq!(snapshot.notifications.len(), 1, "復元した通知を引き継ぐ");
+  assert_eq!(snapshot.inquiries.len(), 1, "復元した質問を引き継ぐ");
+}
+
+#[tokio::test]
+async fn restart_reads_only_terminal_goal_whose_notification_count_grew() {
+  let mut state = terminal_state();
+  let (fixture, calls) = first_cycle_after_restart(&mut state, |state| {
+    state["notifications"]["g2"] = json!([notice("n2")]);
+  })
+  .await;
+  assert_eq!(goal_ids(&calls, NOTICES), ["g2"], "止まっていた間に件数が増えたゴールだけ通知を読み直す");
+  assert_eq!(goal_ids(&calls, QUESTIONS), Vec::<String>::new());
+  assert_eq!(fixture.snapshot().notifications.len(), 2);
+}
+
+#[tokio::test]
+async fn restart_reads_notifications_when_list_has_no_count() {
+  let mut state = terminal_state();
+  let (_fixture, calls) = first_cycle_after_restart(&mut state, |state| {
+    state["listNotificationCount"] = json!(false);
+  })
+  .await;
+  assert_eq!(goal_ids(&calls, NOTICES), ["g1", "g2"], "件数で確かめられないゴールは通知を読み直す");
+  assert_eq!(goal_ids(&calls, QUESTIONS), Vec::<String>::new());
+}
+
+/// g1 に未回答の質問がある間に保存し、`answer_after_restart` に応じて再起動の前か後に回答する。
+async fn assert_answered_goal_is_read_after_restart(answer_after_restart: bool) {
+  let mut state = terminal_state();
+  state["goalQuestions"] = json!({"g1":[question()]});
+  let mut fixture = Fixture::new(&state);
+  fixture.guard.take();
+  let mut poller = fixture.poller(false);
+  fixture.cycle(&mut poller, 0).await;
+  assert!(!fixture.snapshot().inquiries[0].answered);
+  let g1 = takt_dash_backend::domain::GoalId::try_from("g1").unwrap();
+  state["goalQuestions"] = json!({"g1":[answered_question()]});
+  fixture.save(&state);
+  if !answer_after_restart {
+    fixture.store.invalidate_goal_questions("project", g1.clone());
+  }
+  let mut poller = restart(&mut fixture, poller).await;
+  if answer_after_restart {
+    fixture.store.invalidate_goal_questions("project", g1);
+  }
+  let calls = fixture.cycle(&mut poller, 1).await;
+  poller.shutdown().await;
+  assert_eq!(goal_ids(&calls, QUESTIONS), ["g1"], "回答したゴールの質問だけを読み直す");
+  assert!(fixture.snapshot().inquiries[0].answered, "回答済みとして見せる");
+}
+
+#[tokio::test]
+async fn answer_before_save_then_restart_reads_the_goal_questions() {
+  assert_answered_goal_is_read_after_restart(false).await;
+}
+
+#[tokio::test]
+async fn answer_after_restart_before_first_cycle_reads_the_goal_questions() {
+  assert_answered_goal_is_read_after_restart(true).await;
+}
