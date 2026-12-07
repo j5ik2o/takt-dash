@@ -36,7 +36,8 @@ def control_backup(host, old_dir, now, extra_files=()):
     return dest
 
 
-def migrate(layout, host, sha, old_dir=None, deadline_sec=300, interval_sec=30, extra_backup_files=(), log=print):
+def migrate(layout, host, sha, old_dir=None, deadline_sec=300, interval_sec=30, extra_backup_files=(), log=print,
+            jobs=None):
     """移行する。合格すれば状態ファイルを current = 40 桁の SHA で作り True を返す。落ちたら元へ戻して False を返す。"""
     old_dir = os.path.abspath(old_dir or layout.app_link)
     pre = old_dir + ".pre-302"
@@ -77,7 +78,7 @@ def migrate(layout, host, sha, old_dir=None, deadline_sec=300, interval_sec=30, 
             host.bootout(job)
         if switch_to_release(layout, host, plan, log):
             # 状態ファイルを書けたときだけ、移行を確定する。
-            save_state(layout.state_file, State(phase="Idle", current=sha, verified=[sha]))
+            save_state(layout.state_file, State(phase="Idle", current=sha, verified=[sha], jobs=jobs or {}))
             log("移行しました: %s（前の配置先は %s）" % (sha, pre))
             return True
     except Exception as e:

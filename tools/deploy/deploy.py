@@ -92,10 +92,20 @@ def command(args, layout, host, report):
     if args.command in ("run", "resolve", "migrate") and not args.base_url:
         report("--base-url を少なくとも1つ渡してください（127.0.0.1・LAN の IP・VPN の IP）")
         return 3
+    jobs = {"labels": dict(host.labels), "plists": dict(host.plists)}
     if args.command == "migrate":
         return 0 if migrate(layout, host, args.sha, deadline_sec=args.deadline, interval_sec=args.interval,
-                            extra_backup_files=list(host.plists.values()), log=report) else 3
+                            extra_backup_files=list(host.plists.values()), log=report, jobs=jobs) else 3
     state = load_state(layout.state_file)
+    if args.command in ("run", "resolve"):
+        if state.jobs and state.jobs != jobs:
+            # 別のジョブ（staging と本番など）へ取り違えて再開すると、違うジョブを止めて違う DB を退避する。
+            report("状態ファイルのジョブ %s と、引数のジョブ %s が違います。ラベルと plist の置き場を合わせてください"
+                   % (state.jobs.get("labels"), jobs["labels"]))
+            return 3
+        if not state.jobs:
+            state.jobs = jobs
+            save_state(layout.state_file, state)
     if args.command == "status":
         print("段: %s、current: %s、previous: %s、候補: %s、戻した版: %s" % (
             state.phase, state.current, state.previous or "-", state.cand or "-", ", ".join(state.rejected) or "-"))

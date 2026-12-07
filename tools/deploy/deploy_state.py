@@ -101,6 +101,8 @@ class State:
     backup_dir: str = ""
     deadline: float = 0.0
     restored: bool = False
+    # 対象のジョブ（launchd のラベルと plist）。再開のときに、引数が別のジョブを指していないかを照らす。
+    jobs: dict = field(default_factory=dict)
 
     def validate(self):
         """段ごとに、その段の手順が使う SHA と退避の場所がそろっていることを確かめる。"""

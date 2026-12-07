@@ -560,6 +560,16 @@ class CommandTest(WorldTest):
         default = make_host(self.args("status"), self.layout, self.logs.append)
         self.assertEqual(default.labels["backend"], "com.ideoplus.taktdash-backend")
 
+    def test_resume_with_other_jobs_is_refused(self):
+        args = self.args("--base-url", "http://127.0.0.1:3000", "run")
+        self.assertEqual(command(args, self.layout, self.host, self.logs.append), 0)
+        stored = load_state(self.layout.state_file).jobs
+        self.assertEqual(stored["labels"], {"web": "fake.web", "backend": "fake.backend"})
+        self.host.labels = {"web": "com.ideoplus.taktdash-web", "backend": "com.ideoplus.taktdash-backend"}
+        self.host.ci[self.c[1]] = SUCCESS
+        self.assertEqual(command(args, self.layout, self.host, self.logs.append), 3)
+        self.assertNotIn("bootout", self.host.calls)
+
     def test_run_without_base_url_needs_human(self):
         self.assertEqual(command(self.args("run"), self.layout, self.host, self.logs.append), 3)
         self.assertEqual(command(self.args("migrate", "--sha", self.c[1]), self.layout, self.host,
