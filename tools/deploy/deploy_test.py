@@ -560,6 +560,19 @@ class CommandTest(WorldTest):
         default = make_host(self.args("status"), self.layout, self.logs.append)
         self.assertEqual(default.labels["backend"], "com.ideoplus.taktdash-backend")
 
+    def test_plist_dir_is_made_absolute_and_missing_plists_are_refused(self):
+        from deploy import make_host
+        cwd = os.getcwd()
+        self.addCleanup(os.chdir, cwd)
+        os.chdir(self.tmp)
+        host = make_host(self.args("--plist-dir", "agents", "status"), self.layout, self.logs.append)
+        self.assertEqual(host.plists["web"], os.path.join(os.path.realpath(self.tmp), "agents",
+                                                          "com.ideoplus.taktdash-web.plist"))
+        self.host.plists = {"web": os.path.join(self.tmp, "none.plist")}
+        args = self.args("--base-url", "http://127.0.0.1:3000", "run")
+        self.assertEqual(command(args, self.layout, self.host, self.logs.append), 3)
+        self.assertNotIn("bootout", self.host.calls)
+
     def test_resume_with_other_jobs_is_refused(self):
         args = self.args("--base-url", "http://127.0.0.1:3000", "run")
         self.assertEqual(command(args, self.layout, self.host, self.logs.append), 0)

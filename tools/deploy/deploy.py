@@ -62,7 +62,7 @@ def parse_args(argv):
 
 def make_host(args, layout, log):
     labels = {"backend": args.label_backend, "web": args.label_web}
-    return RealHost(layout, origin_url=args.origin, labels=labels, plists=default_plists(labels, args.plist_dir),
+    return RealHost(layout, origin_url=args.origin, labels=labels, plists=default_plists(labels, os.path.abspath(os.path.expanduser(args.plist_dir))),
                     prod_check_cmd=[sys.executable, args.prod_check], base_urls=args.base_url,
                     wrap=shlex.split(args.wrap), log=log)
 
@@ -102,6 +102,10 @@ def command(args, layout, host, report):
             # 別のジョブ（staging と本番など）へ取り違えて再開すると、違うジョブを止めて違う DB を退避する。
             report("状態ファイルのジョブ %s と、引数のジョブ %s が違います。ラベルと plist の置き場を合わせてください"
                    % (state.jobs.get("labels"), jobs["labels"]))
+            return 3
+        missing = [p for p in jobs["plists"].values() if not os.path.isfile(p)]
+        if missing:
+            report("plist がありません: %s" % "、".join(missing))
             return 3
         if not state.jobs:
             state.jobs = jobs
