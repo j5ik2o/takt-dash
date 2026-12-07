@@ -148,13 +148,14 @@ GET /repos/j5ik2o/takt-dash/actions/runs/<run の id>/attempts/<試行の番号>
     deploy-state.json       # 状態ファイル（§7.1）
     lock/                   # 排他（§7.2）
     backups/<UTC>-<SHA>/    # 切り替えの前の DB の退避（§4.3）
+    backups/launchd/<UTC>-<ラベル>.plist  # plist の鍵を揃える前の退避（§4.3、#576）
     reports/<UTC>.md        # 反映ごとの報告
 ~/local/takt-dash-app -> ~/local/takt-dash-releases/releases/<SHA>   # 付け替えるリンク
 ```
 
 付け替えるリンクを、いまの配置先と同じパス `~/local/takt-dash-app` にします。こうすると、次のものを変えずに済みます。
 
-- launchd の plist の `ProgramArguments`・`WorkingDirectory`・ログのパス。plist を書き換えないので、移行（§10）のときに plist の差分が出ない。
+- launchd の plist の `ProgramArguments`・`WorkingDirectory`・ログのパス・環境変数。plist は、`tools/deploy/deploy_host.py` の `JOB_PLIST_KEYS` の鍵（いまは `ProcessType`）だけを起こし直しの前に揃え（§4.3、#576。設計は `docs/design/issue-576.md` §2）、ほかの鍵は書き換えない。そのため、移行（§10）のときに出る plist の差分は `JOB_PLIST_KEYS` の鍵だけになる。
 - `scripts/deploy-backend.sh` の、plist の実行ファイルとチェックアウトのバイナリの照合。スクリプトを `~/local/takt-dash-app/scripts/deploy-backend.sh` として呼ぶと、`pwd` はリンクのパスを返す。
 - prod-check の既定の展開先 `/Users/j5ik2o/local/takt-dash-app`。
 
@@ -197,6 +198,7 @@ build のどこかで落ちたら、そのディレクトリを捨てて終わ�
 
 ジョブの起こし直しは、ジョブがいま読み込まれていてもいなくても、同じ結果になるように作ります。手順の途中で落ちて流し直したときに、読み込み済みのジョブへの `bootstrap` が失敗して先へ進めなくなることを防ぐためです。
 
+0. plist の `JOB_PLIST_KEYS` の鍵（いまは `ProcessType = Standard`）を揃える（#576。`align_plist_keys`）。plist の `Label` がジョブのラベルと違えば書かない。揃っていれば何もしない。違えば、揃える前の plist を `state/backups/launchd/<UTC>-<ラベル>.plist` へ退避してから、鍵だけを書き換えて置き換える。揃えられなくても警告を報告に書いて 1 へ進む（plist は触る前のまま）。揃えた値は 2 の `bootstrap` で効く。版の戻し（§6.1）でも同じ手順を通るので、戻しで plist は戻らない。
 1. `launchctl print gui/<uid>/<ラベル>` でジョブが読み込まれていれば、`launchctl bootout` で止める。
 2. `launchctl bootstrap gui/<uid> <plist>` で読み直す。失敗したら 1 秒おいて 10 回まで繰り返す。
 3. 3 秒のあいだ、最初の pid のまま動き続け、`last exit code` が `(never exited)` であることを確かめる。
