@@ -468,5 +468,95 @@ class ExpectCommitTest(unittest.TestCase):
         self.assertEqual(rc, 0)
 
 
+START_LINE = "2026-12-07T05:46:30.000000Z  INFO takt_dash_backend: gRPC サーバーを起動します addr=0.0.0.0:50051"
+
+
+def cycle_line(kind, minute, simple=False):
+    """サイクルの行を1つ作る。S は成功、F は道具の時間切れで落ちたサイクル、P は道具を呼べなかったサイクル。"""
+    failed = 0 if kind == "S" else 3
+    calls = 0 if kind == "P" else 40
+    timeouts = 3 if kind == "F" else 0
+    stamp = "2026-12-07T05:%02d:00.000000Z  INFO takt_dash_backend: 定期読み取りの1サイクルを終えました。 " % minute
+    if simple:
+        return stamp + "projects_read=%d projects_failed=%d events_recorded=0" % (20 - failed, failed)
+    return stamp + (
+        "cycle_ms=1000 projects=20 projects_read=%d projects_failed=%d events_recorded=0 "
+        "tool_calls=%d tool_failures=%d tool_timeouts=%d tools=list_tasks(calls=%d, failures=0, timeouts=%d)"
+    ) % (20 - failed, failed, calls, timeouts, timeouts, calls, timeouts)
+
+
+class CheckCyclesTest(unittest.TestCase):
+    """読み取りサイクルの検査は、起動後の最初の成功より前の失敗を数えない（docs/design/issue-573.md §4）。"""
+
+    def setUp(self):
+        self.tmp = tempfile.mkdtemp(prefix="prod-check-cycles-")
+        self.addCleanup(shutil.rmtree, self.tmp)
+        os.makedirs(os.path.join(self.tmp, "data"))
+
+    def check(self, kinds, simple=False, before=""):
+        lines = []
+        if before:
+            lines.append(START_LINE)
+            lines.extend(cycle_line(k, 40 + i) for i, k in enumerate(before))
+        lines.append(START_LINE)
+        lines.extend(cycle_line(k, 47 + i, simple) for i, k in enumerate(kinds))
+        Path(self.tmp, "data", "backend-launchd.err.log").write_text("\n".join(lines) + "\n")
+        result, cycles = prod_check.check_cycles(self.tmp)
+        return result, cycles
+
+    def test_leading_failures_before_the_first_success_are_not_counted(self):
+        result, cycles = self.check("FFSSS")
+        self.assertEqual(result.status, PASS, result.detail)
+        self.assertIn("起動直後の失敗 2 件", result.detail)
+        self.assertIn("3 サイクル中 3 件が成功（100%）", result.detail)
+        self.assertEqual(len(cycles), 5)
+
+    def test_two_failures_then_two_successes_is_unknown(self):
+        result, _ = self.check("FFSS")
+        self.assertEqual(result.status, UNKNOWN, result.detail)
+
+    def test_never_succeeding_is_judged_on_all_cycles(self):
+        result, _ = self.check("FFFFF")
+        self.assertEqual(result.status, FAIL, result.detail)
+        self.assertNotIn("起動直後の失敗", result.detail)
+
+    def test_never_succeeding_with_fewer_than_three_cycles_is_unknown(self):
+        result, _ = self.check("FF")
+        self.assertEqual(result.status, UNKNOWN, result.detail)
+
+    def test_nothing_is_dropped_when_the_first_cycle_succeeds(self):
+        result, _ = self.check("SFFSS")
+        self.assertEqual(result.status, FAIL, result.detail)
+        self.assertIn("5 サイクル中 3 件が成功（60%）", result.detail)
+
+    def test_failures_after_the_first_success_are_counted(self):
+        result, _ = self.check("FSFSS")
+        self.assertEqual(result.status, FAIL, result.detail)
+        self.assertIn("4 サイクル中 3 件が成功（75%）", result.detail)
+
+    def test_leading_spawn_failure_is_not_counted(self):
+        result, _ = self.check("PSSS")
+        self.assertEqual(result.status, PASS, result.detail)
+
+    def test_spawn_failure_after_a_success_still_fails(self):
+        result, _ = self.check("SSSP")
+        self.assertEqual(result.status, FAIL, result.detail)
+        self.assertIn("起動・初期化の失敗が残っています", result.detail)
+
+    def test_never_succeeding_spawn_failures_fail(self):
+        result, _ = self.check("PPP")
+        self.assertEqual(result.status, FAIL, result.detail)
+
+    def test_leading_failures_are_dropped_for_lines_without_metrics(self):
+        result, _ = self.check("FFSSS", simple=True)
+        self.assertEqual(result.status, PASS, result.detail)
+        self.assertIn("起動直後の失敗 2 件", result.detail)
+
+    def test_failures_before_the_last_restart_are_ignored(self):
+        result, _ = self.check("SSS", before="FFFF")
+        self.assertEqual(result.status, PASS, result.detail)
+        self.assertNotIn("起動直後の失敗", result.detail)
+
+
 if __name__ == "__main__":
     unittest.main()

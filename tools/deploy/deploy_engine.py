@@ -14,6 +14,10 @@ import time
 from deploy_ci import record_versions_compatible, select_candidate
 from deploy_state import AUTHORITY_NAME, CONFIG_NAME, DB_NAMES, DB_SIDECARS, save_state
 
+# 後の確認（と戻したあとの確認）の期限の既定（秒）。起動直後の失敗を除いても、合格には最初の成功から
+# 3 サイクル要る。本番の約 90 秒の間隔で先頭の失敗 3〜5 件まで耐える値にする（docs/design/issue-573.md §4.3）。
+DEFAULT_DEADLINE_SEC = 900
+
 JOBS_STOP_ORDER = ("web", "backend")
 JOBS_START_ORDER = ("backend", "web")
 
@@ -73,7 +77,7 @@ def wait_until_pass(host, sha, deadline, interval):
 
 
 class Engine:
-    def __init__(self, layout, host, state, deadline_sec=300, interval_sec=30, require_tip=False, log=print):
+    def __init__(self, layout, host, state, deadline_sec=DEFAULT_DEADLINE_SEC, interval_sec=30, require_tip=False, log=print):
         self.layout = layout
         self.host = host
         self.state = state
