@@ -21,7 +21,7 @@
 
 | 穴 | 一次資料で分かった原因 | 推奨 |
 | --- | --- | --- |
-| 1. bootout の競合 | `launchctl bootout` は、ジョブが終わるのを待たずに戻る。止まりかけのジョブを「動いている」と見た `on_Stopped` が `Ready` へ戻し、止めと退避を 1 秒に約 20 回繰り返した。最後に、`print` と `bootout` の間にジョブが消えて `bootout` が 3（No such process）を返し、例外で止まった。止めた本番は起こされないまま残った | **bootout の成否を終了コードでなく、後の `launchctl print` で判定する**（ジョブが消えるまで待つ。消えていれば終了コードが 0 以外でも止まったとみなす）。**付け替えの前（`Ready`・`Stopped`）の失敗は、前の版を起こし直してから「やめた」で終える** |
+| 1. bootout の競合 | `launchctl bootout` は、ジョブが終わるのを待たずに戻る。止まりかけのジョブを「動いている」と見た `on_Stopped` が `Ready` へ戻し、止めと退避を 1 秒ほどの間に 18 回繰り返した。最後に、`print` と `bootout` の間にジョブが消えて `bootout` が 3（No such process）を返し、例外で止まった。止めた本番は起こされないまま残った | **bootout の成否を終了コードでなく、後の `launchctl print` で判定する**（ジョブが消えるまで待つ。消えていれば終了コードが 0 以外でも止まったとみなす。`restart_backend` もスクリプトの前にこの待つ `bootout` を流す）。**付け替えの前（`Ready`・`Stopped`）の失敗は、前の版を起こし直してから「やめた」で終える** |
 | 2. e2e の依存の事前確認 | 反映の前の確認は軽い検査だけで、後の確認と戻したあとの確認は e2e まで求める。e2e の依存が無い環境では、前の確認が通り、後の確認が落ちて戻し、戻したあとの確認も落ちて `Halted` になった | **反映の前の確認を、後の確認と同じ判定（軽い検査に合格したら e2e も 1 回）にして、いまの版で流す** |
 | 3. 前の段からの続き | `run` は段を言わずに続きから動く。`Halted` の `run` は、何も書かずに終了コード 3 で終わる（報告も残らない） | **`run` の始めに、段と「続きか、新しい反映か」を報告に書く。`Halted` では `resolve` の手順を案内して終わる**。`run` が自分で `resolve` することはしない |
 
@@ -73,7 +73,7 @@ t=4.0s〜     print=gone    bootout rc=3 Boot-out failed: 3: No such process
 
 ```
 22:09:20 prod-check（期待 0bcc1cc、e2e なし）3 つの接続先とも 0       ← on_Built の前の確認に合格
-22:09:20〜22:09:21 「Stopped で前の版が動いているので、止めて退避するところからやり直します」× 約 20 回
+22:09:20〜22:09:21 「Stopped で前の版が動いているので、止めて退避するところからやり直します」× 18 回
 22:09:21 予期しない失敗で止まりました。段はそのままです:
          CalledProcessError(3, ['launchctl', 'bootout', 'gui/501/com.ideoplus.taktdash-backend'])
 ```
@@ -108,7 +108,7 @@ run3（`20261207T134443Z.md`）の並び：
 
 報告の中に「e2e の依存が未導入です」が 29 回あります。e2e の依存が無いことは版によらない環境の崩れなのに、前の確認では見ていなかったので、健全な候補を戻し、健全な前の版でも戻したあとの確認に落ちて `Halted` まで進みました。23:31 の `resolve`（`20261207T143126Z.md`）では e2e が 0 になっていて、依存を入れたあとに通っています。
 
-モデルとの関係：`deployRollback.qnt` の `preflight`（159-173 行）は `healthy.get(current) and envOk` で判定し、`verify` の `checkPasses`（72-73 行）は `healthy.get(v) and envOk` です。モデルでは、前の確認と後の確認は版を除いて同じ述語です。実装の前の確認は e2e を外したぶん弱く、モデルからずれていました。
+モデルとの関係：`deployRollback.qnt` の `preflight`（159-173 行）は `healthy.get(current) and envOk` で判定し、`verify` の `checkPasses`（72-73 行）は `healthy.get(v) and envOk` です。モデルでは、前の確認と後の確認は版を除いて同じ述語です。実装の前の確認は e2e を外したぶん弱く、モデルからずれていました。README 116 行は、W01（前の確認を外す変異）について「前の確認が防ぐのは、環境の崩れによる無駄な戻しと人への引き渡しです」と書いています。run3 の無駄な戻しと `Halted` は、まさにこの2つです。前の確認が e2e の環境の崩れを見ていなかったので、前の確認が無いのと同じことが e2e の分だけ起きました。
 
 ### 2.3 穴3：段の続きと `Halted`
 
@@ -169,12 +169,23 @@ def bootout(self, job):
 
 - 待つ回数は数で数えます（`time.monotonic` の期限にしない）。試験で `time.sleep` を差し替えたときに、終わらない繰り返しにならないためです。
 - `restart_web`（`deploy_host.py:190`）は同じ `bootout` を呼ぶので、`bootstrap` の前に消えるのを待つようになります。今の `bootstrap` の 10 回の繰り返し（192-197 行）は、止まりかけのジョブへの `bootstrap` の失敗を拾っていたと読めます。残しておいて害はないので、変えません。
+- `restart_backend`（`deploy_host.py:174-179`）は、今は plist を揃えたあとすぐに `deploy-backend.sh` を流し、止めるのはスクリプトに任せています。これを、`restart_web` の 190 行と同じく、頭で `self.bootout("backend")`（待つ版）を呼んでからスクリプトを流す形にします。理由は §3.4 です。
+
+```python
+def restart_backend(self):
+    self._align_plist("backend")
+    # スクリプトの bootout は待たない（直す前の版のスクリプトかもしれない）。先に待つ bootout で消しておく（§3.4）。
+    self.bootout("backend")
+    script = os.path.join(self.layout.app_link, "scripts", "deploy-backend.sh")
+    ...
+```
+
 - `migrate` の止めと戻し（`deploy_migrate.py:79`・`:116`）も、この直しで同じく待つようになります。
 - これで `on_Ready` の退避は、ジョブが消えたあとに流れます（§4.3 の手順 3 のとおりになる）。`on_Stopped` の「前の版が動いている」は、再起動のあとの `RunAtLoad` か、人が起こした場合だけに起きます。空回りの上限は足しません。
 
 ### 3.3 付け替えの前の失敗で、前の版を起こし直す
 
-`Ready` と、リンクがまだ `previous` を指す `Stopped` の間は、付け替えの前です。ここで例外が出たら、まず Web と backend を 3.2 の待つ `bootout` でそろえて止め（`on_RollingBack` の 338-339 行と同じ）、そのあと `fall_back_to_previous`（`deploy_engine.py:294-306`）と同じ手当てをします。前の版の版のディレクトリと DB の本体を確かめ、前の版を起こし直し、候補を捨てて `Idle` に戻し、`aborted` を返します。前の版も起きなければ `Halted` にします。
+`Ready` と、リンクがまだ `previous` を指す `Stopped` の間は、付け替えの前です。ここで例外が出たら、`fall_back_to_previous`（`deploy_engine.py:294-306`）と同じ手当てをします。片方だけ止まった・止まりかけの状態は、起こし直しの `restart_backend`・`restart_web` が頭で待つ `bootout` を呼ぶので（§3.2）、ここで別に止める必要はありません。前の版の版のディレクトリと DB の本体を確かめ、前の版を起こし直し、候補を捨てて `Idle` に戻し、`aborted` を返します。前の版も起きなければ `Halted` にします。
 
 ```python
 def run(self):
@@ -199,10 +210,7 @@ def before_swap(self):
 def restore_previous_before_swap(self, error):
     self.log("付け替えの前に失敗しました（段 %s: %r）。前の版 %s を起こし直して、反映をやめます"
              % (self.state.phase, error, self.state.previous))
-    # 片方だけ止まった・止まりかけの状態をそろえる。待つ bootout で消してから起こすので、
-    # 前の版の deploy-backend.sh（直す前の版かもしれない）の bootout には届かない（§3.4）。
-    for job in JOBS_STOP_ORDER:
-        self.host.bootout(job)
+    # 起こし直しの restart_backend・restart_web は、どちらも頭で待つ bootout を呼ぶ（§3.2）。
     return self.fall_back_to_previous()
 ```
 
@@ -226,8 +234,14 @@ MigrateTest の 2 つは `fail_at` に移します。`migrate` が受けるの�
 
 `deploy-backend.sh:58-60` も、3.2 と同じ形（`bootout` の終了コードを見ず、`print` が失敗するまで 0.5 秒おきに最大 60 秒待つ。消えなければ `die`）に直し、57 行の注釈を直します。同じ PR に入れます。
 
-- 反映の中で `restart_backend`（`deploy_host.py:174-179`）がこのスクリプトを呼ぶのは、`on_Stopped`（`on_Ready` の `bootout` のあと）、`on_RollingBack`（338-339 行の `bootout` のあと）、3.3 の起こし直し（`restore_previous_before_swap` の `bootout` のあと）の3つです。どれも直前に待つ `bootout` で backend を消しているので、スクリプトの `print` は失敗し、スクリプトの `bootout` は流れません。スクリプトの直しが効くのは、手で流すときです。
-- `restart_backend` が流すのは、リンクの先の版のスクリプト（`app_link/scripts/deploy-backend.sh`）です。3.3 の起こし直しと戻しでは、直す前の古い版のスクリプトが流れることがあります。上のとおり、その場合も `bootout` まで届かないので、古いスクリプトの競合は踏みません。3.3 の起こし直しで先に両方を `bootout` するのは、このためでもあります（Web の止めだけで失敗したとき、backend はまだ読み込まれているので、そのまま起こすと古いスクリプトの `bootout` に届く）。
+`restart_backend`（`deploy_host.py:174-179`）が流すのは、リンクの先の版のスクリプト（`app_link/scripts/deploy-backend.sh`）です。戻しと 3.3 の起こし直しでは、直す前の古い版のスクリプトが流れることがあります。古いスクリプトが読み込み済みの backend に出会うと、`print` と `bootout` の間に消えて 3 で `die` するか、SIGTERMed の間の `bootstrap` が 10 回で尽きて失敗し、戻しなら `Halted` になります。
+
+今のエンジンでは、`restart_backend` の前に待つ `bootout` が入らない経路が2つあり、そこでは backend が読み込まれたままスクリプトに届きます。
+
+- `on_Stopped` でリンクが `cand` を指すときの再開（`deploy_engine.py:285`）。`issue-302.md` §4.3 の手順 5 と 6 の間で落ちた場合で、`all_jobs_running` が偽（たとえば backend は起き、Web は起きていない）なら、backend が動いたまま `start_jobs` から `restart_backend` へ進みます。
+- `on_RollingBack` で `restored` が真かつリンクが `previous` を指すときの再開。336 行の条件で 338-339 行の `bootout` を飛ばし、344 行の `start_jobs` へ進みます。ResumeTest の戻しの `("restart_web", 2)` がこの経路です（前の版の backend を起こしたあと、Web で落ちる）。
+
+そこで、スクリプトに止めを任せず、`restart_backend` の頭で待つ `bootout` を呼びます（§3.2）。これで、どの経路から呼ばれても、スクリプトに届く前に backend は launchd から消えていて、スクリプトの `print` は失敗し、スクリプトの `bootout` は流れません。古い版のスクリプトでも同じです。スクリプトそのものの直しが効くのは、手で流すときです。
 
 ### 3.5 試験（先に落ちる試験を書いてから直す）
 
@@ -241,11 +255,14 @@ MigrateTest の 2 つは `fail_at` に移します。`migrate` が受けるの�
 4. `DeployTest.test_failure_before_swap_restarts_the_previous_version`（`FakeHost`）：`fail_at["bootout"] = 2`（Web を止め、backend の止めで失敗）。`run` が `aborted` を返し、段は `Idle`、`cand` は空、Web と backend が前の版で動き、候補の版のディレクトリが無いこと。今のコードでは `HostFailure` が上がって落ちる。
 5. 同じく、`on_Ready` の退避で失敗（`backup_dbs` を `OSError` に差し替え）、リンクが `previous` を指す `Stopped` での失敗、の2つ。
 6. 前の版も起きない（`start_fail` に前の版を入れる）と `Halted` になること。
+7. `RealHostTest.test_restart_backend_boots_out_a_loaded_backend_before_the_script`：`_print` は [読み込み済み, SIGTERMed の pid, None]。`subprocess.run` の呼び出しが `launchctl bootout` → `deploy-backend.sh` の順で、スクリプトの前に `_print` を 3 回呼ぶ（消えるまで待つ）こと。今のコードではスクリプトだけが呼ばれるので落ちる。
 
 直す既存の試験：
 
 - `test_restart_web_boots_out_a_loaded_job_first`（690 行）：`_print` の並びが ["loaded", RUNNING, RUNNING] で、`bootout` のあとに消えるのを待つ分の `None` が無い。["loaded", None, RUNNING, RUNNING] にする。
-- `test_restart_web_refuses_a_plist_with_another_label`・`test_restart_web_retries_bootstrap`・`test_restart_web_rejects_a_changed_pid_or_an_exit`・`RestartAlignsPlistTest.test_restart_web_aligns_before_bootstrap`：最初の `_print` が `None`（読み込まれていない）なので `bootout` の待ちに入らず、変えなくてよい。
+- `test_restart_web_refuses_a_plist_with_another_label`：最初の `_print` は "loaded" だが、plist の Label が違うので `restart_web` は 187-189 行で `bootout` の前に戻る。変えなくてよい。
+- `test_restart_web_retries_bootstrap`・`test_restart_web_rejects_a_changed_pid_or_an_exit`・`RestartAlignsPlistTest.test_restart_web_aligns_before_bootstrap`：最初の `_print` が `None`（読み込まれていない）なので `bootout` の待ちに入らず、変えなくてよい。
+- `RestartAlignsPlistTest.test_restart_backend_aligns_before_the_script`・`test_restart_continues_when_the_plist_cannot_be_aligned`（933-947 行）：`_print` を差し替えていないので、`restart_backend` の頭の `bootout` が偽の `subprocess.run` で `launchctl print` を流し、終了コード 0 を「読み込み済み」と読んで待ちから抜けられなくなる（`JobStopFailed`）。`_print` を `None` に差し替え、スクリプトの呼び出しが 1 回であることは今どおり確かめる。
 - ResumeTest の `CRASH_POINTS`（311-312 行）の `bootout` の 2 つは、`Crash` を `BaseException` にすることで今の意味（死んだあとの再開）のまま通る。
 - MigrateTest の 2 つは `fail_at` に移す（3.3）。
 
@@ -309,15 +326,15 @@ A を採ります。
 
 ### 5.2 実装の形
 
-`Engine.run` の始め、`startup_problems` の確かめのあとに 1 行書きます。
+`Halted` 以外の段では、`Engine.run` の始めに 1 行書きます。`Halted` では、`on_Halted` が案内を書きます（返り値は今どおり `halted`、終了コードは 3）。
 
-| 段 | 書く文 |
-| --- | --- |
-| `Idle` | 「段 Idle から新しい反映を始めます（いまの版 `<current>`）」 |
-| `Halted` | 「段 Halted です（戻し先 `<previous>` で止まっています）。新しい反映は始めません。原因を直してから `deploy.py --base-url … resolve` で Idle に戻し、run を流し直してください」 |
-| ほかの段 | 「前の反映の続きを、段 `<段>` から行います（新しい反映ではありません。候補 `<cand>`、戻し先 `<previous>`）」 |
+| 段 | 書く所 | 書く文 |
+| --- | --- | --- |
+| `Idle` | `run` の始め | 「段 Idle から新しい反映を始めます（いまの版 `<current>`）」 |
+| ほかの段（`Halted` を除く） | `run` の始め | 「前の反映の続きを、段 `<段>` から行います（新しい反映ではありません。候補 `<cand>`、戻し先 `<previous>`）」 |
+| `Halted` | `on_Halted` | 「段 Halted です（戻し先 `<previous>` で止まっています）。新しい反映は始めません。原因を直してから `deploy.py --base-url … resolve` で Idle に戻し、run を流し直してください」 |
 
-- `Halted` の文は `on_Halted` が書きます（返り値は今どおり `halted`、終了コードは 3）。
+- `run` の始めの行を `startup_problems` の確かめより前に書くと、「手で直した本番か、途中の状態が表と合いません」の `NeedsHuman`（`deploy_engine.py:152-154`）で止まったときにも、報告に段が残ります。任意ですが、前に書くことを勧めます。
 - これで `Report.write` に行が必ずあるので、どの `run` も `state/reports/` に報告を残します。
 - `status`（`deploy.py:113-116`）は今のままで、段を見るのに使えます。
 - 続きを行う段の扱い（`issue-302.md` §7.1 の表）は変えません。期限を過ぎた `Verifying`・`RollbackVerifying` の続きが 1 回の確認で決まることも今どおりです。
@@ -334,7 +351,7 @@ A を採ります。
 
 | 直し | モデルとの関係 | README で直すこと |
 | --- | --- | --- |
-| 穴1 `bootout` の待ち | `stopAndBackup`（`deployRollback.qnt:175-186`）は止めと退避を 1 手に畳み、`serving' = NONE` にしてから `backup' = db` を取る。実装の `bootout` が終わるのを待たなかったので、実装はこの action の後の状態（止まってから退避）を満たしていなかった。直したあとの実装は満たす | 「見えないもの」の launchd の行に、`bootout` がすぐ戻ること、実装はジョブが消えるまで待つことで `stopAndBackup`・`rollback` の畳み方を保つこと、を足す |
+| 穴1 `bootout` の待ち | `stopAndBackup`（`deployRollback.qnt:175-186`）は止めと退避を 1 手に畳み、`serving' = NONE` にしてから `backup' = db` を取る。実装の `bootout` が終わるのを待たなかったので、実装はこの action の後の状態（止まってから退避）を満たしていなかった。直したあとの実装は満たす | 対応表の「`stopAndBackup`・`switchOver`・`rollback` の起動と停止」の行（README 39 行、右の列は `launchctl bootout` と「ジョブの起こし直し」）に、`bootout` のあと `launchctl print` でジョブが消えるまで待つこと、`restart_backend` もスクリプトの前に同じく待つことを書く。「見えないもの」の launchd の行に、`bootout` がすぐ戻ること、実装はジョブが消えるまで待つことで `stopAndBackup`・`rollback` の畳み方を保つこと、を足す |
 | 穴1 付け替えの前の失敗で起こし直す | 途中で落ちる・失敗する経路は、モデルの外に置いている（README「見えないもの」の「途中で落ちて再開する経路」）。今の `fall_back_to_previous` も外。直したあとに行き着く `Idle` は、`current` が確認済みの前の版を指し、その版が動いているので、`settledVerified` を満たす | 「見えないもの」に、付け替えの前の失敗は前の版を起こし直して `Idle` に戻ること、モデルの外で単体の試験が確かめること、を足す |
 | 穴2 前の確認に e2e | モデルの `preflight`（159-173 行）と `checkPasses`（72-73 行）は、版を除けば同じ述語（`envOk`）。実装はこれに揃う。e2e の依存の有無は版によらない環境で、`envOk` に入る | 対応表の `healthy.get(v) and envOk` の行に、前の確認もいまの版に同じ判定（軽い検査と e2e）を流すことを書く |
 | 穴3 段を言う・`Halted` で案内 | `Halted` から出る action は無い（`step`、269-277 行）。`run` の振る舞い（何もせず終わる）は変えず、報告の文を足すだけ。`resolve` はモデルの外のまま | 「見えないもの」に、`Halted` を抜ける `resolve` がモデルの外であることを書く |
@@ -345,7 +362,7 @@ A を採ります。
 
 ## 7. 直す文書
 
-- `docs/design/issue-302.md` §4.3 の手順 2（193 行）：「`bootout` はジョブが終わるまで待つ」を、「`bootout` は終わるのを待たずに戻るので、`launchctl print` でジョブが消えるまで待つ（上限 60 秒）。消えていれば `bootout` の終了コードによらず止まったとみなす」に直す。§5.1 に「前の確認も、後の確認と同じく軽い検査と e2e を流す」を足す。§6.3・§7.1 の `Halted` の行に、`run` が案内を書くことを足す。§4.3 の手順 4 のあとに、付け替えの前の失敗で前の版を起こし直すことを足す。
+- `docs/design/issue-302.md` §4.3 の手順 2（193 行）：「`bootout` はジョブが終わるまで待つ」を、「`bootout` は終わるのを待たずに戻るので、`launchctl print` でジョブが消えるまで待つ（上限 60 秒）。消えていれば `bootout` の終了コードによらず止まったとみなす」に直す。§5.1 に「前の確認も、後の確認と同じく軽い検査と e2e を流す」を足す。§6.3・§7.1 の `Halted` の行に、`run` が案内を書くことを足す。§4.3 の手順 4 のあとに、付け替えの前の失敗で前の版を起こし直すことを足す。§4.3 の「ジョブの起こし直し」の backend の段落に、`restart_backend` がスクリプトの前に待つ `bootout` を流すことを足す。§7.1 の 319 行「`Ready` と `Stopped` と `RollingBack` で落ちると、ジョブが止まったままになります」を、「付け替えの前（`Ready`、リンクが `previous` を指す `Stopped`）でプロセスの中の例外が出たときは、前の版を起こし直して `Idle` に戻す（§3.3）。ジョブが止まったまま残るのは、付け替えの前にプロセスが死んだとき（kill・再起動・Ctrl-C などのシグナル）と、付け替えのあと（リンクが `cand` を指す `Stopped`、`RollingBack`）で落ちたときだけ」に直す。
 - `scripts/deploy-backend.sh:57`：注釈を直す（§3.4）。
 - `tools/deploy/deploy.py:14-15`・`tools/deploy/README.md:18`：終了コード 2 の説明（§3.3）。
 - `tools/deploy/README.md:20`：e2e の依存の説明（§4.2）。
@@ -364,5 +381,6 @@ A を採ります。
 
 - `on_Stopped` の「前の版が動いている」の空回りには、回数の上限を足していません。`bootout` が消えるまで待つので、空回りが起きるのは、止めてから付け替えるまでの間に外から前の版が起こされたときだけです。
 - 付け替えのあと（`Stopped` でリンクが `cand`、`Verifying`、`RollingBack`）の例外は、今どおり段を残して 3 で終わります。ここで起こし直す版は段によって違い、`issue-302.md` §7.1 の表の続きに任せます。
+- 付け替えの前に Ctrl-C（`KeyboardInterrupt`）や SIGTERM・SIGHUP で止めると、今どおり本番は止まったまま次の `run` を待ちます。`KeyboardInterrupt` は `BaseException` なので §3.3 の `except Exception` に入らず、SIGTERM・SIGHUP は Python の既定ではそもそも例外にならずにプロセスを終えます。これは残すと決めます。理由は2つです。人がわざと止めたのに、60 秒まで待つ `bootout` と起こし直しを続けるのは、止めた意図に反します。また、`KeyboardInterrupt` だけを受けても SIGTERM・SIGHUP は受けられず、扱いがシグナルごとにばらつきます。止めたあとの `run` は §5 のとおり「前の反映の続きを、段 `Ready`（か `Stopped`）から行います」と報告に書いて続きを行うので、止まったままであることは次の `run` で見えます。
 - `Halted` に入るきっかけを報告や通知でどう知らせるかは、自動で動かすきっかけ（`issue-302.md` §11）と一緒に決めます。
 - 前の確認の e2e は、build（約 30 分）のあとに 1 回だけ流します。e2e がたまたま落ちると、その build は捨てることになります（`on_Built` が候補のディレクトリを消す）。後の確認と違って流し直しを入れないのは、前の確認が「いま落ちている本番か」を問うもので（`issue-302.md` §5.1）、流し直して通るまで待つと、落ちかけの本番を止めることになるためです。たまたまの落ちが続くなら、e2e 自体を直します。
