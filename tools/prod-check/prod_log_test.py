@@ -195,6 +195,18 @@ def test_split_stamp_leaves_malformed_stamp():
         assert prod_log.split_stamp(line) == (None, line), line
 
 
+def test_cycles_since_start_reads_the_line_stamp_as_at():
+    # docs/design/issue-579.md §3.1 の 1：窓の時間の下限に使う行頭の時刻。読めなければ None。
+    body = "INFO takt_dash_backend: 定期読み取りの1サイクルを終えました。 projects_read=20 projects_failed=0 events_recorded=0"
+    log = "\n".join([
+        "2026-12-07T05:46:30.000000Z  INFO takt_dash_backend: gRPC サーバーを起動します addr=0.0.0.0:50051",
+        "2026-12-07T05:47:00.123456Z  " + body,
+        body,
+    ])
+    cycles = prod_log.cycles_since_start(log)
+    assert [c["at"] for c in cycles] == [utc("2026-12-07T05:47:00.123456Z"), None], cycles
+
+
 def test_split_stamp_unparseable_date_removes_stamp_without_time():
     assert prod_log.split_stamp("2026-13-45T99:99:99.500Z Compiled") == (None, "Compiled")
 
@@ -774,6 +786,7 @@ def main() -> int:
         test_split_stamp_leaves_unstamped_line,
         test_split_stamp_leaves_malformed_stamp,
         test_split_stamp_unparseable_date_removes_stamp_without_time,
+        test_cycles_since_start_reads_the_line_stamp_as_at,
         test_same_error_with_different_stamps_is_one_group,
         test_eleven_distinct_errors_with_repeats_fill_ten_slots_by_body,
         test_group_mixing_stamped_and_unstamped_lines_counts_both,

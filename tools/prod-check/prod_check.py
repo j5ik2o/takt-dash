@@ -28,6 +28,10 @@
     backend が出す形）も数え、その場合は道具の内訳は不明として扱う。
     最初の成功サイクルより前の失敗は起動直後のものとして数えない（一度も
     成功していなければ全件で判定する。docs/design/issue-573.md）。
+    最初の成功からのサイクルのうち、直近 40 サイクルか直近 60 分（多いほう）
+    で成功率を判定する。起動・初期化の失敗は最初の成功からの全サイクルで
+    数える。窓が切ったときは累計も報告し、累計が 80% を割れば警告にする
+    （docs/design/issue-579.md）。
   - ページ: 主要ページが 200 で、エラーの文言が無いこと。
   - run 詳細: 出来事の記録の直近 20 件の run のうち、本番の takt-mcp から読める最新の
     run の詳細が 200 でエラーの文言が無いこと。読める run が1つも無ければ不合格にする
@@ -54,7 +58,7 @@ import re
 import shutil
 import subprocess
 import sys
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from prod_deploy import check_expected_deployed, deploy_state_note  # noqa: E402
@@ -79,6 +83,10 @@ WRITE_PATHS = (
     "/api/decisions/goal-registration/approve",
     "/api/decisions/goal-registration/reject",
 )
+# 読み取りサイクルの窓。直近 CYCLE_WINDOW サイクルと直近 CYCLE_WINDOW_SEC 秒の、サイクルの多いほう。
+# 時間の下限は反映の後の確認（期限 + 最後の試行）より長く保つ（docs/design/issue-579.md §4・§7.2）。
+CYCLE_WINDOW = 40
+CYCLE_WINDOW_SEC = 3600
 
 def now_jst():
     return datetime.now(JST)
@@ -180,6 +188,28 @@ def check_freshness(base_url, interval):
     return Result(name, PASS, "全プロジェクトの読み取りが %d 秒以内に収まっています" % limit), state
 
 
+def cycle_window_start(since):
+    """since のうち判定に使う窓の始まりの位置を返す（docs/design/issue-579.md §3.1 の 3）。
+
+    数の下限と時間の下限の、前のほう（サイクルの多いほう）。時間の基準は時刻の読める最後の
+    サイクルで、時刻の読めないサイクルは飛ばして窓に含める。
+    """
+    by_count = max(0, len(since) - CYCLE_WINDOW)
+    stamps = [(i, c["at"]) for i, c in enumerate(since) if c["at"] is not None]
+    if not stamps:
+        return 0
+    cutoff = stamps[-1][1] - timedelta(seconds=CYCLE_WINDOW_SEC)
+    by_time = next((i + 1 for i, at in reversed(stamps) if at < cutoff), 0)
+    return min(by_count, by_time)
+
+
+def window_minutes(window):
+    stamps = [c["at"] for c in window if c["at"] is not None]
+    if len(stamps) < 2:
+        return ""
+    return "（%d 分）" % ((stamps[-1] - stamps[0]).total_seconds() // 60)
+
+
 def check_cycles(deploy_dir):
     name = "読み取りサイクル"
     log_text, _ = read_backend_log(deploy_dir)
@@ -189,24 +219,40 @@ def check_cycles(deploy_dir):
     # 起動直後の高負荷で落ちたサイクルは、最初の成功より前のものだけ数えない（docs/design/issue-573.md）。
     # 一度も成功していなければ、ずっと落ちている backend を不合格と言えるよう、全件で判定する。
     first_ok = next((i for i, c in enumerate(cycles) if c["projects_failed"] == 0), 0)
-    judged = cycles[first_ok:]
+    since = cycles[first_ok:]
+    # 成功率は直近の窓で数え、窓より前に止んだ高負荷を覚え続けない（docs/design/issue-579.md）。
+    start = cycle_window_start(since)
+    window = since[start:]
     warmup = "起動直後の失敗 %d 件（最初の成功より前）は数えていません。" % first_ok if first_ok else ""
-    if len(judged) < 3:
-        return Result(name, UNKNOWN, "%s判定するサイクルが %d 件しかありません" % (warmup, len(judged))), cycles
-    total = len(judged)
-    succeeded = sum(1 for c in judged if c["projects_failed"] == 0)
-    spawn_failed = sum(1 for c in judged if c["projects_failed"] > 0 and c["tool_calls"] == 0)
-    timeouts = sum(c["tool_timeouts"] or 0 for c in judged)
-    unmeasured = sum(1 for c in judged if c["tool_calls"] is None)
+    if len(window) < 3:
+        return Result(name, UNKNOWN, "%s判定するサイクルが %d 件しかありません" % (warmup, len(window))), cycles
+    total = len(window)
+    succeeded = sum(1 for c in window if c["projects_failed"] == 0)
+    spawn_failed = sum(1 for c in since if c["projects_failed"] > 0 and c["tool_calls"] == 0)
+    timeouts = sum(c["tool_timeouts"] or 0 for c in window)
+    unmeasured = sum(1 for c in window if c["tool_calls"] is None)
     rate = succeeded * 100 // total
-    detail = "%s%s %d サイクル中 %d 件が成功（%d%%）。起動・初期化の失敗 %d 件、道具の時間切れ %d 件" % (
-        warmup, "最初の成功からの" if first_ok else "起動後の", total, succeeded, rate, spawn_failed, timeouts)
+    scope = "最初の成功からの" if first_ok else "起動後の"
+    cumulative_low = False
+    if start == 0:
+        detail = "%s%s %d サイクル中 %d 件が成功（%d%%）。起動・初期化の失敗 %d 件、道具の時間切れ %d 件" % (
+            warmup, scope, total, succeeded, rate, spawn_failed, timeouts)
+    else:
+        since_ok = sum(1 for c in since if c["projects_failed"] == 0)
+        since_rate = since_ok * 100 // len(since)
+        cumulative_low = since_rate < 80
+        detail = ("%s直近 %d サイクル%s中 %d 件が成功（%d%%）。%s累計は %d サイクル中 %d 件（%d%%）。"
+                  "起動・初期化の失敗 %d 件（最初の成功から）、道具の時間切れ %d 件") % (
+            warmup, total, window_minutes(window), succeeded, rate,
+            scope, len(since), since_ok, since_rate, spawn_failed, timeouts)
     if unmeasured:
         detail += "。道具の内訳が無いサイクル %d 件を含みます" % unmeasured
     if spawn_failed > 0:
         return Result(name, FAIL, detail + "。起動・初期化の失敗が残っています"), cycles
     if rate < 80:
         return Result(name, FAIL, detail), cycles
+    if cumulative_low:
+        return Result(name, WARN, detail + "。累計は 80% を割っています。窓より前の失敗を含みます"), cycles
     return Result(name, PASS, detail), cycles
 
 

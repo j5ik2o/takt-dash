@@ -79,6 +79,7 @@ def cycles_since_start(log_text):
                     name: int(n) for name, n in TOOL_TIMEOUT_RE.findall(line) if int(n) > 0
                 },
                 "line": line,
+                "at": split_stamp(line)[0],
             })
             continue
         m = CYCLE_SIMPLE_RE.search(line)
@@ -90,6 +91,7 @@ def cycles_since_start(log_text):
                 "tool_timeouts": None,
                 "tool_timeouts_by_name": {},
                 "line": line,
+                "at": split_stamp(line)[0],
             })
     return cycles
 
