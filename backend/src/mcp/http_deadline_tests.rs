@@ -458,8 +458,9 @@ async fn an_io_failure_seen_after_the_deadline_is_not_resent() {
 
   let mut calling = Box::pin(call(&mut handle));
   tokio::select! {
-    result = &mut calling => panic!("1 回目が届く前に呼び出しが終わりました: {result:?}"),
+    biased;
     arrived = server.wait_for("tools/call", 1, T) => assert!(arrived, "1 回目の tools/call が届きます"),
+    result = &mut calling => panic!("1 回目が届く前に呼び出しが終わりました: {result:?}"),
   }
   // 呼び出しを poll しない間に、接続が切れ、期限を過ぎる。
   tokio::time::sleep(T + SECOND).await;
@@ -467,6 +468,38 @@ async fn an_io_failure_seen_after_the_deadline_is_not_resent() {
 
   assert!(matches!(error, TransportError::Io(_)), "期限のあとの切断は、そのまま結果不明です: {error:?}");
   assert_eq!(server.count("tools/call"), 1, "期限を過ぎてからは送り直しません: {:?}", server.received());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_session_established_after_the_deadline_does_not_send_the_tool() {
+  // 確立のタスクが期限の前に終わっていても、呼び出しが poll されたのが期限のあとなら、道具を
+  // 送らずに送る前の期限切れを返します（書き込みを結果不明にしません）。
+  // notifications/initialized の応答を 1 秒遅らせ、確立が終わる前に呼び出しの poll を止める。
+  let server = FakeServer::start(|kind, nth| match kind {
+    | "notifications/initialized" => Reply::Respond {
+      head_after: SECOND,
+      status:     202,
+      session_id: None,
+      body:       Body::After(Duration::ZERO, json!({})),
+    },
+    | _ => quick_establishment(kind, nth)
+      .unwrap_or_else(|| Reply::ok(Duration::ZERO, None, Body::After(Duration::ZERO, tool_result()))),
+  })
+  .await;
+  let mut handle = server.write_handle();
+
+  let mut calling = Box::pin(call(&mut handle));
+  tokio::select! {
+    biased;
+    arrived = server.wait_for("notifications/initialized", 1, T) => assert!(arrived, "確立が始まります"),
+    result = &mut calling => panic!("確立が届く前に呼び出しが終わりました: {result:?}"),
+  }
+  // 呼び出しを poll しない間に、確立が終わり、期限を過ぎる。
+  tokio::time::sleep(T + SECOND).await;
+  let error = transport(calling.await);
+
+  assert!(matches!(error, TransportError::NotSentTimeout(15)), "送る前の期限切れです: {error:?}");
+  assert_eq!(server.count("tools/call"), 0, "期限を過ぎてからは道具を送りません: {:?}", server.received());
 }
 
 #[tokio::test(start_paused = true)]

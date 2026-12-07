@@ -609,6 +609,8 @@ impl HttpReadHandle {
     }
   }
 
+  /// 1 回の tools/call を送る。送る直前に `deadline` を過ぎていれば、送らずに送る前の期限切れ
+  /// （[`TransportError::NotSentTimeout`]）を返します。確立の待ちが期限のあとに終わった場合です。
   async fn call_once(
     &self,
     name: &str,
@@ -616,6 +618,9 @@ impl HttpReadHandle {
     session: &str,
     deadline: Instant,
   ) -> Result<JsonRpcIncoming, ExchangeError> {
+    if Instant::now() >= deadline {
+      return Err(ExchangeError::Transport(TransportError::NotSentTimeout(self.request_timeout.as_secs())));
+    }
     let request = json!({
       "jsonrpc": "2.0",
       "id": self.session.inner.take_id(),
