@@ -27,6 +27,9 @@
     の時間切れを分けて数えること。計測の項目が無いサイクルの行（main の
     backend が出す形）も数え、その場合は道具の内訳は不明として扱う。
   - ページ: 主要ページが 200 で、エラーの文言が無いこと。
+  - run 詳細: 出来事の記録の直近 20 件の run のうち、本番の takt-mcp から読める最新の
+    run の詳細が 200 でエラーの文言が無いこと。読める run が1つも無ければ不合格にする
+    （prod_runs.py）。
   - 書き込みの境界: 空の本文の POST が、同じオリジンで 400（入力検証）、
     別のオリジンで 403、text/plain で 415 になること。空の本文は route の
     入力検証で止まり backend へ届かないため、本番の状態は変わらない。
@@ -54,6 +57,7 @@ from datetime import datetime, timezone
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from prod_deploy import check_expected_deployed, deploy_state_note  # noqa: E402
 from prod_result import FAIL, PASS, UNKNOWN, WARN, Result  # noqa: E402
+from prod_runs import check_recent_run  # noqa: E402
 from prod_http import fetch_state, http  # noqa: E402
 from prod_log import (  # noqa: E402
     JST,
@@ -67,7 +71,6 @@ from prod_log import (  # noqa: E402
 from urlcheck.foreign_origin import foreign_origin  # noqa: E402
 
 ERROR_WORDS = ("backend に接続できません", "応答なし", "コミットが不一致です")
-RUN_SLUG = re.compile(r"^\d{8}-\d{6}-")
 WRITE_PATHS = (
     "/api/decisions/answer",
     "/api/decisions/merge",
@@ -217,12 +220,6 @@ def check_pages(base_url, state, main_checkout):
                 pages.append(("タスク詳細", "/tasks/takt-dash?task=" + task_name))
         if goals:
             pages.append(("ゴール詳細", "/goals/" + goals[0].get("goalId", "")))
-    runs_dir = os.path.join(main_checkout, ".takt", "runs")
-    if os.path.isdir(runs_dir):
-        # run の slug は「日付-時刻-名前」。verify-* などの run でないディレクトリは名前順で後ろに来るので除く。
-        slugs = sorted(s for s in os.listdir(runs_dir) if RUN_SLUG.match(s))
-        if slugs:
-            pages.append(("run 詳細", "/runs/" + slugs[-1]))
     problems = []
     checked = []
     for label, path in pages:
@@ -384,6 +381,7 @@ def main():
     cycles_result, cycles = check_cycles(args.deploy_dir)
     results.append(cycles_result)
     results.append(check_pages(base_url, state, args.main_checkout))
+    results.append(check_recent_run(base_url, args.deploy_dir, state))
     results.append(check_write_boundary(base_url))
     if args.with_e2e:
         if any(r.status == FAIL for r in results):
