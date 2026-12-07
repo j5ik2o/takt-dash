@@ -57,7 +57,13 @@ JOB_PLIST_KEYS = {
 }
 ```
 
-PR の本文には、「plist の全体ではなく、揃える鍵（`JOB_PLIST_KEYS`）だけをリポジトリに持つ」と明記します。元帥の条件(2)「plist の変更は PR でリポジトリに入れ」をこの形で満たすと読んでいます。この読み方でよいかは、中将が元帥に確かめます（設計の変更は要りません）。
+PR の本文には、「plist の全体ではなく、揃える鍵（`JOB_PLIST_KEYS`）だけをリポジトリに持つ」と明記します。元帥の条件(2)「plist の変更は PR でリポジトリに入れ」をこの形で満たします。**この読み方は元帥が承認済みです（2026-12-07）。** 環境変数の値をリポジトリに入れない判断も、あわせて承認されました。承認には、次の追加条件が 3 つ付いています。どれも、すでにこの設計にある手順で満たします。
+
+| 追加条件 | 設計の中の対応 |
+| --- | --- |
+| (1) 揃える前の plist を日時つきで控えに取り、戻し方（控えを戻して `bootstrap` し直す）を PR の本文に書く | 下の手順 4 の退避（`backup_dir/<UTC>-<ラベル>.plist`）と、§2.7 の戻し方。§2.7 は PR の本文へ写す |
+| (2) `plistlib` で揃えるのは `JOB_PLIST_KEYS` の鍵だけで、ほかの鍵と値を変えていないことを、揃える前後の差分で試験に示す | §2.5 の 1 つ目の試験。揃える前と後の plist を辞書として比べ、差分が `JOB_PLIST_KEYS` の鍵だけであることを確かめる |
+| (3) 反映の後、`ProcessType` が `Standard` になったことと、前後の応答時間を #576 に残す | §2.6 の `plutil -extract ProcessType` と応答時間の測り。確かめは、environment を出す `launchctl print` ではなく、`plutil -extract ProcessType` と `launchctl list` の pid 列で行う |
 
 揃える処理は、モジュールの関数 `align_plist_keys(plist_path, label, keys, backup_dir, log)` にします。
 
@@ -97,7 +103,7 @@ PR の本文には、「plist の全体ではなく、揃える鍵（`JOB_PLIST_
 
 `tools/deploy/deploy_test.py` に、一時ディレクトリの plist を使う試験を足します。本物の `~/Library/LaunchAgents` と launchd には触りません。
 
-- `Background` の XML の plist を `Standard` に揃え、ほかの鍵（ダミーの `EnvironmentVariables` を含む）が変わらず、退避が1つでき、権限が同じであること。
+- `Background` の XML の plist を `Standard` に揃え、揃える前と後の plist を `plistlib` で辞書として読んで比べると、値が変わった鍵が `JOB_PLIST_KEYS` の鍵（`ProcessType`）だけで、ほかの鍵と値（ダミーの `EnvironmentVariables` を含む）は足されも消されも変わりもしないこと（元帥の追加条件(2)）。あわせて、退避が1つでき、退避の中身が揃える前の plist と同じで、権限が同じであること。
 - バイナリの plist でも、揃えたあとがバイナリのままであること。
 - すでに `Standard` なら、ファイルの更新時刻が変わらず、退避ができないこと。
 - 2 回流すと、2 回目は「変更なし」になること。
@@ -124,7 +130,7 @@ A をマージしてから後の測りまでの間は、main にほかの実行�
 - `/` の応答時間：`curl -s -o /dev/null -w '%{time_total}\n' http://127.0.0.1:3000/` を 10 回。LAN と VPN の接続先にも 1 回ずつ流し、どちらも応答することを確かめる（`curl` に `-v`・`-i`・`--trace` は付けない）。
 - build 中の Web の止まり：build の間、1 秒ごとに `/` を取り、最大の応答時間と、5 秒を超えた回数を残す。
 - 優先度：pid を `launchctl list | awk '$3=="<ラベル>"{print $1}'` で取り、`ps -o pri= -p <pid>` を backend と web で取る。`launchctl print` はジョブの environment も出すので、手で流す測りでは使わない。
-- plist の値：`plutil -extract ProcessType raw -o - <plist>` で、2 つのジョブが `Standard` になったこと（§2.4 の再開の取りこぼしもここで見つかる）。
+- plist の値：`plutil -extract ProcessType raw -o - <plist>` で、2 つのジョブが `Standard` になったこと（§2.4 の再開の取りこぼしもここで見つかる）。これと応答時間の前後の値を #576 に残すことが、元帥の追加条件(3)に当たる。ジョブの確かめは `launchctl print` を使わず、この `plutil -extract` と `launchctl list` の pid 列で行う。
 
 合否の目安：同じ負荷のときの `/` の 10 回の中央値と、build 中の最大の応答時間を、前と後で比べます。#574 の比べで、同じ負荷でシェルから起こした写しは 0.14 秒以下でした。後の測りがそれに近づかず、build 中の止まりも十分に縮まらなければ（たとえば pri が 20 前後のままで、heavy-queue から起こした build の 31 より下にいる場合）、`Interactive` や `Nice` へ進めることを元帥へ上げ直します。`Standard` の外へ進めるのは新しい裁定が要るので、設計の中では決めません。
 
@@ -393,7 +399,7 @@ PR は 3 つに分けます。
 
 | PR | 中身 | 直す文書 |
 | --- | --- | --- |
-| A（要因1） | `tools/deploy/deploy_host.py` の `JOB_PLIST_KEYS`・`align_plist_keys` と、`restart_backend`・`restart_web` からの呼び出し。`tools/deploy/deploy_test.py` の試験 | `docs/design/issue-302.md`、`tools/deploy/README.md`、`specs/quint/deploy-rollback/README.md`。PR の本文に、plist の全体ではなく揃える鍵だけをリポジトリに持つこと（§2.2。この読み方は中将が元帥に確かめる）、§2.6 の測り、§2.7 の戻し方 |
+| A（要因1） | `tools/deploy/deploy_host.py` の `JOB_PLIST_KEYS`・`align_plist_keys` と、`restart_backend`・`restart_web` からの呼び出し。`tools/deploy/deploy_test.py` の試験 | `docs/design/issue-302.md`、`tools/deploy/README.md`、`specs/quint/deploy-rollback/README.md`。PR の本文に、plist の全体ではなく揃える鍵だけをリポジトリに持つこと（§2.2。元帥が承認済み（2026-12-07）。追加条件 3 つ）、元帥の追加条件 3 つとその対応（§2.2 の表：控えと戻し方、前後の差分の試験、反映後の `ProcessType` と応答時間の記録）、§2.6 の測り、§2.7 の戻し方 |
 | B（要因2） | `backend/src/mcp/http.rs` の期限と `establish_wait`、試験 | `specs/quint/run-detail-deadline/README.md`、`specs/quint/mcp-http-session/README.md`、`specs/quint/backend-shutdown-deadline/README.md`（「`Draining` と `cycleLength`」の行。`OP_BOUND` の行ではない） |
 | C（要因3） | `backend/src/snapshot_store.rs` の保存と復元、`TERMINAL_READS_VERSION`、試験 | `docs/design/issue-181.md`、`specs/quint/poller-tiers/README.md`、`specs/quint/state-persistence/README.md` |
 
@@ -415,7 +421,6 @@ PR は 3 つに分けます。
 ## 7. 残ること
 
 - 反映の後の pri の値は、反映して測るまで分かりません（§2.3）。`Standard` で足りなければ、`Interactive` や `Nice` を元帥へ上げ直します（§2.6 の合否の目安）。
-- 元帥の条件(2)を「揃える鍵だけをリポジトリに持つ」形で満たすという読み方は、中将が元帥に確かめます（§2.2）。
 - B の反映の後に poller の時間切れが目立って増えたときの扱い（`READ_TIMEOUT_SECONDS` を上げるか）は、測ってから決めます（§3.6）。
 - heavy-queue の外の重い処理で load が 100 を超えたこと（issue の「運用面」）は、コードの外です。§2.6 の測りの条件にだけ入れました。
 - 要因3 は、「終わって状態が同じゴールには質問が増えない」という前提を、プロセスの寿命から停止の間にも広げます（§4.3）。通知は件数で確かめるので広げません。
